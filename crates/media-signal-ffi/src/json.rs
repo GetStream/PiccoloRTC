@@ -2,7 +2,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write;
 
 use media_signal::policy::AttachedInfo;
 use media_signal::proto::{CloseCode, SessionUpdate, Track};
@@ -71,9 +70,21 @@ impl JsonWriter {
         self.need_comma = true;
     }
 
-    pub fn u32_val(&mut self, v: u32) {
+    pub fn u32_val(&mut self, mut v: u32) {
         self.comma();
-        let _ = write!(&mut self.buf, "{v}");
+        let mut tmp = [0u8; 10];
+        let mut i = tmp.len();
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: `tmp[i..]` contains only ASCII digits `b'0'..=b'9'`.
+        self.buf
+            .push_str(unsafe { core::str::from_utf8_unchecked(&tmp[i..]) });
         self.need_comma = true;
     }
 
@@ -155,7 +166,19 @@ impl JsonWriter {
                 '\u{08}' => self.buf.push_str("\\b"),
                 '\u{0c}' => self.buf.push_str("\\f"),
                 c if (c as u32) < 0x20 => {
-                    let _ = write!(&mut self.buf, "\\u{:04x}", c as u32);
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let v = c as u32;
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[((v >> 4) & 0xf) as usize],
+                        HEX[(v & 0xf) as usize],
+                    ];
+                    // SAFETY: `esc` contains only ASCII bytes.
+                    self.buf
+                        .push_str(unsafe { core::str::from_utf8_unchecked(&esc) });
                 }
                 c => self.buf.push(c),
             }

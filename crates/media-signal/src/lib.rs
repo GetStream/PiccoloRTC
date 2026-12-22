@@ -112,7 +112,7 @@ pub enum SignalError {
     Unauthorized,
     #[error("unavailable: {0}")]
     Unavailable(String),
-    #[error("closed with {0:?}")]
+    #[error("closed")]
     Closed(CloseCode),
     #[error("client closed")]
     ClientClosed,
