@@ -271,7 +271,7 @@ Measured on the `ios-arm64` slices checked into this repo. These are static arch
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols |
 |---|---:|---:|---:|---|
-| `QuicAudioSignalCore.xcframework` | 229,112 B (223.7 KiB) | 101,264 B (98.9 KiB) | 115,840 B (113.1 KiB) | 46, all `_qa_signal_*` |
+| `QuicAudioSignalCore.xcframework` | 225,776 B (220.5 KiB) | 99,699 B (97.4 KiB) | 114,060 B (111.4 KiB) | 45, all `_qa_signal_*` |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` |
 
 Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.

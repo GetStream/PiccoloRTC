@@ -78,8 +78,7 @@ typedef enum {
     QA_SIGNAL_DG_RTP = 1,
     QA_SIGNAL_DG_RTCP = 2,
     QA_SIGNAL_DG_STATS = 3,
-    QA_SIGNAL_DG_LIVE_STATE = 4,
-    QA_SIGNAL_DG_CUSTOM_EVENT = 5,
+    QA_SIGNAL_DG_CUSTOM_EVENT = 4,
 } QASignalDatagramKind;
 
 typedef enum {
@@ -333,7 +332,6 @@ bool qa_signal_send_stats(QASignal *h,
                           const QASignalTrackRxStats *tracks,
                           size_t count,
                           const QASignalAudioHealthStats *health);
-bool qa_signal_send_ephemeral(QASignal *h, const uint8_t *live_state_proto, size_t len);
 /* Send a CustomEvent reliably on the ordered stream or unreliably on FLOW_EPHEMERAL.
  * Returns QA_SIGNAL_OK (0) on success, -1 on invalid args/bounds, -2 if not attached/unavailable,
  * or -3 if closed. `data` may be NULL when `data_len` is 0. */
