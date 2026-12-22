@@ -3,83 +3,169 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>PiccoloRTC — Web Showcase</title>
+    <title>PiccoloRTC — Web Studio Showcase</title>
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
-        <span class="dot" id="state-dot"></span>
-        <h1>PiccoloRTC Web</h1>
-        <span class="pill" id="state-pill">idle</span>
-        <span class="meta" id="conn-meta">—</span>
+        <span class="dot idle" id="state-dot" aria-hidden="true"></span>
+        <div class="brand-text">
+          <div class="brand-line">
+            <h1>PiccoloRTC Web</h1>
+            <span class="pill state-pill" id="state-pill">idle</span>
+          </div>
+          <span class="meta mono" id="conn-meta">Not connected · WS Media Tunnel</span>
+        </div>
       </div>
+
       <div class="controls">
-        <input id="name-input" type="text" value="Web Guest" placeholder="Display name" />
-        <input id="url-override" type="text" placeholder="Optional direct wss:// URL" />
-        <button id="join-btn" class="primary">Join Call</button>
-        <button id="leave-btn" disabled>Leave</button>
+        <input
+          id="name-input"
+          class="input-name"
+          type="text"
+          value="Web Guest"
+          placeholder="Display name"
+          aria-label="Display name"
+        />
+        <input
+          id="url-override"
+          class="input-url"
+          type="text"
+          placeholder="Optional direct wss:// URL"
+          aria-label="Optional direct wss:// URL"
+        />
+        <button id="join-btn" class="primary" type="button">Join Call</button>
+        <button id="leave-btn" type="button" disabled>Leave</button>
       </div>
     </header>
 
     <main class="grid">
-      <section class="card">
-        <h2>Audio &amp; Mic</h2>
-        <div class="row">
-          <button id="play-toggle">Enable Speaker</button>
-          <button id="mic-btn" disabled>Publish Mic</button>
-          <button id="mute-btn" disabled>Mute</button>
+      <section class="card" aria-labelledby="audio-heading">
+        <div class="card-head">
+          <h2 id="audio-heading">Audio &amp; Microphone</h2>
+          <span class="pill subtle mono" id="playout-badge">Opus · 48 kHz</span>
         </div>
-        <div class="meter-wrap">
-          <span>Downlink</span>
-          <div class="meter"><div id="rx-meter" class="meter-fill"></div></div>
-          <span class="mono" id="rx-stats">0 pkt</span>
+        <div class="row">
+          <button id="play-toggle" class="toggle-btn active" type="button" aria-pressed="true">
+            <span class="btn-dot"></span>
+            <span data-role="label">Speaker On</span>
+          </button>
+          <button id="mic-btn" type="button" disabled>Publish Mic</button>
+          <button id="mute-btn" type="button" disabled>Mute Mic</button>
+        </div>
+        <div class="meter-block">
+          <div class="meter-header">
+            <span>Downlink Playout</span>
+            <span class="mono tabular" id="rx-stats">Opus · 48 kHz · 0 pkt</span>
+          </div>
+          <div class="meter" role="meter" aria-label="Downlink audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="rx-meter" class="meter-fill"></div>
+          </div>
         </div>
         <p class="hint" id="codec-hint">Checking WebCodecs Opus support…</p>
       </section>
 
-      <section class="card">
-        <h2>Cluster &amp; Migration</h2>
+      <section class="card" aria-labelledby="cluster-heading">
+        <div class="card-head">
+          <h2 id="cluster-heading">Cluster &amp; Migration</h2>
+          <button id="net-switch-btn" class="small-btn" type="button" disabled title="Trigger make-before-break handover via networkChanged()">
+            Network Switch
+          </button>
+        </div>
         <div id="nodes-list" class="nodes"></div>
-      </section>
-
-      <section class="card span-2">
-        <h2>Participants &amp; Moderation</h2>
-        <div id="participants-list" class="participants"></div>
-      </section>
-
-      <section class="card">
-        <h2>Permissions</h2>
-        <div class="row">
-          <button id="req-mic-btn" disabled>Request Mic Access</button>
+        <div class="cluster-quality">
+          <div class="quality-head">
+            <span class="label-sm">Cluster Quality Override</span>
+            <span class="mono meta" id="quality-state">Auto</span>
+          </div>
+          <div class="segmented" role="group" aria-label="Cluster quality override">
+            <button class="q-btn" data-level="" type="button" disabled>Auto</button>
+            <button class="q-btn" data-level="excellent" type="button" disabled>Excellent</button>
+            <button class="q-btn" data-level="good" type="button" disabled>Good</button>
+            <button class="q-btn" data-level="fair" type="button" disabled>Fair</button>
+            <button class="q-btn" data-level="poor" type="button" disabled>Poor</button>
+          </div>
         </div>
-        <div id="pending-perms" class="list"></div>
       </section>
 
-      <section class="card">
-        <h2>Events &amp; Quality</h2>
-        <form id="chat-form" class="row">
-          <input id="chat-input" type="text" placeholder="Send chat.message to Aria…" />
-          <button type="submit" id="chat-btn" disabled>Send</button>
+      <section class="card span-2" aria-labelledby="participants-heading">
+        <div class="card-head">
+          <div class="row">
+            <h2 id="participants-heading">Participants &amp; Moderation</h2>
+            <span class="pill subtle tabular" id="participant-count">0 online</span>
+          </div>
+          <span class="mono meta" id="call-cid-meta">—</span>
+        </div>
+        <div id="participants-list" class="participants">
+          <div class="empty-state" data-role="empty">Waiting for SFU cluster status…</div>
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="chat-heading">
+        <div class="card-head">
+          <h2 id="chat-heading">Live Chat &amp; Reactions</h2>
+          <span class="pill subtle mono" id="reaction-echo" hidden></span>
+        </div>
+        <div id="chat-feed" class="chat-feed" aria-live="polite">
+          <div class="empty-state" data-role="empty">
+            Send a message to Aria or burst an unreliable emoji reaction.
+          </div>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <input
+            id="chat-input"
+            type="text"
+            placeholder="Send chat.message to Aria…"
+            aria-label="Send chat message to Aria"
+            disabled
+          />
+          <button type="submit" id="chat-btn" class="primary" disabled>Send</button>
         </form>
-        <div class="row">
-          <button class="react-btn" data-emoji="🔥" disabled>🔥</button>
-          <button class="react-btn" data-emoji="🎉" disabled>🎉</button>
-          <button class="react-btn" data-emoji="👏" disabled>👏</button>
-          <button id="large-ev-btn" disabled>Send 48 KiB Event</button>
-        </div>
-        <div class="row quality-row">
-          <span class="hint">Quality:</span>
-          <button class="q-btn" data-level="excellent">Excellent</button>
-          <button class="q-btn" data-level="good">Good</button>
-          <button class="q-btn" data-level="fair">Fair</button>
-          <button class="q-btn" data-level="poor">Poor</button>
+        <div class="events-bar">
+          <div class="row">
+            <button class="react-btn" data-emoji="🔥" type="button" disabled title="Send unreliable reaction.burst 🔥">🔥</button>
+            <button class="react-btn" data-emoji="🎉" type="button" disabled title="Send unreliable reaction.burst 🎉">🎉</button>
+            <button class="react-btn" data-emoji="👏" type="button" disabled title="Send unreliable reaction.burst 👏">👏</button>
+          </div>
+          <div class="row large-ev-wrap">
+            <button id="large-ev-btn" type="button" disabled title="Send 48 KiB reliable CustomEvent over 0x30 fragments">
+              Send 48 KiB Event
+            </button>
+            <span class="pill subtle mono" id="large-ev-status" hidden>0x30 idle</span>
+          </div>
         </div>
       </section>
 
-      <section class="card span-2">
-        <h2>Event Timeline</h2>
-        <div id="timeline" class="timeline mono"></div>
+      <section class="card" aria-labelledby="perms-heading">
+        <div class="card-head">
+          <h2 id="perms-heading">Permissions</h2>
+          <span class="pill subtle" id="grant-pill">Mic Locked</span>
+        </div>
+        <div class="row perm-controls">
+          <button id="req-mic-btn" type="button" disabled>Request Mic Access</button>
+          <span class="hint inline-hint" id="perm-hint">Join call to request or review mic access.</span>
+        </div>
+        <div id="pending-perms" class="list">
+          <div class="empty-state" data-role="empty">No pending permission requests</div>
+        </div>
+      </section>
+
+      <section class="card span-2" aria-labelledby="timeline-heading">
+        <div class="card-head timeline-head">
+          <h2 id="timeline-heading">Protocol Timeline</h2>
+          <div class="row">
+            <div class="filter-pills" role="group" aria-label="Timeline filters">
+              <button class="filter-pill active" data-filter="all" type="button">All</button>
+              <button class="filter-pill" data-filter="lifecycle" type="button">Lifecycle</button>
+              <button class="filter-pill" data-filter="state" type="button">State</button>
+              <button class="filter-pill" data-filter="events" type="button">Events</button>
+              <button class="filter-pill" data-filter="errors" type="button">Errors</button>
+            </div>
+            <button id="clear-timeline-btn" class="small-btn" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="timeline" class="timeline mono" aria-live="off"></div>
       </section>
     </main>
 

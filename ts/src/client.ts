@@ -821,6 +821,14 @@ export class PiccoloClient {
       }
       case "close": {
         const action = actionForCloseCode(ev.code);
+        // During handover, the SFU often sends Close(REPLACED) (or Drain/Unavailable)
+        // on the incumbent link before Attached arrives on the candidate link.
+        if (this.handoverPromise && (action !== CloseAction.Terminal || ev.code === CloseCode.Replaced)) {
+          this.activeLink = undefined;
+          this.activeAssembler.reset();
+          link.close();
+          return;
+        }
         if (action === CloseAction.Terminal) {
           this.finishClosed(ev.code);
         } else {

@@ -158,14 +158,10 @@ export async function startWebShowcaseServer(options: {
 }): Promise<WebShowcaseServer> {
   const host = options.host ?? "127.0.0.1";
   const controlUrl = options.controlUrl.replace(/\/$/, "");
-  let cachedCaPem: string | undefined;
-
   const getCaPem = async (): Promise<string> => {
-    if (cachedCaPem) return cachedCaPem;
     const resp = await fetch(`${controlUrl}/ca.der`);
     if (!resp.ok) throw new Error(`GET /ca.der failed (${resp.status})`);
-    cachedCaPem = derToPem(new Uint8Array(await resp.arrayBuffer()));
-    return cachedCaPem;
+    return derToPem(new Uint8Array(await resp.arrayBuffer()));
   };
 
   const server = http.createServer((req, res) => {
@@ -180,6 +176,11 @@ export async function startWebShowcaseServer(options: {
       return;
     }
 
+    if (p === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
     if (p === "/" || p === "/index.html") {
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(fs.readFileSync(path.join(__dirname, "index.html")));
@@ -287,9 +288,30 @@ export async function startWebShowcaseServer(options: {
 
       const cliParser = new WsParser();
       const sfuParser = new WsParser();
+      let closed = false;
       const closeBoth = (): void => {
+        if (closed) return;
+        closed = true;
         clientSock.destroy();
         sfuSock.destroy();
+      };
+      const gracefulClose = (flushTarget: Duplex, frame: Buffer, other: Duplex): void => {
+        if (closed) return;
+        closed = true;
+        try {
+          flushTarget.end(frame);
+        } catch {
+          flushTarget.destroy();
+        }
+        try {
+          other.end();
+        } catch {
+          other.destroy();
+        }
+        setTimeout(() => {
+          flushTarget.destroy();
+          other.destroy();
+        }, 250).unref();
       };
       const onClientData = (chunk: Buffer): void => {
         try {
@@ -300,8 +322,7 @@ export async function startWebShowcaseServer(options: {
             if (f.opcode === 0x2) sfuSock.write(encodeWsFrame(0x2, f.payload, true));
             else if (f.opcode === 0x9) clientSock.write(encodeWsFrame(0xa, f.payload, false));
             else if (f.opcode === 0x8) {
-              sfuSock.write(encodeWsFrame(0x8, f.payload, true));
-              closeBoth();
+              gracefulClose(sfuSock, encodeWsFrame(0x8, f.payload, true), clientSock);
               return;
             }
           }
@@ -318,8 +339,7 @@ export async function startWebShowcaseServer(options: {
             if (f.opcode === 0x2) clientSock.write(encodeWsFrame(0x2, f.payload, false));
             else if (f.opcode === 0x9) sfuSock.write(encodeWsFrame(0xa, f.payload, true));
             else if (f.opcode === 0x8) {
-              clientSock.write(encodeWsFrame(0x8, f.payload, false));
-              closeBoth();
+              gracefulClose(clientSock, encodeWsFrame(0x8, f.payload, false), sfuSock);
               return;
             }
           }

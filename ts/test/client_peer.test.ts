@@ -708,4 +708,60 @@ describe("PiccoloClient & PiccoloPeer", () => {
     }
     assert.equal(closed, true);
   });
+
+  it("ignores Close(REPLACED) on incumbent link while handover Attach is in flight", async () => {
+    const { connector, links } = makeConnector((_target, link, idx) => {
+      link.onSend = (f) => {
+        if (f[0] !== 0x10) return;
+        if (idx === 0) {
+          link.pushServerEvent({
+            type: "attached",
+            attached: {
+              sessionId: "s-mig",
+              resumeToken: new Uint8Array([1]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 1,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+            },
+          });
+          return;
+        }
+        // Simulate SFU closing incumbent link with REPLACED *before* candidate Attached arrives.
+        links[0]!.pushServerEvent({ type: "close", code: CloseCode.Replaced });
+        setTimeout(() => {
+          link.pushServerEvent({
+            type: "attached",
+            attached: {
+              sessionId: "s-mig",
+              resumeToken: new Uint8Array([2]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 2,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+            },
+          });
+        }, 15);
+      };
+    });
+    const cli = new PiccoloClient({
+      url: "sfu-a.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+    });
+    await cli.join();
+    links[0]!.pushServerEvent({
+      type: "migrate",
+      migrate: { url: "sfu-b.test:443", resumeToken: new Uint8Array([9]), deadlineMs: 2_000, reason: 2 },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(cli.state, ClientState.Attached);
+    assert.equal(cli.url, "sfu-b.test:443");
+    assert.equal(cli.generation, 2);
+    assert.equal(links[0]!.closed, true);
+    await cli.leave();
+  });
 });
