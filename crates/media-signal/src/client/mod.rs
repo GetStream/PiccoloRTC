@@ -2361,10 +2361,25 @@ impl Client {
 
         let drain_deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN;
         if let Some(l) = lnk {
-            if let (Some((seq, tracks, health)), Some(media)) = (final_stats, &l.media) {
-                let _ = media.send_stats(seq, true, tracks, health);
-            }
             l.retire_sync();
+            if let (Some((seq, tracks, health)), Some(media)) = (final_stats, &l.media) {
+                if matches!(media, MediaTransport::Tunnel(_)) {
+                    if let Ok(frame) = crate::transport::encode_stats_frame(
+                        seq,
+                        true,
+                        tracks,
+                        health,
+                        crate::MAX_TUNNEL_MEDIA_FRAME + 1,
+                    ) {
+                        let mut tx = l.tx.lock().await;
+                        let _ =
+                            tokio::time::timeout_at(drain_deadline, tx.writer.write_frame(&frame))
+                                .await;
+                    }
+                } else {
+                    let _ = media.send_stats(seq, true, tracks, health);
+                }
+            }
             let close_req = SfuRequest::Close(Close {
                 code: CloseCode::Leave,
             });

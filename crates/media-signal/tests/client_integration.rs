@@ -5567,3 +5567,144 @@ async fn loopback_tcp_to_wss_handover_generation_fencing() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn leave_flushes_final_qst1_before_close_on_tcp_tunnel() {
+    use media_protocol::framing::{decode_stats_report, AudioHealthStats, TrackRxStats};
+    use media_signal::FLOW_STATS;
+
+    let (tx_frames, mut rx_frames) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (srv_tx, srv_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    struct ChanReader(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>);
+    impl ReliableReader for ChanReader {
+        fn read_frame<'a>(
+            &'a mut self,
+            dst: &'a mut Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            Box::pin(async move {
+                match self.0.recv().await {
+                    Some(b) => {
+                        dst.clear();
+                        dst.extend_from_slice(&b);
+                        Ok(())
+                    }
+                    None => Err(SignalError::Closed(CloseCode::Unavailable)),
+                }
+            })
+        }
+    }
+
+    struct ChanWriter(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+    impl ReliableWriter for ChanWriter {
+        fn write_frame<'a>(
+            &'a mut self,
+            frame: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            let v = frame.to_vec();
+            let tx = self.0.clone();
+            Box::pin(async move { tx.send(v).map_err(|_| SignalError::Closed(CloseCode::Unavailable)) })
+        }
+        fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct ChanTcpConnector {
+        reader: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>>,
+        writer: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+    impl Connector for ChanTcpConnector {
+        fn connect<'a>(
+            &'a self,
+            _target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            let r = self.reader.lock().unwrap().take().unwrap();
+            let w = self.writer.clone();
+            Box::pin(async move {
+                Ok((
+                    ReliableLink {
+                        transport: "tcp",
+                        reader: Box::new(ChanReader(r)),
+                        writer: Box::new(ChanWriter(w)),
+                    },
+                    None,
+                ))
+            })
+        }
+    }
+
+    let srv = tokio::spawn(async move {
+        let mut events = Vec::<&'static str>::new();
+        let mut out = Vec::new();
+        while let Some(frame) = rx_frames.recv().await {
+            if frame[0] == FLOW_STATS as u8 {
+                let (seq, is_final, tracks, _) = decode_stats_report(&frame[1..]).unwrap();
+                assert_eq!((seq, is_final, tracks.len()), (42, true, 1));
+                assert_eq!(tracks[0].played_ms, 1234);
+                events.push("final_stats");
+            } else if frame[0] >= 0x08 {
+                match SfuRequest::decode(&frame).unwrap().unwrap() {
+                    SfuRequest::Attach(_) => {
+                        attached_ev(1, 0, b"r1")
+                            .encode_frame_into(&mut out)
+                            .unwrap();
+                        srv_tx.send(out.clone()).unwrap();
+                    }
+                    SfuRequest::Close(Close {
+                        code: CloseCode::Leave,
+                    }) => {
+                        events.push("close_leave");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        events
+    });
+
+    let mut cfg = ClientConfig::new(
+        "127.0.0.1:4433",
+        "default:tcp-final-qst1",
+        Arc::new(ChanTcpConnector {
+            reader: std::sync::Mutex::new(Some(srv_rx)),
+            writer: tx_frames,
+        }),
+    );
+    cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
+    let client = Client::new(cfg);
+    client.join().await.unwrap();
+
+    // Flood the bounded media queue right before leave to prove final QST1 isn't dropped/reordered.
+    let pkt = [0x80u8, 111, 0, 1, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0xaa];
+    for _ in 0..80 {
+        let _ = client.send_rtp(&pkt);
+    }
+
+    let stats_tracks = [TrackRxStats {
+        track_id: 7,
+        source_epoch: 1,
+        played_ms: 1234,
+        concealed_ms: 0,
+        underruns: 0,
+        buffer_ms: 40,
+        packets_lost: 0,
+        packets_recovered: 0,
+    }];
+    let health = AudioHealthStats {
+        max_glitch_ms: 0,
+        uplink_drops: 0,
+    };
+    client
+        .leave(Some((42, &stats_tracks, health)))
+        .await
+        .unwrap();
+
+    let events = tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(events, vec!["final_stats", "close_leave"]);
+}

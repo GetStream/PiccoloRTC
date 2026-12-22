@@ -259,7 +259,7 @@ fn dispatch_media_flow(
     }
 }
 
-fn encode_stats_frame(
+pub(crate) fn encode_stats_frame(
     seq: u64,
     is_final: bool,
     tracks: &[TrackRxStats],
