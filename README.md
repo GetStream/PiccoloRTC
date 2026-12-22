@@ -1,111 +1,164 @@
 # PiccoloRTC
 
-Lightweight real-time audio calls over QUIC, TLS/TCP, and WebSocket (`stream.video.sfu.signal.v2`), written in Rust with Swift (iOS) and Kotlin/JNI (Android) SDKs.
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-1.92%2B-orange" alt="Rust 1.92+" />
+  <img src="https://img.shields.io/badge/iOS-17%2B-lightblue" alt="iOS 17+" />
+  <img src="https://img.shields.io/badge/SPM-compatible-green" alt="SwiftPM compatible" />
+  <img src="https://img.shields.io/badge/Android-minSdk%2026-brightgreen" alt="Android minSdk 26" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0" /></a>
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/QuicAudioSignalCore-223.7%20KiB-blue" alt="QuicAudioSignalCore 223.7 KiB" />
+  <img src="https://img.shields.io/badge/PiccoloOpusCore-345.2%20KiB-blue" alt="PiccoloOpusCore 345.2 KiB" />
+</p>
 
-- **iOS signaling core (`QuicAudioSignalCore.xcframework`):** `223.7 KiB` `.a` on disk (`98.9 KiB` gzipped), `113.1 KiB` ARM64 `__TEXT`, `#![no_std]` + `alloc`, 46 exported `_qa_signal_*` symbols.
-- **iOS Opus codec (`PiccoloOpusCore.xcframework`):** `345.2 KiB` `.a` on disk (`188.4 KiB` gzipped), `193.5 KiB` ARM64 `__TEXT`, plain `libopus 1.6.1` (float + NEON, no neural weights), 11 exported `_qa_opus_*` symbols.
-- **Android library (`io.quicaudio:quicaudio`):** AAR `minSdk 26`, `libquicaudio.so` (~3.41 MB uncompressed `arm64-v8a` with `quinn` + `rustls`/`ring` + `tokio` + plain `libopus` ~154 KiB gzipped per ABI).
-- **Zero OS codec dependency:** both iOS and Android bundle the exact same plain `libopus 1.6.1`, giving native in-band FEC (LBRR), real PLC, and explicit DTX/bitrate control without platform `AudioConverter`/`MediaCodec` quirks.
-- **1-RTT attach + subscribe:** signaling and media share one connection across QUIC, TLS/TCP, and WSS fallback.
+**Voice calls over QUIC, with an iOS core measured in kilobytes.**
 
-## Design decisions
+PiccoloRTC is a small real-time audio client for SFU-based calls. It speaks Signal v2 (`stream.video.sfu.signal.v2`) over QUIC, with TLS/TCP and WebSocket fallback, and ships as a Rust core with a Swift package for iOS and a Kotlin/JNI library for Android.
 
-- **No ICE, STUN, TURN, or SDP.** Client-server SFU model only. If UDP is blocked, the client falls back to TLS/TCP (ALPN `stream-sfu-v2`) or WSS (`/signal/v2`) and tunnels media over the same connection with strict signaling write priority.
-- **Decoupled signaling core.** `media-signal` and `QuicAudioSignalCore` have zero Opus or platform audio dependency. Apps that bring their own media engine can use Signal v2 alone.
-- **Plain `libopus` everywhere.** Bundling `libopus 1.6.1` without the neural weights adds ~188 KiB gzipped on iOS and ~154 KiB gzipped on Android, and removes OS codec variability (Android's `MediaCodec` Opus encoder only arrived in API 29 and exposes no LBRR FEC or `decode(NULL)` PLC; iOS `AudioToolbox` exposes no LBRR FEC).
-- **Fail-closed TLS and E2EE.** `dial_quic`, `dial_tcp`, and `dial_ws` require TLS 1.3 (`ring`) with no 0-RTT early data and no insecure trust mode. `e2ee: true` is rejected until SFrame key management lands.
-- **Single `MediaSink`.** `set_media_sink` owns one sink at a time to avoid fan-out locking and slice copying on the media path. Demux by SSRC with `resolve_ssrc` / `resolve_ssrc_media`.
-- **Backgrounding belongs to the host app.** Neither iOS nor Android lets a library keep raw sockets alive in the background on its own:
-  - **iOS:** enable `UIBackgroundModes: audio` (and `voip` for CallKit/PushKit). Keep an active `.playAndRecord` `AVAudioSession` (via `QASignalAudio`, or owned by CallKit with `managesAudioSession = false`), and start `QASignalNetworkWatcher` so foreground wakeups and Wi-Fi/cellular switches trigger 1-RTT resume.
-  - **Android:** run a foreground service (`foregroundServiceType="microphone|mediaPlayback"`) while a call is active. `NetworkWatcher` calls `networkChanged()` automatically on default-network changes and IP renumbering.
+It exists because a voice call does not need all of WebRTC. A client that only ever talks to an SFU has no use for ICE, STUN, TURN, or SDP negotiation, yet those come with every WebRTC build. PiccoloRTC keeps what a voice call needs (RTP, RTCP, Opus, a jitter buffer, a signaling state machine) and leaves the rest out.
 
-## What is here
+## Highlights
 
-| Path | What |
-|---|---|
-| `crates/media-signal` | `#![no_std]` + `alloc` Signal v2 core: hand-coded proto3 codec, varint framing, `CallStateStore`, 6-state FSM, declarative `Publish`/`Subscribe` tracker, plus default `transport` feature (`quinn` QUIC, `tokio-rustls` TCP, WSS, `TunnelMediaConn`, `Client`). |
-| `crates/media-signal-ffi` | C ABI (`qa_signal.h`) over the sans-IO `media-signal` engine for iOS and other native hosts. |
-| `crates/media-protocol`, `media-rtp`, `media-base` | QST1 framing, RTP/RTCP/RED/NACK parsers, adaptive jitter buffer, mixer, packetizer. |
-| `crates/media-codec-opus` | Plain `libopus 1.6.1` bindings (`default = []`; `neural` feature is opt-in and off everywhere here). |
-| `crates/media-android`, `android/quicaudio` | Android JNI library (`libquicaudio.so`), Kotlin `SignalV2Client`, `DeviceAudio`, `FileAudio`, `NetworkWatcher`, and host-JVM `-Xcheck:jni` tests (`src/jniTest`). |
-| `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | 11-function C11 wrapper (`qa_opus.h`) over plain `libopus 1.6.1` for iOS arm64 + simulator. |
-| `ios/QuicAudioSignalCore.xcframework`, `ios/QASignalKitBridge` | Prebuilt `no_std` Rust Signal v2 core and Objective-C TLS/ALPN + lock-free SPSC float ring bridge. |
-| `ios/QASignalKit`, `ios/QASignalKitTests`, `Package.swift` | SwiftPM package `PiccoloRTC` (product `QuicAudioSignal`, iOS 17+): `QASignalClient`, `QASignalTransport`, `QASignalAudio`, `QASignalNetworkWatcher`, and XCTest suite. |
-| `tests/c`, `tools/` | ASan/UBSan/TSan harness (`test-sanitizers.sh`), Android `-Xcheck:jni` runner (`test-android-jni.sh`), and iOS XCFramework build scripts (`build-signal-ios.sh`, `build-opus-ios.sh`). |
-| `docs/design/signal-v2.md` | Protocol contract, lifecycle invariants, and wire details. |
+- **Tiny.** The iOS signaling core is a 223.7 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
+- **1-RTT join and resume.** One `Attach` message carries the join (or resume) and the subscription set, so there is no offer/answer exchange.
+- **One connection for everything.** Signaling and media share a single QUIC connection: a reliable stream for control, datagrams for media.
+- **Fallback that still carries audio.** If UDP is blocked, the client falls back to TLS/TCP, then WSS, and tunnels media over that same connection.
+- **Network handover.** A Wi-Fi to cellular switch triggers a make-before-break migration instead of a dropped call.
+- **The same Opus on both platforms.** iOS and Android bundle plain `libopus 1.6.1`, so in-band FEC, packet loss concealment, and DTX come from the same codec build instead of each OS's own.
+- **Codec-free signaling core.** `media-signal` and `QuicAudioSignalCore` have no Opus or platform audio dependency, so you can use Signal v2 with your own media engine.
+- **Fail-closed TLS 1.3.** No 0-RTT early data, and no insecure trust mode. The mobile SDKs close the call if the SFU requires E2EE, which is not supported yet.
+
+## How it differs from WebRTC
+
+| | WebRTC | PiccoloRTC |
+|---|---|---|
+| Topology | Peer-to-peer and SFU | Client to SFU only |
+| Connectivity | ICE, STUN, TURN | One QUIC connection, falling back to TLS/TCP, then WSS |
+| Session setup | SDP offer/answer | One proto3 `Attach`, 1-RTT |
+| Media security | DTLS-SRTP | TLS 1.3 on the transport (QUIC, TLS/TCP, or WSS) |
+| Media when UDP is blocked | TURN over TCP/TLS relay | Tunneled over the same TLS/TCP or WSS connection |
+| Codecs | Audio and video codec suite | Plain `libopus 1.6.1` |
+| Scope | Audio, video, data channels | Audio, call state, custom events |
 
 ## Wire format
 
-Reliable control messages use the same proto3 `SfuRequest` / `SfuEvent` bytes on every transport:
+Control messages are the same proto3 `SfuRequest` / `SfuEvent` bytes on every transport. Only the outer framing differs.
 
 ```text
-QUIC stream 0 / TLS-TCP:
-  [ varint length ] [ proto3 SfuRequest or SfuEvent ]   (first byte >= 0x08)
+Control (reliable, ordered)
+  QUIC stream 0 / TLS-TCP   [ uvarint length ][ proto3 ]        ALPN stream-sfu-v2, 64 KiB max
+  WSS /signal/v2            1 binary message = 1 proto3 message  64 KiB max
 
-WSS (/signal/v2):
-  1 binary WebSocket message = raw proto3 (64 KiB cap)
+Media and ephemeral
+  QUIC datagram             [ quicvarint flow_id ][ payload ]
+  TCP / WSS tunnel          same frame on the control connection, first byte < 0x08
+                            (signaling frames start at 0x08 or above)
 
-Media & ephemeral frames (QUIC datagram, or tunneled on TCP/WSS with first byte < 0x08):
-  [ quicvarint flow_id ] [ payload ]
-    flow_id = 0  RTP / RFC 2198 RED   (1,400 B payload cap on tunnels)
-    flow_id = 1  Compound RTCP        (1,400 B payload cap on tunnels)
-    flow_id = 2  QST1 binary stats    (FINAL flushed before Close(LEAVE))
-    flow_id = 3  Proto3 SfuEvent      (LiveState ticks, unreliable CustomEvent <= 1,100 B)
+  flow_id 0   RTP / RFC 2198 RED    1,400 B payload cap on tunnels
+  flow_id 1   compound RTCP         1,400 B payload cap on tunnels
+  flow_id 2   QST1 playout stats    FINAL report flushed before Close(LEAVE)
+  flow_id 3   proto3 SfuEvent       LiveState ticks, unreliable CustomEvent (1,100 B max)
 ```
 
-Reliable `CustomEvent` messages carry `name` (`1..=64 B` UTF-8) and `data` (`<= 4,096 B`) on the control stream; unreliable `CustomEvent` messages carry `data` (`<= 1,100 B`) on `flow_id = 3`.
+Reliable `CustomEvent` messages carry a 1 to 64 byte UTF-8 `name` and up to 4,096 bytes of `data` on the control stream.
+
+The client is a 6-state machine: `Idle` → `Connecting` → `Attached` ↔ `Handover` → `Reconnecting` → `Closed`. Reconnect behavior follows the close code alone: `Drain`, `CallFull`, and `Unavailable` retry with backoff, `ResumeExpired` and `Unauthorized` fetch a fresh token and rejoin, and everything else is terminal.
+
+The full protocol contract is in [docs/design/signal-v2.md](docs/design/signal-v2.md).
 
 ## Quick start
 
-### Rust
-
-```rust
-use std::sync::Arc;
-use media_signal::{Client, ClientConfig, DefaultConnector, Track, TrackType};
-
-let connector = Arc::new(DefaultConnector::new(roots)); // Arc<rustls::RootCertStore>
-let mut cfg = ClientConfig::new("sfu.example.com:443", "default:call-1", connector);
-cfg.tokens = Some(token_provider);
-cfg.listener = Some(listener);
-
-let client = Client::new(cfg);
-client.join().await?;
-client.publish(vec![Track { track_id: 1, track_type: TrackType::Audio, ..Default::default() }]).await?;
-client.send_event("chat.ping", b"hi").await?;
-client.leave(None).await?;
-```
+You need an SFU that speaks Signal v2 and a join token (JWT) for the call. The examples use `sfu.example.com:443` and `default:call-1` as placeholders.
 
 ### iOS (SwiftPM)
 
-Add `https://github.com/GetStream/PiccoloRTC.git` and link product `QuicAudioSignal` (iOS 17+).
+Add the package and link the `QuicAudioSignal` product (iOS 17+). There are no tagged releases yet, so depend on `main`:
+
+```swift
+.package(url: "https://github.com/GetStream/PiccoloRTC.git", branch: "main")
+// ...
+.product(name: "QuicAudioSignal", package: "PiccoloRTC")
+```
 
 ```swift
 import QuicAudioSignal
 
-let client = try QASignalClient()
+let audio = QASignalAudio()
+let client = try QASignalClient(
+    callbacks: QASignalCallbacks(onInboundRTP: { audio.enqueueInboundRTP($0) })
+)
 let watcher = QASignalNetworkWatcher(client: client)
 watcher.start()
 
-try await client.join(url: "sfu.example.com:443", callCID: "default:call-1", token: jwtData)
-try await client.publish(tracks: [QASignalTrackSpec(trackID: 1, trackType: .audio)])
-try await client.sendEvent(name: "chat.ping", data: Data("hi".utf8))
-
-for await event in client.events {
-    if case let .attached(info) = event {
-        print("attached transport=\(info.transport) gen=\(info.generation)")
+Task {
+    for await event in client.events {
+        switch event {
+        case let .attached(info):
+            print("attached over \(info.transport), generation \(info.generation)")
+        case let .closed(code, reason):
+            print("closed: \(code) \(reason)")
+        default:
+            break
+        }
     }
 }
 
+try await client.join(
+    url: "sfu.example.com:443",
+    callCID: "default:call-1",
+    token: Data(jwt.utf8)
+)
+
+// The published SSRC must match the one the audio pipeline sends with.
+let ssrc = UInt32.random(in: 1...UInt32.max)
+try await client.publish(tracks: [QASignalTrackSpec(trackID: 1, ssrc: ssrc)])
+try audio.start(ssrc: ssrc) { packet in
+    _ = client.sendRTP(packet)
+}
+
+// Teardown
+audio.stop()
 watcher.stop()
 await client.leave()
 ```
 
+`QASignalAudio` is optional. It captures and plays 48 kHz mono audio in 20 ms frames through the bundled Opus. To use your own media engine, skip it and work with `sendRTP`, `sendRTCP`, and the `onInboundRTP` / `onInboundRTCP` callbacks directly.
+
 ### Android (Kotlin)
 
+The AAR is not on Maven Central yet, so build it from source. This needs a Rust toolchain with `cargo-ndk`, plus the Android SDK and NDK. Set `CARGO_HOME`, `RUSTUP_HOME`, and `ANDROID_HOME` explicitly; `ANDROID_NDK_HOME` is optional when the NDK is installed under the SDK.
+
+```sh
+cd android
+./gradlew :quicaudio:assembleRelease                              # arm64-v8a + x86_64
+./gradlew :quicaudio:assembleRelease -Pqa.abis=arm64-v8a          # one ABI, faster
+./gradlew :quicaudio:publishReleasePublicationToBuildRepository   # io.quicaudio:quicaudio:0.1.0 in quicaudio/build/repo
+```
+
+Then point your app at that repository:
+
 ```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        maven { url = uri("/path/to/PiccoloRTC/android/quicaudio/build/repo") }
+    }
+}
+
+// app/build.gradle.kts
+dependencies {
+    implementation("io.quicaudio:quicaudio:0.1.0")
+}
+```
+
+```kotlin
+import android.util.Log
+import io.quicaudio.DeviceAudio
 import io.quicaudio.NetworkWatcher
 import io.quicaudio.SignalV2Client
 import io.quicaudio.SignalV2Config
+import io.quicaudio.SignalV2Event
 
 val client = SignalV2Client(
     SignalV2Config(
@@ -114,22 +167,142 @@ val client = SignalV2Client(
         initialToken = jwt,
     )
 )
-val watcher = NetworkWatcher(context) { client.networkChanged() }
+client.listener = SignalV2Client.Listener { event ->
+    when (event) {
+        is SignalV2Event.Attached -> Log.i("call", "attached over ${event.transport}")
+        is SignalV2Event.Closed -> Log.i("call", "closed: ${event.code}")
+        else -> Unit
+    }
+}
+
+val audio = DeviceAudio(context, client)   // microphone + speaker, 48 kHz mono
+val watcher = NetworkWatcher(context, client)
+
 watcher.start()
-
 client.join()
-client.sendEvent("chat.ping", "hi".toByteArray())
+audio.start()
 
-// On teardown:
+// Teardown
+audio.stop()
 watcher.stop()
-client.leave()
-client.close()
+client.close()   // leaves if needed, then frees native resources
 ```
+
+Events arrive on the main thread. The app requests the `RECORD_AUDIO` runtime permission; without it `DeviceAudio` feeds silence and the call runs receive-only. `SignalV2Client` implements `AudioIO`, so apps with their own audio pipeline can skip `DeviceAudio` and call `pushCapture` / `pullRender` themselves.
+
+### Rust
+
+The crates are not published to crates.io, so use a git dependency:
+
+```toml
+[dependencies]
+media-signal = { git = "https://github.com/GetStream/PiccoloRTC.git" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
+```
+
+```rust
+use std::sync::Arc;
+use media_signal::{
+    BoxFuture, Client, ClientConfig, CodecId, DefaultConnector, Encoding, Layer, SignalError,
+    TokenProvider, Track, TrackType,
+};
+
+struct StaticToken(Vec<u8>);
+
+impl TokenProvider for StaticToken {
+    fn token(&self) -> BoxFuture<'_, Result<Vec<u8>, SignalError>> {
+        Box::pin(async move { Ok(self.0.clone()) })
+    }
+}
+
+// Trust anchors are always explicit. This uses the Mozilla set from `webpki-roots`.
+let mut roots = rustls::RootCertStore::empty();
+roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+let connector = Arc::new(DefaultConnector::new(Arc::new(roots)));
+let mut cfg = ClientConfig::new("sfu.example.com:443", "default:call-1", connector);
+cfg.tokens = Some(Arc::new(StaticToken(jwt.into_bytes())));
+
+let client = Client::new(cfg);
+client.join().await?;
+
+let ssrc: u32 = 0x1234_5678; // the SSRC your RTP packets use
+client
+    .publish(vec![Track {
+        track_id: 1,
+        track_type: TrackType::Audio,
+        encodings: vec![Encoding {
+            codec: CodecId::Opus,
+            payload_type: 111,
+            clock_rate: 48_000,
+            channels: 1,
+            ..Default::default()
+        }],
+        layers: vec![Layer { ssrc, ..Default::default() }],
+        ..Default::default()
+    }])
+    .await?;
+client.send_event("chat.ping", b"hi").await?;
+client.leave(None).await?;
+```
+
+`DefaultConnector` tries QUIC, then TLS/TCP, then WSS. Set `cfg.listener` to an `Arc<dyn Listener>` for call state and connection events. For media, install one `MediaSink` with `set_media_sink`, send with `send_rtp` / `send_rtcp`, and demux inbound packets with `resolve_ssrc`. For the `#![no_std]` core without any transport, build with `default-features = false`.
+
+## Mobile backgrounding
+
+Neither platform lets a library keep sockets alive in the background on its own. The host app owns that part.
+
+**iOS**
+
+- Enable `UIBackgroundModes: audio` (and `voip` if you use CallKit/PushKit).
+- Keep a `.playAndRecord` `AVAudioSession` active. `QASignalAudio` configures and activates it by default; set `managesAudioSession = false` if your app or CallKit owns the session.
+- Start a `QASignalNetworkWatcher`. It calls `networkChanged()` on path changes and, by default, when the app returns to the foreground.
+
+**Android**
+
+- Run a foreground service with `foregroundServiceType="microphone|mediaPlayback"` for the duration of the call.
+- Start a `NetworkWatcher`. It calls `networkChanged()` when the default network changes or loses an address.
+- The library manifest declares `INTERNET`, `ACCESS_NETWORK_STATE`, `MODIFY_AUDIO_SETTINGS`, and `RECORD_AUDIO`. Requesting `RECORD_AUDIO` at runtime is up to the app.
+
+## Binary size
+
+Measured on the `ios-arm64` slices checked into this repo. These are static archive sizes, before linking and dead-stripping, and exclude the Swift and Objective-C wrapper sources that SwiftPM compiles into your app.
+
+| Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols |
+|---|---:|---:|---:|---|
+| `QuicAudioSignalCore.xcframework` | 229,112 B (223.7 KiB) | 101,264 B (98.9 KiB) | 115,840 B (113.1 KiB) | 46, all `_qa_signal_*` |
+| `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` |
+
+Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `crates/media-signal` | Signal v2 core: proto3 codec, framing, `CallStateStore`, state machine. The default `transport` feature adds QUIC, TLS/TCP, WSS, and `Client`. |
+| `crates/media-signal-ffi` | C ABI (`include/qa_signal.h`) over the sans-IO signaling engine. |
+| `crates/media-protocol` | Wire framing and QST1 stats. |
+| `crates/media-rtp` | RTP and RTCP parsing. |
+| `crates/media-base` | Jitter buffer, mixer, packetizer. |
+| `crates/media-codec-opus` | Bindings to plain `libopus 1.6.1`, built from `third_party/opus-1.6.1`. |
+| `crates/media-android` | JNI library, built as `libquicaudio.so`. |
+| `android/quicaudio` | Kotlin library: `SignalV2Client`, `DeviceAudio`, `FileAudio`, `NetworkWatcher`, plus host-JVM JNI tests in `src/jniTest`. |
+| `ios/QASignalKit` | Swift sources for the `QuicAudioSignal` product: `QASignalClient`, `QASignalAudio`, `QASignalNetworkWatcher`. |
+| `ios/QASignalKitBridge` | Objective-C TLS verification bridge and lock-free audio ring. |
+| `ios/QASignalKitTests` | XCTest suite. |
+| `ios/QuicAudioSignalCore.xcframework` | Prebuilt signaling core (device arm64, simulator arm64). |
+| `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | C wrapper (`qa_opus.h`) over libopus and its prebuilt XCFramework. |
+| `tests/c` | Sanitizer harness for the C ABI. |
+| `tools/` | XCFramework build scripts and test runners. |
+| `docs/design/signal-v2.md` | Protocol contract and lifecycle invariants. |
 
 ## Build and test
 
+These match [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
 ```sh
-# Rust (no_std core + full workspace + optional TSM)
+# Rust: formatting, lints, tests (no_std core first, then the full workspace)
 cargo fmt --all -- --check
 cargo clippy -p media-signal --no-default-features --lib -- -D warnings
 cargo test -p media-signal --no-default-features --lib
@@ -137,22 +310,41 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p media-base --features tsm
 
-# C11 pedantic headers + ASan/UBSan (halt_on_error=1) + TSan (qa_signal, SPSC ring, qa_opus)
+# Miri (nightly)
+cargo +nightly miri test -p media-rtp -p media-base -p media-signal-ffi
+MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p media-protocol
+
+# C ABI: strict C11 header checks, ASan + UBSan, TSan
 ./tools/test-sanitizers.sh
 
-# iOS XCTest (real Network.framework loopback, PiccoloOpusCore, jitter buffer, QST1, NetworkWatcher)
+# Android: Kotlin SDK against the real native library under java -Xcheck:jni
+# (needs a JDK 17 and a standalone kotlinc)
+./tools/test-android-jni.sh
+
+# iOS: XCTest suite on a simulator (macOS, Xcode)
+# Set SIM_ID to an iPhone simulator UDID from: xcrun simctl list devices available
 xcodebuild test -scheme PiccoloRTC \
-  -destination 'platform=iOS Simulator,name=iPhone 17' \
+  -destination "platform=iOS Simulator,id=$SIM_ID" \
   OTHER_SWIFT_FLAGS="-strict-concurrency=complete -warnings-as-errors" \
   OTHER_CFLAGS="-Wall -Wextra -Werror"
 
-# Android Kotlin + real Rust libquicaudio under java -Xcheck:jni (requires JDK + standalone kotlinc)
-./tools/test-android-jni.sh
-
-# Rebuild iOS XCFrameworks (clean git commit recommended so SOURCE has no +dirty suffix)
+# Rebuild the iOS XCFrameworks
 ./tools/build-signal-ios.sh
 ./tools/build-opus-ios.sh
 ```
+
+## Current status and scope
+
+PiccoloRTC is at version 0.1.0. APIs can change, and there are no tagged releases.
+
+- **Audio only.** The bundled media pipeline is Opus, 48 kHz mono. Signaling models video and screen-share tracks and subscriptions, but there is no video capture, encoding, or rendering.
+- **Client to SFU only.** No peer-to-peer mode, and no ICE, STUN, TURN, or SDP. You need an SFU that speaks Signal v2.
+- **E2EE is not wired yet.** There is no SFrame media encryption. On iOS, `QASignalClient` throws `QASignalError.e2eeUnsupported` when created with `e2ee: true`. On both platforms, if the SFU reports E2EE as enabled, the client emits an `e2ee_unsupported` error and closes instead of sending unencrypted media. The Rust `Client` only surfaces `e2ee_enabled` in `AttachedInfo`; acting on it is up to the caller.
+- **Android is build-from-source.** The AAR is not published to Maven Central. Default ABIs are `arm64-v8a` and `x86_64`. No measured Android binary size is published yet; `libquicaudio.so` links QUIC, TLS, and an async runtime, so expect it to be larger than the iOS core.
+- **iOS slices are arm64 only**, for devices and Apple-silicon simulators. There is no x86_64 simulator slice.
+- **Rust crates are not on crates.io** (`publish = false`).
+- **No neural Opus features.** Deep PLC, DRED, and OSCE are behind an opt-in `neural` feature that is off in every shipped build.
+- **No UI components.** This is a transport and audio library.
 
 ## License
 
