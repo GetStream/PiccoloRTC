@@ -71,6 +71,8 @@ typedef enum {
     QA_SIGNAL_CMD_REQUEST_TOKEN = 5, /* Fetch a fresh JWT for `req_id`; reason in `data`/`len`. */
     QA_SIGNAL_CMD_INBOUND_RTP = 6,   /* Routed Flow 0 RTP packet (populated route fields). */
     QA_SIGNAL_CMD_INBOUND_RTCP = 7,  /* Validated Flow 1 compound RTCP packet. */
+    QA_SIGNAL_CMD_SEND_UNI_STREAM = 8, /* Write FIN-terminated `[type][payload]` (`data`/`len`) on a lower-priority QUIC uni-stream. */
+    QA_SIGNAL_CMD_CUSTOM_EVENT = 9,  /* Decoded binary CustomEvent `[u8 name_len][utf8 name][data]` (`data`/`len`). */
 } QASignalCommandKind;
 
 typedef enum {
@@ -303,6 +305,12 @@ void qa_signal_on_ws_message(QASignal *h,
                              const uint8_t *data,
                              size_t len,
                              uint64_t now_ms);
+/* Single FIN-terminated `[type][payload]` frame received on an inbound QUIC uni-stream. */
+void qa_signal_on_uni_frame(QASignal *h,
+                            uint32_t link_id,
+                            const uint8_t *data,
+                            size_t len,
+                            uint64_t now_ms);
 /* Raw QUIC datagram (Flows 0/1/2/3), enqueueing owned commands. */
 void qa_signal_on_datagram(QASignal *h,
                            uint32_t link_id,

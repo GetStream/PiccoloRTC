@@ -8,19 +8,19 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0" /></a>
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/QuicAudioSignalCore-223.7%20KiB-blue" alt="QuicAudioSignalCore 223.7 KiB" />
+  <img src="https://img.shields.io/badge/QuicAudioSignalCore-224.8%20KiB-blue" alt="QuicAudioSignalCore 224.8 KiB" />
   <img src="https://img.shields.io/badge/PiccoloOpusCore-345.2%20KiB-blue" alt="PiccoloOpusCore 345.2 KiB" />
 </p>
 
 **Voice calls over QUIC, with an iOS core measured in kilobytes.**
 
-PiccoloRTC is a small real-time audio client for SFU-based calls. It speaks Signal v2 (`stream.video.sfu.signal.v2`) over QUIC, with TLS/TCP and WebSocket fallback, and ships as a Rust core with a Swift package for iOS and a Kotlin/JNI library for Android.
+PiccoloRTC is a small real-time audio client for SFU-based calls. It speaks the Piccolo signaling protocol (`stream.video.sfu.piccolo`) over QUIC, with TLS/TCP and WebSocket fallback, and ships as a Rust core with a Swift package for iOS and a Kotlin/JNI library for Android.
 
 It exists because a voice call does not need all of WebRTC. A client that only ever talks to an SFU has no use for ICE, STUN, TURN, or SDP negotiation, yet those come with every WebRTC build. PiccoloRTC keeps what a voice call needs (RTP, RTCP, Opus, a jitter buffer, a signaling state machine) and leaves the rest out.
 
 ## Highlights
 
-- **Tiny.** The iOS signaling core is a 223.7 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
+- **Tiny.** The iOS signaling core is a 224.8 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
 - **1-RTT join and resume.** One `Attach` message carries the join (or resume) and the subscription set, so there is no offer/answer exchange.
 - **One connection for everything.** Signaling and media share a single QUIC connection: a reliable stream for control, datagrams for media.
 - **Fallback that still carries audio.** If UDP is blocked, the client falls back to TLS/TCP, then WSS, and tunnels media over that same connection.
@@ -43,25 +43,27 @@ It exists because a voice call does not need all of WebRTC. A client that only e
 
 ## Wire format
 
-Control messages are the same proto3 `SfuRequest` / `SfuEvent` bytes on every transport. Only the outer framing differs.
+Control messages are flat proto3 payloads prefixed with a universal 1-byte wire frame type — there is no outer protobuf envelope. Only the length framing differs between byte-stream transports and message-framed transports.
 
 ```text
-Control (reliable, ordered)
-  QUIC stream 0 / TLS-TCP   [ uvarint length ][ proto3 ]        ALPN stream-sfu-v2, 64 KiB max
-  WSS /signal/v2            1 binary message = 1 proto3 message  64 KiB max
+Universal 1-byte wire frame registry
+  0x00 FrameRTP             (bidi)  raw RTP / RFC 2198 RED
+  0x01 FrameRTCP            (bidi)  raw compound RTCP
+  0x02 FrameStats           (bidi)  compact binary QST1 stats
+  0x03 FrameEphemeral       (bidi)  [u8 name_len][utf8 name][data <= 1,100 B] (no chunking)
+  0x10..0x14 C->S           Attach, Publish, Subscribe, Close, raw ClientEvent
+  0x20..0x25 S->C           Attached, CallState, SessionUpdate, Migrate, Close, raw ServerEvent
+  0x30 FrameFragment        (TCP/WSS Stream 0 only, never nested)
+                            [u32 BE msg_id != 0][u8 chunk_idx 0..64][u8 flags (bit0=more)][<= 4 KiB]
 
-Media and ephemeral
-  QUIC datagram             [ quicvarint flow_id ][ payload ]
-  TCP / WSS tunnel          same frame on the control connection, first byte < 0x08
-                            (signaling frames start at 0x08 or above)
-
-  flow_id 0   RTP / RFC 2198 RED    1,400 B payload cap on tunnels
-  flow_id 1   compound RTCP         1,400 B payload cap on tunnels
-  flow_id 2   QST1 playout stats    FINAL report flushed before Close(LEAVE)
-  flow_id 3   proto3 SfuEvent       unreliable CustomEvent (1,100 B max)
+Framing
+  QUIC stream 0 / TLS-TCP   [ uvarint length ][ type ][ payload ]  ALPN stream-sfu-v2, 64 KiB max
+  WSS /signal/v2            1 binary message = [ type ][ payload ] 64 KiB max
+  QUIC datagram             [ type (0x00..0x03) ][ payload ]
+  QUIC uni-stream           [ type ][ payload -> FIN ]             <= 256 KiB + 128 B, lower priority
 ```
 
-Reliable `CustomEvent` messages carry a 1 to 64 byte UTF-8 `name` and up to 4,096 bytes of `data` on the control stream.
+Reliable `CustomEvent` messages carry a 1 to 64 byte UTF-8 `name` and up to 256 KiB of `data`: payloads up to 4 KiB ride directly on Stream 0, while larger payloads up to 256 KiB use a dedicated lower-priority FIN-terminated QUIC unidirectional stream (`quinn` priority `-1`, Apple `NWConnection` priority `0.5`, max 16 concurrent, 10 s timeout) or atomic 4 KiB `0x30` `FrameFragment` chunks over TLS/TCP and WSS (max 65 chunks, 4 concurrent, 512 KiB buffered per link).
 
 The client is a 6-state machine: `Idle` → `Connecting` → `Attached` ↔ `Handover` → `Reconnecting` → `Closed`. Reconnect behavior follows the close code alone: `Drain`, `CallFull`, and `Unavailable` retry with backoff, `ResumeExpired` and `Unauthorized` fetch a fresh token and rejoin, and everything else is terminal.
 
@@ -69,7 +71,7 @@ The full protocol contract is in [docs/design/signal-v2.md](docs/design/signal-v
 
 ## Quick start
 
-You need an SFU that speaks Signal v2 and a join token (JWT) for the call. The examples use `sfu.example.com:443` and `default:call-1` as placeholders.
+You need an SFU that speaks Piccolo and a join token (JWT) for the call. The examples use `sfu.example.com:443` and `default:call-1` as placeholders.
 
 ### iOS (SwiftPM)
 
@@ -271,7 +273,7 @@ Measured on the `ios-arm64` slices checked into this repo. These are static arch
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols |
 |---|---:|---:|---:|---|
-| `QuicAudioSignalCore.xcframework` | 225,776 B (220.5 KiB) | 99,699 B (97.4 KiB) | 114,060 B (111.4 KiB) | 45, all `_qa_signal_*` |
+| `QuicAudioSignalCore.xcframework` | 230,240 B (224.8 KiB) | 102,416 B (100.0 KiB) | 117,228 B (114.5 KiB) | 46, all `_qa_signal_*` |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` |
 
 Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.
@@ -280,7 +282,7 @@ Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. C
 
 | Path | What |
 |---|---|
-| `crates/media-signal` | Signal v2 core: proto3 codec, framing, `CallStateStore`, state machine. The default `transport` feature adds QUIC, TLS/TCP, WSS, and `Client`. |
+| `crates/media-signal` | Piccolo core: proto3 codec, 1-byte wire framing, `CallStateStore`, state machine. The default `transport` feature adds QUIC, TLS/TCP, WSS, and `Client`. |
 | `crates/media-signal-ffi` | C ABI (`include/qa_signal.h`) over the sans-IO signaling engine. |
 | `crates/media-protocol` | Wire framing and QST1 stats. |
 | `crates/media-rtp` | RTP and RTCP parsing. |
@@ -339,7 +341,7 @@ xcodebuild test -scheme PiccoloRTC \
 PiccoloRTC is at version 0.1.0. APIs can change, and there are no tagged releases.
 
 - **Audio only.** The bundled media pipeline is Opus, 48 kHz mono. Signaling models video and screen-share tracks and subscriptions, but there is no video capture, encoding, or rendering.
-- **Client to SFU only.** No peer-to-peer mode, and no ICE, STUN, TURN, or SDP. You need an SFU that speaks Signal v2.
+- **Client to SFU only.** No peer-to-peer mode, and no ICE, STUN, TURN, or SDP. You need an SFU that speaks Piccolo.
 - **E2EE is not wired yet.** There is no SFrame media encryption. On iOS, `PiccoloClient` throws `PiccoloError.e2eeUnsupported` when created with `e2ee: true`. On both platforms, if the SFU reports E2EE as enabled, the client emits an `e2ee_unsupported` error and closes instead of sending unencrypted media. The Rust `Client` only surfaces `e2ee_enabled` in `AttachedInfo`; acting on it is up to the caller.
 - **Android is build-from-source.** The AAR is not published to Maven Central. Default ABIs are `arm64-v8a` and `x86_64`. No measured Android binary size is published yet; `libpiccolo.so` links QUIC, TLS, and an async runtime, so expect it to be larger than the iOS core.
 - **iOS slices are arm64 only**, for devices and Apple-silicon simulators. There is no x86_64 simulator slice.
