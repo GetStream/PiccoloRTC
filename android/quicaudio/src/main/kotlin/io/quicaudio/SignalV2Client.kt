@@ -74,7 +74,7 @@ data class TrackEncodingSpec(
         if (redPayloadType != 0) put("red_payload_type", redPayloadType)
         if (clockRate != 0) put("clock_rate", clockRate)
         if (channels != 0) put("channels", channels)
-        if (dtx) put("dtx", dtx)
+        put("dtx", dtx)
         if (fmtp.isNotEmpty()) put("fmtp", fmtp)
     }
 }
@@ -331,7 +331,12 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
 
     private val events = Thread({
         while (true) {
-            val h = handle
+            val h: Long
+            val gen: Long
+            synchronized(closeLock) {
+                h = handle
+                gen = lifecycleGen.get()
+            }
             if (h == 0L) break
             val raw = SignalV2Bridge.nativePollEvent(h, 200)
             if (raw == null) {
@@ -343,20 +348,23 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
                 }
                 continue
             }
-            dispatchEvent(h, raw)
+            dispatchEvent(h, gen, raw)
         }
     }, "qa-sigv2-events").apply {
         isDaemon = true
         start()
     }
 
-    private fun dispatchEvent(h: Long, raw: String) {
+    internal fun dispatchEvent(h: Long, gen: Long, raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val type = obj.optString("type")
-        val gen = lifecycleGen.get()
 
         if (type == "token_required") {
             val reqId = obj.optLong("request_id", 0L)
+            val accepted = synchronized(closeLock) {
+                h != 0L && handle == h && lifecycleGen.get() == gen
+            }
+            if (!accepted) return
             latestTokenReqId.set(reqId)
             val provider = config.tokenProvider
             if (provider != null) {
@@ -364,7 +372,10 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
                     runCatching {
                         tokenExecutor.execute {
                             val jwt = runCatching { provider.invoke() }.getOrDefault("")
-                            if (!closing.get() && handle == h && latestTokenReqId.get() == reqId) {
+                            val stillValid = synchronized(closeLock) {
+                                !closing.get() && h != 0L && handle == h && lifecycleGen.get() == gen && latestTokenReqId.get() == reqId
+                            }
+                            if (stillValid) {
                                 SignalV2Bridge.nativeSupplyToken(h, reqId, jwt)
                             }
                         }
@@ -373,7 +384,7 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
                 return
             }
             val event = SignalV2Event.TokenRequired(reqId, raw)
-            postEvent(gen, event)
+            postEvent(h, gen, event)
             return
         }
 
@@ -385,7 +396,11 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
             )
             "attached" -> {
                 val cap = obj.optBoolean("media_capable", false)
-                activeMediaCapable = cap
+                synchronized(closeLock) {
+                    if (h != 0L && handle == h && lifecycleGen.get() == gen) {
+                        activeMediaCapable = cap
+                    }
+                }
                 SignalV2Event.Attached(
                     sessionId = obj.optString("session_id"),
                     selfParticipantId = obj.optInt("self_participant_id"),
@@ -431,8 +446,12 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
                 rawJson = raw,
             )
             "closed" -> {
-                activeMediaCapable = false
-                terminalSeen.set(true)
+                synchronized(closeLock) {
+                    if (h != 0L && handle == h && lifecycleGen.get() == gen) {
+                        activeMediaCapable = false
+                        terminalSeen.set(true)
+                    }
+                }
                 SignalV2Event.Closed(
                     code = obj.optString("code"),
                     rawJson = raw,
@@ -440,15 +459,18 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
             }
             else -> return
         }
-        postEvent(gen, event)
+        postEvent(h, gen, event)
     }
 
-    private fun postEvent(gen: Long, event: SignalV2Event) {
-        synchronized(pendingEvents) {
-            if (lifecycleGen.get() != gen) return
-            pendingEvents.addLast(gen to event)
+    private fun postEvent(h: Long, gen: Long, event: SignalV2Event) {
+        val scheduled = synchronized(closeLock) {
+            if (h == 0L || handle != h || lifecycleGen.get() != gen) return
+            synchronized(pendingEvents) {
+                pendingEvents.addLast(gen to event)
+            }
+            drainScheduled.compareAndSet(false, true)
         }
-        if (drainScheduled.compareAndSet(false, true)) {
+        if (scheduled) {
             main.post(::drainPendingEvents)
         }
     }
@@ -478,6 +500,34 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
             }
         }
     }
+
+    private fun finishClosedDrain(expectedGen: Long) {
+        try {
+            drainPendingEvents()
+        } catch (t: Throwable) {
+            val more = synchronized(pendingEvents) { pendingEvents.isNotEmpty() }
+            if (more) {
+                main.post { finishClosedDrain(expectedGen) }
+            } else {
+                synchronized(closeLock) {
+                    if (lifecycleGen.get() == expectedGen) {
+                        lifecycleGen.incrementAndGet()
+                    }
+                    synchronized(pendingEvents) { pendingEvents.clear() }
+                }
+            }
+            throw t
+        }
+        synchronized(closeLock) {
+            if (lifecycleGen.get() == expectedGen) {
+                lifecycleGen.incrementAndGet()
+            }
+            synchronized(pendingEvents) { pendingEvents.clear() }
+        }
+    }
+
+    internal fun currentLifecycleGenForTest(): Long = lifecycleGen.get()
+    internal fun currentHandleForTest(): Long = handle
 
     /** Start connecting (`Attach(Join)`). Non-blocking. */
     fun join() {
@@ -654,12 +704,25 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
                 drainPendingEvents()
             }
         } finally {
+            val isMain = Looper.myLooper() == Looper.getMainLooper()
+            var drainGen = 0L
             val h = synchronized(closeLock) {
-                lifecycleGen.incrementAndGet()
-                synchronized(pendingEvents) { pendingEvents.clear() }
                 val cur = handle
                 handle = 0L
+                val hasPending = !isMain && synchronized(pendingEvents) { pendingEvents.isNotEmpty() }
+                if (hasPending) {
+                    // Fence further native/poll enqueues via handle == 0L while preserving
+                    // already-queued events (including terminal StateChanged/Closed) until the
+                    // main handler finishes draining them and invalidates lifecycleGen.
+                    drainGen = lifecycleGen.get()
+                } else {
+                    lifecycleGen.incrementAndGet()
+                    synchronized(pendingEvents) { pendingEvents.clear() }
+                }
                 cur
+            }
+            if (drainGen != 0L) {
+                main.post { finishClosedDrain(drainGen) }
             }
             if (h != 0L) SignalV2Bridge.nativeDestroy(h)
             if (interrupted) Thread.currentThread().interrupt()

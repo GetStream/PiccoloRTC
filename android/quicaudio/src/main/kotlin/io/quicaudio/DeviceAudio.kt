@@ -18,6 +18,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Optional device audio for [SignalV2Client] (or any [AudioIO]): AudioRecord with the
@@ -68,11 +70,34 @@ class DeviceAudio @JvmOverloads constructor(
     @Volatile var renderCallbacks = 0L
         private set
 
-    private var record: AudioRecord? = null
-    private var track: AudioTrack? = null
-    private var effects = mutableListOf<android.media.audiofx.AudioEffect>()
-    private var captureThread: Thread? = null
-    private var renderThread: Thread? = null
+    private class RunState(
+        val token: AtomicBoolean = AtomicBoolean(true),
+        val activeWorkers: AtomicInteger = AtomicInteger(0),
+        val released: AtomicBoolean = AtomicBoolean(false),
+        var record: AudioRecord? = null,
+        var track: AudioTrack? = null,
+        val effects: MutableList<android.media.audiofx.AudioEffect> = mutableListOf(),
+        var captureThread: Thread? = null,
+        var renderThread: Thread? = null,
+        var captureAvailable: Boolean = false,
+        var callbackRegistered: Boolean = false,
+    ) {
+        fun hasLiveWorkers(): Boolean =
+            captureThread?.isAlive == true || renderThread?.isAlive == true
+
+        fun releaseMedia() {
+            if (!released.compareAndSet(false, true)) return
+            effects.forEach { runCatching { it.release() } }
+            effects.clear()
+            runCatching { record?.release() }
+            runCatching { track?.release() }
+            record = null
+            track = null
+        }
+    }
+
+    @Volatile private var currentRun: RunState? = null
+    private val retiredRuns = mutableListOf<RunState>()
     private var previousMode = AudioManager.MODE_NORMAL
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = routeChanged()
@@ -88,61 +113,118 @@ class DeviceAudio @JvmOverloads constructor(
             context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
-    /** Starts capture and playout. Returns false (and reports "error") if playout fails. */
+    /** Starts capture and playout. Returns false (and reports "error") if playout or startup fails. */
     fun start(): Boolean {
         if (running) return true
-        previousMode = am.mode
-        am.mode = AudioManager.MODE_IN_COMMUNICATION
-        val t = try {
-            buildTrack()
-        } catch (e: Exception) {
-            am.mode = previousMode
-            emit("error", mapOf("error" to "playout: ${e.message}"))
+        retiredRuns.removeAll { r ->
+            val done = !r.hasLiveWorkers()
+            if (done) r.releaseMedia()
+            done
+        }
+        if (retiredRuns.isNotEmpty()) {
+            emit("error", mapOf("error" to "previous audio worker still exiting"))
             return false
         }
-        track = t
-        record = if (recordPermissionGranted(ctx)) {
-            try {
-                buildRecord()
+        previousMode = am.mode
+        val run = RunState()
+        try {
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            val t = try {
+                buildTrack()
             } catch (e: Exception) {
-                emit("error", mapOf("error" to "capture: ${e.message}"))
-                null
+                am.mode = previousMode
+                emit("error", mapOf("error" to "playout: ${e.message}"))
+                return false
             }
-        } else null
-        captureAvailable = record != null
-        record?.let { enableEffects(it.audioSessionId) }
-        running = true
-        am.registerAudioDeviceCallback(deviceCallback, main)
-        applyRoute()
-        t.play()
-        record?.startRecording()
-        renderThread = Thread(::renderLoop, "qa-render").apply { start() }
-        record?.let { r -> captureThread = Thread({ captureLoop(r) }, "qa-capture").apply { start() } }
-        emit("started", mapOf("capture" to captureAvailable, "aec" to aecActive, "ns" to nsActive, "agc" to agcActive))
-        return true
+            run.track = t
+            val r = if (recordPermissionGranted(ctx)) {
+                try {
+                    buildRecord()
+                } catch (e: Exception) {
+                    emit("error", mapOf("error" to "capture: ${e.message}"))
+                    null
+                }
+            } else null
+            run.record = r
+            run.captureAvailable = r != null
+            captureAvailable = run.captureAvailable
+            r?.let { enableEffects(it.audioSessionId, run) }
+            am.registerAudioDeviceCallback(deviceCallback, main)
+            run.callbackRegistered = true
+            applyRoute()
+            t.play()
+            r?.startRecording()
+            currentRun = run
+            running = true
+            run.activeWorkers.incrementAndGet()
+            run.renderThread = Thread({ renderLoop(run, t) }, "qa-render").apply { start() }
+            if (r != null) {
+                run.activeWorkers.incrementAndGet()
+                run.captureThread = Thread({ captureLoop(run, r) }, "qa-capture").apply { start() }
+            }
+            emit("started", mapOf("capture" to captureAvailable, "aec" to aecActive, "ns" to nsActive, "agc" to agcActive))
+            return true
+        } catch (e: Exception) {
+            rollbackRun(run)
+            emit("error", mapOf("error" to "start: ${e.message}"))
+            return false
+        }
+    }
+
+    private fun rollbackRun(run: RunState) {
+        run.token.set(false)
+        running = false
+        if (currentRun === run) currentRun = null
+        runCatching { run.record?.stop() }
+        runCatching { run.track?.pause(); run.track?.flush(); run.track?.stop() }
+        run.captureThread?.join(1000)
+        run.renderThread?.join(1000)
+        if (run.callbackRegistered) {
+            runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
+            run.callbackRegistered = false
+        }
+        if (!run.hasLiveWorkers()) {
+            run.releaseMedia()
+        } else {
+            retiredRuns += run
+        }
+        captureAvailable = false
+        aecActive = false
+        nsActive = false
+        agcActive = false
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+        }
+        runCatching { am.mode = previousMode }
     }
 
     fun stop() {
-        if (!running) return
+        val run = currentRun
+        if (!running && run == null) return
         running = false
-        // Stopping first unblocks a read() or write() the audio threads are stuck in (a
-        // stalled Bluetooth route, say); release only once they are out of it.
-        runCatching { record?.stop() }
-        runCatching { track?.pause(); track?.flush(); track?.stop() }
-        captureThread?.join(1000)
-        renderThread?.join(1000)
-        val stuck = captureThread?.isAlive == true || renderThread?.isAlive == true
-        captureThread = null
-        renderThread = null
-        am.unregisterAudioDeviceCallback(deviceCallback)
-        effects.forEach { it.release() }
-        effects.clear()
-        if (!stuck) {
-            record?.release()
-            track?.release()
-        } // else: left to the garbage collector rather than freed under a running read/write
-        record = null
-        track = null
+        currentRun = null
+        if (run != null) {
+            run.token.set(false)
+            // Stopping first unblocks a read() or write() the audio threads are stuck in (a
+            // stalled Bluetooth route, say); release only once they are out of it.
+            runCatching { run.record?.stop() }
+            runCatching { run.track?.pause(); run.track?.flush(); run.track?.stop() }
+            run.captureThread?.join(1000)
+            run.renderThread?.join(1000)
+            if (run.callbackRegistered) {
+                runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
+                run.callbackRegistered = false
+            }
+            if (!run.hasLiveWorkers()) {
+                run.releaseMedia()
+            } else {
+                retiredRuns += run
+            }
+        }
+        captureAvailable = false
+        aecActive = false
+        nsActive = false
+        agcActive = false
         if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
         am.mode = previousMode
         emit("stopped", emptyMap())
@@ -151,8 +233,9 @@ class DeviceAudio @JvmOverloads constructor(
     /** Current route, e.g. "BUILTIN_MIC -> BUILTIN_SPEAKER". */
     val routeDescription: String
         get() {
-            val input = record?.routedDevice?.let { typeName(it.type) } ?: if (captureAvailable) "?" else "none"
-            val output = track?.routedDevice?.let { typeName(it.type) }
+            val run = currentRun
+            val input = run?.record?.routedDevice?.let { typeName(it.type) } ?: if (captureAvailable) "?" else "none"
+            val output = run?.track?.routedDevice?.let { typeName(it.type) }
                 ?: (if (Build.VERSION.SDK_INT >= 31) am.communicationDevice?.let { typeName(it.type) } else null)
                 ?: "?"
             return "$input -> $output"
@@ -201,52 +284,98 @@ class DeviceAudio @JvmOverloads constructor(
         return r
     }
 
-    private fun enableEffects(session: Int) {
+    private fun enableEffects(session: Int, run: RunState) {
         if (!voiceProcessing) return
         if (AcousticEchoCanceler.isAvailable()) {
-            AcousticEchoCanceler.create(session)?.let { it.enabled = true; aecActive = it.enabled; effects += it }
+            AcousticEchoCanceler.create(session)?.let {
+                run.effects += it
+                it.enabled = true
+                aecActive = it.enabled
+            }
         }
         if (NoiseSuppressor.isAvailable()) {
-            NoiseSuppressor.create(session)?.let { it.enabled = true; nsActive = it.enabled; effects += it }
+            NoiseSuppressor.create(session)?.let {
+                run.effects += it
+                it.enabled = true
+                nsActive = it.enabled
+            }
         }
         if (AutomaticGainControl.isAvailable()) {
-            AutomaticGainControl.create(session)?.let { it.enabled = true; agcActive = it.enabled; effects += it }
+            AutomaticGainControl.create(session)?.let {
+                run.effects += it
+                it.enabled = true
+                agcActive = it.enabled
+            }
         }
     }
 
-    private fun captureLoop(r: AudioRecord) {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val buf = FloatArray(BLOCK)
-        while (running) {
-            val n = r.read(buf, 0, BLOCK, AudioRecord.READ_BLOCKING)
-            if (n <= 0) {
-                if (n < 0) Thread.sleep(10)
-                continue
+    private fun handleDeadObject(run: RunState, message: String) {
+        if (!run.token.compareAndSet(true, false)) return
+        main.post {
+            if (currentRun === run) {
+                emit("error", mapOf("error" to message))
+                stop()
             }
-            captureCallbacks++
-            if (inputMuted) {
-                buf.fill(0f, 0, n)
-            } else {
-                tap?.process(false, buf, n)
-            }
-            levels.mic(buf, n)
-            io.pushCapture(buf, n)
         }
     }
 
-    private fun renderLoop() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val out = FloatArray(BLOCK)
-        val silence = FloatArray(BLOCK)
-        val t = track ?: return
-        while (running) {
-            // No microphone: keep the engine's capture cadence with silence.
-            if (!captureAvailable) io.pushCapture(silence, BLOCK)
-            io.pullRender(out, BLOCK)
-            tap?.process(true, out, BLOCK)
-            levels.out(out, BLOCK)
-            renderCallbacks++
-            if (t.write(out, 0, BLOCK, AudioTrack.WRITE_BLOCKING) < 0) Thread.sleep(10)
+    private fun finishWorker(run: RunState) {
+        if (run.activeWorkers.decrementAndGet() == 0 && !run.token.get()) {
+            run.releaseMedia()
+        }
+    }
+
+    private fun captureLoop(run: RunState, r: AudioRecord) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val buf = FloatArray(BLOCK)
+            while (run.token.get()) {
+                val n = r.read(buf, 0, BLOCK, AudioRecord.READ_BLOCKING)
+                if (n <= 0) {
+                    if (n == AudioRecord.ERROR_DEAD_OBJECT) {
+                        handleDeadObject(run, "capture: ERROR_DEAD_OBJECT")
+                        break
+                    }
+                    if (n < 0) Thread.sleep(10)
+                    continue
+                }
+                captureCallbacks++
+                if (inputMuted) {
+                    buf.fill(0f, 0, n)
+                } else {
+                    tap?.process(false, buf, n)
+                }
+                levels.mic(buf, n)
+                io.pushCapture(buf, n)
+            }
+        } finally {
+            finishWorker(run)
+        }
+    }
+
+    private fun renderLoop(run: RunState, t: AudioTrack) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+            val out = FloatArray(BLOCK)
+            val silence = FloatArray(BLOCK)
+            while (run.token.get()) {
+                // No microphone: keep the engine's capture cadence with silence.
+                if (!run.captureAvailable) io.pushCapture(silence, BLOCK)
+                io.pullRender(out, BLOCK)
+                tap?.process(true, out, BLOCK)
+                levels.out(out, BLOCK)
+                renderCallbacks++
+                val w = t.write(out, 0, BLOCK, AudioTrack.WRITE_BLOCKING)
+                if (w < 0) {
+                    if (w == AudioTrack.ERROR_DEAD_OBJECT) {
+                        handleDeadObject(run, "playout: ERROR_DEAD_OBJECT")
+                        break
+                    }
+                    Thread.sleep(10)
+                }
+            }
+        } finally {
+            finishWorker(run)
         }
     }
 

@@ -4,6 +4,7 @@ import android.os.Process
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Test driver instead of [DeviceAudio]: loops `samples` (48 kHz mono) into the call and
@@ -16,28 +17,53 @@ class FileAudio(private val io: AudioIO, private val samples: FloatArray) {
     val levels = AudioLevels()
     @Volatile var running = false
         private set
+    private var runToken: AtomicBoolean? = null
     private var thread: Thread? = null
 
     fun start() {
         if (running || samples.isEmpty()) return
+        val prev = thread?.takeIf { it.isAlive }
+        val token = AtomicBoolean(true)
+        runToken = token
         running = true
-        thread = Thread(::loop, "qa-file-audio").apply { start() }
+        val worker = Thread({ loop(token, prev) }, "qa-file-audio")
+        thread = worker
+        worker.start()
     }
 
     fun stop() {
+        val token = runToken
+        runToken = null
         running = false
-        thread?.join(500)
-        thread = null
+        token?.set(false)
+        val t = thread ?: return
+        t.join(500)
+        if (!t.isAlive) {
+            thread = null
+        } else {
+            // Keep tracking the timed-out worker so a subsequent start() waits for it
+            // before touching AudioIO, guaranteeing zero concurrent workers.
+            t.interrupt()
+        }
     }
 
-    private fun loop() {
+    private fun loop(token: AtomicBoolean, prev: Thread?) {
+        // Wait for any previous timed-out run to finish its in-flight AudioIO call before starting.
+        while (prev != null && prev.isAlive && token.get()) {
+            try {
+                prev.join(50)
+            } catch (_: InterruptedException) {
+                if (!token.get()) return
+            }
+        }
+        if (!token.get()) return
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val block = FloatArray(BLOCK)
         val out = FloatArray(BLOCK)
         var pos = 0
         val t0 = System.nanoTime()
         var k = 0L
-        while (running) {
+        while (token.get()) {
             for (i in 0 until BLOCK) {
                 block[i] = if (inputMuted) 0f else samples[pos]
                 pos = (pos + 1) % samples.size
@@ -45,12 +71,19 @@ class FileAudio(private val io: AudioIO, private val samples: FloatArray) {
             if (!inputMuted) tap?.process(false, block, BLOCK)
             levels.mic(block, BLOCK)
             io.pushCapture(block, BLOCK)
+            if (!token.get()) break
             io.pullRender(out, BLOCK)
             tap?.process(true, out, BLOCK)
             levels.out(out, BLOCK)
             k++
             val wait = t0 + k * 10_000_000L - System.nanoTime()
-            if (wait > 0) Thread.sleep(wait / 1_000_000L, (wait % 1_000_000L).toInt())
+            if (wait > 0) {
+                try {
+                    Thread.sleep(wait / 1_000_000L, (wait % 1_000_000L).toInt())
+                } catch (_: InterruptedException) {
+                    if (!token.get()) break
+                }
+            }
         }
     }
 

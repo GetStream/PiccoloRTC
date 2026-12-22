@@ -30,6 +30,10 @@ fn guard<T>(dflt: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(dflt)
 }
 
+fn decode_utf16_string(units: &[u16], field: &str) -> anyhow::Result<String> {
+    String::from_utf16(units).map_err(|e| anyhow::anyhow!("invalid UTF-16 in '{field}': {e}"))
+}
+
 fn string_checked(env: &mut JNIEnv, s: &JString, field: &str) -> anyhow::Result<Option<String>> {
     if env.exception_check().unwrap_or(false) {
         anyhow::bail!("pending Java exception before reading '{field}'");
@@ -37,20 +41,51 @@ fn string_checked(env: &mut JNIEnv, s: &JString, field: &str) -> anyhow::Result<
     if s.is_null() {
         return Ok(None);
     }
-    let val: String = env
-        .get_string(s)
-        .map_err(|e| anyhow::anyhow!("invalid string '{field}': {e}"))?
-        .into();
-    Ok(Some(val))
+    let raw_env = env.get_raw();
+    let jstr = s.as_raw();
+    // SAFETY: `raw_env` is a valid JNIEnv pointer for the current call and `jstr` is non-null.
+    let len = unsafe {
+        let Some(f) = (**raw_env).GetStringLength else {
+            anyhow::bail!("JNI GetStringLength unavailable for '{field}'");
+        };
+        f(raw_env, jstr)
+    };
+    if env.exception_check().unwrap_or(false) || len < 0 {
+        anyhow::bail!("failed reading string length for '{field}'");
+    }
+    if len == 0 {
+        return Ok(Some(String::new()));
+    }
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `raw_env` and `jstr` are valid; `buf` holds exactly `len` UTF-16 code units.
+    unsafe {
+        let Some(f) = (**raw_env).GetStringRegion else {
+            anyhow::bail!("JNI GetStringRegion unavailable for '{field}'");
+        };
+        f(raw_env, jstr, 0, len, buf.as_mut_ptr());
+    }
+    if env.exception_check().unwrap_or(false) {
+        anyhow::bail!("failed reading string '{field}'");
+    }
+    Ok(Some(decode_utf16_string(&buf, field)?))
 }
 
 fn new_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     if env.exception_check().unwrap_or(false) {
         return std::ptr::null_mut();
     }
-    env.new_string(s)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let Ok(len) = jni::sys::jsize::try_from(units.len()) else {
+        return std::ptr::null_mut();
+    };
+    let raw_env = env.get_raw();
+    // SAFETY: `raw_env` is valid for this call and `units` holds `len` UTF-16 code units.
+    unsafe {
+        let Some(f) = (**raw_env).NewString else {
+            return std::ptr::null_mut();
+        };
+        f(raw_env, units.as_ptr(), len)
+    }
 }
 
 fn throw_if_clear(env: &mut JNIEnv, class: &str, msg: &str) {
@@ -662,4 +697,29 @@ pub extern "system" fn Java_io_quicaudio_SignalV2Bridge_nativeDestroy(
             c.close();
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_utf16_preserves_nul_and_supplementary_emoji_and_rejects_lone_surrogates() {
+        assert_eq!(decode_utf16_string(&[], "empty").unwrap(), "");
+        let input = "A\u{0000}😀";
+        let units: Vec<u16> = input.encode_utf16().collect();
+        assert_eq!(units, vec![0x0041, 0x0000, 0xD83D, 0xDE00]);
+        let decoded = decode_utf16_string(&units, "test").unwrap();
+        assert_eq!(decoded, input);
+        assert_eq!(decoded.chars().collect::<Vec<_>>(), vec!['A', '\0', '😀']);
+
+        let mixed = "\0hello-世界-🎵-\0-end";
+        let mixed_units: Vec<u16> = mixed.encode_utf16().collect();
+        assert_eq!(decode_utf16_string(&mixed_units, "mixed").unwrap(), mixed);
+
+        // Lone high surrogate must fail cleanly instead of panicking or corrupting.
+        assert!(decode_utf16_string(&[0x0041, 0xD83D], "bad_high").is_err());
+        // Lone low surrogate must fail cleanly.
+        assert!(decode_utf16_string(&[0xDE00, 0x0041], "bad_low").is_err());
+    }
 }

@@ -26,7 +26,13 @@ pub trait Codec {
     }
     /// Hint observed packet loss percentage (0..=50) to scale in-band FEC.
     fn set_loss_hint(&mut self, _pct: u8) {}
+    /// Enable or disable Opus discontinuous transmission (DTX).
+    fn set_dtx(&mut self, _dtx: bool) {}
 }
+
+/// Default expected packet loss percentage for libopus in-band FEC (LBRR).
+/// libopus suppresses LBRR generation at 0%.
+const DEFAULT_EXPECTED_LOSS_PCT: u8 = 10;
 
 /// Plain `libopus` encoder/decoder pool (in-band FEC + DTX, zero neural extensions).
 pub struct OpusCodec {
@@ -39,6 +45,7 @@ impl OpusCodec {
         let mut enc = Encoder::new(EncoderConfig {
             bitrate_bps: bitrate,
             dtx: true,
+            expected_loss_pct: DEFAULT_EXPECTED_LOSS_PCT,
             ..Default::default()
         })?;
         enc.set_inband_fec(true)?;
@@ -46,6 +53,16 @@ impl OpusCodec {
             enc,
             decs: HashMap::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dtx_enabled(&self) -> bool {
+        self.enc.dtx().unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expected_loss_pct(&self) -> u8 {
+        self.enc.packet_loss_perc().unwrap_or(0)
     }
 }
 
@@ -87,6 +104,10 @@ impl Codec for OpusCodec {
 
     fn set_loss_hint(&mut self, pct: u8) {
         let _ = self.enc.set_packet_loss_perc(pct.min(50));
+    }
+
+    fn set_dtx(&mut self, dtx: bool) {
+        let _ = self.enc.set_dtx(dtx);
     }
 }
 
@@ -215,6 +236,74 @@ mod tests {
             recovered_fec,
             "expected at least one packet with in-band FEC (LBRR)"
         );
+    }
+
+    #[test]
+    fn opus_codec_emits_lbrr_by_default_without_loss_hint() {
+        let mut c = OpusCodec::new(24_000).unwrap();
+        assert_eq!(c.expected_loss_pct(), DEFAULT_EXPECTED_LOSS_PCT);
+        assert!(c.expected_loss_pct() > 0);
+        c.open(77);
+
+        let mut packets = Vec::new();
+        for idx in 0..24 {
+            let mut pkt = vec![0u8; 1276];
+            let n = c.encode(&test_frame(idx), &mut pkt).unwrap();
+            pkt.truncate(n);
+            packets.push(pkt);
+        }
+
+        let mut out = vec![0f32; 960];
+        assert!(c.decode(77, Some(&packets[0]), &mut out));
+        let mut saw_lbrr = false;
+        let mut recovered = false;
+        for pkt in &packets[1..] {
+            if media_codec_opus::packet_has_lbrr(pkt) {
+                saw_lbrr = true;
+                if c.decode_gap(77, pkt, 960, &mut out) {
+                    assert!(out.iter().all(|s| s.is_finite()));
+                    recovered = true;
+                    break;
+                }
+            }
+            assert!(c.decode(77, Some(pkt), &mut out));
+        }
+        assert!(
+            saw_lbrr && recovered,
+            "expected LBRR in-band FEC without manual set_loss_hint() (saw_lbrr={saw_lbrr}, recovered={recovered})"
+        );
+    }
+
+    #[test]
+    fn opus_codec_set_dtx_controls_silence_suppression() {
+        let mut c = OpusCodec::new(24_000).unwrap();
+        assert!(c.dtx_enabled());
+        c.set_dtx(false);
+        assert!(!c.dtx_enabled());
+
+        let silence = vec![0f32; 960];
+        let mut pkt = vec![0u8; 1276];
+        let mut min_len_no_dtx = usize::MAX;
+        for _ in 0..30 {
+            let n = c.encode(&silence, &mut pkt).unwrap();
+            min_len_no_dtx = min_len_no_dtx.min(n);
+        }
+        assert!(
+            min_len_no_dtx > 2,
+            "expected non-DTX packets (>2 bytes) when dtx=false, got min_len={min_len_no_dtx}"
+        );
+
+        c.set_dtx(true);
+        assert!(c.dtx_enabled());
+        let mut saw_dtx = false;
+        for _ in 0..30 {
+            let n = c.encode(&silence, &mut pkt).unwrap();
+            if n <= 2 {
+                saw_dtx = true;
+                break;
+            }
+        }
+        assert!(saw_dtx, "expected DTX packet (<=2 bytes) when dtx=true");
     }
 
     #[test]
