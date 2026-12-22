@@ -6,11 +6,9 @@ use core::fmt::Write;
 
 use media_signal::policy::AttachedInfo;
 use media_signal::proto::{
-    CloseCode, CodecId, CustomEvent, LiveState, SessionUpdate, Track, TrackType,
-    TrackUnpublishReason,
+    CloseCode, CodecId, CustomEvent, SessionUpdate, Track, TrackType, TrackUnpublishReason,
 };
 use media_signal::state::{CallSnapshot, ParticipantView, StateDelta};
-use media_signal::unpack_participant_state;
 
 // -----------------------------------------------------------------------------
 // Compact JSON Writer
@@ -255,28 +253,6 @@ pub fn format_custom_event(ev: &CustomEvent) -> String {
     w.kv_str("type", "custom_event");
     w.kv_str("name", &ev.name);
     w.kv_base64("data_b64", &ev.data);
-    w.end_obj();
-    w.finish()
-}
-
-pub fn format_live_state(ls: &LiveState) -> String {
-    let mut w = JsonWriter::with_capacity(128 + ls.participant_states.len() * 48);
-    w.begin_obj();
-    w.kv_str("type", "live_state");
-    w.kv_u32("seq", ls.seq);
-    w.kv_u32("dominant_speaker_id", ls.dominant_speaker_id);
-    w.key("participants");
-    w.begin_arr();
-    for &raw in &ls.participant_states {
-        let (pid, quality, speaking, level) = unpack_participant_state(raw);
-        w.begin_obj();
-        w.kv_u32("participant_id", pid);
-        w.kv_u32("conn_quality", u32::from(quality));
-        w.kv_bool("is_speaking", speaking);
-        w.kv_u32("audio_level", u32::from(level));
-        w.end_obj();
-    }
-    w.end_arr();
     w.end_obj();
     w.finish()
 }

@@ -80,8 +80,7 @@ pub const QA_SIGNAL_DG_NONE: i32 = 0;
 pub const QA_SIGNAL_DG_RTP: i32 = 1;
 pub const QA_SIGNAL_DG_RTCP: i32 = 2;
 pub const QA_SIGNAL_DG_STATS: i32 = 3;
-pub const QA_SIGNAL_DG_LIVE_STATE: i32 = 4;
-pub const QA_SIGNAL_DG_CUSTOM_EVENT: i32 = 5;
+pub const QA_SIGNAL_DG_CUSTOM_EVENT: i32 = 4;
 
 #[repr(C)]
 pub struct QASignalConfig {
@@ -273,7 +272,6 @@ impl QASignal {
                 EngineEvent::SessionUpdate(dir) => {
                     pending_events.push(json::format_session_update(&dir))
                 }
-                EngineEvent::LiveState(ls) => pending_events.push(json::format_live_state(&ls)),
                 EngineEvent::CustomEvent(ev) => pending_events.push(json::format_custom_event(&ev)),
                 EngineEvent::ConnectionState { from, to } => {
                     pending_events.push(json::format_state_changed(from.as_str(), to.as_str()));
@@ -1068,11 +1066,6 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
             res.link_id = link_id;
             QA_SIGNAL_DG_STATS
         }
-        Some(InboundDatagram::LiveState { link_id, .. }) => {
-            res.kind = QA_SIGNAL_DG_LIVE_STATE;
-            res.link_id = link_id;
-            QA_SIGNAL_DG_LIVE_STATE
-        }
         Some(InboundDatagram::CustomEvent { link_id, .. }) => {
             res.kind = QA_SIGNAL_DG_CUSTOM_EVENT;
             res.link_id = link_id;
@@ -1081,7 +1074,7 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
         None => QA_SIGNAL_DG_NONE,
     };
     unsafe { core::ptr::write(out, res) };
-    if kind == QA_SIGNAL_DG_LIVE_STATE || kind == QA_SIGNAL_DG_CUSTOM_EVENT {
+    if kind == QA_SIGNAL_DG_CUSTOM_EVENT {
         h.sync_queues();
     }
     kind
@@ -1141,25 +1134,6 @@ pub unsafe extern "C" fn qa_signal_send_stats(
             uplink_drops: x.uplink_drops,
         });
     let ok = eng.send_stats(seq, is_final, &converted, ah).is_ok();
-    h.sync_queues();
-    ok
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qa_signal_send_ephemeral(
-    h: *mut QASignal,
-    live_state_proto: *const u8,
-    len: usize,
-) -> bool {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe {
-        opt_slice(live_state_proto, len)
-    }) else {
-        return false;
-    };
-    let Some(eng) = h.eng.as_mut() else {
-        return false;
-    };
-    let ok = eng.send_ephemeral(slice).is_ok();
     h.sync_queues();
     ok
 }

@@ -14,7 +14,7 @@ use crate::proto::{
 };
 use crate::state::{CallStateStore, ParticipantView};
 use crate::wire::{decode_uvarint, UvarintRead};
-use crate::{SignalError, MAX_MESSAGE_BYTES, MAX_PARTICIPANT_ID, WS_PATH};
+use crate::{SignalError, MAX_MESSAGE_BYTES, WS_PATH};
 
 /// Maximum length of an encoding `fmtp` string in a published track.
 pub const MAX_FMTP_LEN: usize = 256;
@@ -169,9 +169,6 @@ pub fn validate_subscriptions(subs: &[TrackSubscription]) -> Result<(), SignalEr
             return Err(SignalError::Invalid(
                 "subscription requires participant_id or session_id",
             ));
-        }
-        if sub.participant_id > MAX_PARTICIPANT_ID {
-            return Err(SignalError::Invalid("invalid subscription participant_id"));
         }
         if sub.track_id == 0 && sub.track_type == TrackType::Unspecified {
             return Err(SignalError::Invalid(

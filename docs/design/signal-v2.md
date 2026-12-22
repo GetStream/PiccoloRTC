@@ -23,7 +23,7 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 | `FLOW_RTP = 0` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 0][RTP / RFC 2198 RED]` (1,400 B payload cap on tunnels) | Unreliable (QUIC) / best-effort bounded queue (TCP/WSS) | Inbound/outbound media |
 | `FLOW_RTCP = 1` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 1][compound RTCP]` (1,400 B payload cap on tunnels) | Unreliable (QUIC) / best-effort bounded queue (TCP/WSS) | Feedback / control |
 | `FLOW_STATS = 2` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 2][QST1]` | Unreliable (QUIC) / `FINAL` flushed before `Close(LEAVE)` | Audio playout stats |
-| `FLOW_EPHEMERAL = 3` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 3][proto3 SfuEvent]` | Unreliable, drop-oldest | `LiveState` ticks (monotonic `seq`) and unreliable `CustomEvent` (<= 1,100 B) |
+| `FLOW_EPHEMERAL = 3` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 3][proto3 SfuEvent]` | Unreliable, drop-oldest | Unreliable `CustomEvent` (<= 1,100 B) |
 
 `dial_quic`, `dial_tcp`, and `dial_ws` enforce TLS 1.3 (`ring`), disable 0-RTT early data, and require an explicit `Arc<rustls::RootCertStore>` (no insecure verifier). `DefaultConnector` tries QUIC (2 s) → TLS/TCP (2 s) → WSS (5 s).
 
@@ -32,7 +32,7 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 `Client::set_media_sink(Option<Arc<dyn MediaSink>>)` (and Go's `SetMediaSink(quicmedia.Sink)`) stores **one sink at a time** — installing a new sink replaces the previous one.
 
 - `on_rtp` and `on_rtcp` pass borrowed slices straight from the QUIC datagram receive loop with zero extra copies.
-- `Client` consumes `FLOW_EPHEMERAL` internally (`Listener::on_live_state` with monotonic `seq` filtering) and forwards Flows 0–2 to the installed `MediaSink`.
+- `Client` consumes `FLOW_EPHEMERAL` internally (`Listener::on_custom_event`) and forwards Flows 0–2 to the installed `MediaSink`.
 - Keeping one sink avoids fan-out locking, slice cloning, and slow-observer stalls on the media hot path. SSRC → track demuxing or optional fan-out belongs in the consumer's `MediaSink` implementation.
 - `Client::resolve_ssrc(ssrc)` / `CallStateStore::resolve_ssrc(ssrc)` returns `Option<TrackRoute { participant_id, track_id, receiver_id, layer_index, is_rtx }>` backed by a sorted `Vec` synced atomically with `CallStateStore::apply` and `SessionUpdate.inbound_tracks`, making multi-track demuxing inside the single `MediaSink` zero-alloc.
 - `SessionUpdate.inbound_tracks` (`InboundTracks`: `is_snapshot`, `tracks`, `removed_receiver_ids`) syncs subscriber-scoped downlink receiver slots (`InboundTrack`: `receiver_id`, `participant_id`, `track_id`, `paused`, optional `ssrc`/`rtx_ssrc`). Reassigning `receiver_id` remaps a pooled receiver in place, and non-zero inbound SSRCs take precedence over `CallState` publisher SSRCs in `resolve_ssrc`. Use `Client::inbound_track(receiver_id)` / `Client::inbound_tracks()` to inspect active slot bindings.
@@ -41,7 +41,7 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 ## Client lifecycle and state invariants
 
 - **6-state FSM (`ClientState`):** `Idle` → `Connecting` → `Attached` ↔ `Handover` → `Reconnecting` → `Closed`.
-- **Callback ordering:** `install_link` delivers `on_attached` and initial `on_session_update` before spawning `read_loop`, so listeners never see `CallState` or `LiveState` ahead of `on_attached`. A re-entrant `leave()` or replacement inside those callbacks cleans up both links without spawning a zombie reader.
+- **Callback ordering:** `install_link` delivers `on_attached` and initial `on_session_update` before spawning `read_loop`, so listeners never see `CallState` ahead of `on_attached`. A re-entrant `leave()` or replacement inside those callbacks cleans up both links without spawning a zombie reader.
 - **Drop-safe join:** `JoinGuard` transitions `Connecting` → `Closed` if `join()` is cancelled or dropped before committing to `Attached`.
 - **`CallStateStore`:** atomic multi-chunk commit (`chunk_index == 0` resets partial buffer; `MAX_PENDING_CHUNKS = 256`; `MAX_TRACKED_PARTICIPANTS = 10_000`). Backed by a sorted `Vec` (O(log N) lookup, O(1) ordered append) to avoid `BTreeMap` code size in `#![no_std]`. Omitting `tracks`/`metadata`/`pins` leaves stored values unchanged; empty wrappers clear them. Epoch change wipes state and re-sends declarative `Subscribe`.
 - **Make-before-break `Migrate`:** blocks downgrade from `wss://` or `host:port` to `ws://`; dials target with `generation + 1` within `deadline_ms`; rolls back to live `Attached` link on failure; on success installs new link, re-sends `Subscribe`, sends `Close(LEAVE)`, and drains the retired link within a shared 200 ms budget (cancelled promptly on `leave()`).

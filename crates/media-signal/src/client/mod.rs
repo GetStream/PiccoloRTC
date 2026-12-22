@@ -3,7 +3,7 @@
 //! Owns the 6-state [`ClientState`] FSM, materialized [`CallStateStore`],
 //! declarative `Publish`/`Subscribe` state (remapped by `session_id` across
 //! epochs), QUIC Flow 0–3 media forwarding (including zero-alloc [`Bytes`]
-//! send paths), monotonic `generation` & `LiveState.seq` guards, concurrent
+//! send paths), monotonic `generation` guards, concurrent
 //! make-before-break `Migrate` / `network_changed`, automatic reconnect with
 //! entrypoint fallback, and single-deadline graceful `Leave`.
 
@@ -27,8 +27,8 @@ pub use crate::policy::AttachedInfo;
 use crate::policy::{validate_publish_tracks, validate_subscriptions, SubscriptionTracker};
 use crate::proto::{
     validate_custom_event, AttachMode, Attached, ClientDetails, Close, CloseCode, CodecId,
-    CustomEvent, GoAwayReason, InboundTrack, Join, LiveState, Migrate, Resume, SessionUpdate,
-    SfuEvent, SfuRequest, Track, TrackSubscription,
+    CustomEvent, GoAwayReason, InboundTrack, Join, Migrate, Resume, SessionUpdate, SfuEvent,
+    SfuRequest, Track, TrackSubscription,
 };
 use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
@@ -60,14 +60,13 @@ pub trait TokenProvider: Send + Sync {
 
 /// Receives Signal v2 events. `on_attached`, `on_state_changed`, `on_state_delta`,
 /// `on_session_update`, `on_connection_state_changed`, and `on_closed` arrive reliably
-/// in order; `on_live_state` is ephemeral and ignores zero and out-of-order ticks
-/// using 32-bit serial wraparound math.
+/// in order; `on_custom_event` receives both reliable and unreliable (`FLOW_EPHEMERAL`)
+/// application events.
 pub trait Listener: Send + Sync {
     fn on_attached(&self, _info: AttachedInfo) {}
     fn on_state_changed(&self, _snap: CallSnapshot) {}
     fn on_state_delta(&self, _delta: StateDelta) {}
     fn on_session_update(&self, _dir: SessionUpdate) {}
-    fn on_live_state(&self, _state: LiveState) {}
     fn on_custom_event(&self, _ev: CustomEvent) {}
     fn on_connection_state_changed(&self, _from: ClientState, _to: ClientState) {}
     fn on_closed(&self, _code: CloseCode) {}
@@ -535,8 +534,6 @@ struct MutableState {
     tracks: Arc<[Track]>,
     tracks_rev: u64,
     sub_tracker: SubscriptionTracker,
-    last_live_seq: u32,
-    has_live_seq: bool,
     rt_handle: Option<tokio::runtime::Handle>,
     read_task: Option<JoinHandle<()>>,
     handover_id: u64,
@@ -877,24 +874,6 @@ impl ClientInner {
             old.close_all_bounded(drain_deadline, &mut shutdown).await;
         });
         self.track_retire_task(handle);
-    }
-
-    fn deliver_live_state(&self, link_id: u64, ls: LiveState) {
-        if ls.seq == 0 {
-            return;
-        }
-        {
-            let mut st = lock_mu(&self.mu);
-            if st.state == ClientState::Closed || st.lnk.as_ref().is_none_or(|l| l.id != link_id) {
-                return;
-            }
-            if st.has_live_seq && (ls.seq.wrapping_sub(st.last_live_seq) as i32) <= 0 {
-                return;
-            }
-            st.last_live_seq = ls.seq;
-            st.has_live_seq = true;
-        }
-        self.listener.on_live_state(ls);
     }
 
     async fn send_req(&self, lnk: &ClientLink, req: &SfuRequest) -> Result<(), SignalError> {
@@ -1238,8 +1217,6 @@ impl ClientInner {
                 None => att.resume_token.clone(),
             };
             st.active_gen = st.gen;
-            st.last_live_seq = 0;
-            st.has_live_seq = false;
 
             // Commit attached session/epoch/inbound routes BEFORE queueing (_, Attached).
             let staged_invalid = staged_overflow
@@ -1712,7 +1689,6 @@ impl ClientInner {
                     }
                     self.drain_transitions();
                 }
-                SfuEvent::LiveState(ls) => self.deliver_live_state(lnk.id, ls),
                 SfuEvent::CustomEvent(ev) => {
                     if !validate_custom_event(&ev.name, &ev.data, true) {
                         continue;
@@ -1827,15 +1803,12 @@ impl MediaSink for ClientMediaBridge {
 
     fn on_ephemeral(&self, frame: &[u8]) {
         if let Some(inner) = self.inner.upgrade() {
-            match SfuEvent::decode(frame) {
-                Ok(Some(SfuEvent::LiveState(ls))) => inner.deliver_live_state(self.link_id, ls),
-                Ok(Some(SfuEvent::CustomEvent(ev)))
-                    if validate_custom_event(&ev.name, &ev.data, false)
-                        && inner.is_current(self.link_id) =>
+            if let Ok(Some(SfuEvent::CustomEvent(ev))) = SfuEvent::decode(frame) {
+                if validate_custom_event(&ev.name, &ev.data, false)
+                    && inner.is_current(self.link_id)
                 {
                     inner.listener.on_custom_event(ev);
                 }
-                _ => {}
             }
         }
     }
@@ -1887,8 +1860,6 @@ impl Client {
                 tracks: Arc::from([]),
                 tracks_rev: 0,
                 sub_tracker: SubscriptionTracker::new(),
-                last_live_seq: 0,
-                has_live_seq: false,
                 rt_handle: None,
                 read_task: None,
                 handover_id: 0,

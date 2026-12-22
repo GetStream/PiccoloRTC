@@ -250,7 +250,7 @@ public final class QASignalClient: @unchecked Sendable {
                     callbackQueue.async { cb(rtcpBytes) }
                 }
                 return false
-            case Int32(QA_SIGNAL_DG_LIVE_STATE.rawValue), Int32(QA_SIGNAL_DG_CUSTOM_EVENT.rawValue):
+            case Int32(QA_SIGNAL_DG_CUSTOM_EVENT.rawValue):
                 return true
             default:
                 return false
@@ -727,26 +727,6 @@ public final class QASignalClient: @unchecked Sendable {
             var cHealth = health.toC()
             let ok = cTracks.withUnsafeBufferPointer { ptr in
                 qa_signal_send_stats(core.handle, seq, isFinal, ptr.baseAddress, ptr.count, &cHealth)
-            }
-            guard ok else {
-                let tr = QASignalTransportKind(rawTransport: qa_signal_active_transport(core.handle))
-                return .dropped(.mediaUnavailable(transport: tr))
-            }
-            core.drain(engineQueue: engineQueue)
-            return .accepted
-        }
-    }
-
-    @discardableResult
-    public func sendEphemeral(_ liveStateProto: Data) -> QASignalSendResult {
-        onEngineQueueSync { core in
-            if let err = preflightMediaDatagram(core: core, payloadBytes: liveStateProto.count, requireDatagrams: true) {
-                return .dropped(err)
-            }
-            let ok = liveStateProto.withUnsafeBytes { raw in
-                qa_signal_send_ephemeral(
-                    core.handle, raw.bindMemory(to: UInt8.self).baseAddress, raw.count
-                )
             }
             guard ok else {
                 let tr = QASignalTransportKind(rawTransport: qa_signal_active_transport(core.handle))

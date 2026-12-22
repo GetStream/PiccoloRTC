@@ -58,7 +58,7 @@ Media and ephemeral
   flow_id 0   RTP / RFC 2198 RED    1,400 B payload cap on tunnels
   flow_id 1   compound RTCP         1,400 B payload cap on tunnels
   flow_id 2   QST1 playout stats    FINAL report flushed before Close(LEAVE)
-  flow_id 3   proto3 SfuEvent       LiveState ticks, unreliable CustomEvent (1,100 B max)
+  flow_id 3   proto3 SfuEvent       unreliable CustomEvent (1,100 B max)
 ```
 
 Reliable `CustomEvent` messages carry a 1 to 64 byte UTF-8 `name` and up to 4,096 bytes of `data` on the control stream.
@@ -295,6 +295,7 @@ Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. C
 | `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | C wrapper (`qa_opus.h`) over libopus and its prebuilt XCFramework. |
 | `tests/c` | Sanitizer harness for the C ABI. |
 | `tools/` | XCFramework build scripts and test runners. |
+| `examples/showcase` | Dual micro-SFU (Go SDK + `gopus`) with live migration, moderation, permissions, QST1 stats, and SwiftUI iOS client. |
 | `docs/design/signal-v2.md` | Protocol contract and lifecycle invariants. |
 
 ## Build and test

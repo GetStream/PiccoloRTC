@@ -375,13 +375,6 @@ public struct QASignalAttachedInfo: Sendable, Equatable {
     public let hasSessionUpdate: Bool
 }
 
-public struct QASignalLiveParticipant: Sendable, Equatable {
-    public let participantID: UInt32
-    public let connQuality: UInt8
-    public let isSpeaking: Bool
-    public let audioLevel: UInt8
-}
-
 public struct QASignalInboundTrackInfo: Sendable, Equatable {
     public let receiverID: UInt32
     public let participantID: UInt32
@@ -419,7 +412,6 @@ public enum QASignalEvent: Sendable, Equatable {
     case sessionUpdate(QASignalSessionUpdateEvent)
     case stateSnapshot(epoch: UInt32, version: UInt32, rawJSON: String)
     case stateDelta(epoch: UInt32, version: UInt32, rawJSON: String)
-    case liveState(seq: UInt32, dominantSpeakerID: UInt32, participants: [QASignalLiveParticipant])
     case customEvent(name: String, data: Data)
     case closed(code: QASignalCloseCode, reason: String)
     case error(code: String, message: String)
@@ -432,7 +424,6 @@ public enum QASignalEvent: Sendable, Equatable {
         case .sessionUpdate: return "session_update"
         case .stateSnapshot: return "state_snapshot"
         case .stateDelta: return "state_delta"
-        case .liveState: return "live_state"
         case .customEvent: return "custom_event"
         case .closed: return "closed"
         case .error: return "error"
@@ -502,24 +493,6 @@ public enum QASignalEvent: Sendable, Equatable {
             return .stateSnapshot(epoch: uint32(obj["epoch"]), version: uint32(obj["version"]), rawJSON: json)
         case "state_delta":
             return .stateDelta(epoch: uint32(obj["epoch"]), version: uint32(obj["version"]), rawJSON: json)
-        case "live_state":
-            var participants: [QASignalLiveParticipant] = []
-            if let list = obj["participants"] as? [[String: Any]] {
-                participants.reserveCapacity(list.count)
-                for p in list {
-                    participants.append(QASignalLiveParticipant(
-                        participantID: uint32(p["participant_id"]),
-                        connQuality: UInt8(truncatingIfNeeded: uint32(p["conn_quality"])),
-                        isSpeaking: p["is_speaking"] as? Bool ?? false,
-                        audioLevel: UInt8(truncatingIfNeeded: uint32(p["audio_level"]))
-                    ))
-                }
-            }
-            return .liveState(
-                seq: uint32(obj["seq"]),
-                dominantSpeakerID: uint32(obj["dominant_speaker_id"]),
-                participants: participants
-            )
         case "custom_event":
             let name = obj["name"] as? String ?? ""
             let b64 = obj["data_b64"] as? String ?? ""

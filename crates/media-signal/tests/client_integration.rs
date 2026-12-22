@@ -52,9 +52,9 @@ fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
 use bytes::Bytes;
 use media_protocol::framing::{decode_stats_report, encode_stats_report};
 use media_signal::proto::{
-    AttachMode, Attached, CallState, Close, CloseCode, CustomEvent, GoAwayReason, LiveState,
-    Migrate, Participant, ParticipantCount, SessionUpdate, SfuEvent, SfuRequest, Track,
-    TrackSubscription, TrackType,
+    AttachMode, Attached, CallState, Close, CloseCode, CustomEvent, GoAwayReason, Migrate,
+    Participant, ParticipantCount, SessionUpdate, SfuEvent, SfuRequest, Track, TrackSubscription,
+    TrackType,
 };
 use media_signal::transport::{
     dial_quic, dial_tcp, BoxFuture, Connector, MediaSink, QuicMediaConn, ReliableLink,
@@ -64,9 +64,9 @@ use media_signal::wire::{
     decode_flow, encode_flow_into, write_varint_frame_into, VarintFrameReader,
 };
 use media_signal::{
-    pack_participant_state, AttachedInfo, AudioHealthStats, CallSnapshot, Client, ClientConfig,
-    ClientState, Listener, SignalError, TokenProvider, TrackRxStats, ALPN, FLOW_EPHEMERAL,
-    FLOW_RTCP, FLOW_RTP, FLOW_STATS,
+    AttachedInfo, AudioHealthStats, CallSnapshot, Client, ClientConfig, ClientState, Listener,
+    SignalError, TokenProvider, TrackRxStats, ALPN, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP,
+    FLOW_STATS,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -252,7 +252,6 @@ struct RecordingListener {
     events: Mutex<Vec<String>>,
     attached: Mutex<Vec<AttachedInfo>>,
     snapshots: Mutex<Vec<CallSnapshot>>,
-    live_seqs: Mutex<Vec<u32>>,
     custom_events: Mutex<Vec<CustomEvent>>,
     closed: Mutex<Vec<CloseCode>>,
     close_count: AtomicU32,
@@ -275,9 +274,6 @@ impl Listener for RecordingListener {
             .lock()
             .unwrap()
             .push(format!("session_update:{}", dir.resume_token.len()));
-    }
-    fn on_live_state(&self, state: LiveState) {
-        self.live_seqs.lock().unwrap().push(state.seq);
     }
     fn on_custom_event(&self, ev: CustomEvent) {
         self.custom_events.lock().unwrap().push(ev);
@@ -417,16 +413,18 @@ async fn lifecycle_ordering_live_seq_and_graceful_leave() {
         SfuRequest::Subscribe(_)
     ));
 
-    // Monotonic LiveState.seq filtering (stale 2 ignored, 3 accepted).
-    for seq in [2u32, 1, 2, 3, 2] {
-        srv.send_event(&SfuEvent::LiveState(LiveState {
-            seq,
-            dominant_speaker_id: 1,
-            participant_states: vec![pack_participant_state(1, 3, true, 12)],
-        }));
-    }
-    wait_for("live seq 3", || {
-        *listener.live_seqs.lock().unwrap() == vec![2, 3]
+    // Reliable CustomEvent delivery ordering.
+    srv.send_event(&SfuEvent::CustomEvent(CustomEvent {
+        name: "call.telemetry".into(),
+        data: b"{\"seq\":3}".to_vec(),
+    }));
+    wait_for("custom event telemetry", || {
+        listener
+            .custom_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "call.telemetry")
     })
     .await;
 
@@ -825,7 +823,7 @@ async fn loopback_quic_signalv2_and_flows_0_to_3() {
         });
 
         // Read Publish (client is Attached with sink installed), then send
-        // Flow 3 LiveState datagrams (out-of-order 5, 4, 6 -> client delivers 5, 6).
+        // Flow 3 unreliable CustomEvent datagrams.
         let mut saw_publish = false;
         while let Ok(Some(n)) = recv.read(&mut chunk).await {
             framer.push(&chunk[..n]);
@@ -833,13 +831,12 @@ async fn loopback_quic_signalv2_and_flows_0_to_3() {
                 match SfuRequest::decode(&frame).unwrap().unwrap() {
                     SfuRequest::Publish(_) => {
                         saw_publish = true;
-                        for seq in [5u32, 4, 6] {
+                        for seq in [5u32, 6] {
                             let mut ev_raw = Vec::new();
                             let mut dg = Vec::new();
-                            SfuEvent::LiveState(LiveState {
-                                seq,
-                                dominant_speaker_id: 1,
-                                participant_states: vec![pack_participant_state(1, 3, true, 15)],
+                            SfuEvent::CustomEvent(CustomEvent {
+                                name: "call.telemetry".into(),
+                                data: format!("{seq}").into_bytes(),
                             })
                             .encode_frame_into(&mut ev_raw)
                             .unwrap();
@@ -912,14 +909,14 @@ async fn loopback_quic_signalv2_and_flows_0_to_3() {
     assert_eq!(got_rtp_rx.recv().await.unwrap(), rtp_pkt);
     assert_eq!(got_rtcp_rx.recv().await.unwrap(), rtcp_pkt);
 
-    // Ephemeral Flow 3 uses a 1-slot latest-value-wins mailbox, so intermediate
-    // seq 5 may be superseded by 6; seq 6 must arrive and delivered seqs must be monotonic.
-    wait_for("flow 0/1 echo + flow 3 live state", || {
-        let seqs = listener.live_seqs.lock().unwrap();
+    // Ephemeral Flow 3 uses a 1-slot latest-value-wins mailbox, so 5 may be superseded by 6.
+    wait_for("flow 0/1 echo + flow 3 custom event", || {
+        let evs = listener.custom_events.lock().unwrap();
         sink.rtp.lock().unwrap().len() == 1
             && sink.rtcp.lock().unwrap().len() == 1
-            && seqs.last() == Some(&6)
-            && seqs.windows(2).all(|w| w[0] < w[1])
+            && evs
+                .iter()
+                .any(|e| e.name == "call.telemetry" && e.data == b"6")
     })
     .await;
 
@@ -1589,16 +1586,21 @@ async fn validation_rejects_bad_desired_state_and_live_seq_zero_or_policy() {
         reason: GoAwayReason::Rebalance,
     }));
 
-    // LiveState.seq == 0 rejected; wraparound u32::MAX -> 1 accepted.
-    for seq in [0u32, u32::MAX, 0, 1] {
-        srv.send_event(&SfuEvent::LiveState(LiveState {
-            seq,
-            dominant_speaker_id: 1,
-            ..Default::default()
-        }));
-    }
-    wait_for("wraparound seq 1 delivered", || {
-        *listener.live_seqs.lock().unwrap() == vec![u32::MAX, 1]
+    // Oversized unreliable CustomEvent is rejected; valid event still delivers.
+    assert!(client
+        .send_unreliable_event("oversize", &vec![1u8; 1101])
+        .is_err());
+    srv.send_event(&SfuEvent::CustomEvent(CustomEvent {
+        name: "after.bad.migrate".into(),
+        data: b"ok".to_vec(),
+    }));
+    wait_for("event after rejected migrate", || {
+        listener
+            .custom_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.name == "after.bad.migrate")
     })
     .await;
     assert_eq!(conn.seen_targets(), vec!["sfu1:443"]);
@@ -1763,7 +1765,7 @@ async fn stress_concurrency_and_future_drop_storm() {
         });
     }
 
-    // Stream deltas and LiveState ticks concurrently while storm runs.
+    // Stream deltas and CustomEvent ticks concurrently while storm runs.
     let ev_tx_opt = conn.active_ev.lock().unwrap().first().cloned();
     let feed = tokio::spawn(async move {
         if let Some(ev_tx) = ev_tx_opt {
@@ -1784,15 +1786,14 @@ async fn stress_concurrency_and_future_drop_storm() {
                 if ev_tx.send(Ok(raw)).is_err() {
                     break;
                 }
-                let mut raw_ls = Vec::new();
-                SfuEvent::LiveState(LiveState {
-                    seq: v,
-                    dominant_speaker_id: (v % 10) + 1,
-                    ..Default::default()
+                let mut raw_ce = Vec::new();
+                SfuEvent::CustomEvent(CustomEvent {
+                    name: "call.telemetry".into(),
+                    data: format!("{v}").into_bytes(),
                 })
-                .encode_frame_into(&mut raw_ls)
+                .encode_frame_into(&mut raw_ce)
                 .unwrap();
-                let _ = ev_tx.send(Ok(raw_ls));
+                let _ = ev_tx.send(Ok(raw_ce));
                 tokio::task::yield_now().await;
             }
         }
@@ -1863,7 +1864,7 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
             write_varint_frame_into(&out, &mut tx).unwrap();
             send.write_all(&tx).await.unwrap();
 
-            // Blast 20 Flow-3 LiveState datagrams (slow listener sleeps 5ms each) +
+            // Blast 20 Flow-3 unreliable CustomEvent datagrams (slow listener sleeps 5ms each) +
             // echo RTP packets back with hop tag.
             let dg_conn = conn.clone();
             let dg_task = tokio::spawn(async move {
@@ -1871,10 +1872,9 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
                 for i in 0..20u32 {
                     let mut ev_raw = Vec::new();
                     let mut dg = Vec::new();
-                    SfuEvent::LiveState(LiveState {
-                        seq: base_seq + i,
-                        dominant_speaker_id: hop as u32 + 1,
-                        ..Default::default()
+                    SfuEvent::CustomEvent(CustomEvent {
+                        name: "call.telemetry".into(),
+                        data: format!("{}", base_seq + i).into_bytes(),
                     })
                     .encode_frame_into(&mut ev_raw)
                     .unwrap();
@@ -1960,24 +1960,24 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
         }
     }
 
-    struct SlowLiveListener {
+    struct SlowEventListener {
         attached_count: AtomicU32,
-        live_seqs: Mutex<Vec<u32>>,
+        events: Mutex<Vec<String>>,
     }
-    impl Listener for SlowLiveListener {
+    impl Listener for SlowEventListener {
         fn on_attached(&self, _info: AttachedInfo) {
             self.attached_count.fetch_add(1, Ordering::AcqRel);
         }
-        fn on_live_state(&self, state: LiveState) {
+        fn on_custom_event(&self, ev: CustomEvent) {
             // Simulate a slow ephemeral consumer (5ms blocking).
             std::thread::sleep(Duration::from_millis(5));
-            self.live_seqs.lock().unwrap().push(state.seq);
+            self.events.lock().unwrap().push(ev.name);
         }
     }
 
-    let listener = Arc::new(SlowLiveListener {
+    let listener = Arc::new(SlowEventListener {
         attached_count: AtomicU32::new(0),
-        live_seqs: Mutex::new(Vec::new()),
+        events: Mutex::new(Vec::new()),
     });
     let sink = Arc::new(LoopbackMediaSink::default());
     let mut cfg = ClientConfig::new(
@@ -2036,7 +2036,7 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
     );
 
     // Send 10 valid RTP v2 packets on hop 2 and assert they echo promptly despite
-    // the 5ms slow on_live_state consumer (proving ephemeral offload works).
+    // the 5ms slow on_custom_event consumer (proving ephemeral offload works).
     let before = sink.rtp.lock().unwrap().len();
     for seq in 0u16..10 {
         let mut pkt = [0x80u8, 0x60, 0, 0, 0, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef];
@@ -2047,8 +2047,12 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
         sink.rtp.lock().unwrap().len() >= before + 10
     })
     .await;
-    // Verify no zero-seq LiveState ever slipped through.
-    assert!(listener.live_seqs.lock().unwrap().iter().all(|&s| s != 0));
+    assert!(listener
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|n| n == "call.telemetry"));
 
     client.leave(None).await.unwrap();
     assert!(
@@ -4924,31 +4928,26 @@ impl MediaSink for GenMediaSink {
     }
 }
 
-struct LiveSeqListener {
-    live_seqs: Mutex<Vec<u32>>,
+struct TunnelMediaListener {
     attached_media_capable: Mutex<Vec<bool>>,
     custom_events: Mutex<Vec<CustomEvent>>,
 }
 
-impl LiveSeqListener {
+impl TunnelMediaListener {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            live_seqs: Mutex::new(Vec::new()),
             attached_media_capable: Mutex::new(Vec::new()),
             custom_events: Mutex::new(Vec::new()),
         })
     }
 }
 
-impl Listener for LiveSeqListener {
+impl Listener for TunnelMediaListener {
     fn on_attached(&self, info: AttachedInfo) {
         self.attached_media_capable
             .lock()
             .unwrap()
             .push(info.media_capable);
-    }
-    fn on_live_state(&self, state: LiveState) {
-        self.live_seqs.lock().unwrap().push(state.seq);
     }
     fn on_custom_event(&self, ev: CustomEvent) {
         self.custom_events.lock().unwrap().push(ev);
@@ -5090,7 +5089,7 @@ async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
         write_varint_frame_into(&out, &mut tx).unwrap();
         tls.write_all(&tx).await.unwrap();
 
-        // Send reserved 0x04..=0x07, RTP, RTCP, QST1, and LiveState (0x32).
+        // Send reserved 0x04..=0x07, RTP, RTCP, QST1, and CustomEvent.
         for rsv in 0x04u8..=0x07 {
             write_varint_frame_into(&[rsv, 0x99], &mut tx).unwrap();
             tls.write_all(&tx).await.unwrap();
@@ -5109,9 +5108,9 @@ async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
         encode_stats_report(5, false, &[], AudioHealthStats::default(), &mut raw).unwrap();
         write_varint_frame_into(&raw, &mut tx).unwrap();
         tls.write_all(&tx).await.unwrap();
-        SfuEvent::LiveState(LiveState {
-            seq: 77,
-            ..Default::default()
+        SfuEvent::CustomEvent(CustomEvent {
+            name: "tcp.init".into(),
+            data: b"77".to_vec(),
         })
         .encode_frame_into(&mut out)
         .unwrap();
@@ -5173,7 +5172,7 @@ async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
         let _ = tls.shutdown().await;
     });
 
-    let listener_cb = LiveSeqListener::new();
+    let listener_cb = TunnelMediaListener::new();
     let mut cfg = ClientConfig::new(
         addr.to_string(),
         "default:tcp-tun",
@@ -5195,17 +5194,21 @@ async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
         vec![true]
     );
 
-    wait_for("inbound TCP tunneled media and LiveState", || {
+    wait_for("inbound TCP tunneled media and CustomEvent", || {
         sink.rtp.lock().unwrap().len() == 1
             && sink.rtcp.lock().unwrap().len() == 1
             && sink.stats.lock().unwrap().len() == 1
-            && listener_cb.live_seqs.lock().unwrap().len() == 1
+            && listener_cb
+                .custom_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "tcp.init")
     })
     .await;
     assert_eq!(sink.rtp.lock().unwrap()[0], (g1, rx_rtp));
     assert_eq!(sink.rtcp.lock().unwrap()[0], (g1, rx_rtcp));
     assert_eq!(sink.stats.lock().unwrap()[0], (5, false));
-    assert_eq!(*listener_cb.live_seqs.lock().unwrap(), vec![77]);
 
     assert!(client.send_rtp(&tx_rtp));
     assert!(client.send_rtp(&vec![0x80u8; 1400]));
@@ -5296,9 +5299,9 @@ async fn loopback_wss_media_tunnel_bidirectional_and_reserved_ignored() {
         raw.push(FLOW_STATS as u8);
         encode_stats_report(8, false, &[], AudioHealthStats::default(), &mut raw).unwrap();
         ws_write_binary_msg(&mut tls, &raw).await;
-        SfuEvent::LiveState(LiveState {
-            seq: 88,
-            ..Default::default()
+        SfuEvent::CustomEvent(CustomEvent {
+            name: "ws.init".into(),
+            data: b"88".to_vec(),
         })
         .encode_frame_into(&mut out)
         .unwrap();
@@ -5341,7 +5344,7 @@ async fn loopback_wss_media_tunnel_bidirectional_and_reserved_ignored() {
         assert!(got_rtp && got_rtcp && got_stats);
     });
 
-    let listener_cb = LiveSeqListener::new();
+    let listener_cb = TunnelMediaListener::new();
     let url = format!("wss://localhost:{}/signal/v2", addr.port());
     let mut cfg = ClientConfig::new(url, "default:wss-tun", Arc::new(WsOnlyConnector(roots)));
     cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
@@ -5359,17 +5362,21 @@ async fn loopback_wss_media_tunnel_bidirectional_and_reserved_ignored() {
         vec![true]
     );
 
-    wait_for("inbound WSS tunneled media and LiveState", || {
+    wait_for("inbound WSS tunneled media and CustomEvent", || {
         sink.rtp.lock().unwrap().len() == 1
             && sink.rtcp.lock().unwrap().len() == 1
             && sink.stats.lock().unwrap().len() == 1
-            && listener_cb.live_seqs.lock().unwrap().len() == 1
+            && listener_cb
+                .custom_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "ws.init")
     })
     .await;
     assert_eq!(sink.rtp.lock().unwrap()[0], (g1, rx_rtp));
     assert_eq!(sink.rtcp.lock().unwrap()[0], (g1, rx_rtcp));
     assert_eq!(sink.stats.lock().unwrap()[0], (8, false));
-    assert_eq!(*listener_cb.live_seqs.lock().unwrap(), vec![88]);
 
     assert!(client.send_rtp(&tx_rtp));
     assert!(client.send_rtcp(&tx_rtcp));

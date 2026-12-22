@@ -9,7 +9,7 @@ use crate::proto::{
     CallState, CodecId, InboundTrack, InboundTracks, ParticipantMetadata, Track, TrackType,
     MAX_LAYERS_PER_TRACK, MAX_TRACKS_PER_LIST,
 };
-use crate::{SignalError, MAX_PARTICIPANT_ID};
+use crate::SignalError;
 
 /// Maximum buffered pending chunks for a single multi-chunk `CallState` sequence.
 pub const MAX_PENDING_CHUNKS: usize = 256;
@@ -20,7 +20,7 @@ pub const MAX_TRACKED_PARTICIPANTS: usize = 10_000;
 /// Maximum tracked downlink receiver slots in a single `CallStateStore`.
 pub const MAX_TRACKED_RECEIVERS: usize = 1024;
 
-/// Validate mandatory `Attached` identity, epoch, and 24-bit participant ID.
+/// Validate mandatory `Attached` identity, epoch, and non-zero participant ID.
 pub fn validate_attached(att: &crate::proto::Attached) -> Result<(), SignalError> {
     if att.session_id.is_empty() {
         return Err(SignalError::Invalid("empty attached session_id"));
@@ -28,7 +28,7 @@ pub fn validate_attached(att: &crate::proto::Attached) -> Result<(), SignalError
     if att.epoch == 0 {
         return Err(SignalError::Invalid("zero attached epoch"));
     }
-    if att.self_participant_id == 0 || att.self_participant_id > MAX_PARTICIPANT_ID {
+    if att.self_participant_id == 0 {
         return Err(SignalError::Invalid("invalid self_participant_id"));
     }
     Ok(())
@@ -539,8 +539,7 @@ impl CallStateStore {
             if tr.receiver_id == 0 {
                 continue;
             }
-            if tr.participant_id == 0 || tr.participant_id > MAX_PARTICIPANT_ID || tr.track_id == 0
-            {
+            if tr.participant_id == 0 || tr.track_id == 0 {
                 if let Ok(idx) = self
                     .inbound
                     .binary_search_by_key(&tr.receiver_id, |t| t.receiver_id)
@@ -727,7 +726,7 @@ impl CallStateStore {
             for ch in &chunks {
                 for p in &ch.participants {
                     let pid = p.participant_id;
-                    if pid == 0 || pid > MAX_PARTICIPANT_ID {
+                    if pid == 0 {
                         continue;
                     }
                     if p.user_id.is_empty() || p.session_id.is_empty() {
@@ -743,7 +742,7 @@ impl CallStateStore {
             let mut removed: BTreeSet<u32> = BTreeSet::new();
             for ch in &chunks {
                 for &id in &ch.removed_participant_ids {
-                    if id == 0 || id > MAX_PARTICIPANT_ID {
+                    if id == 0 {
                         continue;
                     }
                     added.remove(&id);
@@ -751,7 +750,7 @@ impl CallStateStore {
                 }
                 for p in &ch.participants {
                     let pid = p.participant_id;
-                    if pid == 0 || pid > MAX_PARTICIPANT_ID {
+                    if pid == 0 {
                         continue;
                     }
                     let has_user = !p.user_id.is_empty();
@@ -845,7 +844,7 @@ impl CallStateStore {
             }
             for p in ch.participants {
                 let pid = p.participant_id;
-                if pid == 0 || pid > MAX_PARTICIPANT_ID {
+                if pid == 0 {
                     continue;
                 }
                 if p.tracks.is_some() {
@@ -1945,10 +1944,17 @@ mod tests {
         assert!(validate_attached(&Attached {
             session_id: "s".into(),
             epoch: 1,
-            self_participant_id: MAX_PARTICIPANT_ID + 1,
+            self_participant_id: 0,
             ..Default::default()
         })
         .is_err());
+        assert!(validate_attached(&Attached {
+            session_id: "s".into(),
+            epoch: 1,
+            self_participant_id: u32::MAX,
+            ..Default::default()
+        })
+        .is_ok());
     }
 
     #[test]
@@ -2671,7 +2677,7 @@ mod tests {
             // by_id strictly sorted and valid IDs.
             let mut non_empty_sessions = 0usize;
             for (i, p) in store.by_id.iter().enumerate() {
-                assert!(p.participant_id >= 1 && p.participant_id <= MAX_PARTICIPANT_ID);
+                assert!(p.participant_id >= 1);
                 if i > 0 {
                     assert!(store.by_id[i - 1].participant_id < p.participant_id);
                 }

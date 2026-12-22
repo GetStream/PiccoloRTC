@@ -3,11 +3,11 @@ use std::ptr;
 
 use media_signal::proto::{
     AttachMode, Attached, CallGrants, CallState, Close, CloseCode, CodecId, CustomEvent, Encoding,
-    GoAwayReason, InboundTrack, InboundTracks, Layer, LiveState, Migrate, Participant,
-    ParticipantMetadata, SessionUpdate, SfuEvent, SfuRequest, Track, TrackList, TrackType,
+    GoAwayReason, InboundTrack, InboundTracks, Layer, Migrate, Participant, ParticipantMetadata,
+    SessionUpdate, SfuEvent, SfuRequest, Track, TrackList, TrackType,
 };
 use media_signal::wire::{decode_uvarint, encode_flow_into, UvarintRead};
-use media_signal::{pack_participant_state, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP, FLOW_STATS};
+use media_signal::{FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP, FLOW_STATS};
 use media_signal_ffi::*;
 
 fn default_cfg(mode: u32) -> QASignalConfig {
@@ -422,21 +422,22 @@ fn attached_event_media_route_and_zero_copy_datagram() {
         "not zero-copy"
     );
 
-    // LiveState datagram emits live_state event.
-    let mut ls_payload = Vec::new();
-    SfuEvent::LiveState(LiveState {
-        seq: 5,
-        dominant_speaker_id: 2,
-        participant_states: vec![pack_participant_state(2, 3, true, 18)],
+    // CustomEvent datagram emits custom_event.
+    let mut ce_payload = Vec::new();
+    SfuEvent::CustomEvent(CustomEvent {
+        name: "call.telemetry".into(),
+        data: b"{}".to_vec(),
     })
-    .encode_into(&mut ls_payload);
-    let mut ls_dg = Vec::new();
-    encode_flow_into(FLOW_EPHEMERAL, &ls_payload, &mut ls_dg).unwrap();
+    .encode_into(&mut ce_payload);
+    let mut ce_dg = Vec::new();
+    encode_flow_into(FLOW_EPHEMERAL, &ce_payload, &mut ce_dg).unwrap();
     let k2 =
-        unsafe { qa_signal_classify_datagram(h, link_id, ls_dg.as_ptr(), ls_dg.len(), &mut res) };
-    assert_eq!(k2, QA_SIGNAL_DG_LIVE_STATE);
-    let ls_ev = drain_events(h);
-    assert!(ls_ev.iter().any(|e| e.contains("\"type\":\"live_state\"")));
+        unsafe { qa_signal_classify_datagram(h, link_id, ce_dg.as_ptr(), ce_dg.len(), &mut res) };
+    assert_eq!(k2, QA_SIGNAL_DG_CUSTOM_EVENT);
+    let ce_ev = drain_events(h);
+    assert!(ce_ev
+        .iter()
+        .any(|e| e.contains("\"type\":\"custom_event\"")));
 
     unsafe { qa_signal_free(h) };
 }
@@ -526,9 +527,6 @@ fn ws_unframed_message_path() {
             0
         );
     }
-
-    // LiveState / ephemeral send is still QUIC-only.
-    assert!(!unsafe { qa_signal_send_ephemeral(h, [0x08, 0x01].as_ptr(), 2) });
 
     unsafe { qa_signal_free(h) };
 }
@@ -685,9 +683,6 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
     };
     assert_eq!(rtcp_len as usize, 1 + sr.len());
     assert_eq!(rtcp_frame.1[rtcp_hdr], FLOW_RTCP as u8);
-
-    // Ephemeral LiveState send is QUIC-only.
-    assert!(!unsafe { qa_signal_send_ephemeral(h, [0x08, 0x01].as_ptr(), 2) });
 
     unsafe { qa_signal_free(h) };
 }

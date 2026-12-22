@@ -26,8 +26,8 @@ use crate::policy::{
 };
 use crate::proto::{
     validate_custom_event, AttachMode, Attached, CallState, Close, CloseCode, CodecId, CustomEvent,
-    InboundTrack, Join, LiveState, Resume, SessionUpdate, SfuEvent, SfuRequest, Track,
-    TrackSubscription, TrackType,
+    InboundTrack, Join, Resume, SessionUpdate, SfuEvent, SfuRequest, Track, TrackSubscription,
+    TrackType,
 };
 use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
@@ -220,10 +220,6 @@ pub enum InboundDatagram<'a> {
         tracks: Vec<TrackRxStats>,
         health: AudioHealthStats,
     },
-    LiveState {
-        link_id: u32,
-        state: LiveState,
-    },
     CustomEvent {
         link_id: u32,
         event: CustomEvent,
@@ -239,7 +235,6 @@ pub enum EngineEvent {
         delta: Option<StateDelta>,
     },
     SessionUpdate(SessionUpdate),
-    LiveState(LiveState),
     CustomEvent(CustomEvent),
     ConnectionState {
         from: ClientState,
@@ -417,8 +412,6 @@ pub struct SignalEngine {
     tracks: Vec<Track>,
     tracks_rev: u64,
     sub_tracker: SubscriptionTracker,
-    last_live_seq: u32,
-    has_live_seq: bool,
     last_stats_seq: Option<u64>,
     closed_emitted: bool,
     inbound_tunneled: VecDeque<(u32, Vec<u8>)>,
@@ -466,8 +459,6 @@ impl SignalEngine {
             tracks: Vec::new(),
             tracks_rev: 0,
             sub_tracker: SubscriptionTracker::new(),
-            last_live_seq: 0,
-            has_live_seq: false,
             last_stats_seq: None,
             closed_emitted: false,
             inbound_tunneled: VecDeque::new(),
@@ -856,21 +847,6 @@ impl SignalEngine {
         Ok(())
     }
 
-    /// Send an unreliable ephemeral frame on `FLOW_EPHEMERAL` (3) over the active QUIC link.
-    pub fn send_ephemeral(&mut self, frame: &[u8]) -> Result<(), SignalError> {
-        if !self
-            .primary
-            .as_ref()
-            .is_some_and(|p| p.attached && p.transport.uses_datagrams())
-        {
-            return Err(SignalError::Unavailable("not connected over QUIC".into()));
-        }
-        if !self.send_flow(FLOW_EPHEMERAL, frame) {
-            return Err(SignalError::Unavailable("not connected over QUIC".into()));
-        }
-        Ok(())
-    }
-
     /// Send a `CustomEvent` reliably on the ordered stream or unreliably on `FLOW_EPHEMERAL`.
     pub fn send_event(
         &mut self,
@@ -1132,8 +1108,8 @@ impl SignalEngine {
     /// Zero-copy classification of one inbound QUIC datagram (Flows 0–3) on `link_id`.
     ///
     /// For RTP and RTCP packets, the returned slice borrows directly from `dg` with zero
-    /// heap allocations and zero payload copies. For `FLOW_EPHEMERAL` (`LiveState`), applies
-    /// monotonic sequence gating and emits [`EngineEvent::LiveState`] before returning it.
+    /// heap allocations and zero payload copies. For `FLOW_EPHEMERAL` (`CustomEvent`), validates
+    /// bounds and emits [`EngineEvent::CustomEvent`] before returning it.
     pub fn classify_datagram<'a>(
         &mut self,
         link_id: u32,
@@ -1192,13 +1168,6 @@ impl SignalEngine {
                 })
             }
             FLOW_EPHEMERAL => match SfuEvent::decode(payload) {
-                Ok(Some(SfuEvent::LiveState(ls))) => {
-                    if self.deliver_live_state(link_id, ls.clone()) {
-                        Some(InboundDatagram::LiveState { link_id, state: ls })
-                    } else {
-                        None
-                    }
-                }
                 Ok(Some(SfuEvent::CustomEvent(ev)))
                     if validate_custom_event(&ev.name, &ev.data, false) =>
                 {
@@ -1263,8 +1232,7 @@ impl SignalEngine {
                 tracks,
                 health,
             }),
-            Some(InboundDatagram::LiveState { .. } | InboundDatagram::CustomEvent { .. })
-            | None => None,
+            Some(InboundDatagram::CustomEvent { .. }) | None => None,
         };
         if let Some(c) = cmd {
             self.push_cmd(c);
@@ -1459,12 +1427,6 @@ impl SignalEngine {
                 }
                 self.apply_session_update(dir);
             }
-            SfuEvent::LiveState(ls) => {
-                if role != LinkRole::Primary {
-                    return;
-                }
-                self.deliver_live_state(link_id, ls);
-            }
             SfuEvent::CustomEvent(ev) => {
                 if role != LinkRole::Primary || !validate_custom_event(&ev.name, &ev.data, true) {
                     return;
@@ -1543,8 +1505,6 @@ impl SignalEngine {
 
         self.active_url = url.clone();
         self.resume_token = att.resume_token.clone();
-        self.last_live_seq = 0;
-        self.has_live_seq = false;
         self.last_stats_seq = None;
         self.handover = None;
         self.reconnect = None;
@@ -1725,19 +1685,6 @@ impl SignalEngine {
             }
         }
         self.start_reconnect(CloseCode::Unavailable, None, now_ms);
-    }
-
-    fn deliver_live_state(&mut self, link_id: u32, ls: LiveState) -> bool {
-        if self.primary.as_ref().is_none_or(|p| p.id != link_id) || ls.seq == 0 {
-            return false;
-        }
-        if self.has_live_seq && (ls.seq.wrapping_sub(self.last_live_seq) as i32) <= 0 {
-            return false;
-        }
-        self.last_live_seq = ls.seq;
-        self.has_live_seq = true;
-        self.push_event(EngineEvent::LiveState(ls));
-        true
     }
 
     // -------------------------------------------------------------------------
@@ -2504,9 +2451,6 @@ impl SignalEngine {
 
     fn push_event(&mut self, ev: EngineEvent) {
         if self.events.len() >= MAX_QUEUED_EVENTS {
-            if matches!(ev, EngineEvent::LiveState(_)) {
-                return;
-            }
             let _ = self.events.pop_front();
         }
         self.events.push_back(ev);
@@ -3477,7 +3421,6 @@ mod tests {
         assert!(eng.send_rtcp(&rtcp_pkt));
         eng.send_stats(1, false, &[], AudioHealthStats::default())
             .unwrap();
-        assert!(eng.send_ephemeral(&[0x32, 0x00]).is_err());
 
         let mut enc_buf = Vec::new();
         assert_eq!(eng.encode_rtp_into(&rtp_pkt, &mut enc_buf), Some(p_id));
@@ -3528,7 +3471,7 @@ mod tests {
             }
         }
 
-        // Inbound TCP stream: RTP, RTCP, QST1, reserved 0x03..=0x07, oversize RTP, LiveState.
+        // Inbound TCP stream: RTP, RTCP, QST1, reserved 0x03..=0x07, oversize RTP, CustomEvent.
         let mut stream = Vec::new();
         let mut raw = Vec::new();
         let mut framed = Vec::new();
@@ -3554,9 +3497,9 @@ mod tests {
         raw.push(FLOW_RTP as u8);
         raw.extend(core::iter::repeat_n(0x80u8, MAX_TUNNEL_MEDIA_FRAME + 1));
         push_frame(&raw);
-        stream.extend_from_slice(&encode_event_frame(&SfuEvent::LiveState(LiveState {
-            seq: 42,
-            ..Default::default()
+        stream.extend_from_slice(&encode_event_frame(&SfuEvent::CustomEvent(CustomEvent {
+            name: "tcp.ping".into(),
+            data: b"ok".to_vec(),
         })));
 
         eng.on_link_stream_bytes(p_id, &stream, 30);
@@ -3564,7 +3507,7 @@ mod tests {
         assert!(eng
             .drain_events()
             .into_iter()
-            .any(|e| matches!(e, EngineEvent::LiveState(ls) if ls.seq == 42)));
+            .any(|e| matches!(e, EngineEvent::CustomEvent(ev) if ev.name == "tcp.ping")));
 
         let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
         assert_eq!(id0, p_id);
@@ -3653,25 +3596,25 @@ mod tests {
             other => panic!("expected raw WS SendStream, got {other:?}"),
         }
 
-        // Inbound WS message-framed: reserved ignored, RTP queued, LiveState decoded.
+        // Inbound WS message-framed: reserved ignored, RTP queued, CustomEvent decoded.
         for rsv in 0x04u8..=0x07 {
             ws.on_link_message(w_id, &[rsv, 1, 2], 25);
         }
         let mut ws_rtp = vec![FLOW_RTP as u8];
         ws_rtp.extend_from_slice(&rtp_pkt);
         ws.on_link_message(w_id, &ws_rtp, 26);
-        let mut ls_raw = Vec::new();
-        SfuEvent::LiveState(LiveState {
-            seq: 9,
-            ..Default::default()
+        let mut ce_raw = Vec::new();
+        SfuEvent::CustomEvent(CustomEvent {
+            name: "ws.ping".into(),
+            data: b"ok".to_vec(),
         })
-        .encode_into(&mut ls_raw);
-        ws.on_link_message(w_id, &ls_raw, 27);
+        .encode_into(&mut ce_raw);
+        ws.on_link_message(w_id, &ce_raw, 27);
         assert_eq!(ws.state(), ClientState::Attached);
         assert!(ws
             .drain_events()
             .into_iter()
-            .any(|e| matches!(e, EngineEvent::LiveState(ls) if ls.seq == 9)));
+            .any(|e| matches!(e, EngineEvent::CustomEvent(ev) if ev.name == "ws.ping")));
         let (wid, wf) = ws.pop_tunneled_datagram().unwrap();
         assert_eq!(wid, w_id);
         assert!(matches!(
@@ -3817,29 +3760,19 @@ mod tests {
                 .collect();
             assert_eq!(rel_evs, vec![rel_ev]);
 
-            // Inbound FLOW_EPHEMERAL CustomEvent + LiveState + reserved 0x04..=0x07 ignored.
+            // Inbound FLOW_EPHEMERAL CustomEvent + reserved 0x04..=0x07 ignored.
             let eph_ev = CustomEvent {
                 name: "srv.eph".into(),
                 data: b"456".to_vec(),
             };
             let mut eph_frame = vec![FLOW_EPHEMERAL as u8];
             SfuEvent::CustomEvent(eph_ev.clone()).encode_into(&mut eph_frame);
-            let mut ls_frame = vec![FLOW_EPHEMERAL as u8];
-            SfuEvent::LiveState(LiveState {
-                seq: 5,
-                ..Default::default()
-            })
-            .encode_into(&mut ls_frame);
 
             match transport {
                 TransportKind::Quic => {
                     assert!(matches!(
                         eng.classify_datagram(link_id, &eph_frame),
                         Some(InboundDatagram::CustomEvent { event, .. }) if event == eph_ev
-                    ));
-                    assert!(matches!(
-                        eng.classify_datagram(link_id, &ls_frame),
-                        Some(InboundDatagram::LiveState { state, .. }) if state.seq == 5
                     ));
                     for rsv in 0x04u8..=0x07 {
                         assert!(eng.classify_datagram(link_id, &[rsv, 1, 2]).is_none());
@@ -3853,17 +3786,10 @@ mod tests {
                     }
                     write_varint_frame_into(&eph_frame, &mut framed).unwrap();
                     eng.on_link_stream_bytes(link_id, &framed, 4);
-                    write_varint_frame_into(&ls_frame, &mut framed).unwrap();
-                    eng.on_link_stream_bytes(link_id, &framed, 4);
                     let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
                     assert!(matches!(
                         eng.classify_datagram(id0, &f0),
                         Some(InboundDatagram::CustomEvent { event, .. }) if event == eph_ev
-                    ));
-                    let (id1, f1) = eng.pop_tunneled_datagram().unwrap();
-                    assert!(matches!(
-                        eng.classify_datagram(id1, &f1),
-                        Some(InboundDatagram::LiveState { state, .. }) if state.seq == 5
                     ));
                     assert!(eng.pop_tunneled_datagram().is_none());
                 }
@@ -3872,16 +3798,10 @@ mod tests {
                         eng.on_link_message(link_id, &[rsv, 1, 2], 4);
                     }
                     eng.on_link_message(link_id, &eph_frame, 4);
-                    eng.on_link_message(link_id, &ls_frame, 4);
                     let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
                     assert!(matches!(
                         eng.classify_datagram(id0, &f0),
                         Some(InboundDatagram::CustomEvent { event, .. }) if event == eph_ev
-                    ));
-                    let (id1, f1) = eng.pop_tunneled_datagram().unwrap();
-                    assert!(matches!(
-                        eng.classify_datagram(id1, &f1),
-                        Some(InboundDatagram::LiveState { state, .. }) if state.seq == 5
                     ));
                     assert!(eng.pop_tunneled_datagram().is_none());
                 }
@@ -3890,9 +3810,6 @@ mod tests {
             assert!(evs
                 .iter()
                 .any(|e| matches!(e, EngineEvent::CustomEvent(ev) if ev == &eph_ev)));
-            assert!(evs
-                .iter()
-                .any(|e| matches!(e, EngineEvent::LiveState(ls) if ls.seq == 5)));
 
             // Oversized unreliable CustomEvent (1101 B) rejected on FLOW_EPHEMERAL.
             let mut big_eph = vec![FLOW_EPHEMERAL as u8];

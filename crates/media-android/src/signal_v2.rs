@@ -31,9 +31,9 @@ use media_signal::{
     parse_connector_target, validate_custom_event, validate_publish_tracks, validate_subscriptions,
     AttachedInfo, AudioHealthStats, CallGrants, CallSnapshot, Client as SigClient,
     ClientConfig as SigClientConfig, ClientState, CloseCode, CodecId, CustomEvent, Encoding,
-    InboundTracks, Layer, Listener, LiveState, ParticipantView, PublishOption, RemoteMute,
-    ResolvedMediaRoute, SessionUpdate, SignalError, StateDelta, TokenProvider, Track, TrackRxStats,
-    TrackSubscription, TrackType, TrackUnpublishReason, WS_PATH,
+    InboundTracks, Layer, Listener, ParticipantView, PublishOption, RemoteMute, ResolvedMediaRoute,
+    SessionUpdate, SignalError, StateDelta, TokenProvider, Track, TrackRxStats, TrackSubscription,
+    TrackType, TrackUnpublishReason, WS_PATH,
 };
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -142,7 +142,7 @@ impl Default for SignalV2Config {
 }
 
 // -----------------------------------------------------------------------------
-// Poll-only event queue (bounded reliable FIFO + drop-oldest ephemeral live_state)
+// Poll-only event queue (bounded reliable FIFO)
 // -----------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,7 +155,6 @@ enum EventPriority {
 
 struct EventQueueInner {
     reliable: VecDeque<(EventPriority, String)>,
-    live_state: Option<String>,
     resync_notice_needed: bool,
     closed: bool,
 }
@@ -170,7 +169,6 @@ impl EventQueue {
         Arc::new(Self {
             inner: Mutex::new(EventQueueInner {
                 reliable: VecDeque::new(),
-                live_state: None,
                 resync_notice_needed: false,
                 closed: false,
             }),
@@ -178,11 +176,8 @@ impl EventQueue {
         })
     }
 
-    fn push_reliable(&self, priority: EventPriority, json_event: String, clear_live: bool) {
+    fn push_reliable(&self, priority: EventPriority, json_event: String, _clear_live: bool) {
         if let Ok(mut g) = self.inner.lock() {
-            if clear_live {
-                g.live_state = None;
-            }
             if priority == EventPriority::Delta && g.reliable.len() >= MAX_RELIABLE_EVENTS {
                 g.resync_notice_needed = true;
                 return;
@@ -203,19 +198,9 @@ impl EventQueue {
         }
     }
 
-    fn push_live_state(&self, json_event: String) {
-        if let Ok(mut g) = self.inner.lock() {
-            if !g.closed {
-                g.live_state = Some(json_event);
-                self.cv.notify_one();
-            }
-        }
-    }
-
     fn close(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.closed = true;
-            g.live_state = None;
             self.cv.notify_all();
         }
     }
@@ -240,9 +225,6 @@ impl EventQueue {
             }
             if g.closed {
                 return None;
-            }
-            if let Some(ev) = g.live_state.take() {
-                return Some(ev);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -502,16 +484,6 @@ impl Listener for HostListener {
         }
         self.events
             .push_reliable(EventPriority::Critical, ev.to_string(), false);
-    }
-
-    fn on_live_state(&self, state: LiveState) {
-        let ev = json!({
-            "type": "live_state",
-            "seq": state.seq,
-            "dominant_speaker_id": state.dominant_speaker_id,
-            "participant_states": state.participant_states,
-        });
-        self.events.push_live_state(ev.to_string());
     }
 
     fn on_custom_event(&self, ev: CustomEvent) {
@@ -4628,9 +4600,8 @@ mod tests {
     }
 
     #[test]
-    fn event_queue_never_returns_live_state_after_closed() {
+    fn event_queue_drains_closed_then_returns_none() {
         let q = EventQueue::new();
-        q.push_live_state(r#"{"type":"live_state","seq":1}"#.into());
         q.push_reliable(
             EventPriority::Critical,
             r#"{"type":"closed","code":"leave"}"#.into(),

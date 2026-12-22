@@ -905,7 +905,6 @@ pub enum SfuEvent {
     SessionUpdate(SessionUpdate),
     Migrate(Migrate),
     Close(Close),
-    LiveState(LiveState),
     CustomEvent(CustomEvent),
 }
 
@@ -917,8 +916,7 @@ impl SfuEvent {
             Self::SessionUpdate(m) => put_msg!(3, m, dst),
             Self::Migrate(m) => put_msg!(4, m, dst),
             Self::Close(m) => put_msg!(5, m, dst),
-            Self::LiveState(m) => put_msg!(6, m, dst),
-            Self::CustomEvent(m) => put_msg!(7, m, dst),
+            Self::CustomEvent(m) => put_msg!(6, m, dst),
         }
     }
 
@@ -993,17 +991,6 @@ impl SfuEvent {
                     out = Some(Self::Close(m));
                 }
                 6 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::LiveState(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => LiveState::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::LiveState(m));
-                }
-                7 => {
                     let sub = r.bytes_val(wt)?;
                     let m = match out {
                         Some(Self::CustomEvent(mut prev)) => {
@@ -2239,45 +2226,6 @@ impl Close {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LiveState {
-    pub seq: u32,
-    pub dominant_speaker_id: u32,
-    pub participant_states: Vec<u32>,
-}
-
-impl LiveState {
-    pub fn encode_into(&self, dst: &mut Vec<u8>) {
-        put_u32_field(1, self.seq, dst);
-        put_u32_field(2, self.dominant_speaker_id, dst);
-        put_packed_u32_field(3, &self.participant_states, dst);
-    }
-    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
-        let mut m = Self::default();
-        m.merge(buf, depth, budget)?;
-        Ok(m)
-    }
-    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
-        let _ = check_depth(depth)?;
-        let mut r = Reader::new(buf);
-        while !r.is_empty() {
-            let (f, wt) = r.read_tag()?;
-            match f {
-                1 => self.seq = r.u32_val(wt)?,
-                2 => self.dominant_speaker_id = r.u32_val(wt)?,
-                3 => r.read_u32_list(
-                    wt,
-                    &mut self.participant_states,
-                    MAX_U32_LIST_PER_FRAME,
-                    budget,
-                )?,
-                _ => r.skip(f, wt, depth)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CustomEvent {
     pub name: String,
     pub data: Vec<u8>,
@@ -2328,7 +2276,6 @@ impl CustomEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack_participant_state;
     use crate::wire::write_varint_frame_into;
     use alloc::vec;
 
@@ -2584,21 +2531,17 @@ mod tests {
             "2a02080b",
         );
 
-        let ls = SfuEvent::LiveState(LiveState {
-            seq: 77,
-            dominant_speaker_id: 2,
-            participant_states: vec![
-                pack_participant_state(1, 3, true, 20),
-                pack_participant_state(2, 2, false, 5),
-            ],
+        let ce = SfuEvent::CustomEvent(CustomEvent {
+            name: "ping".into(),
+            data: b"ok".to_vec(),
         });
-        assert_ev_golden(&ls, "320a084d10021a04f4038505");
+        assert_ev_golden(&ce, "320a0a0470696e6712026f6b");
 
         let mut raw = Vec::new();
         let mut framed = Vec::new();
-        ls.encode_frame_into(&mut raw).unwrap();
+        ce.encode_frame_into(&mut raw).unwrap();
         write_varint_frame_into(&raw, &mut framed).unwrap();
-        assert_eq!(framed, hex::decode("0c320a084d10021a04f4038505").unwrap());
+        assert_eq!(framed, hex::decode("0c320a0a0470696e6712026f6b").unwrap());
     }
 
     #[test]
@@ -2626,11 +2569,7 @@ mod tests {
     #[test]
     fn unpacked_repeated_and_unknown_fields_and_errors() {
         let mut buf = Vec::new();
-        put_u32_field(1, 9, &mut buf);
-        put_tag(3, WT_VARINT, &mut buf);
-        put_varint(111, &mut buf);
-        put_tag(3, WT_VARINT, &mut buf);
-        put_varint(222, &mut buf);
+        put_str_field(1, "ev", &mut buf);
         put_tag(99, WT_VARINT, &mut buf);
         put_varint(42, &mut buf);
         put_tag(100, WT_FIXED64, &mut buf);
@@ -2644,10 +2583,9 @@ mod tests {
         finish_len_delimited(p, &mut env);
         assert_eq!(
             SfuEvent::decode(&env).unwrap().unwrap(),
-            SfuEvent::LiveState(LiveState {
-                seq: 9,
-                dominant_speaker_id: 0,
-                participant_states: vec![111, 222],
+            SfuEvent::CustomEvent(CustomEvent {
+                name: "ev".into(),
+                data: Vec::new(),
             })
         );
 
@@ -2816,15 +2754,6 @@ mod tests {
         let dir_body = wrap_env(4, &it_body);
         assert_eq!(
             SfuEvent::decode(&wrap_env(3, &dir_body)),
-            Err(ProtoError::LimitExceeded)
-        );
-
-        // LiveState (field 6) with > MAX_U32_LIST_PER_FRAME packed u32 entries.
-        let mut ls_packed = Vec::with_capacity(MAX_U32_LIST_PER_FRAME + 1);
-        ls_packed.resize(MAX_U32_LIST_PER_FRAME + 1, 1);
-        let ls_body = wrap_env(3, &ls_packed);
-        assert_eq!(
-            SfuEvent::decode(&wrap_env(6, &ls_body)),
             Err(ProtoError::LimitExceeded)
         );
 
@@ -3035,7 +2964,7 @@ mod tests {
         SfuEvent::CustomEvent(ev.clone())
             .encode_frame_into(&mut buf)
             .unwrap();
-        assert_eq!(buf[0], (7 << 3) | WT_BYTES);
+        assert_eq!(buf[0], (6 << 3) | WT_BYTES);
         assert_eq!(
             SfuEvent::decode(&buf).unwrap(),
             Some(SfuEvent::CustomEvent(ev))
@@ -3089,7 +3018,7 @@ mod tests {
         SfuEvent::CustomEvent(CustomEvent::default())
             .encode_frame_into(&mut buf)
             .unwrap();
-        assert_eq!(buf, [0x3a, 0x00]);
+        assert_eq!(buf, [0x32, 0x00]);
         assert_eq!(
             SfuEvent::decode(&buf).unwrap(),
             Some(SfuEvent::CustomEvent(CustomEvent::default()))
@@ -3145,7 +3074,7 @@ mod tests {
         let mut bad_ce_utf8 = Vec::new();
         put_bytes_field(1, &[0xc3, 0x28], &mut bad_ce_utf8);
         assert_eq!(
-            SfuEvent::decode(&wrap_env(7, &bad_ce_utf8)),
+            SfuEvent::decode(&wrap_env(6, &bad_ce_utf8)),
             Err(ProtoError::InvalidUtf8)
         );
         assert_eq!(
@@ -3160,7 +3089,7 @@ mod tests {
         put_str_field(1, "second", &mut inner_rep);
         put_bytes_field(2, b"bb", &mut inner_rep);
         assert_eq!(
-            SfuEvent::decode(&wrap_env(7, &inner_rep)),
+            SfuEvent::decode(&wrap_env(6, &inner_rep)),
             Ok(Some(SfuEvent::CustomEvent(CustomEvent {
                 name: "second".into(),
                 data: b"bb".to_vec(),
@@ -3173,8 +3102,8 @@ mod tests {
         put_bytes_field(2, b"old", &mut part1);
         let mut part2 = Vec::new();
         put_bytes_field(2, b"new-payload", &mut part2);
-        split_env.extend_from_slice(&wrap_env(7, &part1));
-        split_env.extend_from_slice(&wrap_env(7, &part2));
+        split_env.extend_from_slice(&wrap_env(6, &part1));
+        split_env.extend_from_slice(&wrap_env(6, &part2));
         assert_eq!(
             SfuEvent::decode(&split_env),
             Ok(Some(SfuEvent::CustomEvent(CustomEvent {
@@ -3192,7 +3121,7 @@ mod tests {
         );
         put_str_field(1, "ok", &mut bad_then_good);
         assert_eq!(
-            SfuEvent::decode(&wrap_env(7, &bad_then_good)),
+            SfuEvent::decode(&wrap_env(6, &bad_then_good)),
             Err(ProtoError::LimitExceeded)
         );
 
@@ -3346,7 +3275,7 @@ mod tests {
         for i in 0..4_000usize {
             scratch.clear();
             let env_field = match i % 3 {
-                0 => 7u32, // CustomEvent
+                0 => 6u32, // CustomEvent
                 1 => 3u32, // SessionUpdate
                 _ => 2u32, // CallState
             };

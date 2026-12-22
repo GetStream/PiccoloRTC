@@ -5,8 +5,8 @@
 //!   call state and control messages: `Attach`, `Attached`, `CallState`, `Publish`,
 //!   `Subscribe`, `SessionUpdate`, `Migrate`, and `Close`.
 //! - One optional unreliable, drop-oldest channel (`FLOW_EPHEMERAL`, QUIC flow 3)
-//!   for ephemeral ticks where newer frames supersede older ones (such as
-//!   `LiveState`), falling back to the reliable channel on TCP/WSS.
+//!   for ephemeral messages where newer frames supersede older ones (unreliable
+//!   `CustomEvent`), falling back to the reliable channel on TCP/WSS.
 //!
 //! Packet framing, RTCP, and `QST1` stats (`FLOW_STATS`) stay in the transport
 //! layer (`QuicMediaConn` / `media-protocol`). The core crate builds `#![no_std]`
@@ -45,11 +45,10 @@ pub use policy::{
 pub use proto::{
     validate_custom_event, Attach, AttachMode, Attached, CallGrants, CallState, ClientDetails,
     Close, CloseCode, CodecId, CustomEvent, Encoding, GoAwayReason, InboundTrack, InboundTracks,
-    Join, Layer, LiveState, Migrate, Participant, ParticipantCount, ParticipantMetadata, PinList,
-    ProtoError, Publish, PublishOption, PublishOptionList, RemoteMute, Resume, SessionUpdate,
-    SfuEvent, SfuRequest, Subscribe, Track, TrackList, TrackSubscription, TrackType,
-    TrackUnpublishReason, MAX_CUSTOM_EVENT_DATA, MAX_CUSTOM_EVENT_NAME,
-    MAX_UNRELIABLE_CUSTOM_EVENT_DATA,
+    Join, Layer, Migrate, Participant, ParticipantCount, ParticipantMetadata, PinList, ProtoError,
+    Publish, PublishOption, PublishOptionList, RemoteMute, Resume, SessionUpdate, SfuEvent,
+    SfuRequest, Subscribe, Track, TrackList, TrackSubscription, TrackType, TrackUnpublishReason,
+    MAX_CUSTOM_EVENT_DATA, MAX_CUSTOM_EVENT_NAME, MAX_UNRELIABLE_CUSTOM_EVENT_DATA,
 };
 pub use state::{
     validate_attached, ApplyOutcome, ApplyResult, CallSnapshot, CallStateStore, ParticipantView,
@@ -78,8 +77,6 @@ pub const WS_PATH: &str = "/signal/v2";
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Default `CallState` snapshot/delta chunk cap in bytes.
 pub const MAX_CHUNK_BYTES: usize = 4 * 1024;
-/// Maximum `participant_id` encodable in `LiveState.participant_states` (24 bits).
-pub const MAX_PARTICIPANT_ID: u32 = (1 << 24) - 1;
 /// Maximum media payload size (excluding the 1-byte flow ID) tunneled over TCP or WSS.
 pub const MAX_TUNNEL_MEDIA_FRAME: usize = 1400;
 
@@ -140,49 +137,9 @@ pub fn action_for_close_code(code: CloseCode) -> CloseAction {
     }
 }
 
-/// Pack one active participant into `LiveState.participant_states`.
-/// Layout: `(participant_id << 8) | (conn_quality_2b << 6) | (is_speaking << 5) | audio_level_5b`.
-#[inline]
-pub fn pack_participant_state(
-    participant_id: u32,
-    conn_quality: u8,
-    is_speaking: bool,
-    audio_level: u8,
-) -> u32 {
-    let q = (conn_quality & 0x03) as u32;
-    let s = u32::from(is_speaking);
-    let lvl = (audio_level & 0x1f) as u32;
-    ((participant_id & MAX_PARTICIPANT_ID) << 8) | (q << 6) | (s << 5) | lvl
-}
-
-/// Unpack one `LiveState.participant_states` entry into
-/// `(participant_id, conn_quality, is_speaking, audio_level)`.
-#[inline]
-pub fn unpack_participant_state(entry: u32) -> (u32, u8, bool, u8) {
-    (
-        entry >> 8,
-        ((entry >> 6) & 0x03) as u8,
-        ((entry >> 5) & 1) != 0,
-        (entry & 0x1f) as u8,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pack_unpack_participant_state_roundtrip() {
-        let p = pack_participant_state(12_345, 3, true, 27);
-        assert_eq!(unpack_participant_state(p), (12_345, 3, true, 27));
-        let max = pack_participant_state(MAX_PARTICIPANT_ID, 2, false, 31);
-        assert_eq!(
-            unpack_participant_state(max),
-            (MAX_PARTICIPANT_ID, 2, false, 31)
-        );
-        let masked = pack_participant_state(MAX_PARTICIPANT_ID + 5, 7, true, 99);
-        assert_eq!(unpack_participant_state(masked), (4, 3, true, 3));
-    }
 
     #[test]
     fn flow_ids_match_spec() {

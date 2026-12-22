@@ -249,12 +249,6 @@ sealed class SignalV2Event {
 
     data class SessionUpdate(val rawJson: String) : SignalV2Event()
 
-    data class LiveState(
-        val seq: Long,
-        val dominantSpeakerId: Int,
-        val rawJson: String,
-    ) : SignalV2Event()
-
     data class TokenRequired(val requestId: Long, val rawJson: String) : SignalV2Event()
 
     data class CustomEvent(val name: String, val data: ByteArray, val rawJson: String) : SignalV2Event() {
@@ -422,11 +416,6 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
                 rawJson = raw,
             )
             "session_update" -> SignalV2Event.SessionUpdate(raw)
-            "live_state" -> SignalV2Event.LiveState(
-                seq = obj.optLong("seq"),
-                dominantSpeakerId = obj.optInt("dominant_speaker_id"),
-                rawJson = raw,
-            )
             "custom_event" -> {
                 val b64 = obj.optString("data_b64")
                 val data = if (b64.isEmpty()) {
