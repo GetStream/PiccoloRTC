@@ -130,6 +130,11 @@ pub fn encode_stats_report(
     if seq == 0 || tracks.len() > MAX_STATS_TRACKS {
         return Err(WireError::InvalidStats);
     }
+    for i in 0..tracks.len() {
+        if tracks[..i].iter().any(|p| p.track_id == tracks[i].track_id) {
+            return Err(WireError::InvalidStats);
+        }
+    }
     let start = out.len();
     let has_health = health.max_glitch_ms > 0 || health.uplink_drops > 0;
     let mut flags = if is_final { STATS_FLAG_FINAL } else { 0 };
@@ -155,7 +160,8 @@ pub fn encode_stats_report(
         }
     }
     if has_health {
-        let ext_len = varint_len(health.max_glitch_ms as u64) + varint_len(health.uplink_drops as u64);
+        let ext_len =
+            varint_len(health.max_glitch_ms as u64) + varint_len(health.uplink_drops as u64);
         put_varint(STATS_EXT_AUDIO_HEALTH, out)?;
         put_varint(ext_len as u64, out)?;
         put_varint(health.max_glitch_ms as u64, out)?;
@@ -446,5 +452,39 @@ mod tests {
         ] {
             assert_eq!(decode_stats_report(&bad), Err(WireError::InvalidStats));
         }
+    }
+
+    #[test]
+    fn encode_stats_report_rejects_duplicate_track_ids_without_writing() {
+        let t1 = TrackRxStats {
+            track_id: 7,
+            source_epoch: 1,
+            played_ms: 100,
+            ..Default::default()
+        };
+        let t2 = TrackRxStats {
+            track_id: 9,
+            source_epoch: 1,
+            played_ms: 200,
+            ..Default::default()
+        };
+        let dup = TrackRxStats {
+            track_id: 7,
+            source_epoch: 2,
+            played_ms: 300,
+            ..Default::default()
+        };
+        let mut out = vec![0xaa, 0xbb];
+        assert_eq!(
+            encode_stats_report(
+                1,
+                false,
+                &[t1, t2, dup],
+                AudioHealthStats::default(),
+                &mut out
+            ),
+            Err(WireError::InvalidStats)
+        );
+        assert_eq!(out, vec![0xaa, 0xbb]);
     }
 }

@@ -483,10 +483,11 @@ impl SubscriptionTracker {
             });
         }
 
+        let snapshot_valid = has_snap && !resync && ep != 0;
         let has_unresolved = !subscriptions.is_empty() && wire_subs.len() < subscriptions.len();
+        let cross_epoch_defer = in_cross_epoch_gap && !subscriptions.is_empty() && !snapshot_valid;
         let defer =
-            (in_cross_epoch_gap && !subscriptions.is_empty() && (!has_snap || resync || ep == 0))
-                || has_unresolved;
+            cross_epoch_defer || (has_unresolved && (wire_subs.is_empty() || !snapshot_valid));
 
         self.subs = wire_subs;
         self.intents = intents;
@@ -522,10 +523,13 @@ impl SubscriptionTracker {
                     || (i.track_type == TrackType::Unspecified && i.sub.track_id != 0)
             });
             let needs_resolve = self.intents.iter().any(|i| {
-                !i.session_id.is_empty()
+                (!i.session_id.is_empty()
                     && (i.sub.participant_id == 0
                         || i.sub.track_id == 0
-                        || i.track_type != TrackType::Unspecified)
+                        || i.track_type != TrackType::Unspecified))
+                    || (i.sub.participant_id != 0
+                        && i.sub.track_id == 0
+                        && i.track_type != TrackType::Unspecified)
             });
             if !needs_backfill && !needs_resolve {
                 return false;
@@ -596,6 +600,25 @@ impl SubscriptionTracker {
                             }
                         }
                     }
+                } else if can_resolve
+                    && sub.participant_id != 0
+                    && sub.track_id == 0
+                    && track_type != TrackType::Unspecified
+                {
+                    if let Some(p) = store.participant(sub.participant_id) {
+                        let (resolved_track_id, resolved_track_type) =
+                            resolve_track_on_participant(&p, 0, track_type);
+                        if resolved_track_id != 0 {
+                            sub.track_id = resolved_track_id;
+                            track_type = resolved_track_type;
+                            if !p.session_id.is_empty() {
+                                session_id = p.session_id.clone();
+                                origin_epoch = 0;
+                            }
+                            changed = true;
+                            resolved_changed = true;
+                        }
+                    }
                 }
                 next_intents.push(DesiredSub {
                     session_id,
@@ -630,10 +653,27 @@ impl SubscriptionTracker {
                 if new_epoch != 0
                     && intent.origin_epoch == new_epoch
                     && intent.sub.participant_id != 0
-                    && intent.sub.track_id != 0
                 {
-                    kept_intents.push(intent.clone());
-                    next_subs.push(intent.sub.clone());
+                    if intent.sub.track_id != 0 {
+                        kept_intents.push(intent.clone());
+                        next_subs.push(intent.sub.clone());
+                    } else if intent.track_type != TrackType::Unspecified {
+                        let mut resolved = intent.clone();
+                        if let Some(p) = store.participant(intent.sub.participant_id) {
+                            if !p.session_id.is_empty() {
+                                resolved.session_id = p.session_id.clone();
+                                resolved.origin_epoch = 0;
+                            }
+                            let (resolved_track_id, resolved_track_type) =
+                                resolve_track_on_participant(&p, 0, intent.track_type);
+                            if resolved_track_id != 0 {
+                                resolved.sub.track_id = resolved_track_id;
+                                resolved.track_type = resolved_track_type;
+                                next_subs.push(resolved.sub.clone());
+                            }
+                        }
+                        kept_intents.push(resolved);
+                    }
                 }
                 continue;
             }
@@ -1009,5 +1049,167 @@ mod tests {
         );
         assert!(tr.remap_on_commit(&store, false, 1));
         assert_eq!(tr.wire_subs()[0].track_id, 9);
+    }
+
+    #[test]
+    fn tracker_deferred_numeric_pid_plus_track_type_resolves_on_remap() {
+        let mut store = CallStateStore::new();
+        let mut tr = SubscriptionTracker::new();
+
+        // Snapshot exists in epoch 1 without participant 10 yet.
+        assert!(store.apply(snap(1, 1, alloc::vec![])).committed);
+        let defer = tr.set_desired(
+            alloc::vec![TrackSubscription {
+                participant_id: 10,
+                track_id: 0,
+                track_type: TrackType::Video,
+                ..Default::default()
+            }],
+            &store,
+        );
+        assert!(defer);
+        assert!(tr.is_pending_remap());
+        assert!(tr.wire_subs().is_empty());
+
+        // Commit with a different participant: deferred numeric intent must not be discarded.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 2,
+                    participants: alloc::vec![participant(2, "sess-other", None)],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert!(tr.wire_subs().is_empty());
+
+        // Participant 10 appears without a video track yet -> intent must still be preserved.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 3,
+                    participants: alloc::vec![participant(
+                        10,
+                        "sess-p10",
+                        Some(alloc::vec![Track {
+                            track_id: 1,
+                            track_type: TrackType::Audio,
+                            ..Default::default()
+                        }]),
+                    )],
+                    ..Default::default()
+                })
+                .committed
+        );
+        let _ = tr.remap_on_commit(&store, false, 1);
+        assert!(tr.wire_subs().is_empty());
+
+        // Video track appears in the same epoch -> deferred intent resolves to (10, 5).
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 4,
+                    participants: alloc::vec![participant(
+                        10,
+                        "sess-p10",
+                        Some(alloc::vec![Track {
+                            track_id: 5,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }]),
+                    )],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert_eq!(tr.wire_subs().len(), 1);
+        assert_eq!(tr.wire_subs()[0].participant_id, 10);
+        assert_eq!(tr.wire_subs()[0].track_id, 5);
+    }
+
+    #[test]
+    fn tracker_mixed_resolved_and_future_publisher_emits_immediately() {
+        let mut store = CallStateStore::new();
+        let mut tr = SubscriptionTracker::new();
+
+        assert!(
+            store
+                .apply(snap(
+                    1,
+                    1,
+                    alloc::vec![participant(
+                        2,
+                        "sess-alice",
+                        Some(alloc::vec![Track {
+                            track_id: 7,
+                            track_type: TrackType::Audio,
+                            ..Default::default()
+                        }]),
+                    )],
+                ))
+                .committed
+        );
+
+        let defer = tr.set_desired(
+            alloc::vec![
+                TrackSubscription {
+                    session_id: "sess-alice".into(),
+                    track_type: TrackType::Audio,
+                    ..Default::default()
+                },
+                TrackSubscription {
+                    session_id: "sess-bob".into(),
+                    track_type: TrackType::Video,
+                    ..Default::default()
+                },
+            ],
+            &store,
+        );
+        assert!(
+            !defer,
+            "valid same-epoch snapshot must not defer resolved subset"
+        );
+        assert!(!tr.is_pending_remap());
+        assert_eq!(tr.wire_subs().len(), 1);
+        assert_eq!(tr.wire_subs()[0].participant_id, 2);
+        assert_eq!(tr.wire_subs()[0].track_id, 7);
+        let sent = tr.wire_subs().to_vec();
+        tr.note_subscribe_sent(&sent);
+
+        // Bob joins later in the same epoch -> follow-up Subscribe carries both.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 2,
+                    participants: alloc::vec![participant(
+                        10,
+                        "sess-bob",
+                        Some(alloc::vec![Track {
+                            track_id: 3,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }]),
+                    )],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert!(tr.should_send_followup_subscribe(&store));
+        assert_eq!(tr.wire_subs().len(), 2);
+        assert!(tr
+            .wire_subs()
+            .iter()
+            .any(|s| s.participant_id == 2 && s.track_id == 7));
+        assert!(tr
+            .wire_subs()
+            .iter()
+            .any(|s| s.participant_id == 10 && s.track_id == 3));
     }
 }

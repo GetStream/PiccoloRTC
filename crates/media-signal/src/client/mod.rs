@@ -1963,15 +1963,18 @@ impl Client {
     /// Notifies `on_generation_changed` with the active committed generation before
     /// exposing the sink, and drops the previous sink outside the client lock.
     pub fn set_media_sink(&self, sink: Option<Arc<dyn MediaSink>>) {
-        let active_gen = lock_mu(&self.inner.mu).active_gen;
-        if active_gen > 0 {
+        let mut notified_gen = 0;
+        let prev = loop {
+            let mut st = lock_mu(&self.inner.mu);
+            let active_gen = st.active_gen;
+            if sink.is_none() || active_gen == 0 || active_gen == notified_gen {
+                break core::mem::replace(&mut st.media_sink, sink);
+            }
+            drop(st);
             if let Some(s) = &sink {
                 s.on_generation_changed(active_gen);
             }
-        }
-        let prev = {
-            let mut st = lock_mu(&self.inner.mu);
-            core::mem::replace(&mut st.media_sink, sink)
+            notified_gen = active_gen;
         };
         drop(prev);
     }
@@ -2371,10 +2374,11 @@ impl Client {
                         health,
                         crate::MAX_TUNNEL_MEDIA_FRAME + 1,
                     ) {
-                        let mut tx = l.tx.lock().await;
-                        let _ =
-                            tokio::time::timeout_at(drain_deadline, tx.writer.write_frame(&frame))
-                                .await;
+                        let _ = tokio::time::timeout_at(drain_deadline, async {
+                            let mut tx = l.tx.lock().await;
+                            let _ = tx.writer.write_frame(&frame).await;
+                        })
+                        .await;
                     }
                 } else {
                     let _ = media.send_stats(seq, true, tracks, health);
@@ -2417,5 +2421,56 @@ impl Client {
         }
         self.inner.drain_transitions();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::ReliableLink;
+    use alloc::vec;
+
+    #[test]
+    fn set_media_sink_renotifies_when_active_gen_advances_mid_install() {
+        struct NoopConnector;
+        impl Connector for NoopConnector {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                Box::pin(async { Err(SignalError::Closed(CloseCode::Unspecified)) })
+            }
+        }
+
+        struct BumpingSink {
+            inner: Arc<ClientInner>,
+            gens: Mutex<Vec<u32>>,
+        }
+        impl MediaSink for BumpingSink {
+            fn on_generation_changed(&self, gen: u32) {
+                let mut g = lock_mu(&self.gens);
+                g.push(gen);
+                if gen == 1 {
+                    let mut st = lock_mu(&self.inner.mu);
+                    st.active_gen = 2;
+                }
+            }
+        }
+
+        let cfg = ClientConfig::new(
+            "wss://sfu.example/signal/v2",
+            "default:r2",
+            Arc::new(NoopConnector),
+        );
+        let client = Client::new(cfg);
+        lock_mu(&client.inner.mu).active_gen = 1;
+        let sink = Arc::new(BumpingSink {
+            inner: Arc::clone(&client.inner),
+            gens: Mutex::new(Vec::new()),
+        });
+        client.set_media_sink(Some(sink.clone()));
+        assert_eq!(*lock_mu(&sink.gens), vec![1, 2]);
+        assert!(lock_mu(&client.inner.mu).media_sink.is_some());
     }
 }

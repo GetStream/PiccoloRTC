@@ -513,9 +513,20 @@ pub fn for_each_nack(compound: &[u8], mut f: impl FnMut(u32, u16)) {
         if p[0] >> 6 != 2 || len > p.len() {
             return;
         }
-        if p[1] == PT_RTPFB && p[0] & 0x1f == 1 && len >= 12 {
+        let mut payload_end = len;
+        if p[0] & 0x20 != 0 {
+            if len != p.len() {
+                return;
+            }
+            let pad = p[len - 1] as usize;
+            if pad == 0 || pad > len - 4 {
+                return;
+            }
+            payload_end -= pad;
+        }
+        if p[1] == PT_RTPFB && p[0] & 0x1f == 1 && payload_end >= 12 {
             let media = u32::from_be_bytes([p[8], p[9], p[10], p[11]]);
-            for fci in p[12..len].chunks_exact(4) {
+            for fci in p[12..payload_end].chunks_exact(4) {
                 let pid = u16::from_be_bytes([fci[0], fci[1]]);
                 let blp = u16::from_be_bytes([fci[2], fci[3]]);
                 f(media, pid);
@@ -692,6 +703,55 @@ mod tests {
             assert_eq!(scanned2, want);
         }
         for_each_nack(&[0x81, PT_RTPFB, 0, 9], |_, _| panic!("truncated packet"));
+    }
+
+    #[test]
+    fn for_each_nack_strips_validated_padding_and_advances_compound() {
+        let mut pkt = Vec::new();
+        // Leading RR so the compound is valid per RFC 3550 A.2.
+        write_compound(
+            &[RtcpPacket::ReceiverReport {
+                ssrc: 1,
+                reports: vec![],
+            }],
+            &mut pkt,
+        )
+        .unwrap();
+        // Generic NACK (FMT=1, PT=205) with P=1, 1 real FCI entry (pid=100, blp=0),
+        // followed by 4 bytes of padding [0x00, 0x00, 0x00, 0x04].
+        // Length = (16 / 4) - 1 = 3 words.
+        let nack_start = pkt.len();
+        pkt.extend_from_slice(&[0xa1, PT_RTPFB, 0, 4]);
+        pkt.extend_from_slice(&7u32.to_be_bytes()); // sender SSRC
+        pkt.extend_from_slice(&77u32.to_be_bytes()); // media SSRC
+        pkt.extend_from_slice(&100u16.to_be_bytes()); // pid
+        pkt.extend_from_slice(&0x0001u16.to_be_bytes()); // blp -> 101
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]); // 4-byte padding
+        assert_eq!(pkt.len() - nack_start, 20);
+        let mut got = Vec::new();
+        for_each_nack(&pkt, |m, s| got.push((m, s)));
+        assert_eq!(got, vec![(77, 100), (77, 101)]);
+
+        // Invalid padding (pad=0 or pad > body) must not emit trailing garbage.
+        let mut bad = pkt.clone();
+        *bad.last_mut().unwrap() = 0;
+        let mut bad_got = Vec::new();
+        for_each_nack(&bad, |m, s| bad_got.push((m, s)));
+        assert!(bad_got.is_empty());
+
+        // Padding on non-last packet stops before emitting.
+        let mut non_last = pkt.clone();
+        write_compound(
+            &[RtcpPacket::ReceiverReport {
+                ssrc: 2,
+                reports: vec![],
+            }],
+            &mut non_last,
+        )
+        .unwrap();
+        let mut non_last_got = Vec::new();
+        for_each_nack(&non_last, |m, s| non_last_got.push((m, s)));
+        assert!(non_last_got.is_empty());
     }
 
     fn make_remb(exp: u8, mant: u32, ssrcs: &[u32]) -> Vec<u8> {

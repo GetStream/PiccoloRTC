@@ -218,7 +218,7 @@ pub struct QASignal {
     cmd_queue: VecDeque<EngineCommand>,
     event_queue: VecDeque<String>,
     last_cmd_buf: Vec<u8>,
-    cached_snapshot: Option<(u32, u32, String)>,
+    cached_snapshot: Option<(u64, String)>,
 }
 
 impl QASignal {
@@ -1365,16 +1365,14 @@ pub unsafe extern "C" fn qa_signal_snapshot_json(
     let Some(eng) = h.eng.as_ref() else {
         return write_str_out("{}", buf, cap);
     };
-    let snap = eng.snapshot();
-    let use_cache = h
-        .cached_snapshot
-        .as_ref()
-        .is_some_and(|(e, v, _)| *e == snap.epoch && *v == snap.version);
+    let rev = eng.snapshot_rev();
+    let use_cache = h.cached_snapshot.as_ref().is_some_and(|(r, _)| *r == rev);
     if !use_cache {
+        let snap = eng.snapshot();
         let s = json::format_snapshot(&snap, "snapshot");
-        h.cached_snapshot = Some((snap.epoch, snap.version, s));
+        h.cached_snapshot = Some((rev, s));
     }
-    let s = &h.cached_snapshot.as_ref().unwrap().2;
+    let s = &h.cached_snapshot.as_ref().unwrap().1;
     write_str_out(s, buf, cap)
 }
 

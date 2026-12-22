@@ -14,7 +14,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use media_protocol::framing::{
-    decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
+    decode_stats_report, encode_stats_report, put_varint, varint_len, AudioHealthStats,
+    TrackRxStats,
 };
 
 use crate::fsm::{
@@ -32,10 +33,12 @@ use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
     ResolvedMediaRoute, StateDelta, TrackRoute, MAX_PENDING_BYTES, MAX_PENDING_CHUNKS,
 };
-use crate::wire::{decode_flow, encode_flow_into, write_varint_frame_into, VarintFrameReader};
+use crate::wire::{
+    decode_flow, encode_flow_into, encode_uvarint, write_varint_frame_into, VarintFrameReader,
+};
 use crate::{
     action_for_close_code, CloseAction, SignalError, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP,
-    FLOW_STATS, MAX_TUNNEL_MEDIA_FRAME, WS_PATH,
+    FLOW_STATS, MAX_MESSAGE_BYTES, MAX_TUNNEL_MEDIA_FRAME, WS_PATH,
 };
 
 const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 10_000;
@@ -399,6 +402,7 @@ pub struct SignalEngine {
     cfg: EngineConfig,
     state: ClientState,
     store: CallStateStore,
+    snapshot_rev: u64,
     gen: u32,
     next_link_id: u32,
     next_token_req_id: u64,
@@ -447,6 +451,7 @@ impl SignalEngine {
             cfg,
             state: ClientState::Idle,
             store: CallStateStore::new(),
+            snapshot_rev: 0,
             gen: 0,
             next_link_id: 0,
             next_token_req_id: 0,
@@ -499,6 +504,10 @@ impl SignalEngine {
 
     pub fn snapshot(&self) -> CallSnapshot {
         self.store.snapshot()
+    }
+
+    pub fn snapshot_rev(&self) -> u64 {
+        self.snapshot_rev
     }
 
     pub fn resolve_ssrc(&self, ssrc: u32) -> Option<TrackRoute> {
@@ -583,7 +592,8 @@ impl SignalEngine {
             return None;
         }
         if !p.transport.uses_datagrams()
-            && (flow > FLOW_STATS || (flow == FLOW_RTP && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
+            && (flow > FLOW_STATS
+                || (matches!(flow, FLOW_RTP | FLOW_RTCP) && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
         {
             return None;
         }
@@ -1547,6 +1557,7 @@ impl SignalEngine {
                 .as_ref()
                 .and_then(|d| d.inbound_tracks.as_ref()),
         );
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         let staged_invalid =
             staged_overflow || (att.epoch != 0 && staged.iter().any(|cs| cs.epoch != att.epoch));
         if staged_invalid {
@@ -1609,6 +1620,7 @@ impl SignalEngine {
                 self.trigger_resync(link_id, now_ms);
             }
             ApplyOutcome::Committed => {
+                self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
                 let snap = self
                     .cfg
                     .wants_state_snapshots
@@ -2387,12 +2399,32 @@ impl SignalEngine {
             return false;
         }
         if !p.transport.uses_datagrams()
-            && (flow > FLOW_STATS || (flow == FLOW_RTP && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
+            && (flow > FLOW_STATS
+                || (matches!(flow, FLOW_RTP | FLOW_RTCP) && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
         {
             return false;
         }
         let (link_id, transport) = (p.id, p.transport);
-        let mut raw = Vec::with_capacity(payload.len() + 2);
+        let inner_len = varint_len(flow) + payload.len();
+        if transport == TransportKind::Tcp {
+            if inner_len > MAX_MESSAGE_BYTES {
+                return false;
+            }
+            let total = leb128_len(inner_len as u64) + inner_len;
+            let mut bytes = Vec::with_capacity(total);
+            encode_uvarint(inner_len as u64, &mut bytes);
+            if put_varint(flow, &mut bytes).is_err() {
+                return false;
+            }
+            bytes.extend_from_slice(payload);
+            self.push_cmd(EngineCommand::SendStream {
+                link_id,
+                transport,
+                bytes,
+            });
+            return true;
+        }
+        let mut raw = Vec::with_capacity(inner_len);
         if encode_flow_into(flow, payload, &mut raw).is_err() {
             return false;
         }
@@ -2479,6 +2511,15 @@ impl SignalEngine {
         }
         self.events.push_back(ev);
     }
+}
+
+fn leb128_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
 }
 
 fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame: &[u8]) {
@@ -3862,5 +3903,123 @@ mod tests {
             .encode_into(&mut big_eph);
             assert!(eng.classify_datagram(link_id, &big_eph).is_none());
         }
+    }
+
+    #[test]
+    fn tcp_and_ws_rtcp_enforces_tunnel_payload_limit() {
+        for mode in [TransportMode::Tcp, TransportMode::Ws] {
+            let mut cfg = test_cfg();
+            cfg.transport_mode = mode;
+            cfg.url = if mode == TransportMode::Tcp {
+                "sfu-a.example:4433".into()
+            } else {
+                "wss://sfu-a.example/signal/v2".into()
+            };
+            let mut eng = SignalEngine::new(cfg).unwrap();
+            eng.join(Some(b"tok".to_vec()), 0).unwrap();
+            let p_id = match eng.drain_commands().remove(0) {
+                EngineCommand::Dial { link_id, .. } => link_id,
+                other => panic!("expected Dial, got {other:?}"),
+            };
+            eng.on_link_connected(p_id, 10);
+            let att = SfuEvent::Attached(Attached {
+                session_id: "s-rtcp".into(),
+                self_participant_id: 1,
+                epoch: 1,
+                ..Default::default()
+            });
+            if mode == TransportMode::Tcp {
+                eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+            } else {
+                let mut raw = Vec::new();
+                att.encode_frame_into(&mut raw).unwrap();
+                eng.on_link_message(p_id, &raw, 20);
+            }
+            let _ = eng.drain_commands();
+
+            let ok_rtcp = vec![0x80u8; MAX_TUNNEL_MEDIA_FRAME];
+            let too_big_rtcp = vec![0x80u8; MAX_TUNNEL_MEDIA_FRAME + 1];
+            let mut dst = Vec::new();
+            assert_eq!(eng.encode_rtcp_into(&ok_rtcp, &mut dst), Some(p_id));
+            assert_eq!(eng.encode_rtcp_into(&too_big_rtcp, &mut dst), None);
+            assert!(eng.send_rtcp(&ok_rtcp));
+            assert!(!eng.send_rtcp(&too_big_rtcp));
+            assert_eq!(eng.drain_commands().len(), 1);
+        }
+    }
+
+    #[test]
+    fn subscribe_mixed_resolved_and_future_publisher_sends_immediately() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"tok".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let mut raw = Vec::new();
+        SfuEvent::Attached(Attached {
+            session_id: "s-self".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            ..Default::default()
+        })
+        .encode_frame_into(&mut raw)
+        .unwrap();
+        eng.on_link_message(p_id, &raw, 20);
+        SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 1,
+            is_snapshot: true,
+            participants: vec![Participant {
+                participant_id: 2,
+                user_id: "alice".into(),
+                session_id: "sess-alice".into(),
+                tracks: Some(TrackList {
+                    tracks: vec![Track {
+                        track_id: 7,
+                        track_type: TrackType::Audio,
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .encode_frame_into(&mut raw)
+        .unwrap();
+        eng.on_link_message(p_id, &raw, 21);
+        let _ = eng.drain_commands();
+
+        eng.subscribe(vec![
+            TrackSubscription {
+                session_id: "sess-alice".into(),
+                track_type: TrackType::Audio,
+                ..Default::default()
+            },
+            TrackSubscription {
+                session_id: "sess-bob".into(),
+                track_type: TrackType::Video,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+        let cmds = eng.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        let EngineCommand::SendStream { bytes, .. } = &cmds[0] else {
+            panic!("expected SendStream");
+        };
+        let SfuRequest::Subscribe(sub) = decode_req(bytes) else {
+            panic!("expected Subscribe");
+        };
+        assert_eq!(sub.subscriptions.len(), 1);
+        assert_eq!(
+            (
+                sub.subscriptions[0].participant_id,
+                sub.subscriptions[0].track_id
+            ),
+            (2, 7)
+        );
     }
 }

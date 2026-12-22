@@ -32,7 +32,7 @@ pub struct SourceStats {
     received_prior: u64,
     /// RFC 3550 A.8 interarrival jitter, in timestamp units, scaled by 16.
     jitter_q4: u64,
-    transit: Option<i64>,
+    transit: Option<i32>,
     pub last_sr_middle: u32,
     pub last_sr_arrival_ms: Option<u64>,
 }
@@ -125,9 +125,9 @@ impl SourceStats {
 
     /// Update interarrival jitter. `arrival` is in RTP timestamp units of the local clock.
     pub fn update_jitter(&mut self, rtp_ts: u32, arrival: u32) {
-        let transit = arrival.wrapping_sub(rtp_ts) as i32 as i64;
+        let transit = arrival.wrapping_sub(rtp_ts) as i32;
         if let Some(prev) = self.transit {
-            let d = (transit - prev).unsigned_abs();
+            let d = transit.wrapping_sub(prev).unsigned_abs() as u64;
             // J += (|D| - J) / 16, kept in Q4.
             self.jitter_q4 = self.jitter_q4 + d - ((self.jitter_q4 + 8) >> 4);
         }
@@ -259,6 +259,19 @@ mod tests {
         }
         assert_eq!(s.jitter(), 0);
         s.update_jitter(50 * 960, 5000 + 50 * 960 + 1600);
+        assert_eq!(s.jitter(), 100);
+    }
+
+    #[test]
+    fn jitter_transit_delta_wraps_across_i32_boundary() {
+        let mut s = SourceStats::new(0);
+        // transit = i32::MAX
+        s.update_jitter(0, i32::MAX as u32);
+        // transit = i32::MIN (modular delta = +1, not 4_294_967_295)
+        s.update_jitter(0, (i32::MAX as u32).wrapping_add(1));
+        assert_eq!(s.jitter(), 0);
+        // Crossing back: transit = i32::MAX - 1599 (delta = 1600)
+        s.update_jitter(0, (i32::MAX as u32).wrapping_sub(1599));
         assert_eq!(s.jitter(), 100);
     }
 

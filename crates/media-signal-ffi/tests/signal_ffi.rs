@@ -1555,3 +1555,93 @@ fn strict_json_parser_adversarial_stress() {
         }
     }
 }
+
+#[test]
+fn snapshot_json_cache_invalidates_on_equal_version_replacement_without_events() {
+    let mut cfg = default_cfg(1);
+    cfg.wants_state_snapshots = false;
+    cfg.wants_state_deltas = false;
+    let h = unsafe { qa_signal_new(&cfg) };
+    assert!(!h.is_null());
+    let u = CString::new("sfu.example.com:4433").unwrap();
+    let cid = CString::new("default:r5").unwrap();
+    assert_eq!(
+        unsafe {
+            qa_signal_join(
+                h,
+                u.as_ptr(),
+                cid.as_ptr(),
+                b"tok".as_ptr(),
+                3,
+                ptr::null(),
+                0,
+            )
+        },
+        0
+    );
+    let link_id = drain_cmds(h)
+        .into_iter()
+        .find(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL)
+        .unwrap()
+        .0
+        .link_id;
+    unsafe { qa_signal_on_link_connected(h, link_id, 5) };
+    let _ = drain_cmds(h);
+    feed_event_chunked(
+        h,
+        link_id,
+        &make_attached("sess-r5", 1, 1, 0x1111, 0x1112),
+        128,
+        10,
+    );
+    feed_event_chunked(
+        h,
+        link_id,
+        &SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 5,
+            is_snapshot: true,
+            participants: vec![Participant {
+                participant_id: 2,
+                user_id: "alice".into(),
+                session_id: "sess-alice".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        128,
+        15,
+    );
+
+    let mut buf = vec![0i8; 4096];
+    let n1 = unsafe { qa_signal_snapshot_json(h, buf.as_mut_ptr(), buf.len()) };
+    assert!(n1 > 0 && n1 < buf.len());
+    let s1 = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+    assert!(s1.contains("alice"), "expected alice in {s1}");
+
+    // Replace with equal (epoch=1, version=5) snapshot carrying bob instead.
+    feed_event_chunked(
+        h,
+        link_id,
+        &SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 5,
+            is_snapshot: true,
+            participants: vec![Participant {
+                participant_id: 3,
+                user_id: "bob".into(),
+                session_id: "sess-bob".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        128,
+        20,
+    );
+    let n2 = unsafe { qa_signal_snapshot_json(h, buf.as_mut_ptr(), buf.len()) };
+    assert!(n2 > 0 && n2 < buf.len());
+    let s2 = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+    assert!(s2.contains("bob"), "expected bob in {s2}");
+    assert!(!s2.contains("alice"), "stale alice remained in {s2}");
+    unsafe { qa_signal_free(h) };
+}

@@ -6336,3 +6336,157 @@ async fn stress_rapid_migration_under_unreliable_event_and_rtp_traffic() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn leave_with_final_stats_times_out_when_tx_mutex_is_held() {
+    use tokio::sync::Notify;
+
+    struct StallWriter {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        stall_next: Arc<std::sync::atomic::AtomicBool>,
+        entered_stall: Arc<Notify>,
+        release_stall: Arc<Notify>,
+    }
+    impl ReliableWriter for StallWriter {
+        fn write_frame<'a>(
+            &'a mut self,
+            frame: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            let data = frame.to_vec();
+            let stall = self.stall_next.swap(false, Ordering::AcqRel);
+            let entered = Arc::clone(&self.entered_stall);
+            let release = Arc::clone(&self.release_stall);
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                if stall {
+                    entered.notify_one();
+                    release.notified().await;
+                    return Ok(());
+                }
+                let _ = tx.send(data);
+                Ok(())
+            })
+        }
+        fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+    struct ChanReader(mpsc::UnboundedReceiver<Vec<u8>>);
+    impl ReliableReader for ChanReader {
+        fn read_frame<'a>(
+            &'a mut self,
+            dst: &'a mut Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            Box::pin(async move {
+                match self.0.recv().await {
+                    Some(b) => {
+                        dst.clear();
+                        dst.extend_from_slice(&b);
+                        Ok(())
+                    }
+                    None => Err(SignalError::Closed(CloseCode::Unavailable)),
+                }
+            })
+        }
+    }
+    struct StallConnector {
+        reader: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+        writer: mpsc::UnboundedSender<Vec<u8>>,
+        stall_next: Arc<std::sync::atomic::AtomicBool>,
+        entered_stall: Arc<Notify>,
+        release_stall: Arc<Notify>,
+    }
+    impl Connector for StallConnector {
+        fn connect<'a>(
+            &'a self,
+            _target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            let r = self.reader.lock().unwrap().take().unwrap();
+            let w = self.writer.clone();
+            let stall_next = Arc::clone(&self.stall_next);
+            let entered_stall = Arc::clone(&self.entered_stall);
+            let release_stall = Arc::clone(&self.release_stall);
+            Box::pin(async move {
+                Ok((
+                    ReliableLink {
+                        transport: "tcp",
+                        reader: Box::new(ChanReader(r)),
+                        writer: Box::new(StallWriter {
+                            tx: w,
+                            stall_next,
+                            entered_stall,
+                            release_stall,
+                        }),
+                    },
+                    None,
+                ))
+            })
+        }
+    }
+
+    let (srv_tx, srv_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_frames, mut rx_frames) = mpsc::unbounded_channel::<Vec<u8>>();
+    let stall_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered_stall = Arc::new(Notify::new());
+    let release_stall = Arc::new(Notify::new());
+
+    let srv = tokio::spawn(async move {
+        let mut out = Vec::new();
+        while let Some(frame) = rx_frames.recv().await {
+            if frame[0] >= 0x08 {
+                if let Ok(Some(SfuRequest::Attach(_))) = SfuRequest::decode(&frame) {
+                    attached_ev(1, 0, b"r1")
+                        .encode_frame_into(&mut out)
+                        .unwrap();
+                    let _ = srv_tx.send(out.clone());
+                }
+            }
+        }
+    });
+
+    let mut cfg = ClientConfig::new(
+        "127.0.0.1:4433",
+        "default:r1-stalled-tx",
+        Arc::new(StallConnector {
+            reader: std::sync::Mutex::new(Some(srv_rx)),
+            writer: tx_frames,
+            stall_next: Arc::clone(&stall_next),
+            entered_stall: Arc::clone(&entered_stall),
+            release_stall: Arc::clone(&release_stall),
+        }),
+    );
+    cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
+    let client = Client::new(cfg);
+    client.join().await.unwrap();
+
+    // Hold l.tx via a concurrent publish() stalled inside write_frame.
+    stall_next.store(true, Ordering::Release);
+    let pub_client = client.clone();
+    let pub_task = tokio::spawn(async move {
+        let _ = pub_client.publish(vec![]).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered_stall.notified())
+        .await
+        .expect("publish must acquire l.tx and stall in write_frame");
+
+    let stats_tracks = [TrackRxStats {
+        track_id: 7,
+        source_epoch: 1,
+        played_ms: 100,
+        ..Default::default()
+    }];
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_millis(750),
+        client.leave(Some((1, &stats_tracks, AudioHealthStats::default()))),
+    )
+    .await
+    .expect("leave(Some(final_stats)) must respect drain_deadline even while l.tx is held")
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_millis(750));
+
+    release_stall.notify_waiters();
+    let _ = pub_task.await;
+    srv.abort();
+}

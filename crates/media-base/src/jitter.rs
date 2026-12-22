@@ -358,11 +358,17 @@ impl JitterBuffer {
     }
 
     fn jitter_p95_ms(&self) -> u32 {
-        if self.transit_window.len() < 5 {
+        let n = self.transit_window.len();
+        if n < 5 {
             return 0;
         }
         let min = self.transit_window.iter().map(|&(_, t)| t).min().unwrap();
-        let mut d: Vec<i64> = self.transit_window.iter().map(|&(_, t)| t - min).collect();
+        let mut scratch = [0i64; WINDOW];
+        let count = n.min(WINDOW);
+        for (slot, &(_, t)) in scratch[..count].iter_mut().zip(self.transit_window.iter()) {
+            *slot = t - min;
+        }
+        let d = &mut scratch[..count];
         // Insertion sort: WINDOW is 100 (≤ ~5k swaps), and the generic slice sort costs
         // ~2 KB of code in the size-constrained build.
         for i in 1..d.len() {
