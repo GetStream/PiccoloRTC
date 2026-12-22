@@ -53,18 +53,19 @@ fi
 run_san() {
     local slug="$1"
     local name="$2"
-    local san_flag="$3"
+    shift 2
+    local san_flags=("$@")
     local out_bin="$TMPDIR_SAN/san_${slug}"
     local wrap_o="$TMPDIR_SAN/qa_opus_${slug}.o"
     echo "$name"
-    clang -g -O1 -std=c11 -Wall -Wextra -Werror -Wpedantic "$san_flag" \
+    clang -g -O1 -std=c11 -Wall -Wextra -Werror -Wpedantic "${san_flags[@]}" \
         -I"$ROOT/ios/PiccoloOpus/include" -I"$ROOT/third_party/opus-1.6.1/include" \
         -c "$OPUS_WRAP" -o "$wrap_o"
     if [[ "$OS" == "Darwin" ]]; then
-        clang "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" "$san_flag" \
+        clang "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" "${san_flags[@]}" \
             "$TEST_SRC" "$BRIDGE_SRC" "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
     else
-        clang "${COMMON_FLAGS[@]}" "$san_flag" \
+        clang "${COMMON_FLAGS[@]}" "${san_flags[@]}" \
             -x c -std=c11 "$TEST_SRC" -x none "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
     fi
     ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
@@ -73,7 +74,7 @@ run_san() {
     "$out_bin"
 }
 
-run_san "asan" "[3/4] Running ASan + UBSan..." "-fsanitize=address,undefined -fno-sanitize-recover=undefined"
-run_san "tsan" "[4/4] Running TSan..." "-fsanitize=thread"
+run_san "asan" "[3/4] Running ASan + UBSan..." -fsanitize=address,undefined -fno-sanitize-recover=undefined
+run_san "tsan" "[4/4] Running TSan..." -fsanitize=thread
 
 echo "All sanitizer checks passed."
