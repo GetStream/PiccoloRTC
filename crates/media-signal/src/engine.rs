@@ -971,6 +971,11 @@ impl SignalEngine {
 
         self.gen = self.gen.wrapping_add(1).max(1);
         let gen = self.gen;
+        let active_tracks = if tracks_rev > 0 || !tracks.is_empty() {
+            Some(tracks.as_slice())
+        } else {
+            None
+        };
         let mut frame = Vec::with_capacity(256);
         let mut sent_subs = attach_sub.is_some();
         let mut enc = SfuRequest::encode_attach_frame_into(
@@ -979,7 +984,7 @@ impl SignalEngine {
             self.cfg.include_metadata,
             self.cfg.e2ee,
             &self.cfg.codecs,
-            &tracks,
+            active_tracks,
             attach_sub.as_ref(),
             &mut frame,
         );
@@ -994,7 +999,7 @@ impl SignalEngine {
                 self.cfg.include_metadata,
                 self.cfg.e2ee,
                 &self.cfg.codecs,
-                &tracks,
+                active_tracks,
                 None,
                 &mut frame,
             );

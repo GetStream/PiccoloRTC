@@ -3066,7 +3066,12 @@ fn publish_option_to_json(o: &PublishOption) -> Value {
         "max_height": o.max_height,
         "max_fps": o.max_fps,
         "paused": o.paused,
-        "active_rids": o.active_rids,
+        "layers": o.layers.iter().map(|l| json!({
+            "rid": l.rid,
+            "active": l.active,
+            "max_bitrate_bps": l.max_bitrate_bps,
+        })).collect::<Vec<_>>(),
+        "degradation_preference": o.degradation_preference,
         "track_id": o.track_id,
     })
 }
@@ -3904,8 +3909,9 @@ mod tests {
             "peer-sess-1"
         );
         assert!(matches!(att1.mode, Some(AttachMode::Join(_))));
-        assert_eq!(att1.active_tracks.len(), 1);
-        assert_eq!(att1.active_tracks[0].layers[0].ssrc, host.local_ssrc());
+        let active = att1.active_tracks.as_deref().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc());
 
         attach_ok(
             &srv1,
@@ -4083,8 +4089,9 @@ mod tests {
         let SfuRequest::Attach(att) = wait_req(&mut srv.req_rx) else {
             panic!("expected Attach");
         };
-        assert_eq!(att.active_tracks.len(), 1);
-        assert_eq!(att.active_tracks[0].layers[0].ssrc, host.local_ssrc());
+        let active = att.active_tracks.as_deref().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc());
         host.close();
     }
 
@@ -5127,9 +5134,10 @@ mod tests {
         let SfuRequest::Attach(att2) = wait_req(&mut srv2.req_rx) else {
             panic!("expected reconnect Attach");
         };
-        assert_eq!(att2.active_tracks.len(), 1);
-        assert_eq!(att2.active_tracks[0].track_id, 2);
-        assert_eq!(att2.active_tracks[0].layers[0].ssrc, 21930);
+        let active2 = att2.active_tracks.as_deref().unwrap();
+        assert_eq!(active2.len(), 1);
+        assert_eq!(active2[0].track_id, 2);
+        assert_eq!(active2[0].layers[0].ssrc, 21930);
         let deadline = Instant::now() + Duration::from_secs(1);
         while host.active_pub_ssrc.load(Ordering::Acquire) != 21930 {
             assert!(

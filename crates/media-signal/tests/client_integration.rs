@@ -1368,7 +1368,7 @@ async fn stalled_writer_invalidates_link_and_reconnects() {
         .unwrap()
         .unwrap();
     match req2 {
-        SfuRequest::Attach(a) => assert_eq!(a.active_tracks.len(), 1),
+        SfuRequest::Attach(a) => assert_eq!(a.active_tracks.as_deref().map(<[_]>::len), Some(1)),
         other => panic!("expected reconnect Attach, got {other:?}"),
     }
     srv2.send_event(&attached_ev(1, 0, b"r2"));
@@ -1569,7 +1569,7 @@ async fn validation_rejects_bad_desired_state_and_live_seq_zero_or_policy() {
         async move { c.join().await }
     });
     match srv.req_rx.recv().await.unwrap() {
-        SfuRequest::Attach(a) => assert!(a.active_tracks.is_empty()),
+        SfuRequest::Attach(a) => assert!(a.active_tracks.as_deref().unwrap_or_default().is_empty()),
         other => panic!("expected Attach, got {other:?}"),
     }
     srv.send_event(&attached_ev(1, 0, b"r1"));
@@ -4106,8 +4106,9 @@ async fn attach_subscribe_cross_sfu_1rtt_zero_followup_subscribe() {
         .unwrap()
     {
         SfuRequest::Attach(a) => {
-            assert_eq!(a.active_tracks.len(), 1);
-            assert_eq!(a.active_tracks[0].track_type, TrackType::Video);
+            let active = a.active_tracks.as_deref().unwrap();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].track_type, TrackType::Video);
             let sub = a.subscribe.expect("expected Attach.subscribe");
             assert_eq!(sub.subscriptions.len(), 1);
             let s = &sub.subscriptions[0];

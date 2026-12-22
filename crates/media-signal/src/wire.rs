@@ -2,9 +2,7 @@
 
 use alloc::vec::Vec;
 
-use media_protocol::framing::{decode_flow_datagram, put_varint};
-
-use crate::{SignalError, MAX_MESSAGE_BYTES};
+use crate::{SignalError, FLOW_EPHEMERAL, MAX_MESSAGE_BYTES};
 
 /// Maximum length of a 64-bit unsigned LEB128 varint (matches Go `binary.MaxVarintLen64`).
 pub const MAX_UVARINT_LEN: usize = 10;
@@ -67,7 +65,7 @@ pub fn write_varint_frame_into(payload: &[u8], dst: &mut Vec<u8>) -> Result<(), 
     Ok(())
 }
 
-/// Clear `dst` and write `[quic_varint flow_id][payload]` into it.
+/// Clear `dst` and write `[flow_id (1 byte 0x00..=0x03)][payload]` into it.
 #[inline]
 pub fn encode_flow_into(
     flow_id: u64,
@@ -77,16 +75,30 @@ pub fn encode_flow_into(
     if payload.is_empty() {
         return Err(SignalError::InvalidFrameLength(0));
     }
+    if flow_id > FLOW_EPHEMERAL {
+        return Err(SignalError::Invalid("invalid flow id"));
+    }
     dst.clear();
-    put_varint(flow_id, dst)?;
+    dst.reserve(1 + payload.len());
+    dst.push(flow_id as u8);
     dst.extend_from_slice(payload);
     Ok(())
 }
 
-/// Decode `[quic_varint flow_id][payload]`.
+/// Decode canonical 1-byte `[flow_id (0x00..=0x03)][payload]`, rejecting
+/// multi-byte varint encodings and unregistered flow IDs.
 #[inline]
 pub fn decode_flow(datagram: &[u8]) -> Result<(u64, &[u8]), SignalError> {
-    Ok(decode_flow_datagram(datagram)?)
+    let (&first, rest) = datagram
+        .split_first()
+        .ok_or(SignalError::InvalidFrameLength(0))?;
+    if rest.is_empty() {
+        return Err(SignalError::InvalidFrameLength(0));
+    }
+    if first as u64 > FLOW_EPHEMERAL {
+        return Err(SignalError::Invalid("invalid flow id"));
+    }
+    Ok((first as u64, rest))
 }
 
 /// Incremental LEB128 length-prefixed frame reader for reliable streams.
@@ -346,7 +358,7 @@ mod tests {
             state
         };
 
-        // 1. Flow IDs 0x00..=0xFF round-trip byte-for-byte, and empty payload is rejected for all.
+        // 1. Registered flow IDs 0x00..=0x03 round-trip byte-for-byte; 0x04..=0xFF and empty payload are rejected.
         let mut dg = Vec::with_capacity(64);
         for flow in 0x00u64..=0xffu64 {
             assert_eq!(
@@ -354,10 +366,15 @@ mod tests {
                 Err(SignalError::InvalidFrameLength(0))
             );
             let payload = [flow as u8, 0xaa, 0x55];
-            encode_flow_into(flow, &payload, &mut dg).unwrap();
-            let (got_flow, got_body) = decode_flow(&dg).unwrap();
-            assert_eq!(got_flow, flow);
-            assert_eq!(got_body, payload.as_slice());
+            if flow <= FLOW_EPHEMERAL {
+                encode_flow_into(flow, &payload, &mut dg).unwrap();
+                let (got_flow, got_body) = decode_flow(&dg).unwrap();
+                assert_eq!(got_flow, flow);
+                assert_eq!(got_body, payload.as_slice());
+            } else {
+                assert!(encode_flow_into(flow, &payload, &mut dg).is_err());
+                assert!(decode_flow(&[flow as u8, 0xaa]).is_err());
+            }
         }
 
         // 2. Random byte-split feeding into VarintFrameReader::try_push over back-to-back frames.
@@ -490,5 +507,20 @@ mod tests {
             }
             let _ = decode_stats_report(&qbuf);
         }
+    }
+
+    #[test]
+    fn strict_one_byte_flow_ids() {
+        let mut buf = Vec::new();
+        for f in 0..=FLOW_EPHEMERAL {
+            encode_flow_into(f, &[0xaa, 0xbb], &mut buf).unwrap();
+            assert_eq!(buf[0], f as u8);
+            assert_eq!(decode_flow(&buf).unwrap(), (f, &[0xaa, 0xbb][..]));
+        }
+        assert!(encode_flow_into(FLOW_EPHEMERAL + 1, &[0xaa], &mut buf).is_err());
+        assert!(decode_flow(&[0x40, 0x00, 0x01]).is_err()); // non-canonical multi-byte varint
+        assert!(decode_flow(&[0x04, 0x01]).is_err()); // unregistered flow ID
+        assert!(decode_flow(&[0x00]).is_err()); // empty payload
+        assert!(decode_flow(&[]).is_err());
     }
 }

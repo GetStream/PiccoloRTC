@@ -7,6 +7,7 @@
 //! `FLOW_EPHEMERAL = 3`).
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -53,6 +54,7 @@ const STATS_BUCKET_CAP: u32 = 4;
 const STATS_REFILL_INTERVAL: Duration = Duration::from_millis(100);
 const TUNNEL_MEDIA_QUEUE_CAP: usize = 64;
 const TUNNEL_SIG_QUEUE_CAP: usize = 64;
+const MAX_PRE_SINK_UNI_FRAMES: usize = 16;
 
 #[inline]
 fn is_valid_rtp_header(pkt: &[u8]) -> bool {
@@ -168,6 +170,7 @@ pub trait MediaSink: Send + Sync {
 struct SinkSlot {
     sink: Option<Arc<dyn MediaSink>>,
     generation: u32,
+    pre_sink_uni: VecDeque<Vec<u8>>,
 }
 
 fn set_sink_slot(slot: &Arc<Mutex<SinkSlot>>, sink: Option<Arc<dyn MediaSink>>, generation: u32) {
@@ -188,7 +191,7 @@ fn set_sink_slot(slot: &Arc<Mutex<SinkSlot>>, sink: Option<Arc<dyn MediaSink>>, 
             s.on_generation_changed(generation);
         }
     }
-    let prev = {
+    let (prev, buffered_uni, deliver_to) = {
         let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if sink.is_some() && generation < guard.generation {
             return;
@@ -199,9 +202,23 @@ fn set_sink_slot(slot: &Arc<Mutex<SinkSlot>>, sink: Option<Arc<dyn MediaSink>>, 
         if generation > guard.generation {
             guard.generation = generation;
         }
-        core::mem::replace(&mut guard.sink, sink)
+        let deliver_to = sink.clone();
+        let buffered_uni = if deliver_to.is_some() && !guard.pre_sink_uni.is_empty() {
+            core::mem::take(&mut guard.pre_sink_uni)
+        } else {
+            if sink.is_none() {
+                guard.pre_sink_uni.clear();
+            }
+            VecDeque::new()
+        };
+        (core::mem::replace(&mut guard.sink, sink), buffered_uni, deliver_to)
     };
     drop(prev);
+    if let Some(s) = deliver_to {
+        for frame in buffered_uni {
+            s.on_uni_frame(&frame);
+        }
+    }
 }
 
 fn dispatch_media_flow(
@@ -294,6 +311,7 @@ impl QuicMediaConn {
         let sink = Arc::new(Mutex::new(SinkSlot {
             sink: None,
             generation: 0,
+            pre_sink_uni: VecDeque::new(),
         }));
         let (eph_tx, mut eph_rx) = tokio::sync::watch::channel::<Option<Bytes>>(None);
         let eph_sink = Arc::clone(&sink);
@@ -346,17 +364,26 @@ impl QuicMediaConn {
                 };
                 let sink = Arc::clone(&uni_sink);
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let res = tokio::time::timeout(
                         Duration::from_secs(10),
                         rs.read_to_end(crate::MAX_UNI_STREAM_MESSAGE_BYTES),
                     )
                     .await;
+                    // Release concurrency permit immediately after reading so a slow
+                    // sink callback cannot starve incoming uni-streams.
+                    drop(permit);
                     match res {
                         Ok(Ok(buf)) if !buf.is_empty() => {
                             let target = {
-                                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.sink.clone()
+                                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(s) = guard.sink.clone() {
+                                    Some(s)
+                                } else {
+                                    if guard.pre_sink_uni.len() < MAX_PRE_SINK_UNI_FRAMES {
+                                        guard.pre_sink_uni.push_back(buf.clone());
+                                    }
+                                    None
+                                }
                             };
                             if let Some(s) = target {
                                 s.on_uni_frame(&buf);
@@ -605,6 +632,7 @@ impl TunnelMediaConn {
         let sink = Arc::new(Mutex::new(SinkSlot {
             sink: None,
             generation: 0,
+            pre_sink_uni: VecDeque::new(),
         }));
         let (sig_tx, mut sig_rx) = mpsc::channel::<TunnelSigCmd>(TUNNEL_SIG_QUEUE_CAP);
         let (media_tx, mut media_rx) = mpsc::channel::<Bytes>(TUNNEL_MEDIA_QUEUE_CAP);
@@ -1683,5 +1711,30 @@ mod tests {
         assert_eq!(got[1], sig_frame);
         assert!(closed.load(Ordering::Acquire));
         tunnel.close();
+    }
+
+    #[test]
+    fn pre_sink_uni_frames_drain_fifo_on_set_sink() {
+        struct Recv(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl MediaSink for Recv {
+            fn on_uni_frame(&self, frame: &[u8]) {
+                self.0.lock().unwrap().push(frame.to_vec());
+            }
+        }
+        let slot = Arc::new(Mutex::new(SinkSlot {
+            sink: None,
+            generation: 0,
+            pre_sink_uni: VecDeque::new(),
+        }));
+        {
+            let mut g = slot.lock().unwrap();
+            g.pre_sink_uni.push_back(vec![0x25, 1]);
+            g.pre_sink_uni.push_back(vec![0x25, 2]);
+        }
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn MediaSink> = Arc::new(Recv(Arc::clone(&got)));
+        set_sink_slot(&slot, Some(sink), 1);
+        assert_eq!(*got.lock().unwrap(), vec![vec![0x25, 1], vec![0x25, 2]]);
+        assert!(slot.lock().unwrap().pre_sink_uni.is_empty());
     }
 }

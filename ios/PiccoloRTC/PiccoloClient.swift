@@ -36,6 +36,9 @@ public final class PiccoloClient: @unchecked Sendable {
         var closed = false
         var isDraining = false
         var drainPending = false
+        var externalNetworkWatcherActive = false
+        var lastNetworkChangedNs: UInt64 = 0
+        var pendingUniCompletion: ((Error?) -> Void)?
 
         init(
             handle: OpaquePointer,
@@ -105,6 +108,7 @@ public final class PiccoloClient: @unchecked Sendable {
 
             repeat {
                 drainPending = false
+                var coalescedCustom: [CallEvent] = []
 
                 while !closed {
                     let kind = qa_signal_poll_command(handle, &cmd)
@@ -125,10 +129,12 @@ public final class PiccoloClient: @unchecked Sendable {
                             callbackQueue.async { cb(err) }
                         }
                     case Int32(QA_SIGNAL_CMD_SEND_UNI_STREAM.rawValue):
-                        transport.sendUniStream(linkID: cmd.link_id, data: payload)
+                        let cb = pendingUniCompletion
+                        pendingUniCompletion = nil
+                        transport.sendUniStream(linkID: cmd.link_id, data: payload, completion: cb)
                     case Int32(QA_SIGNAL_CMD_CUSTOM_EVENT.rawValue):
                         if let ev = CallEvent.decodeCustomEvent(bytes: payload) {
-                            emitEvent(ev)
+                            coalescedCustom.append(ev)
                         }
                     case Int32(QA_SIGNAL_CMD_SEND_DATAGRAM.rawValue):
                         let result = transport.sendDatagram(linkID: cmd.link_id, data: payload)
@@ -195,14 +201,24 @@ public final class PiccoloClient: @unchecked Sendable {
                                 }
                             }
                         }
-                        emitEvent(ev)
                         if case .closed = ev {
+                            for custom in coalescedCustom {
+                                emitEvent(custom)
+                            }
+                            coalescedCustom.removeAll()
+                            emitEvent(ev)
                             shutdownTerminal()
                             broke = true
                             break
                         }
+                        emitEvent(ev)
                     }
                     if broke { break }
+                }
+                if !coalescedCustom.isEmpty {
+                    for custom in coalescedCustom {
+                        emitEvent(custom)
+                    }
                 }
             } while drainPending && !closed
         }
@@ -635,11 +651,30 @@ public final class PiccoloClient: @unchecked Sendable {
         }
     }
 
+    func setExternalNetworkWatcherActive(_ active: Bool) {
+        let c = core
+        let eq = engineQueue
+        eq.async {
+            guard !c.closed else { return }
+            c.externalNetworkWatcherActive = active
+            if active {
+                c.transport.stopPathMonitor()
+            } else {
+                c.transport.startPathMonitor()
+            }
+        }
+    }
+
     public func networkChanged() {
         let c = core
         let eq = engineQueue
         eq.async {
             guard !c.closed else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if c.lastNetworkChangedNs != 0 && (nowNs &- c.lastNetworkChangedNs) < 200_000_000 {
+                return
+            }
+            c.lastNetworkChangedNs = nowNs
             qa_signal_network_changed(c.handle, c.nowMs())
             c.drain(engineQueue: eq)
         }
@@ -763,25 +798,49 @@ public final class PiccoloClient: @unchecked Sendable {
         guard data.count <= 256 * 1024 else {
             throw PiccoloError.invalidArgument("reliable event data exceeds 262144 bytes")
         }
-        try await onEngineQueueAsync { core, eq in
-            guard !core.closed else { throw PiccoloError.closed }
-            let rc = name.withCString { namePtr in
-                data.withUnsafeBytes { raw in
-                    qa_signal_send_event(
-                        core.handle,
-                        namePtr,
-                        raw.bindMemory(to: UInt8.self).baseAddress,
-                        raw.count,
-                        true
-                    )
+        let c = core
+        let eq = engineQueue
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            eq.async {
+                guard !c.closed else {
+                    cont.resume(throwing: PiccoloError.closed)
+                    return
                 }
+                var handedOff = false
+                c.pendingUniCompletion = { err in
+                    if let err {
+                        cont.resume(throwing: err)
+                    } else {
+                        cont.resume()
+                    }
+                }
+                let rc = name.withCString { namePtr in
+                    data.withUnsafeBytes { raw in
+                        qa_signal_send_event(
+                            c.handle,
+                            namePtr,
+                            raw.bindMemory(to: UInt8.self).baseAddress,
+                            raw.count,
+                            true
+                        )
+                    }
+                }
+                guard rc == QA_SIGNAL_OK else {
+                    c.pendingUniCompletion = nil
+                    if rc == -3 { cont.resume(throwing: PiccoloError.closed); return }
+                    if rc == -1 { cont.resume(throwing: PiccoloError.invalidArgument("invalid custom event")); return }
+                    cont.resume(throwing: PiccoloError.invalidState)
+                    return
+                }
+                c.drain(engineQueue: eq)
+                if let leftover = c.pendingUniCompletion {
+                    c.pendingUniCompletion = nil
+                    leftover(nil)
+                } else {
+                    handedOff = true
+                }
+                _ = handedOff
             }
-            guard rc == QA_SIGNAL_OK else {
-                if rc == -3 { throw PiccoloError.closed }
-                if rc == -1 { throw PiccoloError.invalidArgument("invalid custom event") }
-                throw PiccoloError.invalidState
-            }
-            core.drain(engineQueue: eq)
         }
     }
 

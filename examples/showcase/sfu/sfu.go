@@ -702,7 +702,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 	}
 	sess.resumeToken = h.issueResumeToken(sid)
 
-	accepted, remoteMutes := h.filterTracksLocked(sess, att.ActiveTracks)
+	accepted, remoteMutes := h.filterTracksLocked(sess, att.GetActiveTracks().GetTracks())
 	sess.tracks = accepted
 
 	if att.Subscribe != nil {
@@ -784,7 +784,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach,
 	tracksChanged := false
 	var remoteMutes []*piccolopb.RemoteMute
 	if att.ActiveTracks != nil {
-		accepted, rm := h.filterTracksLocked(sess, att.ActiveTracks)
+		accepted, rm := h.filterTracksLocked(sess, att.ActiveTracks.Tracks)
 		remoteMutes = rm
 		if !tracksEqual(sess.tracks, accepted) {
 			sess.tracks = accepted

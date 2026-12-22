@@ -1054,13 +1054,18 @@ impl ClientInner {
         let (send_res, attach_sent_subs) = {
             let mut tx = lnk.tx.lock().await;
             let mut sent_subs = attach_sub.is_some();
+            let active_tracks = if tracks_rev > 0 || !tracks.is_empty() {
+                Some(&*tracks)
+            } else {
+                None
+            };
             let mut enc = SfuRequest::encode_attach_frame_into(
                 Some(&mode),
                 gen,
                 self.cfg.include_metadata,
                 self.cfg.e2ee,
                 &self.cfg.codecs,
-                &tracks,
+                active_tracks,
                 attach_sub.as_ref(),
                 tx.prepare_buf(),
             );
@@ -1074,7 +1079,7 @@ impl ClientInner {
                     self.cfg.include_metadata,
                     self.cfg.e2ee,
                     &self.cfg.codecs,
-                    &tracks,
+                    active_tracks,
                     None,
                     tx.prepare_buf(),
                 );

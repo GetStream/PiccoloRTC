@@ -47,7 +47,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         var connection: NWConnection?
         var datagramConnection: NWConnection?
         var verifyContext: PiccoloTLSVerifyContext?
-        var uniStreams: [ObjectIdentifier: (NWConnection, DispatchWorkItem)] = [:]
+        var uniStreams: [ObjectIdentifier: (NWConnection, DispatchWorkItem, ((Error?) -> Void)?)] = [:]
         /// Keys of peer-initiated streams in `uniStreams`; only these count against the advertised inbound cap.
         var inboundUniStreams: Set<ObjectIdentifier> = []
         var usableDatagramSize: Int = 0
@@ -126,11 +126,16 @@ final class PiccoloTransportManager: @unchecked Sendable {
         monitor = m
     }
 
-    func stopAll() {
+    func stopPathMonitor() {
         pendingPathWork?.cancel()
         pendingPathWork = nil
         monitor?.cancel()
         monitor = nil
+        lastPathKey = nil
+    }
+
+    func stopAll() {
+        stopPathMonitor()
         onConnected = nil
         onClosed = nil
         onStreamBytes = nil
@@ -253,7 +258,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         }
     }
 
-    func sendUniStream(linkID: UInt32, data: Data) {
+    func sendUniStream(linkID: UInt32, data: Data, completion: ((Error?) -> Void)? = nil) {
         guard let link = links[linkID],
               let group = link.group,
               let verifyContext = link.verifyContext,
@@ -262,6 +267,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
               !data.isEmpty,
               data.count <= Self.maxUniStreamBytes,
               link.uniStreams.count - link.inboundUniStreams.count < Self.maxIncomingUniStreams else {
+            completion?(PiccoloError.transportFailed("uni-stream unavailable"))
             return
         }
         let uniOpts = NWProtocolQUIC.Options(alpn: [Self.alpn])
@@ -271,28 +277,34 @@ final class PiccoloTransportManager: @unchecked Sendable {
         sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv13)
         sec_protocol_options_set_tls_server_name(sec, link.host)
         verifyContext.apply(toSecurityOptions: sec)
-        guard let uni = group.extract(using: uniOpts) else { return }
+        guard let uni = group.extract(using: uniOpts) else {
+            completion?(PiccoloError.transportFailed("uni-stream extract failed"))
+            return
+        }
         let key = ObjectIdentifier(uni)
         let timer = DispatchWorkItem { [weak self, weak link] in
             guard let self, let link else { return }
-            self.finishUniStream(link: link, key: key)
+            self.finishUniStream(link: link, key: key, error: PiccoloError.transportFailed("uni-stream timed out"))
         }
-        link.uniStreams[key] = (uni, timer)
+        link.uniStreams[key] = (uni, timer, completion)
         queue.asyncAfter(deadline: .now() + Self.uniStreamTimeout, execute: timer)
         uni.stateUpdateHandler = { [weak self, weak link] state in
             guard let self, let link else { return }
             switch state {
-            case .failed, .cancelled:
-                self.finishUniStream(link: link, key: key)
+            case let .failed(err):
+                self.finishUniStream(link: link, key: key, error: PiccoloError.transportFailed(err.localizedDescription))
+            case .cancelled:
+                self.finishUniStream(link: link, key: key, error: PiccoloError.transportFailed("uni-stream cancelled"))
             default:
                 break
             }
         }
         uni.start(queue: queue)
         let ctx = NWConnection.ContentContext(identifier: "uni-event", priority: 0.5, isFinal: true)
-        uni.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { [weak self, weak link] _ in
+        uni.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { [weak self, weak link] error in
             guard let self, let link else { return }
-            self.finishUniStream(link: link, key: key)
+            let mapped = error.map { PiccoloError.transportFailed($0.localizedDescription) }
+            self.finishUniStream(link: link, key: key, error: mapped)
         })
     }
 
@@ -308,7 +320,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
             guard let self, let link else { return }
             self.finishUniStream(link: link, key: key)
         }
-        link.uniStreams[key] = (conn, timer)
+        link.uniStreams[key] = (conn, timer, nil)
         link.inboundUniStreams.insert(key)
         queue.asyncAfter(deadline: .now() + Self.uniStreamTimeout, execute: timer)
         conn.stateUpdateHandler = { [weak self, weak link] state in
@@ -351,12 +363,13 @@ final class PiccoloTransportManager: @unchecked Sendable {
         }
     }
 
-    private func finishUniStream(link: LinkHandle, key: ObjectIdentifier) {
-        guard let (conn, timer) = link.uniStreams.removeValue(forKey: key) else { return }
+    private func finishUniStream(link: LinkHandle, key: ObjectIdentifier, error: Error? = nil) {
+        guard let (conn, timer, completion) = link.uniStreams.removeValue(forKey: key) else { return }
         link.inboundUniStreams.remove(key)
         timer.cancel()
         conn.stateUpdateHandler = nil
         conn.cancel()
+        completion?(error)
     }
 
     private static func isTunneledMediaFrame(_ data: Data, transport: TransportKind) -> Bool {
@@ -784,10 +797,11 @@ final class PiccoloTransportManager: @unchecked Sendable {
         let unis = Array(link.uniStreams.values)
         link.uniStreams.removeAll()
         link.inboundUniStreams.removeAll()
-        for (uConn, uTimer) in unis {
+        for (uConn, uTimer, uCompletion) in unis {
             uTimer.cancel()
             uConn.stateUpdateHandler = nil
             uConn.cancel()
+            uCompletion?(PiccoloError.closed)
         }
 
         let conn = link.connection

@@ -560,10 +560,23 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         postEvent(h, gen, event)
     }
 
+    private fun isDroppable(event: CallEvent): Boolean =
+        event is CallEvent.CustomEvent || event is CallEvent.StateUpdated
+
     private fun postEvent(h: Long, gen: Long, event: CallEvent) {
         val scheduled = synchronized(closeLock) {
             if (h == 0L || handle != h || lifecycleGen.get() != gen) return
             synchronized(pendingEvents) {
+                if (pendingEvents.size >= MAX_PENDING_EVENTS) {
+                    val dropIdx = pendingEvents.indexOfFirst { it.second is CallEvent.CustomEvent }
+                        .takeIf { it >= 0 }
+                        ?: pendingEvents.indexOfFirst { isDroppable(it.second) }
+                    if (dropIdx >= 0) {
+                        pendingEvents.removeAt(dropIdx)
+                    } else if (isDroppable(event)) {
+                        return
+                    }
+                }
                 pendingEvents.addLast(gen to event)
             }
             drainScheduled.compareAndSet(false, true)
@@ -622,6 +635,10 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             }
             synchronized(pendingEvents) { pendingEvents.clear() }
         }
+    }
+
+    companion object {
+        private const val MAX_PENDING_EVENTS = 256
     }
 
     internal fun currentLifecycleGenForTest(): Long = lifecycleGen.get()

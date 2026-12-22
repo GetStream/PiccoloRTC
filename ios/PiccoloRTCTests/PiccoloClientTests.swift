@@ -475,4 +475,59 @@ final class PiccoloClientTests: XCTestCase {
         XCTAssertNotNil(fragBytes.range(of: fragMarker), "Expected 0x30 FrameFragment for 5000-byte TCP event")
         XCTAssertNotNil(fragBytes.range(of: Data(largeName.utf8)), "Expected event name inside fragment stream")
     }
+
+    func testCoalescedAttachedAndCustomEventPreserveWireOrder() async throws {
+        let received = ClientTestBox<[String]>([])
+        let attachedThenCustom = expectation(description: "attached before custom event")
+        let client = try PiccoloClient(
+            options: ClientOptions(transportMode: .tcp),
+            callbacks: ClientCallbacks(
+                onEvent: { ev in
+                    switch ev {
+                    case .attached:
+                        received.withValue { $0.append("attached") }
+                    case let .customEvent(name, _):
+                        received.withValue {
+                            $0.append("custom:\(name)")
+                            if $0.count >= 2 {
+                                attachedThenCustom.fulfill()
+                            }
+                        }
+                    default:
+                        break
+                    }
+                },
+                tokenProvider: { _, done in done(Data("jwt-tok".utf8)) }
+            )
+        )
+        let loopback = try makeLoopback(queue: client.engineQueue)
+        defer { loopback.close() }
+        defer { Task { await client.leave() } }
+
+        let linkID = attachLoopback(client: client, loopback: loopback, linkConnected: true)
+        let attachedFrame = encodeAttachedFrame()
+        let evName = "welcome"
+        let evPayload = Data([UInt8(evName.utf8.count)]) + Data(evName.utf8) + Data("hi".utf8)
+        let customFrame = encodeFrame(type: 0x25, payload: evPayload)
+        var coalesced = attachedFrame
+        coalesced.append(customFrame)
+
+        client.engineQueue.async {
+            coalesced.withUnsafeBytes { raw in
+                qa_signal_on_stream_bytes(
+                    client.core.handle, linkID,
+                    raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                    client.core.nowMs()
+                )
+            }
+            client.core.drain(engineQueue: client.engineQueue)
+        }
+        await fulfillment(of: [attachedThenCustom], timeout: 3.0)
+        let order = received.value
+        let attIdx = order.firstIndex(of: "attached")
+        let evIdx = order.firstIndex(of: "custom:welcome")
+        XCTAssertNotNil(attIdx)
+        XCTAssertNotNil(evIdx)
+        XCTAssertLessThan(attIdx ?? .max, evIdx ?? -1, "Attached must be delivered before coalesced CustomEvent; got \(order)")
+    }
 }

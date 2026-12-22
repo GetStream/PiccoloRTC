@@ -55,4 +55,43 @@ final class NetworkWatcherTests: XCTestCase {
         XCTAssertFalse(watcher.evaluatePathTransition(satisfied: true, fingerprint: "wifi:en0", expectedGen: newGen))
         XCTAssertTrue(watcher.evaluatePathTransition(satisfied: true, fingerprint: "cellular:pdp_ip0", expectedGen: newGen))
     }
+
+    func testClientWatcherSuppressesInternalMonitorAndCoalescesRapidChanges() throws {
+        let client = try PiccoloClient(options: ClientOptions(transportMode: .tcp, allowCrossHostMigrate: true))
+        let watcher = NetworkWatcher(client: client, observeForeground: false)
+        watcher.start()
+        let activeExp = expectation(description: "external watcher active")
+        client.engineQueue.async {
+            XCTAssertTrue(client.core.externalNetworkWatcherActive)
+            activeExp.fulfill()
+        }
+        wait(for: [activeExp], timeout: 2.0)
+
+        // Rapid back-to-back networkChanged() calls must coalesce within 200ms.
+        client.networkChanged()
+        let firstExp = expectation(description: "first timestamp recorded")
+        var firstTs: UInt64 = 0
+        client.engineQueue.async {
+            firstTs = client.core.lastNetworkChangedNs
+            firstExp.fulfill()
+        }
+        wait(for: [firstExp], timeout: 2.0)
+        XCTAssertNotEqual(firstTs, 0)
+
+        client.networkChanged()
+        let secondExp = expectation(description: "second call coalesced")
+        client.engineQueue.async {
+            XCTAssertEqual(client.core.lastNetworkChangedNs, firstTs)
+            secondExp.fulfill()
+        }
+        wait(for: [secondExp], timeout: 2.0)
+
+        watcher.stop()
+        let inactiveExp = expectation(description: "external watcher inactive")
+        client.engineQueue.async {
+            XCTAssertFalse(client.core.externalNetworkWatcherActive)
+            inactiveExp.fulfill()
+        }
+        wait(for: [inactiveExp], timeout: 2.0)
+    }
 }

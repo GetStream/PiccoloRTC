@@ -13,6 +13,7 @@ public final class NetworkWatcher: @unchecked Sendable {
     private let onNetworkChanged: @Sendable () -> Void
     private let observeForeground: Bool
     private let useSystemMonitor: Bool
+    private weak var linkedClient: PiccoloClient?
 
     private var lock = os_unfair_lock()
     private var monitor: NWPathMonitor?
@@ -37,6 +38,7 @@ public final class NetworkWatcher: @unchecked Sendable {
         self.init(observeForeground: observeForeground) { [weak client] in
             client?.networkChanged()
         }
+        self.linkedClient = client
     }
 
     deinit {
@@ -94,6 +96,7 @@ public final class NetworkWatcher: @unchecked Sendable {
         #endif
 
         os_unfair_lock_unlock(&lock)
+        linkedClient?.setExternalNetworkWatcherActive(true)
         createdMonitor?.start(queue: queue)
     }
 
@@ -109,6 +112,7 @@ public final class NetworkWatcher: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
 
         m?.cancel()
+        linkedClient?.setExternalNetworkWatcherActive(false)
         if let obs {
             NotificationCenter.default.removeObserver(obs)
         }

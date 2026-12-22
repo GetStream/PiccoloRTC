@@ -319,4 +319,18 @@ final class PiccoloTransportTests: XCTestCase {
         wait(for: [done], timeout: 2.0)
         XCTAssertFalse(closedCalled.value)
     }
+
+    func testSendUniStreamUnavailableInvokesCompletionWithError() {
+        let manager = PiccoloTransportManager(queue: queue, pinnedAnchor: nil)
+        let exp = expectation(description: "completion called with error")
+        let gotErr = LockedBox<Error?>(nil)
+        queue.async {
+            manager.sendUniStream(linkID: 999, data: Data([0x14, 0x01, 0x61])) { err in
+                gotErr.value = err
+                exp.fulfill()
+            }
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertNotNil(gotErr.value, "sendUniStream must report failure via completion instead of silently succeeding")
+    }
 }

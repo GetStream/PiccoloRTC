@@ -36,7 +36,7 @@ pub const MAX_PUBLISH_OPTIONS_PER_FRAME: usize = 64;
 pub const MAX_CODECS_PER_FRAME: usize = 32;
 /// Maximum roles decoded from a single `ParticipantMetadata`.
 pub const MAX_ROLES_PER_FRAME: usize = 32;
-/// Maximum active RIDs decoded from a single `PublishOption`.
+/// Maximum active RIDs or publish layers decoded from a single `PublishOption`.
 pub const MAX_ACTIVE_RIDS_PER_FRAME: usize = 16;
 /// Maximum u32 entries decoded from a single repeated u32 field.
 pub const MAX_U32_LIST_PER_FRAME: usize = 2048;
@@ -859,7 +859,7 @@ impl SfuRequest {
         include_metadata: bool,
         e2ee: bool,
         codecs: &[CodecId],
-        active_tracks: &[Track],
+        active_tracks: Option<&[Track]>,
         subscribe: Option<&Subscribe>,
         dst: &mut Vec<u8>,
     ) -> Result<(), SignalError> {
@@ -951,7 +951,7 @@ fn encode_attach_fields(
     include_metadata: bool,
     e2ee: bool,
     codecs: &[CodecId],
-    active_tracks: &[Track],
+    active_tracks: Option<&[Track]>,
     subscribe: Option<&Subscribe>,
     dst: &mut Vec<u8>,
 ) {
@@ -966,8 +966,12 @@ fn encode_attach_fields(
         }
         finish_len_delimited(p, dst);
     }
-    for tr in active_tracks {
-        put_msg!(7, tr, dst);
+    if let Some(tracks) = active_tracks {
+        let p = begin_len_delimited(7, dst);
+        for tr in tracks {
+            put_msg!(1, tr, dst);
+        }
+        finish_len_delimited(p, dst);
     }
     if let Some(sub) = subscribe {
         put_msg!(8, sub, dst);
@@ -1214,7 +1218,7 @@ pub struct Attach {
     pub include_metadata: bool,
     pub e2ee: bool,
     pub codecs: Vec<CodecId>,
-    pub active_tracks: Vec<Track>,
+    pub active_tracks: Option<Vec<Track>>,
     pub subscribe: Option<Subscribe>,
 }
 
@@ -1226,7 +1230,7 @@ impl Attach {
             self.include_metadata,
             self.e2ee,
             &self.codecs,
-            &self.active_tracks,
+            self.active_tracks.as_deref(),
             self.subscribe.as_ref(),
             dst,
         );
@@ -1285,10 +1289,13 @@ impl Attach {
                     _ => return Err(ProtoError::InvalidWireType(wt)),
                 },
                 7 => {
-                    check_vec_cap(self.active_tracks.len(), MAX_TRACKS_PER_LIST)?;
-                    charge_budget(budget, core::mem::size_of::<Track>())?;
-                    self.active_tracks
-                        .push(Track::decode_at(r.bytes_val(wt)?, next, budget)?);
+                    let sub = r.bytes_val(wt)?;
+                    let tl = self.active_tracks.get_or_insert_with(Vec::new);
+                    let mut list = TrackList {
+                        tracks: core::mem::take(tl),
+                    };
+                    list.merge(sub, next, budget)?;
+                    *tl = list.tracks;
                 }
                 8 => {
                     let sub = r.bytes_val(wt)?;
@@ -1823,6 +1830,79 @@ impl Layer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PublishLayer {
+    pub rid: String,
+    pub active: bool,
+    pub max_bitrate_bps: u32,
+    pub scale_resolution_down_by: f32,
+    pub scalability_mode: String,
+}
+
+impl Eq for PublishLayer {}
+
+impl PublishLayer {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_str_field(1, &self.rid, dst);
+        put_bool_field(2, self.active, dst);
+        put_u32_field(3, self.max_bitrate_bps, dst);
+        if self.scale_resolution_down_by != 0.0 {
+            put_tag(4, WT_FIXED32, dst);
+            dst.extend_from_slice(&self.scale_resolution_down_by.to_bits().to_le_bytes());
+        }
+        put_str_field(5, &self.scalability_mode, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize) -> Result<Self, ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => m.rid = String::from(r.str_val(wt)?),
+                2 => m.active = r.bool_val(wt)?,
+                3 => m.max_bitrate_bps = r.u32_val(wt)?,
+                4 => {
+                    if wt != WT_FIXED32 {
+                        return Err(ProtoError::InvalidWireType(wt));
+                    }
+                    m.scale_resolution_down_by = f32::from_bits(r.read_fixed32()?);
+                }
+                5 => m.scalability_mode = String::from(r.str_val(wt)?),
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioBitrate {
+    pub profile: u32,
+    pub max_bitrate_bps: u32,
+}
+
+impl AudioBitrate {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.profile, dst);
+        put_u32_field(2, self.max_bitrate_bps, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize) -> Result<Self, ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut m = Self::default();
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => m.profile = r.u32_val(wt)?,
+                2 => m.max_bitrate_bps = r.u32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(m)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PublishOption {
     pub track_type: TrackType,
@@ -1832,8 +1912,10 @@ pub struct PublishOption {
     pub max_height: u32,
     pub max_fps: u32,
     pub paused: bool,
-    pub active_rids: Vec<String>,
+    pub layers: Vec<PublishLayer>,
     pub track_id: u32,
+    pub audio_bitrates: Vec<AudioBitrate>,
+    pub degradation_preference: u32,
 }
 
 impl PublishOption {
@@ -1845,10 +1927,14 @@ impl PublishOption {
         put_u32_field(5, self.max_height, dst);
         put_u32_field(6, self.max_fps, dst);
         put_bool_field(7, self.paused, dst);
-        for rid in &self.active_rids {
-            put_str_always(8, rid, dst);
+        for l in &self.layers {
+            put_msg!(8, l, dst);
         }
         put_u32_field(9, self.track_id, dst);
+        for a in &self.audio_bitrates {
+            put_msg!(10, a, dst);
+        }
+        put_u32_field(11, self.degradation_preference, dst);
     }
     fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
         let mut m = Self::default();
@@ -1856,7 +1942,7 @@ impl PublishOption {
         Ok(m)
     }
     fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
-        let _ = check_depth(depth)?;
+        let next = check_depth(depth)?;
         let mut r = Reader::new(buf);
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
@@ -1869,12 +1955,24 @@ impl PublishOption {
                 6 => self.max_fps = r.u32_val(wt)?,
                 7 => self.paused = r.bool_val(wt)?,
                 8 => {
-                    check_vec_cap(self.active_rids.len(), MAX_ACTIVE_RIDS_PER_FRAME)?;
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, core::mem::size_of::<String>() + s.len())?;
-                    self.active_rids.push(String::from(s));
+                    check_vec_cap(self.layers.len(), MAX_ACTIVE_RIDS_PER_FRAME)?;
+                    let l = PublishLayer::decode_at(r.bytes_val(wt)?, next)?;
+                    charge_budget(
+                        budget,
+                        core::mem::size_of::<PublishLayer>()
+                            + l.rid.len()
+                            + l.scalability_mode.len(),
+                    )?;
+                    self.layers.push(l);
                 }
                 9 => self.track_id = r.u32_val(wt)?,
+                10 => {
+                    check_vec_cap(self.audio_bitrates.len(), 8)?;
+                    charge_budget(budget, core::mem::size_of::<AudioBitrate>())?;
+                    self.audio_bitrates
+                        .push(AudioBitrate::decode_at(r.bytes_val(wt)?, next)?);
+                }
+                11 => self.degradation_preference = r.u32_val(wt)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -2424,8 +2522,20 @@ mod tests {
                     max_height: 720,
                     max_fps: 30,
                     paused: false,
-                    active_rids: vec!["q".into(), "h".into()],
+                    layers: vec![
+                        PublishLayer {
+                            rid: "q".into(),
+                            active: true,
+                            ..Default::default()
+                        },
+                        PublishLayer {
+                            rid: "h".into(),
+                            active: true,
+                            ..Default::default()
+                        },
+                    ],
                     track_id: 7,
+                    ..Default::default()
                 }],
             }),
             remote_mutes: vec![RemoteMute {
@@ -2489,10 +2599,10 @@ mod tests {
                 include_metadata: true,
                 e2ee: true,
                 codecs: vec![CodecId::Opus, CodecId::Vp8, CodecId::H264],
-                active_tracks: vec![track.clone()],
+                active_tracks: Some(vec![track.clone()]),
                 subscribe: None,
             }),
-            "1018022001280132030102033a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b0a390a03aabbcc120e64656661756c743a63616c6c2d311a06757369642d31221a0a04727573741205302e312e301a03696f7322066970686f6e65",
+            "1018022001280132030102033a3e0a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b0a390a03aabbcc120e64656661756c743a63616c6c2d311a06757369642d31221a0a04727573741205302e312e301a03696f7322066970686f6e65",
         );
 
         assert_req_golden(
@@ -2550,7 +2660,7 @@ mod tests {
                 e2ee_enabled: true,
                 session_update: Some(dir.clone()),
             }),
-            "200a06736573732d31120210201878200b2d040302013500f153653801424a0a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
+            "200a06736573732d31120210201878200b2d040302013500f15365380142520a040801100112220a20080210021880ea3020800a28d005301e42050a0171100142050a0168100148071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
         );
 
         assert_ev_golden(
@@ -2601,7 +2711,7 @@ mod tests {
 
         assert_ev_golden(
             &SfuEvent::SessionUpdate(dir),
-            "220a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
+            "220a040801100112220a20080210021880ea3020800a28d005301e42050a0171100142050a0168100148071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
         );
 
         assert_ev_golden(
@@ -3385,6 +3495,21 @@ mod tests {
             }
             let _ = SfuEvent::decode(&scratch);
             let _ = SfuRequest::decode(&scratch);
+        }
+    }
+
+    #[test]
+    fn attach_active_tracks_presence_roundtrip() {
+        for tracks in [None, Some(Vec::new()), Some(vec![sample_track()])] {
+            let att = SfuRequest::Attach(Attach {
+                generation: 7,
+                active_tracks: tracks.clone(),
+                ..Default::default()
+            });
+            let mut raw = Vec::new();
+            att.encode_frame_into(&mut raw).unwrap();
+            let decoded = SfuRequest::decode(&raw).unwrap().unwrap();
+            assert!(matches!(decoded, SfuRequest::Attach(a) if a.active_tracks == tracks));
         }
     }
 }

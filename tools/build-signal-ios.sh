@@ -19,7 +19,7 @@ for t in aarch64-apple-ios aarch64-apple-ios-sim; do
   echo "== $t"
   cargo rustc -q -p media-signal-ffi --lib --crate-type=staticlib \
     --no-default-features --features bare --profile size \
-    --target "$t" --target-dir "$TD"
+    --target "$t" --target-dir "$TD" -- -C force-unwind-tables=no
 done
 
 W="$TD/xcf"

@@ -271,7 +271,17 @@ pub fn format_session_update(dir: &SessionUpdate) -> String {
             w.kv_u32("max_height", o.max_height);
             w.kv_u32("max_fps", o.max_fps);
             w.kv_bool("paused", o.paused);
-            w.kv_str_slice("active_rids", &o.active_rids);
+            w.key("layers");
+            w.begin_arr();
+            for l in &o.layers {
+                w.begin_obj();
+                w.kv_str("rid", &l.rid);
+                w.kv_bool("active", l.active);
+                w.kv_u32("max_bitrate_bps", l.max_bitrate_bps);
+                w.end_obj();
+            }
+            w.end_arr();
+            w.kv_u32("degradation_preference", o.degradation_preference);
             w.end_obj();
         }
         w.end_arr();
