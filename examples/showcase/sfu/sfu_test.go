@@ -1,0 +1,662 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/GetStream/getstream-go-webrtc/quicmedia"
+	"github.com/GetStream/getstream-go-webrtc/signalv2"
+	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	"github.com/pion/rtcp"
+	"github.com/thesyncim/gopus"
+)
+
+type showcaseEnv struct {
+	ca      *devCA
+	hub     *Hub
+	aria    *AriaPeer
+	ctrlSrv *httptest.Server
+}
+
+func startShowcaseEnv(t *testing.T) *showcaseEnv {
+	t.Helper()
+
+	ca, err := newDevCA()
+	if err != nil {
+		t.Fatalf("newDevCA: %v", err)
+	}
+	hub, err := NewHub("default:test-showcase", "127.0.0.1:0", "127.0.0.1:0", ca)
+	if err != nil {
+		t.Fatalf("NewHub: %v", err)
+	}
+	ctrlSrv := httptest.NewServer(newControlHandler(hub, ca))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	aria, err := StartAriaPeer(ctx, hub.Node("sfu-a").Addr(), "default:test-showcase", ca, hub)
+	if err != nil {
+		ctrlSrv.Close()
+		hub.Close()
+		t.Fatalf("StartAriaPeer: %v", err)
+	}
+
+	env := &showcaseEnv{
+		ca:      ca,
+		hub:     hub,
+		aria:    aria,
+		ctrlSrv: ctrlSrv,
+	}
+	t.Cleanup(func() {
+		aria.Close()
+		ctrlSrv.Close()
+		hub.Close()
+	})
+	return env
+}
+
+func (e *showcaseEnv) getStatus(t *testing.T) statusResponseJSON {
+	t.Helper()
+	resp, err := http.Get(e.ctrlSrv.URL + "/status")
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /status status=%d", resp.StatusCode)
+	}
+	var st statusResponseJSON
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /status: %v", err)
+	}
+	return st
+}
+
+func (e *showcaseEnv) postJSON(t *testing.T, path string, body any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", path, err)
+	}
+	resp, err := http.Post(e.ctrlSrv.URL+path, "application/json", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST %s status=%d body=%s", path, resp.StatusCode, string(respBytes))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		t.Fatalf("decode %s: %v", path, err)
+	}
+	return out
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+type telemetryEvent struct {
+	Seq               uint32 `json:"seq"`
+	DominantSpeakerID uint32 `json:"dominant_speaker_id"`
+	Participants      []struct {
+		ParticipantID uint32 `json:"participant_id"`
+		ConnQuality   uint8  `json:"conn_quality"`
+		IsSpeaking    bool   `json:"is_speaking"`
+		AudioLevel    uint8  `json:"audio_level"`
+	} `json:"participants"`
+}
+
+type testPeer struct {
+	client    *signalv2.Client
+	connector *transportConnector
+
+	mu          sync.Mutex
+	attached    signalv2.AttachedInfo
+	attachCount int
+	lastSnap    signalv2.CallSnapshot
+	lastGrants  *signalv2pb.CallGrants
+	closedCode  signalv2pb.CloseCode
+	closed      bool
+	customs     []*signalv2pb.CustomEvent
+	telemetry   []telemetryEvent
+
+	rtpCount  atomic.Uint64
+	lastRTPMu sync.Mutex
+	lastRTP   []byte
+}
+
+func (p *testPeer) OnAttached(info signalv2.AttachedInfo) {
+	p.mu.Lock()
+	p.attached = info
+	p.attachCount++
+	if info.SessionUpdate != nil && info.SessionUpdate.Grants != nil {
+		p.lastGrants = info.SessionUpdate.Grants
+	}
+	p.mu.Unlock()
+}
+
+func (p *testPeer) OnStateChanged(snap signalv2.CallSnapshot) {
+	p.mu.Lock()
+	p.lastSnap = snap
+	p.mu.Unlock()
+}
+
+func (p *testPeer) OnSessionUpdate(upd *signalv2pb.SessionUpdate) {
+	if upd == nil {
+		return
+	}
+	p.mu.Lock()
+	if upd.Grants != nil {
+		p.lastGrants = upd.Grants
+	}
+	p.mu.Unlock()
+}
+
+func (p *testPeer) OnClosed(code signalv2pb.CloseCode) {
+	p.mu.Lock()
+	p.closed = true
+	p.closedCode = code
+	p.mu.Unlock()
+}
+
+func (p *testPeer) OnCustomEvent(ev *signalv2pb.CustomEvent) {
+	if ev == nil {
+		return
+	}
+	p.mu.Lock()
+	if ev.Name == "call.telemetry" {
+		var tele telemetryEvent
+		if json.Unmarshal(ev.Data, &tele) == nil {
+			p.telemetry = append(p.telemetry, tele)
+		}
+	} else {
+		p.customs = append(p.customs, &signalv2pb.CustomEvent{
+			Name: ev.Name,
+			Data: append([]byte(nil), ev.Data...),
+		})
+	}
+	p.mu.Unlock()
+}
+
+func (p *testPeer) OnRTP(pkt []byte) {
+	p.rtpCount.Add(1)
+	p.lastRTPMu.Lock()
+	p.lastRTP = append(p.lastRTP[:0], pkt...)
+	p.lastRTPMu.Unlock()
+}
+
+func (p *testPeer) OnRTCP([]rtcp.Packet)          {}
+func (p *testPeer) OnStats(quicmedia.StatsSnapshot) {}
+
+func (p *testPeer) sessionID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.attached.SessionID
+}
+
+func (p *testPeer) latestTelemetry() (telemetryEvent, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.telemetry) == 0 {
+		return telemetryEvent{}, false
+	}
+	return p.telemetry[len(p.telemetry)-1], true
+}
+
+func (p *testPeer) findCustom(name string) (*signalv2pb.CustomEvent, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := len(p.customs) - 1; i >= 0; i-- {
+		if p.customs[i].Name == name {
+			return p.customs[i], true
+		}
+	}
+	return nil, false
+}
+
+func (p *testPeer) lastRTPPacket() []byte {
+	p.lastRTPMu.Lock()
+	defer p.lastRTPMu.Unlock()
+	return append([]byte(nil), p.lastRTP...)
+}
+
+func joinTestPeer(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTransport string) *testPeer {
+	t.Helper()
+	tok, _ := json.Marshal(map[string]any{
+		"user_id": userID,
+		"name":    name,
+		"roles":   []string{"participant"},
+	})
+	conn := &transportConnector{
+		tlsCfg: env.ca.ClientTLSConfig("localhost"),
+		prefer: preferTransport,
+	}
+	peer := &testPeer{connector: conn}
+	cli := signalv2.NewClient(signalv2.ClientConfig{
+		URL:             env.hub.Node(nodeID).Addr(),
+		CallCID:         "default:test-showcase",
+		Codecs:          []signalv2pb.CodecId{signalv2pb.CodecId_CODEC_ID_OPUS},
+		IncludeMetadata: true,
+		Connector:       conn,
+		Tokens:          staticTokenProvider(tok),
+		Listener:        peer,
+		AllowMigrate:    func(string) bool { return true },
+	})
+	peer.client = cli
+	cli.SetMediaSink(peer)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cli.Join(ctx); err != nil {
+		t.Fatalf("joinTestPeer(%s): %v", userID, err)
+	}
+	t.Cleanup(func() {
+		lCtx, lCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.Leave(lCtx, nil)
+		lCancel()
+	})
+	return peer
+}
+
+func findSession(st statusResponseJSON, sid string) (sessionStatusJSON, bool) {
+	for _, s := range st.Sessions {
+		if s.SessionID == sid {
+			return s, true
+		}
+	}
+	return sessionStatusJSON{}, false
+}
+
+func TestShowcaseCAAndStatusAndAriaAudio(t *testing.T) {
+	env := startShowcaseEnv(t)
+
+	// 1. Verify GET /ca.der returns valid CA cert.
+	resp, err := http.Get(env.ctrlSrv.URL + "/ca.der")
+	if err != nil {
+		t.Fatalf("GET /ca.der: %v", err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "application/pkix-cert" {
+		t.Fatalf("unexpected Content-Type %q", ct)
+	}
+	caDER, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /ca.der: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil || !caCert.IsCA {
+		t.Fatalf("invalid CA cert from /ca.der: err=%v isCA=%v", err, caCert != nil && caCert.IsCA)
+	}
+
+	// 2. Verify GET /status lists sfu-a, sfu-b, and aria attached & publishing.
+	st := env.getStatus(t)
+	if st.CallCID != "default:test-showcase" {
+		t.Fatalf("unexpected call_cid %q", st.CallCID)
+	}
+	if len(st.Nodes) != 2 || st.Nodes[0].ID != "sfu-a" || st.Nodes[1].ID != "sfu-b" {
+		t.Fatalf("unexpected nodes: %+v", st.Nodes)
+	}
+	ariaSess, ok := findSession(st, env.aria.SessionID())
+	if !ok {
+		t.Fatalf("aria session %q missing from /status", env.aria.SessionID())
+	}
+	if ariaSess.UserID != "aria" || ariaSess.Node != "sfu-a" || !ariaSess.CanPublishAudio || len(ariaSess.PublishedTracks) != 1 {
+		t.Fatalf("unexpected aria status: %+v", ariaSess)
+	}
+
+	// 3. Second Go SDK peer joins and receives Aria's live Opus RTP + call.telemetry.
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+	waitUntil(t, 3*time.Second, "alice to receive Aria's Opus RTP frames", func() bool {
+		return alice.rtpCount.Load() >= 5
+	})
+
+	// Decode an actual forwarded RTP packet from Aria with gopus to verify real audio.
+	pkt := alice.lastRTPPacket()
+	payload, ok := quicmedia.RTPPayload(pkt)
+	if !ok || len(payload) == 0 {
+		t.Fatalf("invalid RTP payload from Aria: len=%d", len(pkt))
+	}
+	dec, err := gopus.NewDecoder(gopus.DefaultDecoderConfig(audioSampleRate, audioChannels))
+	if err != nil {
+		t.Fatalf("gopus.NewDecoder: %v", err)
+	}
+	pcm := make([]float32, 5760)
+	n, err := dec.Decode(payload, pcm)
+	if err != nil || n != audioFrameSamples {
+		t.Fatalf("decode Aria Opus frame failed: n=%d err=%v", n, err)
+	}
+	var sumSq float64
+	for i := range n {
+		sumSq += float64(pcm[i]) * float64(pcm[i])
+	}
+	if rms := math.Sqrt(sumSq / float64(n)); rms <= 0.005 {
+		t.Fatalf("expected non-silent decoded Opus audio from Aria, got rms=%f", rms)
+	}
+
+	// Verify call.telemetry arrives over FlowEphemeral with Aria speaking & audio_level > 0.
+	waitUntil(t, 3*time.Second, "call.telemetry with Aria speaking", func() bool {
+		tele, ok := alice.latestTelemetry()
+		if !ok || tele.DominantSpeakerID != ariaSess.ParticipantID {
+			return false
+		}
+		for _, p := range tele.Participants {
+			if p.ParticipantID == ariaSess.ParticipantID && p.IsSpeaking && p.AudioLevel > 0 {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestShowcaseMigrationCrossNodeAndTransport(t *testing.T) {
+	env := startShowcaseEnv(t)
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+
+	waitUntil(t, 3*time.Second, "initial RTP on sfu-a QUIC", func() bool {
+		return alice.rtpCount.Load() >= 3
+	})
+
+	// 1. Migrate Alice from sfu-a (QUIC) -> sfu-b (WSS).
+	res := env.postJSON(t, "/migrate", map[string]any{
+		"session_id": alice.sessionID(),
+		"target":     "sfu-b",
+		"transport":  "wss",
+	})
+	if res["url"] != env.hub.Node("sfu-b").WSSURL() {
+		t.Fatalf("expected wss target URL %q, got %v", env.hub.Node("sfu-b").WSSURL(), res["url"])
+	}
+	waitUntil(t, 5*time.Second, "alice migrated to sfu-b over wss", func() bool {
+		s, ok := findSession(env.getStatus(t), alice.sessionID())
+		return ok && s.Node == "sfu-b" && s.Transport == "wss" && s.Generation >= 2
+	})
+	before := alice.rtpCount.Load()
+	waitUntil(t, 3*time.Second, "RTP continues over sfu-b WSS tunnel", func() bool {
+		return alice.rtpCount.Load() >= before+5
+	})
+
+	// 2. Migrate Alice from sfu-b (WSS) -> sfu-a (TCP).
+	alice.connector.SetPreferred("tcp")
+	res = env.postJSON(t, "/migrate", map[string]any{
+		"session_id": alice.sessionID(),
+		"target":     "sfu-a",
+		"transport":  "tcp",
+	})
+	if res["url"] != env.hub.Node("sfu-a").Addr() {
+		t.Fatalf("expected host:port URL %q, got %v", env.hub.Node("sfu-a").Addr(), res["url"])
+	}
+	waitUntil(t, 5*time.Second, "alice migrated to sfu-a over tcp", func() bool {
+		s, ok := findSession(env.getStatus(t), alice.sessionID())
+		return ok && s.Node == "sfu-a" && s.Transport == "tcp" && s.Generation >= 3
+	})
+	before = alice.rtpCount.Load()
+	waitUntil(t, 3*time.Second, "RTP continues over sfu-a TCP tunnel", func() bool {
+		return alice.rtpCount.Load() >= before+5
+	})
+
+	// 3. Migrate Aria from sfu-a (QUIC) -> sfu-b (TCP) and back to sfu-a (QUIC).
+	env.postJSON(t, "/migrate", map[string]any{
+		"session_id": env.aria.SessionID(),
+		"target":     "sfu-b",
+		"transport":  "tcp",
+	})
+	waitUntil(t, 5*time.Second, "aria migrated to sfu-b over tcp", func() bool {
+		s, ok := findSession(env.getStatus(t), env.aria.SessionID())
+		return ok && s.Node == "sfu-b" && s.Transport == "tcp" && s.Generation >= 2
+	})
+	before = alice.rtpCount.Load()
+	waitUntil(t, 3*time.Second, "alice still hears Aria after Aria migrated to sfu-b", func() bool {
+		return alice.rtpCount.Load() >= before+5
+	})
+
+	env.postJSON(t, "/migrate", map[string]any{
+		"session_id": env.aria.SessionID(),
+		"target":     "sfu-a",
+		"transport":  "quic",
+	})
+	waitUntil(t, 5*time.Second, "aria migrated back to sfu-a over quic", func() bool {
+		s, ok := findSession(env.getStatus(t), env.aria.SessionID())
+		return ok && s.Node == "sfu-a" && s.Transport == "quic" && s.Generation >= 3
+	})
+}
+
+func TestShowcaseModeration(t *testing.T) {
+	env := startShowcaseEnv(t)
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+	ariaSID := env.aria.SessionID()
+
+	waitUntil(t, 3*time.Second, "alice receives Aria audio before mute", func() bool {
+		return alice.rtpCount.Load() >= 3
+	})
+
+	// 1. Mute Aria -> status muted=true, CallState track muted=true, RTP stops.
+	env.postJSON(t, "/moderate", map[string]any{"session_id": ariaSID, "action": "mute"})
+	waitUntil(t, 3*time.Second, "aria muted in status and CallState", func() bool {
+		s, ok := findSession(env.getStatus(t), ariaSID)
+		if !ok || !s.Muted {
+			return false
+		}
+		snap := alice.client.Snapshot()
+		for _, p := range snap.Participants {
+			if p.SessionID == ariaSID && len(p.Tracks) > 0 && p.Tracks[0].Muted {
+				return true
+			}
+		}
+		return false
+	})
+	// Confirm Aria stopped forwarding RTP while muted.
+	time.Sleep(120 * time.Millisecond)
+	frozen := alice.rtpCount.Load()
+	time.Sleep(150 * time.Millisecond)
+	if alice.rtpCount.Load() != frozen {
+		t.Fatalf("expected RTP to stop while Aria muted (before=%d after=%d)", frozen, alice.rtpCount.Load())
+	}
+
+	// 2. Unmute Aria -> RTP resumes.
+	env.postJSON(t, "/moderate", map[string]any{"session_id": ariaSID, "action": "unmute"})
+	waitUntil(t, 3*time.Second, "aria unmuted and RTP resumed", func() bool {
+		s, ok := findSession(env.getStatus(t), ariaSID)
+		return ok && !s.Muted && alice.rtpCount.Load() >= frozen+3
+	})
+
+	// 3. Pin / unpin Aria.
+	ariaSess, _ := findSession(env.getStatus(t), ariaSID)
+	env.postJSON(t, "/moderate", map[string]any{"session_id": ariaSID, "action": "pin"})
+	waitUntil(t, 3*time.Second, "aria pinned", func() bool {
+		s, ok := findSession(env.getStatus(t), ariaSID)
+		if !ok || !s.Pinned {
+			return false
+		}
+		for _, pid := range alice.client.Snapshot().Pins {
+			if pid == ariaSess.ParticipantID {
+				return true
+			}
+		}
+		return false
+	})
+	env.postJSON(t, "/moderate", map[string]any{"session_id": ariaSID, "action": "unpin"})
+	waitUntil(t, 3*time.Second, "aria unpinned", func() bool {
+		s, ok := findSession(env.getStatus(t), ariaSID)
+		return ok && !s.Pinned && len(alice.client.Snapshot().Pins) == 0
+	})
+
+	// 4. Backstage on / off for Alice.
+	env.postJSON(t, "/moderate", map[string]any{"session_id": alice.sessionID(), "action": "backstage_on"})
+	waitUntil(t, 3*time.Second, "alice backstage_on", func() bool {
+		s, ok := findSession(env.getStatus(t), alice.sessionID())
+		return ok && s.Backstage
+	})
+	env.postJSON(t, "/moderate", map[string]any{"session_id": alice.sessionID(), "action": "backstage_off"})
+	waitUntil(t, 3*time.Second, "alice backstage_off", func() bool {
+		s, ok := findSession(env.getStatus(t), alice.sessionID())
+		return ok && !s.Backstage
+	})
+
+	// 5. Kick Alice -> terminal KICKED close + removed from status.
+	env.postJSON(t, "/moderate", map[string]any{"session_id": alice.sessionID(), "action": "kick"})
+	waitUntil(t, 3*time.Second, "alice receives KICKED", func() bool {
+		alice.mu.Lock()
+		defer alice.mu.Unlock()
+		return alice.closed && alice.closedCode == signalv2pb.CloseCode_CLOSE_CODE_KICKED
+	})
+	waitUntil(t, 3*time.Second, "alice removed from status", func() bool {
+		_, ok := findSession(env.getStatus(t), alice.sessionID())
+		return !ok
+	})
+}
+
+func TestShowcasePermissionsQualityEventsAndQST1(t *testing.T) {
+	env := startShowcaseEnv(t)
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+
+	// Non-aria peer starts with can_publish_audio = false.
+	s, ok := findSession(env.getStatus(t), alice.sessionID())
+	if !ok || s.CanPublishAudio {
+		t.Fatalf("expected non-aria peer to start with can_publish_audio=false, got %+v", s)
+	}
+
+	// 1. Permission request -> pending_permissions -> approve -> can_publish_audio=true + permission.granted.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := alice.client.SendEvent(ctx, "permission.request", []byte(`{"reason":"Ready to demo"}`)); err != nil {
+		t.Fatalf("SendEvent permission.request: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "pending permission recorded", func() bool {
+		st := env.getStatus(t)
+		for _, p := range st.PendingPermissions {
+			if p.SessionID == alice.sessionID() && p.Reason == "Ready to demo" {
+				return true
+			}
+		}
+		return false
+	})
+	env.postJSON(t, "/permission", map[string]any{
+		"session_id": alice.sessionID(),
+		"action":     "approve",
+	})
+	waitUntil(t, 3*time.Second, "permission approved and granted event delivered", func() bool {
+		st := env.getStatus(t)
+		if len(st.PendingPermissions) != 0 {
+			return false
+		}
+		as, ok := findSession(st, alice.sessionID())
+		if !ok || !as.CanPublishAudio {
+			return false
+		}
+		alice.mu.Lock()
+		granted := alice.lastGrants != nil && alice.lastGrants.CanPublishAudio
+		alice.mu.Unlock()
+		_, evOK := alice.findCustom("permission.granted")
+		return granted && evOK
+	})
+
+	// 1b. Permission deny flow on a second peer.
+	bob := joinTestPeer(t, env, "bob", "Bob", "sfu-b", "tcp")
+	if err := bob.client.SendEvent(ctx, "permission.request", []byte(`{"reason":"Test deny"}`)); err != nil {
+		t.Fatalf("bob SendEvent permission.request: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "bob pending permission recorded", func() bool {
+		for _, p := range env.getStatus(t).PendingPermissions {
+			if p.SessionID == bob.sessionID() {
+				return true
+			}
+		}
+		return false
+	})
+	env.postJSON(t, "/permission", map[string]any{
+		"session_id": bob.sessionID(),
+		"action":     "deny",
+	})
+	waitUntil(t, 3*time.Second, "bob permission denied", func() bool {
+		st := env.getStatus(t)
+		if len(st.PendingPermissions) != 0 {
+			return false
+		}
+		bs, ok := findSession(st, bob.sessionID())
+		_, denied := bob.findCustom("permission.denied")
+		return ok && !bs.CanPublishAudio && denied
+	})
+
+	// 2. Quality override reflected in /status and call.telemetry.
+	env.postJSON(t, "/quality", map[string]any{"level": "poor"})
+	waitUntil(t, 3*time.Second, "quality_override=poor reflected in telemetry", func() bool {
+		st := env.getStatus(t)
+		if st.QualityOverride != "poor" {
+			return false
+		}
+		tele, ok := alice.latestTelemetry()
+		if !ok || len(tele.Participants) == 0 {
+			return false
+		}
+		return tele.Participants[0].ConnQuality == 0
+	})
+	env.postJSON(t, "/quality", map[string]any{"level": "fair"})
+	waitUntil(t, 3*time.Second, "quality_override=fair reflected in telemetry", func() bool {
+		tele, ok := alice.latestTelemetry()
+		return ok && len(tele.Participants) > 0 && tele.Participants[0].ConnQuality == 1
+	})
+
+	// 3. Reliable chat.message -> aria.reply.
+	if err := alice.client.SendEvent(ctx, "chat.message", []byte(`{"text":"hello aria","from":"alice"}`)); err != nil {
+		t.Fatalf("SendEvent chat.message: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "aria.reply received", func() bool {
+		ev, ok := alice.findCustom("aria.reply")
+		if !ok {
+			return false
+		}
+		var body map[string]any
+		return json.Unmarshal(ev.Data, &body) == nil && body["reply_to"] == "hello aria"
+	})
+
+	// 4. Unreliable reaction.burst -> aria.reaction.
+	if ok := alice.client.SendUnreliableEvent("reaction.burst", []byte(`{"emoji":"🔥"}`)); !ok {
+		t.Fatalf("SendUnreliableEvent reaction.burst returned false")
+	}
+	waitUntil(t, 3*time.Second, "aria.reaction received", func() bool {
+		ev, ok := alice.findCustom("aria.reaction")
+		if !ok {
+			return false
+		}
+		var body map[string]any
+		return json.Unmarshal(ev.Data, &body) == nil && body["emoji"] == "🔥" && body["from"] == "aria"
+	})
+
+	// 5. QST1 stats receipt populates last_qst1.
+	if err := alice.client.SendStats(quicmedia.StatsReport{
+		Seq: 1,
+		Tracks: []quicmedia.TrackRxStats{{
+			TrackID:     1,
+			SourceEpoch: 1,
+			PlayedMs:    1200,
+			BufferMs:    40,
+		}},
+		MaxGlitchMs: 12,
+	}); err != nil {
+		t.Fatalf("SendStats: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "last_qst1 populated in /status", func() bool {
+		as, ok := findSession(env.getStatus(t), alice.sessionID())
+		return ok && as.LastQST1 != nil && as.LastQST1.Seq == 1 && as.LastQST1.MaxGlitchMs == 12 &&
+			len(as.LastQST1.Tracks) == 1 && as.LastQST1.Tracks[0].PlayedMs == 1200
+	})
+}
