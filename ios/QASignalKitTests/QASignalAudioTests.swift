@@ -1,31 +1,24 @@
 import XCTest
-import AudioToolbox
+import PiccoloOpusCore
 import QuicAudioSignalCore
 @testable import QuicAudioSignal
 
 final class QASignalAudioTests: XCTestCase {
-    private static let errNoDataNow: OSStatus = 0x21646174 // '!dat'
-
-    private final class EncBox {
-        let ptr: UnsafeMutablePointer<Float>
-        var available = false
-        init() {
-            ptr = .allocate(capacity: QASignalAudio.frameSamples)
-            ptr.initialize(repeating: 0, count: QASignalAudio.frameSamples)
+    private func encodeSineOpusFrames(
+        count: Int,
+        freqHz: Double = 440.0,
+        amplitude: Float = 0.5,
+        bitrateBps: Int32 = 24_000,
+        dtx: Bool = true
+    ) throws -> [[UInt8]] {
+        guard let enc = QASignalAudio.makeOpusEncoder(bitrateBps: bitrateBps) else {
+            XCTFail("qa_opus_encoder_create returned nil")
+            return []
         }
-        deinit {
-            ptr.deinitialize(count: QASignalAudio.frameSamples)
-            ptr.deallocate()
-        }
-    }
+        defer { qa_opus_encoder_destroy(enc) }
+        XCTAssertEqual(qa_opus_encoder_set_dtx(enc, dtx ? 1 : 0), 0)
 
-    private func encodeSineOpusFrames(count: Int, freqHz: Double = 440.0, amplitude: Float = 0.5) throws -> [[UInt8]] {
-        guard let enc = QASignalAudio.makeOpusEncoder() else {
-            throw XCTSkip("Opus AudioConverter encoder unavailable on this platform")
-        }
-        defer { AudioConverterDispose(enc) }
-
-        let box = EncBox()
+        var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
         var outBuf = [UInt8](repeating: 0, count: QASignalAudio.maxOpusFrameBytes)
         var frames: [[UInt8]] = []
         frames.reserveCapacity(count)
@@ -34,37 +27,13 @@ final class QASignalAudioTests: XCTestCase {
             let base = frameIdx * QASignalAudio.frameSamples
             for i in 0..<QASignalAudio.frameSamples {
                 let t = Double(base + i) / QASignalAudio.sampleRate
-                box.ptr[i] = amplitude * Float(sin(2.0 * .pi * freqHz * t))
+                pcm[i] = amplitude * Float(sin(2.0 * .pi * freqHz * t))
             }
-            box.available = true
-
-            var desc = AudioStreamPacketDescription()
-            var outPackets: UInt32 = 1
-            let status: OSStatus = outBuf.withUnsafeMutableBufferPointer { dst in
-                var abl = AudioBufferList(
-                    mNumberBuffers: 1,
-                    mBuffers: AudioBuffer(
-                        mNumberChannels: 1,
-                        mDataByteSize: UInt32(dst.count),
-                        mData: dst.baseAddress
-                    )
-                )
-                return AudioConverterFillComplexBuffer(enc, { _, ioPackets, ioData, _, userData in
-                    guard let userData else { return -1 }
-                    let b = Unmanaged<EncBox>.fromOpaque(userData).takeUnretainedValue()
-                    if !b.available {
-                        ioPackets.pointee = 0
-                        return QASignalAudioTests.errNoDataNow
-                    }
-                    b.available = false
-                    ioPackets.pointee = UInt32(QASignalAudio.frameSamples)
-                    ioData.pointee.mBuffers.mNumberChannels = 1
-                    ioData.pointee.mBuffers.mDataByteSize = UInt32(QASignalAudio.frameSamples * MemoryLayout<Float>.size)
-                    ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(b.ptr)
-                    return noErr
-                }, Unmanaged.passUnretained(box).toOpaque(), &outPackets, &abl, &desc)
-            }
-            let len = (status == noErr || status == Self.errNoDataNow) ? Int(desc.mDataByteSize) : 0
+            let len = Int(pcm.withUnsafeBufferPointer { src in
+                outBuf.withUnsafeMutableBufferPointer { dst in
+                    qa_opus_encode_float(enc, src.baseAddress, Int32(QASignalAudio.frameSamples), dst.baseAddress, Int32(dst.count))
+                }
+            })
             XCTAssertGreaterThan(len, 0, "Opus encoder must emit non-empty packet for frame \(frameIdx)")
             frames.append(Array(outBuf.prefix(len)))
         }
@@ -81,12 +50,13 @@ final class QASignalAudioTests: XCTestCase {
         guard let rx = QASignalAudio.ReceiverState(
             receiverID: 1, participantID: 2, ssrc: 0x11223344, trackID: 10, sourceEpoch: 1
         ) else {
-            throw XCTSkip("Opus AudioConverter decoder unavailable on this platform")
+            XCTFail("ReceiverState creation with bundled libopus failed")
+            throw QASignalError.audioStartFailed("decoder unavailable")
         }
         return rx
     }
 
-    // MARK: - AudioToolbox Opus encode -> decode roundtrip
+    // MARK: - Bundled libopus encode -> decode roundtrip, PLC, LBRR FEC, and DTX
 
     func testOpusEncodeDecodeRoundtrip() throws {
         let opusFrames = try encodeSineOpusFrames(count: 10)
@@ -178,17 +148,19 @@ final class QASignalAudioTests: XCTestCase {
         let rx = try makeReceiver()
         let frameTS = UInt32(QASignalAudio.frameSamples)
 
-        // Frame 0 valid, frame 1 missing (PLC), frame 2 valid, frame 3 corrupt.
+        // Frame 0 valid, frame 1 missing (no frame 2? Here frame 2 is valid so disable FEC by checking without adjacent packet).
+        // Put frame 0 at ts=0, frame 2 at ts=2*frameTS (gap at 1*frameTS -> LBRR FEC or PLC), frame 3 corrupt.
+        // Force a gap without an adjacent LBRR packet by using frames separated by 2 steps (ts=0, ts=3*frameTS).
         rx.insert(extSeq: 0, ts: 0, payload: opusFrames[0], isRecovered: false, nowMs: 0)
-        rx.insert(extSeq: 2, ts: 2 * frameTS, payload: opusFrames[1], isRecovered: false, nowMs: 20)
-        rx.insert(extSeq: 3, ts: 3 * frameTS, payload: [0xFF, 0xFF], isRecovered: false, nowMs: 40)
+        rx.insert(extSeq: 3, ts: 3 * frameTS, payload: opusFrames[1], isRecovered: false, nowMs: 20)
+        rx.insert(extSeq: 4, ts: 4 * frameTS, payload: [0xFF, 0xFF], isRecovered: false, nowMs: 40)
 
         var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
         _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
         XCTAssertEqual(rx.playedMs, 20)
         XCTAssertEqual(rx.concealedMs, 0)
 
-        // Missing frame 1 -> PLC interval must advance BOTH playedMs and concealedMs.
+        // Missing frame 1 (frame 2 also missing, so PLC runs) -> advances BOTH playedMs and concealedMs.
         _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
         XCTAssertEqual(rx.playedMs, 40)
         XCTAssertEqual(rx.concealedMs, 20)
@@ -196,15 +168,21 @@ final class QASignalAudioTests: XCTestCase {
         XCTAssertEqual(rx.packetsLost, 1)
         XCTAssertEqual(rx.underruns, 1)
 
-        // Valid frame 2.
+        // Missing frame 2 (adjacent frame 3 is buffered; may recover via LBRR FEC or PLC).
         _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
         XCTAssertEqual(rx.playedMs, 60)
-        XCTAssertEqual(rx.concealedMs, 20)
+        XCTAssertLessThanOrEqual(rx.concealedMs, rx.playedMs)
 
-        // Corrupt frame 3.
+        // Valid frame 3.
+        let concealedBeforeValid = rx.concealedMs
         _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
         XCTAssertEqual(rx.playedMs, 80)
-        XCTAssertEqual(rx.concealedMs, 40)
+        XCTAssertEqual(rx.concealedMs, concealedBeforeValid)
+
+        // Corrupt frame 4.
+        _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+        XCTAssertEqual(rx.playedMs, 100)
+        XCTAssertEqual(rx.concealedMs, concealedBeforeValid + 20)
         XCTAssertLessThanOrEqual(rx.concealedMs, rx.playedMs)
 
         // Starvation through 15 consecutive misses -> rebuffer, playedMs advances every tick.
@@ -213,8 +191,94 @@ final class QASignalAudioTests: XCTestCase {
             XCTAssertLessThanOrEqual(rx.concealedMs, rx.playedMs)
         }
         XCTAssertNil(rx.nextPlayTS, "300 ms starvation must reset nextPlayTS for rebuffering")
-        XCTAssertEqual(rx.playedMs, 80 + 15 * 20)
-        XCTAssertEqual(rx.concealedMs, 40 + 15 * 20)
+        XCTAssertEqual(rx.playedMs, 100 + 15 * 20)
+        XCTAssertEqual(rx.concealedMs, concealedBeforeValid + 20 + 15 * 20)
+    }
+
+    func testOpusPLCRecoversNonZeroAudioAfterTone() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 8, freqHz: 440.0, amplitude: 0.5, dtx: false)
+        let rx = try makeReceiver()
+        let frameTS = UInt32(QASignalAudio.frameSamples)
+        var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+
+        for i in 0..<6 {
+            rx.insert(extSeq: Int64(i), ts: UInt32(i) * frameTS, payload: opusFrames[i], isRecovered: false, nowMs: UInt64(i * 20))
+        }
+        for _ in 0..<6 {
+            XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        }
+        // Frame 6 is missing with no frame 7 buffered -> native Opus PLC.
+        XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        XCTAssertTrue(pcm.allSatisfy { $0.isFinite && abs($0) <= 2.0 })
+        XCTAssertGreaterThan(rms(pcm), 0.02, "Native Opus PLC must synthesize non-zero audio after tone")
+        XCTAssertEqual(rx.concealedMs, 20)
+        XCTAssertEqual(rx.playedMs, 140)
+    }
+
+    func testOpusInBandLBRRFECRecoversSingleFrameLoss() throws {
+        // Default encoder has in-band FEC on and expected_loss_pct = 10 -> LBRR emitted automatically.
+        let opusFrames = try encodeSineOpusFrames(count: 20, freqHz: 440.0, amplitude: 0.6, bitrateBps: 32_000, dtx: false)
+        let rx = try makeReceiver()
+        let frameTS = UInt32(QASignalAudio.frameSamples)
+        var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+
+        // Stream frames 0..13 in real time (max 2 buffered), dropping frame 10 so frame 11 is
+        // already buffered when frame 10 is popped.
+        var recoveredRMS: Float = 0
+        for i in 0..<14 {
+            if i != 10 {
+                rx.insert(extSeq: Int64(i), ts: UInt32(i) * frameTS, payload: opusFrames[i], isRecovered: false, nowMs: UInt64(i * 20))
+            }
+            if i >= 2 {
+                let popIdx = i - 2
+                let ok = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+                XCTAssertTrue(ok, "frame \(popIdx) should decode or recover")
+                if popIdx == 10 {
+                    recoveredRMS = rms(pcm)
+                }
+            }
+        }
+        XCTAssertGreaterThan(recoveredRMS, 0.05, "LBRR FEC must recover audible audio for lost frame 10")
+        XCTAssertEqual(rx.packetsRecovered, 1, "Frame 10 should be recovered via LBRR FEC")
+        XCTAssertEqual(rx.concealedMs, 0, "LBRR FEC recovery must not count as concealment")
+        XCTAssertEqual(rx.packetsLost, 1)
+    }
+
+    func testOpusDTXToggleControlsSilencePackets() throws {
+        guard let enc = QASignalAudio.makeOpusEncoder(bitrateBps: 24_000) else {
+            XCTFail("qa_opus_encoder_create returned nil")
+            return
+        }
+        defer { qa_opus_encoder_destroy(enc) }
+
+        let silence = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+        var out = [UInt8](repeating: 0, count: QASignalAudio.maxOpusFrameBytes)
+
+        XCTAssertEqual(qa_opus_encoder_set_dtx(enc, 0), 0)
+        var dtxOffSmall = 0
+        for _ in 0..<60 {
+            let n = silence.withUnsafeBufferPointer { s in
+                out.withUnsafeMutableBufferPointer { o in
+                    qa_opus_encode_float(enc, s.baseAddress, Int32(QASignalAudio.frameSamples), o.baseAddress, Int32(o.count))
+                }
+            }
+            XCTAssertGreaterThan(n, 0)
+            if n <= 2 { dtxOffSmall += 1 }
+        }
+
+        XCTAssertEqual(qa_opus_encoder_set_dtx(enc, 1), 0)
+        var dtxOnSmall = 0
+        for _ in 0..<60 {
+            let n = silence.withUnsafeBufferPointer { s in
+                out.withUnsafeMutableBufferPointer { o in
+                    qa_opus_encode_float(enc, s.baseAddress, Int32(QASignalAudio.frameSamples), o.baseAddress, Int32(o.count))
+                }
+            }
+            XCTAssertGreaterThan(n, 0)
+            if n <= 2 { dtxOnSmall += 1 }
+        }
+        XCTAssertEqual(dtxOffSmall, 0, "DTX off must not emit <=2-byte DTX frames")
+        XCTAssertGreaterThan(dtxOnSmall, 10, "DTX on must emit <=2-byte DTX comfort frames on silence")
     }
 
     // MARK: - Non-zero Data.startIndex slice handling in RTP and RED

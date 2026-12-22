@@ -5,12 +5,14 @@
  * Built and executed under both ASan+UBSan and TSan by tools/test-sanitizers.sh.
  */
 #include "qa_signal.h"
+#include "qa_opus.h"
 
 #ifdef __APPLE__
 #import <Foundation/Foundation.h>
 #import "QASignalTransportBridge.h"
 #endif
 
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -583,14 +585,113 @@ static void test_signal_c_abi_and_regressions(void) {
     qa_signal_free(h);
 }
 
+static float pcm_rms(const float *pcm, size_t n) {
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        CHECK(isfinite(pcm[i]));
+        sum += (double)pcm[i] * (double)pcm[i];
+    }
+    return (float)sqrt(sum / (double)n);
+}
+
+static void test_opus_c_abi(void) {
+    /* Invalid args & NULL safety across all 11 qa_opus_* entrypoints. */
+    qa_opus_encoder_destroy(NULL);
+    qa_opus_decoder_destroy(NULL);
+    CHECK(qa_opus_encoder_create(44100, 1, 24000) == NULL);
+    CHECK(qa_opus_encoder_create(48000, 3, 24000) == NULL);
+    CHECK(qa_opus_encoder_create(48000, 1, 100) == NULL);
+    CHECK(qa_opus_decoder_create(44100, 1) == NULL);
+    CHECK(qa_opus_decoder_create(48000, 0) == NULL);
+    CHECK(qa_opus_encoder_set_bitrate(NULL, 24000) < 0);
+    CHECK(qa_opus_encoder_set_dtx(NULL, 1) < 0);
+    CHECK(qa_opus_encoder_set_inband_fec(NULL, 1) < 0);
+    CHECK(qa_opus_encoder_set_packet_loss_perc(NULL, 10) < 0);
+    CHECK(qa_opus_encode_float(NULL, NULL, 960, NULL, 1275) < 0);
+    CHECK(qa_opus_decode_float(NULL, NULL, 0, NULL, 960, 0) < 0);
+    CHECK(qa_opus_decoder_reset(NULL) < 0);
+
+    QAOpusEncoder *enc = qa_opus_encoder_create(48000, 1, 32000);
+    QAOpusDecoder *dec = qa_opus_decoder_create(48000, 1);
+    CHECK(enc != NULL && dec != NULL);
+    CHECK(qa_opus_encoder_set_bitrate(enc, 100) < 0);
+    CHECK(qa_opus_encoder_set_bitrate(enc, 32000) == 0);
+    CHECK(qa_opus_encoder_set_packet_loss_perc(enc, 200) == 0); /* clamped to 50 */
+    CHECK(qa_opus_encoder_set_packet_loss_perc(enc, 10) == 0);
+    CHECK(qa_opus_encoder_set_inband_fec(enc, 1) == 0);
+    CHECK(qa_opus_encoder_set_dtx(enc, 0) == 0);
+
+    float pcm[960];
+    float out[960];
+    uint8_t pkts[16][1275];
+    int32_t lens[16];
+    for (int f = 0; f < 16; f++) {
+        for (int i = 0; i < 960; i++) {
+            double t = (double)(f * 960 + i) / 48000.0;
+            pcm[i] = 0.6f * (float)sin(2.0 * 3.14159265358979323846 * 440.0 * t);
+        }
+        lens[f] = qa_opus_encode_float(enc, pcm, 960, pkts[f], 1275);
+        CHECK(lens[f] > 0 && lens[f] <= 1275);
+    }
+
+    /* Decode with NULL/bad combos rejected. */
+    CHECK(qa_opus_decode_float(dec, NULL, 1, out, 960, 0) < 0);
+    CHECK(qa_opus_decode_float(dec, NULL, 0, out, 960, 1) < 0);
+    CHECK(qa_opus_decode_float(dec, pkts[0], 0, out, 960, 0) < 0);
+
+    /* Round-trip frames 0..9, then recover lost frame 10 via LBRR FEC from packet 11. */
+    float max_rms = 0.0f;
+    for (int f = 0; f < 10; f++) {
+        int32_t n = qa_opus_decode_float(dec, pkts[f], lens[f], out, 960, 0);
+        CHECK(n == 960);
+        float r = pcm_rms(out, 960);
+        if (r > max_rms) max_rms = r;
+    }
+    CHECK(max_rms > 0.1f);
+
+    CHECK(qa_opus_decode_float(dec, pkts[11], lens[11], out, 960, 1) == 960);
+    CHECK(pcm_rms(out, 960) > 0.05f);
+
+    CHECK(qa_opus_decode_float(dec, pkts[11], lens[11], out, 960, 0) == 960);
+
+    /* Native Opus PLC after tone produces finite non-zero concealed PCM. */
+    CHECK(qa_opus_decode_float(dec, NULL, 0, out, 960, 0) == 960);
+    CHECK(pcm_rms(out, 960) > 0.02f);
+
+    /* DTX toggle on silence. */
+    float silence[960];
+    memset(silence, 0, sizeof(silence));
+    uint8_t dtx_buf[1275];
+    int small_off = 0, small_on = 0;
+    CHECK(qa_opus_encoder_set_dtx(enc, 0) == 0);
+    for (int f = 0; f < 60; f++) {
+        int32_t n = qa_opus_encode_float(enc, silence, 960, dtx_buf, 1275);
+        CHECK(n > 0);
+        if (n <= 2) small_off++;
+    }
+    CHECK(qa_opus_encoder_set_dtx(enc, 1) == 0);
+    for (int f = 0; f < 60; f++) {
+        int32_t n = qa_opus_encode_float(enc, silence, 960, dtx_buf, 1275);
+        CHECK(n > 0);
+        if (n <= 2) small_on++;
+    }
+    CHECK(small_off == 0 && small_on > 10);
+
+    CHECK(qa_opus_decoder_reset(dec) == 0);
+    qa_opus_decoder_destroy(dec);
+    qa_opus_encoder_destroy(enc);
+}
+
 int main(void) {
 #ifdef __APPLE__
     @autoreleasepool {
         test_float_ring();
         test_signal_c_abi_and_regressions();
+        test_opus_c_abi();
     }
 #else
     test_signal_c_abi_and_regressions();
+    test_opus_c_abi();
 #endif
     printf("signal_ffi_san_test: PASS\n");
     return 0;

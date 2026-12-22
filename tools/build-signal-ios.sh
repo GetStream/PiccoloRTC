@@ -23,9 +23,9 @@ for t in aarch64-apple-ios aarch64-apple-ios-sim; do
 done
 
 W="$TD/xcf"
-rm -rf "$W" && mkdir -p "$W/headers" "$W/device" "$W/sim"
-cp crates/media-signal-ffi/include/qa_signal.h "$W/headers/"
-cat > "$W/headers/module.modulemap" <<'MAP'
+rm -rf "$W" && mkdir -p "$W/headers/QuicAudioSignalCore" "$W/device" "$W/sim"
+cp crates/media-signal-ffi/include/qa_signal.h "$W/headers/QuicAudioSignalCore/"
+cat > "$W/headers/QuicAudioSignalCore/module.modulemap" <<'MAP'
 module QuicAudioSignalCore {
     header "qa_signal.h"
     export *

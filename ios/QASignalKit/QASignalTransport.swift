@@ -322,6 +322,7 @@ final class QASignalTransportManager: @unchecked Sendable {
     ) -> NWProtocolQUIC.Options {
         let quic = NWProtocolQUIC.Options(alpn: [Self.alpn])
         quic.maxDatagramFrameSize = 1500
+        quic.idleTimeout = 15_000
         if isDatagram {
             quic.isDatagram = true
         } else {

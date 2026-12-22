@@ -1,27 +1,27 @@
 import AVFoundation
-import AudioToolbox
 import Foundation
 import os
+import PiccoloOpusCore
 import QASignalTransportBridge
 import QuicAudioSignalCore
 
-/// Real-time-safe, single-owner 48 kHz mono 20 ms (960-sample) Opus + RTP/QST1 adapter.
+/// Real-time-safe, single-owner 48 kHz mono 20 ms (960-sample) bundled libopus + RTP/QST1 adapter.
 ///
 /// Key guarantees:
-/// - All mutable codec state, converters, jitter buffers, and mixer state are owned
-///   strictly by `workQueue`. Converter disposal happens ONLY inside `workQueue.sync`
-///   after stopping capture and bumping the session generation.
+/// - All mutable codec state, jitter buffers, and mixer state are owned strictly by `workQueue`.
+///   Codec disposal happens ONLY inside `workQueue.sync` after stopping capture and bumping
+///   the session generation.
+/// - Bundles plain `libopus 1.6.1` (`PiccoloOpusCore`) — zero OS codec dependency, real in-band
+///   FEC (LBRR, 10% expected loss default), native Opus PLC, and explicit DTX/bitrate controls.
 /// - Capture tap performs ZERO heap allocations and ZERO `DispatchQueue.async` calls:
 ///   it writes raw mono/interleaved samples into a preallocated SPSC float ring buffer
 ///   and signals a `DispatchSourceUserDataAdd` coalescer consumed on `workQueue`.
 /// - Resamples any hardware sample rate (16 kHz HFP, 24 kHz, 44.1 kHz, 48 kHz) to
 ///   48 kHz mono using a persistent `AVAudioConverter`, accumulating into exact
 ///   960-sample frames.
-/// - Uses a 1,275-byte Opus encode output buffer (RFC 6716 max single frame) with
-///   persistent input storage owned by each converter (never transient Swift scoped buffers).
-/// - Uses `kAudioConverterErr_NoDataNow` (temporary lack of input) — never reports EOS on live frames.
+/// - Uses a 1,275-byte Opus encode output buffer (RFC 6716 max single frame).
 /// - Maintains bounded per-receiver decoders, RTP-timestamp jitter buffers, duplicate
-///   suppression, reordering, and honest RED recovery accounting (max 16 receivers).
+///   suppression, reordering, LBRR FEC, and honest RED recovery accounting (max 16 receivers).
 /// - Mixes multiple concurrent speakers into one 48 kHz output interval via a single
 ///   `AVAudioSourceNode` pull callback reading from a preallocated lock-free SPSC output ring.
 /// - Advances RTP timestamps continuously during mute and encoder failures.
@@ -31,9 +31,8 @@ public final class QASignalAudio: @unchecked Sendable {
     public static let frameSamples: Int = 960
     public static let maxOpusFrameBytes: Int = 1_275
     public static let maxReceivers: Int = 16
-    /// Error code returned by `AudioConverterComplexInputDataProc` when live input
-    /// is temporarily unavailable (not end-of-stream).
-    private static let errNoDataNow: OSStatus = 0x21646174 // '!dat'
+    public static let defaultBitrateBps: Int32 = 24_000
+    public static let defaultLossHintPercent: Int32 = 10
 
     // Preallocated single-producer / single-consumer float ring buffer backed by
     // C11 _Atomic acquire/release indices in QASignalTransportBridge (zero locks, zero allocs).
@@ -76,78 +75,6 @@ public final class QASignalAudio: @unchecked Sendable {
         }
     }
 
-    // Double-buffered persistent converter input storage so the previous buffer stays
-    // valid and unmodified until the next AudioConverterComplexInputDataProc invocation.
-    private final class EncoderInputBox {
-        let slots: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>)
-        private var writeSlot = 0
-        var activePtr: UnsafeMutablePointer<Float>
-        var bytes: UInt32 = 0
-        var available = false
-        init() {
-            let s0 = UnsafeMutablePointer<Float>.allocate(capacity: QASignalAudio.frameSamples)
-            s0.initialize(repeating: 0, count: QASignalAudio.frameSamples)
-            let s1 = UnsafeMutablePointer<Float>.allocate(capacity: QASignalAudio.frameSamples)
-            s1.initialize(repeating: 0, count: QASignalAudio.frameSamples)
-            self.slots = (s0, s1)
-            self.activePtr = s0
-        }
-        deinit {
-            slots.0.deinitialize(count: QASignalAudio.frameSamples)
-            slots.0.deallocate()
-            slots.1.deinitialize(count: QASignalAudio.frameSamples)
-            slots.1.deallocate()
-        }
-        func nextSlot() -> UnsafeMutablePointer<Float> {
-            let ptr = writeSlot == 0 ? slots.0 : slots.1
-            writeSlot ^= 1
-            activePtr = ptr
-            return ptr
-        }
-    }
-
-    final class DecoderInputBox {
-        let dataSlots: (UnsafeMutablePointer<UInt8>, UnsafeMutablePointer<UInt8>)
-        let descSlots: (UnsafeMutablePointer<AudioStreamPacketDescription>, UnsafeMutablePointer<AudioStreamPacketDescription>)
-        private var writeSlot = 0
-        var activeData: UnsafeMutablePointer<UInt8>
-        var activeDesc: UnsafeMutablePointer<AudioStreamPacketDescription>
-        var len: UInt32 = 0
-        var available = false
-        init() {
-            let d0 = UnsafeMutablePointer<UInt8>.allocate(capacity: QASignalAudio.maxOpusFrameBytes)
-            d0.initialize(repeating: 0, count: QASignalAudio.maxOpusFrameBytes)
-            let d1 = UnsafeMutablePointer<UInt8>.allocate(capacity: QASignalAudio.maxOpusFrameBytes)
-            d1.initialize(repeating: 0, count: QASignalAudio.maxOpusFrameBytes)
-            let p0 = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
-            p0.initialize(to: AudioStreamPacketDescription())
-            let p1 = UnsafeMutablePointer<AudioStreamPacketDescription>.allocate(capacity: 1)
-            p1.initialize(to: AudioStreamPacketDescription())
-            self.dataSlots = (d0, d1)
-            self.descSlots = (p0, p1)
-            self.activeData = d0
-            self.activeDesc = p0
-        }
-        deinit {
-            dataSlots.0.deinitialize(count: QASignalAudio.maxOpusFrameBytes)
-            dataSlots.0.deallocate()
-            dataSlots.1.deinitialize(count: QASignalAudio.maxOpusFrameBytes)
-            dataSlots.1.deallocate()
-            descSlots.0.deinitialize(count: 1)
-            descSlots.0.deallocate()
-            descSlots.1.deinitialize(count: 1)
-            descSlots.1.deallocate()
-        }
-        func nextSlot() -> (UnsafeMutablePointer<UInt8>, UnsafeMutablePointer<AudioStreamPacketDescription>) {
-            let d = writeSlot == 0 ? dataSlots.0 : dataSlots.1
-            let p = writeSlot == 0 ? descSlots.0 : descSlots.1
-            writeSlot ^= 1
-            activeData = d
-            activeDesc = p
-            return (d, p)
-        }
-    }
-
     struct JitterEntry {
         let extSeq: Int64
         let timestamp: UInt32
@@ -161,8 +88,7 @@ public final class QASignalAudio: @unchecked Sendable {
         var ssrc: UInt32
         var trackID: UInt32
         var sourceEpoch: UInt32
-        var decoder: AudioConverterRef?
-        let decInput = DecoderInputBox()
+        var decoder: OpaquePointer?
         let pcmScratch: UnsafeMutablePointer<Float>
 
         // Sequence extension, duplicate suppression & drift/starvation recovery
@@ -195,7 +121,7 @@ public final class QASignalAudio: @unchecked Sendable {
             self.sourceEpoch = sourceEpoch
             self.pcmScratch = .allocate(capacity: QASignalAudio.frameSamples)
             self.pcmScratch.initialize(repeating: 0, count: QASignalAudio.frameSamples)
-            guard let dec = QASignalAudio.makeOpusDecoder() else {
+            guard let dec = qa_opus_decoder_create(Int32(QASignalAudio.sampleRate), 1) else {
                 // `deinit` runs automatically on return nil after all stored properties are initialized.
                 return nil
             }
@@ -204,7 +130,7 @@ public final class QASignalAudio: @unchecked Sendable {
 
         deinit {
             if let d = decoder {
-                AudioConverterDispose(d)
+                qa_opus_decoder_destroy(d)
                 decoder = nil
             }
             pcmScratch.deinitialize(count: QASignalAudio.frameSamples)
@@ -304,7 +230,17 @@ public final class QASignalAudio: @unchecked Sendable {
                 return false
             }
 
-            // Missing expected frame: honest loss, concealment, underrun, and glitch accounting.
+            // Missing expected frame: try 1-frame in-band LBRR FEC from the next buffered packet first.
+            if let next = jitter[playTS &+ frameTS], decodeFEC(next.payload, into: dst) {
+                consecutiveMisses = 0
+                playedMs &+= 20
+                packetsLost &+= 1
+                packetsRecovered &+= 1
+                currentGlitchMs = 0
+                return true
+            }
+
+            // Unrecovered missing frame: honest loss, concealment, underrun, and glitch accounting.
             underruns &+= 1
             packetsLost &+= 1
             playedMs &+= 20
@@ -317,10 +253,7 @@ public final class QASignalAudio: @unchecked Sendable {
                 consecutiveMisses = 0
                 singlePacketWaitTicks = 0
             }
-            if decodePLC(into: dst) {
-                return true
-            }
-            return false
+            return decodePLC(into: dst)
         }
 
         private func decode(_ bytes: [UInt8], into dst: UnsafeMutablePointer<Float>) -> Bool {
@@ -328,50 +261,27 @@ public final class QASignalAudio: @unchecked Sendable {
                 dst.initialize(repeating: 0, count: QASignalAudio.frameSamples)
                 return false
             }
-            let (dataPtr, descPtr) = decInput.nextSlot()
-            bytes.withUnsafeBufferPointer { src in
-                if let base = src.baseAddress {
-                    dataPtr.update(from: base, count: src.count)
-                }
-            }
-            decInput.len = UInt32(bytes.count)
-            descPtr.pointee = AudioStreamPacketDescription(
-                mStartOffset: 0,
-                mVariableFramesInPacket: UInt32(QASignalAudio.frameSamples),
-                mDataByteSize: UInt32(bytes.count)
-            )
-            decInput.available = true
-
-            var ioPackets = UInt32(QASignalAudio.frameSamples)
-            var outABL = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: UInt32(QASignalAudio.frameSamples * MemoryLayout<Float>.size),
-                    mData: dst
-                )
-            )
-            let status = AudioConverterFillComplexBuffer(dec, { _, ioPkts, ioData, outDesc, userData in
-                guard let userData else { return -1 }
-                let box = Unmanaged<DecoderInputBox>.fromOpaque(userData).takeUnretainedValue()
-                if !box.available {
-                    ioPkts.pointee = 0
-                    return QASignalAudio.errNoDataNow
-                }
-                box.available = false
-                ioPkts.pointee = 1
-                ioData.pointee.mBuffers.mNumberChannels = 1
-                ioData.pointee.mBuffers.mDataByteSize = box.len
-                ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(box.activeData)
-                if let outDesc {
-                    outDesc.pointee = box.activeDesc
-                }
-                return noErr
-            }, Unmanaged.passUnretained(decInput).toOpaque(), &ioPackets, &outABL, nil)
-
-            let produced = Int(ioPackets)
-            guard (status == noErr || status == QASignalAudio.errNoDataNow) && produced > 0 else {
+            let produced = Int(bytes.withUnsafeBufferPointer { src in
+                qa_opus_decode_float(dec, src.baseAddress, Int32(src.count), dst, Int32(QASignalAudio.frameSamples), 0)
+            })
+            guard produced > 0 else {
                 dst.initialize(repeating: 0, count: QASignalAudio.frameSamples)
+                return false
+            }
+            if produced < QASignalAudio.frameSamples {
+                dst.advanced(by: produced).initialize(repeating: 0, count: QASignalAudio.frameSamples - produced)
+            }
+            return true
+        }
+
+        private func decodeFEC(_ nextBytes: [UInt8], into dst: UnsafeMutablePointer<Float>) -> Bool {
+            guard let dec = decoder, !nextBytes.isEmpty, nextBytes.count <= QASignalAudio.maxOpusFrameBytes else {
+                return false
+            }
+            let produced = Int(nextBytes.withUnsafeBufferPointer { src in
+                qa_opus_decode_float(dec, src.baseAddress, Int32(src.count), dst, Int32(QASignalAudio.frameSamples), 1)
+            })
+            guard produced > 0 else {
                 return false
             }
             if produced < QASignalAudio.frameSamples {
@@ -385,47 +295,8 @@ public final class QASignalAudio: @unchecked Sendable {
                 dst.initialize(repeating: 0, count: QASignalAudio.frameSamples)
                 return false
             }
-            // Apple's Opus AudioConverter invokes real in-band PLC when fed 1 packet with
-            // mDataByteSize == 0 and a valid non-nil persistent buffer pointer.
-            // Never return 0 packets with noErr (which poisons the converter with EOS).
-            let (_, descPtr) = decInput.nextSlot()
-            decInput.len = 0
-            descPtr.pointee = AudioStreamPacketDescription(
-                mStartOffset: 0,
-                mVariableFramesInPacket: UInt32(QASignalAudio.frameSamples),
-                mDataByteSize: 0
-            )
-            decInput.available = true
-
-            var ioPackets = UInt32(QASignalAudio.frameSamples)
-            var outABL = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: UInt32(QASignalAudio.frameSamples * MemoryLayout<Float>.size),
-                    mData: dst
-                )
-            )
-            let status = AudioConverterFillComplexBuffer(dec, { _, ioPkts, ioData, outDesc, userData in
-                guard let userData else { return -1 }
-                let box = Unmanaged<DecoderInputBox>.fromOpaque(userData).takeUnretainedValue()
-                if !box.available {
-                    ioPkts.pointee = 0
-                    return QASignalAudio.errNoDataNow
-                }
-                box.available = false
-                ioPkts.pointee = 1
-                ioData.pointee.mBuffers.mNumberChannels = 1
-                ioData.pointee.mBuffers.mDataByteSize = 0
-                ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(box.activeData)
-                if let outDesc {
-                    outDesc.pointee = box.activeDesc
-                }
-                return noErr
-            }, Unmanaged.passUnretained(decInput).toOpaque(), &ioPackets, &outABL, nil)
-
-            let produced = Int(ioPackets)
-            guard (status == noErr || status == QASignalAudio.errNoDataNow) && produced > 0 else {
+            let produced = Int(qa_opus_decode_float(dec, nil, 0, dst, Int32(QASignalAudio.frameSamples), 0))
+            guard produced > 0 else {
                 dst.initialize(repeating: 0, count: QASignalAudio.frameSamples)
                 return false
             }
@@ -471,8 +342,10 @@ public final class QASignalAudio: @unchecked Sendable {
         try engine.start()
     }
     #endif
-    private var encoder: AudioConverterRef?
-    private let encInput = EncoderInputBox()
+    private var encoder: OpaquePointer?
+    private var bitrateBps: Int32 = defaultBitrateBps
+    private var dtxEnabled = true
+    private var lossHintPercent: Int32 = defaultLossHintPercent
     private var resampler: AVAudioConverter?
     private var inputHWFormat: AVAudioFormat?
     private var captureReadScratch = [Float](repeating: 0, count: 4_800)
@@ -532,6 +405,35 @@ public final class QASignalAudio: @unchecked Sendable {
 
     public func setMuted(_ muted: Bool) {
         workQueue.async { self.muted = muted }
+    }
+
+    public func setBitrate(_ bitrateBps: Int32) {
+        workQueue.async {
+            let clamped = max(500, min(512_000, bitrateBps))
+            self.bitrateBps = clamped
+            if let enc = self.encoder {
+                _ = qa_opus_encoder_set_bitrate(enc, clamped)
+            }
+        }
+    }
+
+    public func setDTX(_ enabled: Bool) {
+        workQueue.async {
+            self.dtxEnabled = enabled
+            if let enc = self.encoder {
+                _ = qa_opus_encoder_set_dtx(enc, enabled ? 1 : 0)
+            }
+        }
+    }
+
+    public func setLossHint(_ percent: Int32) {
+        workQueue.async {
+            let clamped = max(0, min(50, percent))
+            self.lossHintPercent = clamped
+            if let enc = self.encoder {
+                _ = qa_opus_encoder_set_packet_loss_perc(enc, clamped)
+            }
+        }
     }
 
     /// Transactional startup. On failure, rolls back every partially initialized resource
@@ -605,9 +507,11 @@ public final class QASignalAudio: @unchecked Sendable {
             throw QASignalError.audioStartFailed("invalid input hardware format")
         }
 
-        guard let enc = Self.makeOpusEncoder() else {
-            throw QASignalError.audioStartFailed("failed to create Opus AudioConverter encoder")
+        guard let enc = Self.makeOpusEncoder(bitrateBps: bitrateBps) else {
+            throw QASignalError.audioStartFailed("failed to create Opus encoder")
         }
+        _ = qa_opus_encoder_set_dtx(enc, dtxEnabled ? 1 : 0)
+        _ = qa_opus_encoder_set_packet_loss_perc(enc, lossHintPercent)
         self.encoder = enc
         self.sendSSRC = ssrc
         self.sendPT = payloadType
@@ -726,7 +630,7 @@ public final class QASignalAudio: @unchecked Sendable {
         resampler = nil
         inputHWFormat = nil
         if let e = encoder {
-            AudioConverterDispose(e)
+            qa_opus_encoder_destroy(e)
             encoder = nil
         }
         if !preserveReceivers {
@@ -946,41 +850,17 @@ public final class QASignalAudio: @unchecked Sendable {
 
         guard !muted, let enc = encoder, let cb = onRTP else { return }
 
-        let pcmPtr = encInput.nextSlot()
-        encodeScratch.withUnsafeBufferPointer { src in
-            pcmPtr.update(from: src.baseAddress!, count: Self.frameSamples)
-        }
-        encInput.bytes = UInt32(Self.frameSamples * MemoryLayout<Float>.size)
-        encInput.available = true
-
-        var pktDesc = AudioStreamPacketDescription()
-        var outPackets: UInt32 = 1
-        let err: OSStatus = opusOutScratch.withUnsafeMutableBufferPointer { oPtr in
-            var outABL = AudioBufferList(
-                mNumberBuffers: 1,
-                mBuffers: AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: UInt32(oPtr.count),
-                    mData: oPtr.baseAddress
+        let encodedLen = Int(encodeScratch.withUnsafeBufferPointer { pcmPtr in
+            opusOutScratch.withUnsafeMutableBufferPointer { outPtr in
+                qa_opus_encode_float(
+                    enc,
+                    pcmPtr.baseAddress,
+                    Int32(Self.frameSamples),
+                    outPtr.baseAddress,
+                    Int32(outPtr.count)
                 )
-            )
-            return AudioConverterFillComplexBuffer(enc, { _, ioPackets, ioData, _, userData in
-                guard let userData else { return -1 }
-                let box = Unmanaged<EncoderInputBox>.fromOpaque(userData).takeUnretainedValue()
-                if !box.available {
-                    ioPackets.pointee = 0
-                    return QASignalAudio.errNoDataNow
-                }
-                box.available = false
-                ioPackets.pointee = UInt32(QASignalAudio.frameSamples)
-                ioData.pointee.mBuffers.mNumberChannels = 1
-                ioData.pointee.mBuffers.mDataByteSize = box.bytes
-                ioData.pointee.mBuffers.mData = UnsafeMutableRawPointer(box.activePtr)
-                return noErr
-            }, Unmanaged.passUnretained(encInput).toOpaque(), &outPackets, &outABL, &pktDesc)
-        }
-
-        let encodedLen = (err == noErr || err == Self.errNoDataNow) ? Int(pktDesc.mDataByteSize) : 0
+            }
+        })
         guard encodedLen > 0, encodedLen <= Self.maxOpusFrameBytes else {
             uplinkDrops &+= 1
             return
@@ -1152,49 +1032,9 @@ public final class QASignalAudio: @unchecked Sendable {
         os_unfair_lock_unlock(&statsLock)
     }
 
-    // MARK: - AudioConverter Factories
+    // MARK: - Opus Factories
 
-    static func makeOpusEncoder() -> AudioConverterRef? {
-        var pcm = pcmASBD()
-        var opus = opusASBD()
-        var enc: AudioConverterRef?
-        guard AudioConverterNew(&pcm, &opus, &enc) == noErr else { return nil }
-        return enc
-    }
-
-    static func makeOpusDecoder() -> AudioConverterRef? {
-        var opus = opusASBD()
-        var pcm = pcmASBD()
-        var dec: AudioConverterRef?
-        guard AudioConverterNew(&opus, &pcm, &dec) == noErr else { return nil }
-        return dec
-    }
-
-    private static func pcmASBD() -> AudioStreamBasicDescription {
-        AudioStreamBasicDescription(
-            mSampleRate: sampleRate,
-            mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: 4,
-            mFramesPerPacket: 1,
-            mBytesPerFrame: 4,
-            mChannelsPerFrame: 1,
-            mBitsPerChannel: 32,
-            mReserved: 0
-        )
-    }
-
-    private static func opusASBD() -> AudioStreamBasicDescription {
-        AudioStreamBasicDescription(
-            mSampleRate: sampleRate,
-            mFormatID: kAudioFormatOpus,
-            mFormatFlags: 0,
-            mBytesPerPacket: 0,
-            mFramesPerPacket: UInt32(frameSamples),
-            mBytesPerFrame: 0,
-            mChannelsPerFrame: 1,
-            mBitsPerChannel: 0,
-            mReserved: 0
-        )
+    static func makeOpusEncoder(bitrateBps: Int32 = defaultBitrateBps) -> OpaquePointer? {
+        qa_opus_encoder_create(Int32(sampleRate), 1, bitrateBps)
     }
 }

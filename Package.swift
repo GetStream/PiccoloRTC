@@ -14,6 +14,7 @@ let package = Package(
     ],
     targets: [
         .binaryTarget(name: "QuicAudioSignalCore", path: "ios/QuicAudioSignalCore.xcframework"),
+        .binaryTarget(name: "PiccoloOpusCore", path: "ios/PiccoloOpusCore.xcframework"),
         .target(
             name: "QASignalTransportBridge",
             path: "ios/QASignalKitBridge",
@@ -25,12 +26,11 @@ let package = Package(
         ),
         .target(
             name: "QuicAudioSignal",
-            dependencies: ["QuicAudioSignalCore", "QASignalTransportBridge"],
+            dependencies: ["QuicAudioSignalCore", "PiccoloOpusCore", "QASignalTransportBridge"],
             path: "ios/QASignalKit",
             linkerSettings: [
                 .linkedFramework("Network"),
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("AudioToolbox"),
                 .linkedFramework("Security"),
             ]
         ),

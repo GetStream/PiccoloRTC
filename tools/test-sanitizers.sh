@@ -7,41 +7,68 @@ export PATH="$HOME/.cargo/bin:$PATH"
 TMPDIR_SAN="$(mktemp -d "${TMPDIR:-/tmp}/piccolortc-san.XXXXXX")"
 trap 'rm -rf "$TMPDIR_SAN"' EXIT
 
-echo "[1/4] Checking qa_signal.h as strict C11..."
+echo "[1/4] Checking qa_signal.h and qa_opus.h as strict C11..."
 clang -std=c11 -fsyntax-only -Wall -Wextra -Werror -Wpedantic \
     "$ROOT/crates/media-signal-ffi/include/qa_signal.h"
+clang -std=c11 -fsyntax-only -Wall -Wextra -Werror -Wpedantic \
+    "$ROOT/ios/PiccoloOpus/include/qa_opus.h"
 
-echo "[2/4] Building host media-signal-ffi staticlib..."
+echo "[2/4] Building host media-signal-ffi staticlib and plain libopus..."
 cargo build --manifest-path "$ROOT/Cargo.toml" -p media-signal-ffi --release
+cargo build --manifest-path "$ROOT/Cargo.toml" -p media-codec-opus --release
 
 STATICLIB="$ROOT/target/release/libmedia_signal_ffi.a"
 if [[ ! -f "$STATICLIB" ]]; then
     echo "error: expected staticlib at $STATICLIB" >&2
     exit 1
 fi
+OPUSLIB="$(find "$ROOT/target/release/build" -path '*/media-codec-opus-*/out/libopus.a' -type f -print0 | xargs -0 ls -t | head -n 1)"
+if [[ -z "$OPUSLIB" || ! -f "$OPUSLIB" ]]; then
+    echo "error: expected plain libopus.a under target/release/build/media-codec-opus-*" >&2
+    exit 1
+fi
 
 OS="$(uname -s)"
 TEST_SRC="$ROOT/tests/c/signal_ffi_san_test.m"
-COMMON_FLAGS=(-g -O1 -Wall -Wextra -Werror -I"$ROOT/crates/media-signal-ffi/include")
+OPUS_WRAP="$ROOT/ios/PiccoloOpus/qa_opus.c"
+COMMON_FLAGS=(
+    -g -O1 -Wall -Wextra -Werror
+    -I"$ROOT/crates/media-signal-ffi/include"
+    -I"$ROOT/ios/PiccoloOpus/include"
+    -I"$ROOT/third_party/opus-1.6.1/include"
+)
 
 if [[ "$OS" == "Darwin" ]]; then
-    SRCS=("$TEST_SRC" "$ROOT/ios/QASignalKitBridge/QASignalTransportBridge.m")
     EXTRA_FLAGS=(-fobjc-arc -I"$ROOT/ios/QASignalKitBridge/include")
     LIBS=(-framework Foundation -framework Network -framework Security -lpthread -lm)
+    BRIDGE_SRC="$ROOT/ios/QASignalKitBridge/QASignalTransportBridge.m"
 else
-    SRCS=(-x c -std=c11 "$TEST_SRC")
     EXTRA_FLAGS=()
     LIBS=(-lpthread -ldl -lm)
+    BRIDGE_SRC=""
 fi
 
-echo "[3/4] Running ASan + UBSan..."
-clang "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -fsanitize=address,undefined \
-    "${SRCS[@]}" "$STATICLIB" "${LIBS[@]}" -o "$TMPDIR_SAN/san_asan"
-"$TMPDIR_SAN/san_asan"
+run_san() {
+    local slug="$1"
+    local name="$2"
+    local san_flag="$3"
+    local out_bin="$TMPDIR_SAN/san_${slug}"
+    local wrap_o="$TMPDIR_SAN/qa_opus_${slug}.o"
+    echo "$name"
+    clang -g -O1 -std=c11 -Wall -Wextra -Werror -Wpedantic "$san_flag" \
+        -I"$ROOT/ios/PiccoloOpus/include" -I"$ROOT/third_party/opus-1.6.1/include" \
+        -c "$OPUS_WRAP" -o "$wrap_o"
+    if [[ "$OS" == "Darwin" ]]; then
+        clang "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" "$san_flag" \
+            "$TEST_SRC" "$BRIDGE_SRC" "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
+    else
+        clang "${COMMON_FLAGS[@]}" "$san_flag" \
+            -x c -std=c11 "$TEST_SRC" "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
+    fi
+    "$out_bin"
+}
 
-echo "[4/4] Running TSan..."
-clang "${COMMON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" -fsanitize=thread \
-    "${SRCS[@]}" "$STATICLIB" "${LIBS[@]}" -o "$TMPDIR_SAN/san_tsan"
-"$TMPDIR_SAN/san_tsan"
+run_san "asan" "[3/4] Running ASan + UBSan..." "-fsanitize=address,undefined"
+run_san "tsan" "[4/4] Running TSan..." "-fsanitize=thread"
 
 echo "All sanitizer checks passed."

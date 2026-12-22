@@ -1,0 +1,4 @@
+module PiccoloOpusCore {
+    header "qa_opus.h"
+    export *
+}
