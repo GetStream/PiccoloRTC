@@ -806,7 +806,6 @@ public final class PiccoloClient: @unchecked Sendable {
                     cont.resume(throwing: PiccoloError.closed)
                     return
                 }
-                var handedOff = false
                 c.pendingUniCompletion = { err in
                     if let err {
                         cont.resume(throwing: err)
@@ -836,10 +835,7 @@ public final class PiccoloClient: @unchecked Sendable {
                 if let leftover = c.pendingUniCompletion {
                     c.pendingUniCompletion = nil
                     leftover(nil)
-                } else {
-                    handedOff = true
                 }
-                _ = handedOff
             }
         }
     }

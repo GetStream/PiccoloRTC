@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"time"
@@ -61,16 +63,10 @@ func (h *Hub) StatusSnapshot() statusResponseJSON {
 			nodeCounts[s.nodeID]++
 		}
 	}
-
 	nodes := make([]nodeStatusJSON, 0, len(h.nodeOrder))
 	for _, id := range h.nodeOrder {
 		n := h.nodes[id]
-		nodes = append(nodes, nodeStatusJSON{
-			ID:           n.id,
-			Addr:         n.Addr(),
-			WSSURL:       n.WSSURL(),
-			SessionCount: nodeCounts[n.id],
-		})
+		nodes = append(nodes, nodeStatusJSON{n.id, n.Addr(), n.WSSURL(), nodeCounts[n.id]})
 	}
 
 	connQ := qualityTo2Bit(h.qualityOverride)
@@ -80,9 +76,6 @@ func (h *Hub) StatusSnapshot() statusResponseJSON {
 			continue
 		}
 		level, speaking := s.currentAudioState(now)
-		roles := make([]string, len(s.roles))
-		copy(roles, s.roles)
-
 		pubTracks := make([]publishedTrackJSON, 0, len(s.tracks))
 		for _, tr := range s.tracks {
 			if tr == nil {
@@ -92,191 +85,115 @@ func (h *Hub) StatusSnapshot() statusResponseJSON {
 			if len(tr.Layers) > 0 && tr.Layers[0] != nil {
 				ssrc = tr.Layers[0].Ssrc
 			}
-			pubTracks = append(pubTracks, publishedTrackJSON{
-				TrackID:   tr.TrackId,
-				TrackType: tr.TrackType.String(),
-				Muted:     tr.Muted,
-				Paused:    tr.Paused,
-				SSRC:      ssrc,
-			})
+			pubTracks = append(pubTracks, publishedTrackJSON{tr.TrackId, tr.TrackType.String(), tr.Muted, tr.Paused, ssrc})
 		}
-
 		var qstCopy *QST1Snapshot
 		if s.lastQST1 != nil {
 			cp := *s.lastQST1
 			if s.lastQST1.Tracks != nil {
-				cp.Tracks = make([]QST1TrackSnapshot, len(s.lastQST1.Tracks))
-				copy(cp.Tracks, s.lastQST1.Tracks)
+				cp.Tracks = slices.Clone(s.lastQST1.Tracks)
 			} else {
 				cp.Tracks = []QST1TrackSnapshot{}
 			}
 			qstCopy = &cp
 		}
-
 		sessions = append(sessions, sessionStatusJSON{
-			SessionID:       s.sessionID,
-			ParticipantID:   s.participantID,
-			UserID:          s.userID,
-			Name:            s.name,
-			Roles:           roles,
-			Node:            s.nodeID,
-			Transport:       s.transport,
-			Generation:      s.generation,
-			Backstage:       s.backstage,
-			Muted:           s.muted,
-			Pinned:          slices.Contains(h.pins, s.participantID),
-			CanPublishAudio: s.canPublishAudio,
-			AudioLevel:      level,
-			IsSpeaking:      speaking,
-			ConnQuality:     connQ,
-			PublishedTracks: pubTracks,
-			LastQST1:        qstCopy,
+			SessionID: s.sessionID, ParticipantID: s.participantID, UserID: s.userID,
+			Name: s.name, Roles: slices.Clone(s.roles), Node: s.nodeID, Transport: s.transport,
+			Generation: s.generation, Backstage: s.backstage, Muted: s.muted,
+			Pinned: slices.Contains(h.pins, s.participantID), CanPublishAudio: s.canPublishAudio,
+			AudioLevel: level, IsSpeaking: speaking, ConnQuality: connQ,
+			PublishedTracks: pubTracks, LastQST1: qstCopy,
 		})
 	}
-	slices.SortFunc(sessions, func(a, b sessionStatusJSON) int {
-		if a.ParticipantID < b.ParticipantID {
-			return -1
-		}
-		if a.ParticipantID > b.ParticipantID {
-			return 1
-		}
-		return 0
-	})
+	slices.SortFunc(sessions, func(a, b sessionStatusJSON) int { return cmp.Compare(a.ParticipantID, b.ParticipantID) })
 
 	pending := make([]*PendingPermission, 0, len(h.pendingPermissions))
 	for _, p := range h.pendingPermissions {
 		cp := *p
 		pending = append(pending, &cp)
 	}
-	slices.SortFunc(pending, func(a, b *PendingPermission) int {
-		if a.ParticipantID < b.ParticipantID {
-			return -1
-		}
-		if a.ParticipantID > b.ParticipantID {
-			return 1
-		}
-		return 0
-	})
+	slices.SortFunc(pending, func(a, b *PendingPermission) int { return cmp.Compare(a.ParticipantID, b.ParticipantID) })
 
-	return statusResponseJSON{
-		CallCID:            h.callCID,
-		Nodes:              nodes,
-		QualityOverride:    h.qualityOverride,
-		Sessions:           sessions,
-		PendingPermissions: pending,
-	}
+	return statusResponseJSON{h.callCID, nodes, h.qualityOverride, sessions, pending}
 }
 
 func newControlHandler(hub *Hub, ca *devCA) http.Handler {
 	mux := http.NewServeMux()
-
 	mux.HandleFunc("GET /ca.der", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/pkix-cert")
 		_, _ = w.Write(ca.CADER())
 	})
-
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, hub.StatusSnapshot())
 	})
-
 	mux.HandleFunc("POST /migrate", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			SessionID string `json:"session_id"`
 			Target    string `json:"target"`
 			Transport string `json:"transport"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		if req.SessionID == "" || req.Target == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and target are required"})
 			return
 		}
-		if req.Transport == "" {
-			req.Transport = "quic"
-		}
+		req.Transport = cmp.Or(req.Transport, "quic")
 		targetURL, err := hub.MigrateSession(req.SessionID, req.Target, req.Transport)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"session_id": req.SessionID,
-			"target":     req.Target,
-			"transport":  req.Transport,
-			"url":        targetURL,
+			"ok": true, "session_id": req.SessionID, "target": req.Target, "transport": req.Transport, "url": targetURL,
 		})
 	})
-
-	mux.HandleFunc("POST /moderate", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SessionID string `json:"session_id"`
-			Action    string `json:"action"`
+	sessionAction := func(fn func(string, string) error) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				SessionID string `json:"session_id"`
+				Action    string `json:"action"`
+			}
+			if !decodeJSON(w, r, &req) {
+				return
+			}
+			if req.SessionID == "" || req.Action == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and action are required"})
+				return
+			}
+			if err := fn(req.SessionID, req.Action); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": req.SessionID, "action": req.Action})
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-			return
-		}
-		if req.SessionID == "" || req.Action == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and action are required"})
-			return
-		}
-		if err := hub.ModerateSession(req.SessionID, req.Action); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"session_id": req.SessionID,
-			"action":     req.Action,
-		})
-	})
-
-	mux.HandleFunc("POST /permission", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			SessionID string `json:"session_id"`
-			Action    string `json:"action"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-			return
-		}
-		if req.SessionID == "" || req.Action == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session_id and action are required"})
-			return
-		}
-		if err := hub.HandlePermission(req.SessionID, req.Action); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":         true,
-			"session_id": req.SessionID,
-			"action":     req.Action,
-		})
-	})
-
+	}
+	mux.HandleFunc("POST /moderate", sessionAction(hub.ModerateSession))
+	mux.HandleFunc("POST /permission", sessionAction(hub.HandlePermission))
 	mux.HandleFunc("POST /quality", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Level string `json:"level"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		if !decodeJSON(w, r, &req) {
 			return
 		}
 		if err := hub.SetQualityOverride(req.Level); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":    true,
-			"level": req.Level,
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "level": req.Level})
 	})
-
 	return mux
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(dst); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return false
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

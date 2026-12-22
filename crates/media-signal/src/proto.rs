@@ -1830,25 +1830,23 @@ impl Layer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PublishLayer {
     pub rid: String,
     pub active: bool,
     pub max_bitrate_bps: u32,
-    pub scale_resolution_down_by: f32,
+    pub scale_resolution_down_by_bits: u32,
     pub scalability_mode: String,
 }
-
-impl Eq for PublishLayer {}
 
 impl PublishLayer {
     pub fn encode_into(&self, dst: &mut Vec<u8>) {
         put_str_field(1, &self.rid, dst);
         put_bool_field(2, self.active, dst);
         put_u32_field(3, self.max_bitrate_bps, dst);
-        if self.scale_resolution_down_by != 0.0 {
+        if self.scale_resolution_down_by_bits != 0 {
             put_tag(4, WT_FIXED32, dst);
-            dst.extend_from_slice(&self.scale_resolution_down_by.to_bits().to_le_bytes());
+            dst.extend_from_slice(&self.scale_resolution_down_by_bits.to_le_bytes());
         }
         put_str_field(5, &self.scalability_mode, dst);
     }
@@ -1866,36 +1864,9 @@ impl PublishLayer {
                     if wt != WT_FIXED32 {
                         return Err(ProtoError::InvalidWireType(wt));
                     }
-                    m.scale_resolution_down_by = f32::from_bits(r.read_fixed32()?);
+                    m.scale_resolution_down_by_bits = r.read_fixed32()?;
                 }
                 5 => m.scalability_mode = String::from(r.str_val(wt)?),
-                _ => r.skip(f, wt, depth)?,
-            }
-        }
-        Ok(m)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AudioBitrate {
-    pub profile: u32,
-    pub max_bitrate_bps: u32,
-}
-
-impl AudioBitrate {
-    pub fn encode_into(&self, dst: &mut Vec<u8>) {
-        put_u32_field(1, self.profile, dst);
-        put_u32_field(2, self.max_bitrate_bps, dst);
-    }
-    fn decode_at(buf: &[u8], depth: usize) -> Result<Self, ProtoError> {
-        let _ = check_depth(depth)?;
-        let mut m = Self::default();
-        let mut r = Reader::new(buf);
-        while !r.is_empty() {
-            let (f, wt) = r.read_tag()?;
-            match f {
-                1 => m.profile = r.u32_val(wt)?,
-                2 => m.max_bitrate_bps = r.u32_val(wt)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -1914,7 +1885,8 @@ pub struct PublishOption {
     pub paused: bool,
     pub layers: Vec<PublishLayer>,
     pub track_id: u32,
-    pub audio_bitrates: Vec<AudioBitrate>,
+    /// Max bitrate per `AudioProfile` index (`0..3`); zero means unset.
+    pub audio_bitrates: [u32; 3],
     pub degradation_preference: u32,
 }
 
@@ -1931,8 +1903,13 @@ impl PublishOption {
             put_msg!(8, l, dst);
         }
         put_u32_field(9, self.track_id, dst);
-        for a in &self.audio_bitrates {
-            put_msg!(10, a, dst);
+        for (profile, &bps) in self.audio_bitrates.iter().enumerate() {
+            if bps != 0 {
+                let p = begin_len_delimited(10, dst);
+                put_u32_field(1, profile as u32, dst);
+                put_u32_field(2, bps, dst);
+                finish_len_delimited(p, dst);
+            }
         }
         put_u32_field(11, self.degradation_preference, dst);
     }
@@ -1967,10 +1944,19 @@ impl PublishOption {
                 }
                 9 => self.track_id = r.u32_val(wt)?,
                 10 => {
-                    check_vec_cap(self.audio_bitrates.len(), 8)?;
-                    charge_budget(budget, core::mem::size_of::<AudioBitrate>())?;
-                    self.audio_bitrates
-                        .push(AudioBitrate::decode_at(r.bytes_val(wt)?, next)?);
+                    let mut r2 = Reader::new(r.bytes_val(wt)?);
+                    let (mut profile, mut bps) = (0u32, 0u32);
+                    while !r2.is_empty() {
+                        let (af, awt) = r2.read_tag()?;
+                        match af {
+                            1 => profile = r2.u32_val(awt)?,
+                            2 => bps = r2.u32_val(awt)?,
+                            _ => r2.skip(af, awt, next)?,
+                        }
+                    }
+                    if let Some(slot) = self.audio_bitrates.get_mut(profile as usize) {
+                        *slot = bps;
+                    }
                 }
                 11 => self.degradation_preference = r.u32_val(wt)?,
                 _ => r.skip(f, wt, depth)?,

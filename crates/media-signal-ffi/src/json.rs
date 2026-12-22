@@ -5,9 +5,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use media_signal::policy::AttachedInfo;
-use media_signal::proto::{
-    CloseCode, CodecId, SessionUpdate, Track, TrackType, TrackUnpublishReason,
-};
+use media_signal::proto::{CloseCode, SessionUpdate, Track};
 use media_signal::state::{CallSnapshot, ParticipantView, StateDelta};
 
 // -----------------------------------------------------------------------------
@@ -186,18 +184,6 @@ pub fn close_code_str(code: CloseCode) -> &'static str {
     }
 }
 
-pub fn track_type_u32(t: TrackType) -> u32 {
-    t.to_u32()
-}
-
-pub fn codec_id_u32(c: CodecId) -> u32 {
-    c.to_u32()
-}
-
-pub fn unpublish_reason_u32(r: TrackUnpublishReason) -> u32 {
-    r.to_u32()
-}
-
 pub fn format_state_changed(from: &str, to: &str) -> String {
     let mut w = JsonWriter::with_capacity(80);
     w.begin_obj();
@@ -264,24 +250,28 @@ pub fn format_session_update(dir: &SessionUpdate) -> String {
         for o in &opts.publish_options {
             w.begin_obj();
             w.kv_u32("track_id", o.track_id);
-            w.kv_u32("track_type", track_type_u32(o.track_type));
-            w.kv_u32("codec", codec_id_u32(o.codec));
+            w.kv_u32("track_type", o.track_type.to_u32());
+            w.kv_u32("codec", o.codec.to_u32());
             w.kv_u32("max_bitrate_bps", o.max_bitrate_bps);
             w.kv_u32("max_width", o.max_width);
             w.kv_u32("max_height", o.max_height);
             w.kv_u32("max_fps", o.max_fps);
             w.kv_bool("paused", o.paused);
-            w.key("layers");
-            w.begin_arr();
-            for l in &o.layers {
-                w.begin_obj();
-                w.kv_str("rid", &l.rid);
-                w.kv_bool("active", l.active);
-                w.kv_u32("max_bitrate_bps", l.max_bitrate_bps);
-                w.end_obj();
+            if !o.layers.is_empty() {
+                w.key("layers");
+                w.begin_arr();
+                for l in &o.layers {
+                    w.begin_obj();
+                    w.kv_str("rid", &l.rid);
+                    w.kv_bool("active", l.active);
+                    w.kv_u32("max_bitrate_bps", l.max_bitrate_bps);
+                    w.end_obj();
+                }
+                w.end_arr();
             }
-            w.end_arr();
-            w.kv_u32("degradation_preference", o.degradation_preference);
+            if o.degradation_preference != 0 {
+                w.kv_u32("degradation_preference", o.degradation_preference);
+            }
             w.end_obj();
         }
         w.end_arr();
@@ -292,7 +282,7 @@ pub fn format_session_update(dir: &SessionUpdate) -> String {
         for m in &dir.remote_mutes {
             w.begin_obj();
             w.kv_u32("track_id", m.track_id);
-            w.kv_u32("reason", unpublish_reason_u32(m.reason));
+            w.kv_u32("reason", m.reason.to_u32());
             w.end_obj();
         }
         w.end_arr();
@@ -416,14 +406,14 @@ fn write_participant(w: &mut JsonWriter, p: &ParticipantView) {
 fn write_track(w: &mut JsonWriter, t: &Track) {
     w.begin_obj();
     w.kv_u32("track_id", t.track_id);
-    w.kv_u32("track_type", track_type_u32(t.track_type));
+    w.kv_u32("track_type", t.track_type.to_u32());
     w.kv_bool("muted", t.muted);
     w.kv_bool("paused", t.paused);
     w.key("encodings");
     w.begin_arr();
     for e in &t.encodings {
         w.begin_obj();
-        w.kv_u32("codec", codec_id_u32(e.codec));
+        w.kv_u32("codec", e.codec.to_u32());
         w.kv_u32("payload_type", e.payload_type);
         w.kv_u32("rtx_payload_type", e.rtx_payload_type);
         w.kv_u32("red_payload_type", e.red_payload_type);

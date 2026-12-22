@@ -26,7 +26,7 @@ It exists because a voice call does not need all of WebRTC. A client that only e
 - **Fallback that still carries audio.** If UDP is blocked, the client falls back to TLS/TCP, then WSS, and tunnels media over that same connection.
 - **Network handover.** A Wi-Fi to cellular switch triggers a make-before-break migration instead of a dropped call.
 - **The same Opus on both platforms.** iOS and Android bundle plain `libopus 1.6.1`, so in-band FEC, packet loss concealment, and DTX come from the same codec build instead of each OS's own.
-- **Codec-free signaling core.** `media-signal` and `QuicAudioSignalCore` have no Opus or platform audio dependency, so you can use Signal v2 with your own media engine.
+- **Codec-free signaling core.** `media-signal` and `QuicAudioSignalCore` have no Opus or platform audio dependency, so you can use Piccolo with your own media engine.
 - **Fail-closed TLS 1.3.** No 0-RTT early data, and no insecure trust mode. The mobile SDKs close the call if the SFU requires E2EE, which is not supported yet.
 
 ## How it differs from WebRTC
