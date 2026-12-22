@@ -15,13 +15,13 @@ import QuicAudioSignalCore
 public final class QASignalClient: @unchecked Sendable {
     public let events: AsyncStream<QASignalEvent>
 
-    private let engineQueue = DispatchQueue(label: "io.getstream.qasignal.engine", qos: .userInitiated)
+    let engineQueue = DispatchQueue(label: "io.getstream.qasignal.engine", qos: .userInitiated)
     private let engineQueueKey = DispatchSpecificKey<Bool>()
     private let callbackQueue = DispatchQueue(label: "io.getstream.qasignal.callbacks")
-    private let core: Core
+    let core: Core
     private let continuation: AsyncStream<QASignalEvent>.Continuation
 
-    private final class Core: @unchecked Sendable {
+    final class Core: @unchecked Sendable {
         let handle: OpaquePointer
         let transport: QASignalTransportManager
         var callbacks: QASignalCallbacks
@@ -172,16 +172,19 @@ public final class QASignalClient: @unchecked Sendable {
                     let ev = QASignalEvent.parse(json: json)
 
                     if case let .attached(info) = ev, requireMediaCapable {
-                        let activeLinkID = qa_signal_active_link_id(handle)
-                        let usable = activeLinkID != 0 ? transport.usableDatagramSize(for: activeLinkID) : 0
-                        if !info.mediaCapable || usable <= 0 {
-                            emitEvent(.error(
-                                code: "media_unavailable",
-                                message: "attached over \(info.transport.rawValue) without usable media capacity"
-                            ))
-                            qa_signal_leave(handle, nowMs())
-                            drainPending = true
-                            continue
+                        let activeGen = qa_signal_generation(handle)
+                        if activeGen != 0, activeGen == info.generation {
+                            let activeLinkID = qa_signal_active_link_id(handle)
+                            let usable = activeLinkID != 0 ? transport.usableDatagramSize(for: activeLinkID) : 0
+                            if !info.mediaCapable || usable <= 0 {
+                                emitEvent(.error(
+                                    code: "media_unavailable",
+                                    message: "attached over \(info.transport.rawValue) without usable media capacity"
+                                ))
+                                qa_signal_leave(handle, nowMs())
+                                drainPending = true
+                                break
+                            }
                         }
                     }
 
@@ -461,7 +464,21 @@ public final class QASignalClient: @unchecked Sendable {
         }
     }
 
-    // MARK: - Throwing Async Lifecycle & Control API
+    // MARK: - Validation & Throwing Async Lifecycle / Control API
+
+    private static func validateNoNUL(_ value: String, field: String) throws {
+        if value.utf8.contains(0) {
+            throw QASignalError.invalidArgument("\(field) must not contain NUL bytes")
+        }
+    }
+
+    private static func dupCString(_ value: String, field: String) throws -> UnsafeMutablePointer<CChar> {
+        try validateNoNUL(value, field: field)
+        guard let ptr = strdup(value) else {
+            throw QASignalError.invalidArgument("failed to copy \(field)")
+        }
+        return ptr
+    }
 
     public func join(
         url: String,
@@ -469,6 +486,11 @@ public final class QASignalClient: @unchecked Sendable {
         token: Data = Data(),
         unifiedSessionID: String? = nil
     ) async throws {
+        try Self.validateNoNUL(url, field: "url")
+        try Self.validateNoNUL(callCID, field: "callCID")
+        if let usid = unifiedSessionID {
+            try Self.validateNoNUL(usid, field: "unifiedSessionID")
+        }
         try await onEngineQueueAsync { core, eq in
             guard !core.closed else { throw QASignalError.closed }
             let rc: Int32 = url.withCString { urlPtr in
@@ -500,6 +522,10 @@ public final class QASignalClient: @unchecked Sendable {
     }
 
     public func publish(tracks: [QASignalTrackSpec]) async throws {
+        for t in tracks {
+            if let fmtp = t.fmtp { try Self.validateNoNUL(fmtp, field: "fmtp") }
+            if let rid = t.rid { try Self.validateNoNUL(rid, field: "rid") }
+        }
         try await onEngineQueueAsync { core, eq in
             guard !core.closed else { throw QASignalError.closed }
             var cTracks: [QuicAudioSignalCore.QASignalTrackSpec] = []
@@ -508,8 +534,8 @@ public final class QASignalClient: @unchecked Sendable {
             defer { keptStrings.forEach { free($0) } }
 
             for t in tracks {
-                let fmtpPtr = t.fmtp.flatMap { strdup($0) }
-                let ridPtr = t.rid.flatMap { strdup($0) }
+                let fmtpPtr = try t.fmtp.map { try Self.dupCString($0, field: "fmtp") }
+                let ridPtr = try t.rid.map { try Self.dupCString($0, field: "rid") }
                 if let p = fmtpPtr { keptStrings.append(p) }
                 if let p = ridPtr { keptStrings.append(p) }
                 cTracks.append(QuicAudioSignalCore.QASignalTrackSpec(
@@ -543,6 +569,10 @@ public final class QASignalClient: @unchecked Sendable {
     }
 
     public func subscribe(subscriptions: [QASignalSubscription]) async throws {
+        for s in subscriptions {
+            if let sess = s.sessionID { try Self.validateNoNUL(sess, field: "sessionID") }
+            if let rid = s.rid { try Self.validateNoNUL(rid, field: "rid") }
+        }
         try await onEngineQueueAsync { core, eq in
             guard !core.closed else { throw QASignalError.closed }
             var cSubs: [QuicAudioSignalCore.QASignalSubscription] = []
@@ -551,8 +581,8 @@ public final class QASignalClient: @unchecked Sendable {
             defer { keptStrings.forEach { free($0) } }
 
             for s in subscriptions {
-                let sessPtr = s.sessionID.flatMap { strdup($0) }
-                let ridPtr = s.rid.flatMap { strdup($0) }
+                let sessPtr = try s.sessionID.map { try Self.dupCString($0, field: "sessionID") }
+                let ridPtr = try s.rid.map { try Self.dupCString($0, field: "rid") }
                 if let p = sessPtr { keptStrings.append(p) }
                 if let p = ridPtr { keptStrings.append(p) }
                 cSubs.append(QuicAudioSignalCore.QASignalSubscription(
@@ -636,10 +666,11 @@ public final class QASignalClient: @unchecked Sendable {
             return .transportFailed("media queue full")
         }
         if let bytes = payloadBytes {
-            // Single-byte flow ID prefix (0..3) precedes the raw payload.
-            let wireSize = bytes + 1
-            if wireSize > usable {
-                return .datagramTooLarge(size: wireSize, max: usable)
+            // QUIC datagrams count the 1-byte flow ID prefix against usableDatagramFrameSize;
+            // TCP/WSS tunnels allow a full MAX_TUNNEL_MEDIA_FRAME (1,400-byte) payload before the prefix.
+            let checkedSize = tr == .quic ? (bytes + 1) : bytes
+            if checkedSize > usable {
+                return .datagramTooLarge(size: checkedSize, max: usable)
             }
         }
         return nil

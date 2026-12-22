@@ -37,7 +37,7 @@ public final class QASignalAudio: @unchecked Sendable {
 
     // Preallocated single-producer / single-consumer float ring buffer backed by
     // C11 _Atomic acquire/release indices in QASignalTransportBridge (zero locks, zero allocs).
-    private final class FloatRing: @unchecked Sendable {
+    final class FloatRing: @unchecked Sendable {
         let capacity: Int
         private let raw: OpaquePointer
 
@@ -106,7 +106,7 @@ public final class QASignalAudio: @unchecked Sendable {
         }
     }
 
-    private final class DecoderInputBox {
+    final class DecoderInputBox {
         let dataSlots: (UnsafeMutablePointer<UInt8>, UnsafeMutablePointer<UInt8>)
         let descSlots: (UnsafeMutablePointer<AudioStreamPacketDescription>, UnsafeMutablePointer<AudioStreamPacketDescription>)
         private var writeSlot = 0
@@ -148,14 +148,14 @@ public final class QASignalAudio: @unchecked Sendable {
         }
     }
 
-    private struct JitterEntry {
+    struct JitterEntry {
         let extSeq: Int64
         let timestamp: UInt32
         let payload: [UInt8]
         let isRecovered: Bool
     }
 
-    private final class ReceiverState {
+    final class ReceiverState {
         let receiverID: UInt32
         var participantID: UInt32
         var ssrc: UInt32
@@ -217,6 +217,14 @@ public final class QASignalAudio: @unchecked Sendable {
             return prev + Int64(delta)
         }
 
+        func resetForRebuffer() {
+            jitter.removeAll(keepingCapacity: true)
+            nextPlayTS = nil
+            consecutiveMisses = 0
+            singlePacketWaitTicks = 0
+            currentGlitchMs = 0
+        }
+
         func insert(extSeq: Int64, ts: UInt32, payload: [UInt8], isRecovered: Bool, nowMs: UInt64) {
             lastActiveMs = nowMs
             if let playTS = nextPlayTS {
@@ -234,12 +242,28 @@ public final class QASignalAudio: @unchecked Sendable {
             }
             // Duplicate suppression by timestamp.
             if jitter[ts] != nil { return }
+            var evictedExpected = false
             if jitter.count >= Self.maxJitterFrames {
                 if let oldest = jitter.keys.min(by: { Int32(bitPattern: $0 &- $1) < 0 }) {
                     jitter.removeValue(forKey: oldest)
+                    if let playTS = nextPlayTS, Int32(bitPattern: playTS &- oldest) <= 0 {
+                        evictedExpected = true
+                    }
                 }
             }
             jitter[ts] = JitterEntry(extSeq: extSeq, timestamp: ts, payload: payload, isRecovered: isRecovered)
+            if evictedExpected, let playTS = nextPlayTS,
+               let earliest = jitter.keys.min(by: { Int32(bitPattern: $0 &- $1) < 0 }) {
+                let skippedSamples = Int32(bitPattern: earliest &- playTS)
+                if skippedSamples > 0 {
+                    let frameTS = Int32(QASignalAudio.frameSamples)
+                    let skippedFrames = (skippedSamples + frameTS - 1) / frameTS
+                    packetsLost &+= UInt32(skippedFrames)
+                    nextPlayTS = earliest
+                    consecutiveMisses = 0
+                    singlePacketWaitTicks = 0
+                }
+            }
             if nextPlayTS == nil && jitter.count >= Self.initialJitterFrames {
                 nextPlayTS = jitter.keys.min(by: { Int32(bitPattern: $0 &- $1) < 0 })
                 consecutiveMisses = 0
@@ -274,6 +298,7 @@ public final class QASignalAudio: @unchecked Sendable {
                     }
                     return true
                 }
+                playedMs &+= 20
                 concealedMs &+= 20
                 currentGlitchMs &+= 20
                 return false
@@ -282,6 +307,7 @@ public final class QASignalAudio: @unchecked Sendable {
             // Missing expected frame: honest loss, concealment, underrun, and glitch accounting.
             underruns &+= 1
             packetsLost &+= 1
+            playedMs &+= 20
             concealedMs &+= 20
             currentGlitchMs &+= 20
             consecutiveMisses += 1
@@ -417,12 +443,12 @@ public final class QASignalAudio: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
-    private let workQueue = DispatchQueue(label: "io.getstream.qasignal.audio", qos: .userInteractive)
+    let workQueue = DispatchQueue(label: "io.getstream.qasignal.audio", qos: .userInteractive)
     private let workQueueKey = DispatchSpecificKey<Bool>()
 
     private let monoFormat: AVAudioFormat
     private let captureRing = FloatRing(capacity: 48_000)   // 1 s headroom at hardware rate
-    private let playoutRing = FloatRing(capacity: 9_600)    // 200 ms headroom at 48 kHz
+    let playoutRing = FloatRing(capacity: 9_600)    // 200 ms headroom at 48 kHz
     private var captureSignal: DispatchSourceUserDataAdd?
     private var playoutTimer: DispatchSourceTimer?
 
@@ -432,10 +458,19 @@ public final class QASignalAudio: @unchecked Sendable {
     private var _managesAudioSession = true
 
     // workQueue-confined state
-    private var sessionGen: UInt64 = 0
-    private var started = false
+    var sessionGen: UInt64 = 0
+    var started = false
+    var interrupted = false
     private var muted = false
-    private var sessionActivated = false
+    var sessionActivated = false
+    #if os(iOS)
+    var activateSession: () throws -> Void = {
+        try AVAudioSession.sharedInstance().setActive(true)
+    }
+    var startEngine: (AVAudioEngine) throws -> Void = { engine in
+        try engine.start()
+    }
+    #endif
     private var encoder: AudioConverterRef?
     private let encInput = EncoderInputBox()
     private var resampler: AVAudioConverter?
@@ -446,7 +481,7 @@ public final class QASignalAudio: @unchecked Sendable {
     private var opusOutScratch = [UInt8](repeating: 0, count: maxOpusFrameBytes)
     private var rtpOutScratch = [UInt8](repeating: 0, count: 12 + maxOpusFrameBytes)
     private var mixAccum = [Float](repeating: 0, count: frameSamples)
-    private var receivers: [UInt32: ReceiverState] = [:]
+    var receivers: [UInt32: ReceiverState] = [:]
 
     private var sendSSRC: UInt32 = 0
     private var sendPT: UInt8 = 96
@@ -589,6 +624,7 @@ public final class QASignalAudio: @unchecked Sendable {
         self.playoutRing.reset()
         self.sessionGen &+= 1
         let activeGen = self.sessionGen
+        self.interrupted = false
 
         self.inputHWFormat = hwFormat
         if hwFormat.sampleRate != Self.sampleRate || hwFormat.channelCount != 1 {
@@ -669,6 +705,7 @@ public final class QASignalAudio: @unchecked Sendable {
         sessionGen &+= 1
         let wasStarted = started
         started = false
+        interrupted = false
 
         removeSessionObservers()
         engine.inputNode.removeTap(onBus: 0)
@@ -728,6 +765,7 @@ public final class QASignalAudio: @unchecked Sendable {
 
     private func installSessionObservers() {
         #if os(iOS)
+        let activeGen = sessionGen
         let nc = NotificationCenter.default
         let cfgObs = nc.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -736,26 +774,7 @@ public final class QASignalAudio: @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             self.workQueue.async {
-                guard self.started else { return }
-                let ssrc = self.sendSSRC
-                let pt = self.sendPT
-                let cb = self.onRTP
-                self.stopLocked(deactivateSession: false, preserveReceivers: true)
-                guard let cb else {
-                    self.stopLocked()
-                    return
-                }
-                do {
-                    try self.startLocked(
-                        ssrc: ssrc,
-                        payloadType: pt,
-                        preserveClock: true,
-                        reconfigureSession: false,
-                        onRTP: cb
-                    )
-                } catch {
-                    self.stopLocked()
-                }
+                self.handleConfigurationChange(expectedGen: activeGen)
             }
         }
         let intObs = nc.addObserver(
@@ -766,21 +785,68 @@ public final class QASignalAudio: @unchecked Sendable {
             guard let self,
                   let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-            if type == .ended {
-                self.workQueue.async {
-                    guard self.started, !self.engine.isRunning else { return }
-                    if self.managesAudioSession {
-                        if (try? AVAudioSession.sharedInstance().setActive(true)) != nil {
-                            self.sessionActivated = true
-                        }
-                    }
-                    try? self.engine.start()
-                }
+            self.workQueue.async {
+                self.handleInterruption(began: type == .began, expectedGen: activeGen)
             }
         }
         observerTokens = [cfgObs, intObs]
         #endif
     }
+
+    #if os(iOS)
+    func handleConfigurationChange(expectedGen: UInt64) {
+        guard started, sessionGen == expectedGen else { return }
+        let ssrc = sendSSRC
+        let pt = sendPT
+        let cb = onRTP
+        stopLocked(deactivateSession: false, preserveReceivers: true)
+        guard let cb else {
+            stopLocked()
+            return
+        }
+        do {
+            try startLocked(
+                ssrc: ssrc,
+                payloadType: pt,
+                preserveClock: true,
+                reconfigureSession: false,
+                onRTP: cb
+            )
+        } catch {
+            stopLocked()
+        }
+    }
+
+    func handleInterruption(began: Bool, expectedGen: UInt64) {
+        guard started, sessionGen == expectedGen else { return }
+        if began {
+            interrupted = true
+            playoutRing.reset()
+            for rx in receivers.values {
+                rx.resetForRebuffer()
+            }
+            publishStatsSnapshot()
+            return
+        }
+        playoutRing.reset()
+        for rx in receivers.values {
+            rx.resetForRebuffer()
+        }
+        do {
+            if !engine.isRunning {
+                if managesAudioSession {
+                    try activateSession()
+                    sessionActivated = true
+                }
+                try startEngine(engine)
+            }
+            interrupted = false
+            publishStatsSnapshot()
+        } catch {
+            stopLocked()
+        }
+    }
+    #endif
 
     private func removeSessionObservers() {
         let nc = NotificationCenter.default
@@ -937,7 +1003,8 @@ public final class QASignalAudio: @unchecked Sendable {
 
     // MARK: - Inbound Routing, Per-Receiver Jitter & Mixing
 
-    private func handleInboundRTP(_ pkt: QASignalInboundRTPPacket) {
+    func handleInboundRTP(_ pkt: QASignalInboundRTPPacket) {
+        guard !interrupted else { return }
         // Filter out RTX and non-Opus tracks cleanly using resolved media route.
         guard !pkt.isRTX else { return }
         guard pkt.codec == .opus || pkt.codec == .unspecified else { return }
@@ -1037,7 +1104,8 @@ public final class QASignalAudio: @unchecked Sendable {
         }
     }
 
-    private func mixAndQueuePlayoutFrame() {
+    func mixAndQueuePlayoutFrame() {
+        guard !interrupted else { return }
         mixAccum.withUnsafeMutableBufferPointer { ptr in
             ptr.baseAddress!.initialize(repeating: 0, count: Self.frameSamples)
         }
@@ -1086,7 +1154,7 @@ public final class QASignalAudio: @unchecked Sendable {
 
     // MARK: - AudioConverter Factories
 
-    private static func makeOpusEncoder() -> AudioConverterRef? {
+    static func makeOpusEncoder() -> AudioConverterRef? {
         var pcm = pcmASBD()
         var opus = opusASBD()
         var enc: AudioConverterRef?
@@ -1094,7 +1162,7 @@ public final class QASignalAudio: @unchecked Sendable {
         return enc
     }
 
-    private static func makeOpusDecoder() -> AudioConverterRef? {
+    static func makeOpusDecoder() -> AudioConverterRef? {
         var opus = opusASBD()
         var pcm = pcmASBD()
         var dec: AudioConverterRef?

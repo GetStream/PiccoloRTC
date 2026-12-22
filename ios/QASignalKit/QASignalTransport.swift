@@ -15,7 +15,9 @@ final class QASignalTransportManager: @unchecked Sendable {
     private static let shutdownTimeout: DispatchTimeInterval = .milliseconds(500)
     private static let pathDebounce: DispatchTimeInterval = .milliseconds(200)
     private static let maxPendingMediaWrites = 64
-    private static let maxTunneledMediaFrame = 1400
+    /// Maximum tunneled media payload size (excluding the 1-byte flow ID prefix),
+    /// matching `media-signal`'s `MAX_TUNNEL_MEDIA_FRAME`.
+    static let maxTunneledMediaFrame = 1400
 
     private let queue: DispatchQueue
     private let verifyQueue = DispatchQueue(
@@ -33,7 +35,7 @@ final class QASignalTransportManager: @unchecked Sendable {
     var onDatagramError: ((UInt32, QASignalError) -> Void)?
     var onNetworkChanged: (() -> Void)?
 
-    private final class LinkHandle: @unchecked Sendable {
+    final class LinkHandle: @unchecked Sendable {
         let id: UInt32
         let transport: QASignalTransportKind
         var group: NWConnectionGroup?
@@ -56,7 +58,7 @@ final class QASignalTransportManager: @unchecked Sendable {
         }
     }
 
-    private var links: [UInt32: LinkHandle] = [:]
+    var links: [UInt32: LinkHandle] = [:]
     private var monitor: NWPathMonitor?
     private var lastPathKey: String?
     private var pendingPathWork: DispatchWorkItem?
@@ -177,8 +179,8 @@ final class QASignalTransportManager: @unchecked Sendable {
         }
         let isWS = link.transport == .ws
         let meta: [NWProtocolMetadata] = isWS ? [NWProtocolWebSocket.Metadata(opcode: .binary)] : []
-        let ctx = NWConnection.ContentContext(identifier: "sig", priority: 1.0, metadata: meta)
-        conn.send(content: data, contentContext: ctx, isComplete: isWS, completion: .contentProcessed { [weak self, weak link] error in
+        let ctx = NWConnection.ContentContext(identifier: "sig", priority: 1.0, isFinal: false, metadata: meta)
+        conn.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { [weak self, weak link] error in
             guard let self, let link, error != nil else { return }
             guard self.links[link.id] === link, !link.closed else { return }
             self.notifyClosed(link.id, code: .unavailable)
@@ -193,8 +195,8 @@ final class QASignalTransportManager: @unchecked Sendable {
         link.pendingMediaWrites += 1
         let isWS = link.transport == .ws
         let meta: [NWProtocolMetadata] = isWS ? [NWProtocolWebSocket.Metadata(opcode: .binary)] : []
-        let ctx = NWConnection.ContentContext(identifier: "media", priority: 0.25, metadata: meta)
-        conn.send(content: data, contentContext: ctx, isComplete: isWS, completion: .contentProcessed { [weak self, weak link] error in
+        let ctx = NWConnection.ContentContext(identifier: "media", priority: 0.25, isFinal: false, metadata: meta)
+        conn.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { [weak self, weak link] error in
             guard let link else { return }
             link.pendingMediaWrites = max(0, link.pendingMediaWrites - 1)
             guard let self, error != nil else { return }
@@ -404,16 +406,12 @@ final class QASignalTransportManager: @unchecked Sendable {
                             link.datagramResolved = true
                             maybeNotifyConnected()
                         case .failed, .cancelled:
-                            dgramConn.stateUpdateHandler = nil
-                            if link.datagramConnection === dgramConn {
-                                link.datagramConnection = nil
+                            let cancelDgram: Bool
+                            if case .failed = dState { cancelDgram = true } else { cancelDgram = false }
+                            let wasConnected = self.handleDatagramTerminal(link: link, conn: dgramConn, cancel: cancelDgram)
+                            if !wasConnected {
+                                maybeNotifyConnected()
                             }
-                            link.usableDatagramSize = 0
-                            link.datagramResolved = true
-                            if case .failed = dState {
-                                dgramConn.cancel()
-                            }
-                            maybeNotifyConnected()
                         default:
                             break
                         }
@@ -617,17 +615,32 @@ final class QASignalTransportManager: @unchecked Sendable {
                 self.onDatagram?(link.id, data)
             }
             if error != nil {
-                if link.datagramConnection === conn {
-                    link.datagramConnection = nil
-                }
-                link.usableDatagramSize = 0
-                conn.stateUpdateHandler = nil
-                conn.cancel()
+                _ = self.handleDatagramTerminal(link: link, conn: conn, cancel: true)
                 return
             }
             guard self.links[link.id] === link, !link.closed, link.datagramConnection === conn else { return }
             self.receiveDatagram(link, conn: conn)
         }
+    }
+
+    /// Handles terminal QUIC datagram failure or cancellation.
+    /// Returns `true` when the link was already connected and closed for recovery.
+    @discardableResult
+    func handleDatagramTerminal(link: LinkHandle, conn: NWConnection, cancel: Bool) -> Bool {
+        let wasConnected = link.connected
+        conn.stateUpdateHandler = nil
+        if link.datagramConnection === conn {
+            link.datagramConnection = nil
+        }
+        link.usableDatagramSize = 0
+        link.datagramResolved = true
+        if cancel {
+            conn.cancel()
+        }
+        if wasConnected {
+            notifyClosed(link.id, code: .unavailable)
+        }
+        return wasConnected
     }
 
     private func notifyClosed(_ linkID: UInt32, code: QASignalCloseCode) {

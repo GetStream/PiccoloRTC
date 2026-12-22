@@ -34,5 +34,10 @@ let package = Package(
                 .linkedFramework("Security"),
             ]
         ),
+        .testTarget(
+            name: "QASignalKitTests",
+            dependencies: ["QuicAudioSignal"],
+            path: "ios/QASignalKitTests"
+        ),
     ]
 )
