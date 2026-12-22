@@ -1,0 +1,1 @@
+{"v":1,"type":"MEDIA_HELLO","request_id":"h1","body":{"media_session_id":"m_1","grant":"g","attempt_id":"att_1","endpoint_generation":"1","transport":"quic","capabilities":{"codecs":["opus"],"dred_profiles":["opus-1.6.1-dred"],"e2ee_profiles":["qa-sframe-mls/1"]},"publish":true}}

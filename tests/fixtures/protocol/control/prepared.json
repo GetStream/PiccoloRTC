@@ -1,0 +1,1 @@
+{"v":1,"type":"MEDIA_PREPARED","request_id":"h1","body":{"attachment_id":"a_1","max_audio_message":1100,"liveness_interval_ms":2000,"flows":{"rtp":0,"rtcp":1}}}

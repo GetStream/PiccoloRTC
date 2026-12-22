@@ -1,0 +1,1174 @@
+//! Per-source adaptive jitter buffer (ARCHITECTURE.md §4, D32).
+//!
+//! Packets are keyed by unwrapped RTP timestamp. Each 20 ms tick, [`JitterBuffer::pop`]
+//! returns what to render:
+//! * `Frame` — the packet for this slot;
+//! * `Lost` — a gap caused by loss, with the next buffered packet (if any) so the caller
+//!   can try DRED recovery before falling back to PLC;
+//! * `Silence` — intentional silence (DTX/mute: timestamp gap with contiguous sequence
+//!   numbers, or the stream paused after a DTX packet); no unbounded PLC;
+//! * `NotStarted` — nothing buffered yet.
+//!
+//! Delay adapts within [min, max]: the target follows the observed jitter (P95 of the
+//! per-packet arrival-vs-timestamp deviation over a sliding window). Playout re-anchors
+//! to the target at the start of each talkspurt; while talking, excess buffering beyond
+//! the target is trimmed one frame at a time. This also bounds sender/receiver clock drift.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use crate::FRAME_TS;
+
+#[derive(Debug, Clone)]
+pub struct JitterConfig {
+    pub min_delay_ms: u32,
+    pub max_delay_ms: u32,
+    pub start_delay_ms: u32,
+    /// Hard cap on buffered packets (memory bound).
+    pub max_packets: usize,
+    /// Consecutive `Lost` slots with nothing buffered before switching to `Silence`.
+    pub max_plc_frames: u32,
+    /// Catch-up mode (cargo feature `tsm`; docs/design/loss-resilience.md). When
+    /// nothing has arrived for a slot, hold the playout position ([`Playout::Hold`])
+    /// instead of concealing past it, so that packets delayed by a stall still play;
+    /// never drop frames to cut excess delay (the caller time-compresses instead, see
+    /// [`JitterBuffer::excess_ms`]). Without the feature this flag does nothing.
+    pub catchup: bool,
+    /// Catch-up mode: how far buffered audio may exceed the delay bound before a hard
+    /// resync drops the oldest (the bound is `max_delay_ms + 100` otherwise).
+    pub max_catchup_ms: u32,
+    /// Catch-up mode: the longest hold before the stream counts as stopped. Only the
+    /// first `max_plc_frames` of a hold are concealed; the rest is silence.
+    pub max_hold_ms: u32,
+}
+
+impl Default for JitterConfig {
+    fn default() -> Self {
+        JitterConfig {
+            min_delay_ms: 20,
+            max_delay_ms: 100,
+            start_delay_ms: 40,
+            max_packets: 64,
+            max_plc_frames: 5,
+            catchup: false,
+            max_catchup_ms: 600,
+            max_hold_ms: 300,
+        }
+    }
+}
+
+impl JitterConfig {
+    /// Jitter profile for reliable QUIC audio streams (`stream-v1`).
+    /// Keeps clean-link startup at 40 ms while allowing adaptive growth up to 260 ms
+    /// so QUIC retransmissions on lossy/high-RTT links are absorbed without running dry.
+    pub fn stream() -> Self {
+        Self {
+            min_delay_ms: 20,
+            max_delay_ms: 260,
+            start_delay_ms: 40,
+            max_packets: 96,
+            max_plc_frames: 2,
+            catchup: true,
+            max_catchup_ms: 1200,
+            max_hold_ms: 800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet {
+    pub ext_seq: u64,
+    pub timestamp: u64,
+    pub payload: Vec<u8>,
+    /// DTX packet (Opus ≤ 2 bytes): the sender is entering/staying in silence.
+    pub dtx: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Playout {
+    Frame(Packet),
+    Lost {
+        /// Timestamp of the missing slot.
+        timestamp: u64,
+        /// Next buffered packet and how many samples after the missing slot it starts.
+        next: Option<(Packet, u64)>,
+    },
+    Silence,
+    NotStarted,
+    /// Conceal one frame without consuming any, growing the delay by a frame: towards
+    /// the floor set with [`JitterBuffer::set_floor_ms`], or after a packet arrived too
+    /// late to play (the margin is too small).
+    Stretch,
+    /// Catch-up mode: nothing arrived for this slot. Conceal one frame and keep the
+    /// playout position: the slot is played when its packet comes.
+    Hold,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JitterStats {
+    pub received: u64,
+    pub late: u64,
+    /// Frames stretched because packets arrived after their slot (margin too small).
+    pub late_grows: u64,
+    pub duplicate: u64,
+    pub overflow: u64,
+    pub frames: u64,
+    pub lost: u64,
+    pub silence: u64,
+    pub trimmed: u64,
+    /// Hard re-anchors because buffered audio exceeded the delay bound.
+    pub resyncs: u64,
+    pub stretched: u64,
+    /// Catch-up mode: frames concealed while holding, and of those the frames whose
+    /// packets never came (skipped when a later packet arrived: the hold had already
+    /// covered their time).
+    pub held: u64,
+    pub merged: u64,
+    pub target_ms: u32,
+    pub current_ms: u32,
+}
+
+/// Buffered packets ordered by timestamp. At most `max_packets` (64) entries, so a sorted
+/// `Vec` with binary search beats a tree in both speed and code size.
+#[derive(Default)]
+struct Frames(Vec<Packet>);
+
+impl Frames {
+    fn index(&self, ts: u64) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&ts, |p| p.timestamp)
+    }
+    fn contains_key(&self, ts: &u64) -> bool {
+        self.index(*ts).is_ok()
+    }
+    /// Inserts unless a packet with the same timestamp is buffered.
+    fn insert(&mut self, ts: u64, p: Packet) {
+        if let Err(i) = self.index(ts) {
+            self.0.insert(i, p);
+        }
+    }
+    fn remove(&mut self, ts: &u64) -> Option<Packet> {
+        self.index(*ts).ok().map(|i| self.0.remove(i))
+    }
+    fn first_ts(&self) -> Option<u64> {
+        self.0.first().map(|p| p.timestamp)
+    }
+    fn last_ts(&self) -> Option<u64> {
+        self.0.last().map(|p| p.timestamp)
+    }
+    fn at_or_after(&self, ts: u64) -> Option<&Packet> {
+        self.0.get(self.index(ts).unwrap_or_else(|i| i))
+    }
+}
+
+pub struct JitterBuffer {
+    cfg: JitterConfig,
+    buf: Frames,
+    next_ts: Option<u64>,
+    last_seq: Option<u64>,
+    last_played_ts: Option<u64>,
+    in_silence: bool,
+    plc_run: u32,
+    /// Catch-up mode: frames held since the last one played.
+    held: u32,
+    started_at_ms: Option<u64>,
+    target_ms: u32,
+    /// Lower bound on the target set by the owner (e.g. time to repair a loss).
+    floor_ms: u32,
+    last_stretch_ms: Option<u64>,
+    /// A fresh packet arrived after its slot: grow the delay by a frame at the next
+    /// chance. Without it, playout that lost its margin (the device stalled, a resync
+    /// left none) would turn every slightly late packet into a loss for the rest of
+    /// the call; the jitter estimate alone never adds margin back.
+    grow: bool,
+    // jitter estimation: (arrival_ms, transit = arrival - ts) bounded by count and wall time.
+    transit_window: VecDeque<(u64, i64)>,
+    pub stats: JitterStats,
+}
+
+const WINDOW: usize = 100; // cap by count (2 s at 50 pps)
+const WINDOW_MS: u64 = 2_000; // and by wall time so 3x bundled streams (16.7 pps) decay in 2 s instead of 6 s
+
+impl JitterBuffer {
+    pub fn new(cfg: JitterConfig) -> Self {
+        let target_ms = cfg.start_delay_ms;
+        JitterBuffer {
+            cfg,
+            buf: Frames::default(),
+            next_ts: None,
+            last_seq: None,
+            last_played_ts: None,
+            in_silence: true,
+            plc_run: 0,
+            held: 0,
+            started_at_ms: None,
+            target_ms,
+            floor_ms: 0,
+            last_stretch_ms: None,
+            grow: false,
+            transit_window: VecDeque::with_capacity(WINDOW),
+            stats: JitterStats::default(),
+        }
+    }
+
+    /// Forget everything (new source epoch, crypto reset, route change).
+    pub fn reset(&mut self) {
+        let cfg = self.cfg.clone();
+        let (stats, floor) = (self.stats, self.floor_ms);
+        *self = JitterBuffer::new(cfg);
+        self.stats = stats;
+        self.floor_ms = floor;
+    }
+
+    /// Keep at least `ms` of playout delay, above `max_delay_ms` if need be (0 = none).
+    /// The receiver uses it to give lost packets time to be resent.
+    pub fn set_floor_ms(&mut self, ms: u32) {
+        self.floor_ms = ms;
+    }
+
+    pub fn target_ms(&self) -> u32 {
+        self.target_ms
+    }
+
+    /// Frames held so far (always 0 without `tsm`, so the checks fold away).
+    fn held(&self) -> u32 {
+        if cfg!(feature = "tsm") {
+            self.held
+        } else {
+            0
+        }
+    }
+
+    fn unhold(&mut self) {
+        if cfg!(feature = "tsm") {
+            self.held = 0;
+        }
+    }
+
+    fn catchup(&self) -> bool {
+        cfg!(feature = "tsm") && self.cfg.catchup
+    }
+
+    /// Catch-up mode: buffered audio beyond the target delay, in ms (0 otherwise). The
+    /// caller plays it out faster (time compression) rather than dropping it.
+    pub fn excess_ms(&self) -> u32 {
+        if self.catchup() && self.next_ts.is_some() && !self.in_silence {
+            self.level_ms().saturating_sub(self.target_ms)
+        } else {
+            0
+        }
+    }
+
+    /// Buffered audio ahead of the playout point, in ms.
+    pub fn level_ms(&self) -> u32 {
+        match (self.next_ts, self.buf.first_ts(), self.buf.last_ts()) {
+            (Some(n), _, Some(last)) if last + FRAME_TS > n => ((last + FRAME_TS - n) / 48) as u32,
+            (None, Some(first), Some(last)) => ((last + FRAME_TS - first) / 48) as u32,
+            _ => 0,
+        }
+    }
+
+    /// Insert a decrypted packet. `arrival_ms` is a local monotonic clock.
+    pub fn push(&mut self, p: Packet, arrival_ms: u64) {
+        // Jitter: transit = arrival - media time (ms); P95 of transit - min(transit).
+        let transit = arrival_ms as i64 - (p.timestamp / 48) as i64;
+        while self.transit_window.len() == WINDOW
+            || self
+                .transit_window
+                .front()
+                .is_some_and(|&(t, _)| arrival_ms.saturating_sub(t) > WINDOW_MS)
+        {
+            self.transit_window.pop_front();
+        }
+        self.transit_window.push_back((arrival_ms, transit));
+        // Only for a slot concealed after the last played frame: a copy of a frame that
+        // already played (network duplicate, or a NACK resend after the original) says
+        // nothing about the margin. Resends never get here: the NACK floor handles them.
+        if self.next_ts.is_some()
+            && !self.accepts(p.timestamp)
+            && self.last_played_ts.is_none_or(|l| p.timestamp > l)
+        {
+            self.grow = true;
+        }
+        self.insert(p, arrival_ms);
+    }
+
+    /// Insert a packet that was requested again (NACK). Its arrival time reflects the
+    /// repair round trip, not network jitter, so it is left out of the delay estimate:
+    /// otherwise every repair would raise the target delay.
+    pub fn push_retransmit(&mut self, p: Packet, arrival_ms: u64) {
+        self.insert(p, arrival_ms);
+    }
+
+    /// Insert a redundant copy (RED, RFC 2198) of a packet that may be missing: kept
+    /// only if it can still play and is not buffered already; never counted as
+    /// received, late or duplicate, and left out of the delay estimate. True if kept.
+    pub fn push_redundant(&mut self, p: Packet) -> bool {
+        if !self.accepts(p.timestamp) || self.buf.contains_key(&p.timestamp) {
+            return false;
+        }
+        self.buf.insert(p.timestamp, p);
+        while self.buf.0.len() > self.cfg.max_packets {
+            self.buf.0.remove(0);
+            self.stats.overflow += 1;
+        }
+        true
+    }
+
+    /// Whether a packet with media timestamp `ts` is buffered.
+    pub fn has(&self, ts: u64) -> bool {
+        self.buf.contains_key(&ts)
+    }
+
+    /// Whether a packet with media timestamp `ts` could still be played (it is not
+    /// behind the playout point). Used to stop requesting packets that would be late.
+    pub fn accepts(&self, ts: u64) -> bool {
+        !(self.next_ts.is_some_and(|n| ts < n) || self.last_played_ts.is_some_and(|l| ts <= l))
+    }
+
+    /// Whether a missing packet with media timestamp `ts` is worth requesting again
+    /// (NACK): it could still be played ([`accepts`](Self::accepts)) and, in catch-up
+    /// mode, no hold has already filled its time (the next packets to arrive end the
+    /// hold, and the frames it covered are then skipped).
+    pub fn wants(&self, ts: u64) -> bool {
+        self.accepts(ts)
+            && !(self.held() > 0
+                && self
+                    .next_ts
+                    .is_some_and(|n| ts < n + self.held() as u64 * FRAME_TS))
+    }
+
+    fn insert(&mut self, p: Packet, arrival_ms: u64) {
+        self.stats.received += 1;
+        if !self.accepts(p.timestamp) {
+            self.stats.late += 1;
+            return;
+        }
+        if self.buf.contains_key(&p.timestamp) {
+            self.stats.duplicate += 1;
+            return;
+        }
+        if self.started_at_ms.is_none() {
+            self.started_at_ms = Some(arrival_ms);
+        }
+        self.buf.insert(p.timestamp, p);
+        while self.buf.0.len() > self.cfg.max_packets {
+            self.buf.0.remove(0);
+            self.stats.overflow += 1;
+        }
+    }
+
+    fn jitter_p95_ms(&self) -> u32 {
+        if self.transit_window.len() < 5 {
+            return 0;
+        }
+        let min = self.transit_window.iter().map(|&(_, t)| t).min().unwrap();
+        let mut d: Vec<i64> = self.transit_window.iter().map(|&(_, t)| t - min).collect();
+        // Insertion sort: WINDOW is 100 (≤ ~5k swaps), and the generic slice sort costs
+        // ~2 KB of code in the size-constrained build.
+        for i in 1..d.len() {
+            let mut j = i;
+            while j > 0 && d[j - 1] > d[j] {
+                d.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        d[(d.len() * 95 / 100).min(d.len() - 1)] as u32
+    }
+
+    fn update_target(&mut self) {
+        let t = if self.transit_window.len() < 15 {
+            self.cfg.start_delay_ms // not enough evidence yet
+        } else {
+            (self.jitter_p95_ms() + 20).clamp(self.cfg.min_delay_ms, self.cfg.max_delay_ms)
+        };
+        self.target_ms = t.max(self.floor_ms);
+    }
+
+    /// Produce the next 20 ms slot. Call exactly once per 20 ms of render time.
+    pub fn pop(&mut self, now_ms: u64) -> Playout {
+        self.update_target();
+        self.stats.target_ms = self.target_ms;
+        let r = self.pop_inner(now_ms);
+        self.stats.current_ms = self.level_ms();
+        match &r {
+            Playout::Frame(_) => self.stats.frames += 1,
+            Playout::Lost { .. } => self.stats.lost += 1,
+            Playout::Silence => self.stats.silence += 1,
+            Playout::Stretch => self.stats.stretched += 1,
+            Playout::Hold => self.stats.held += 1,
+            Playout::NotStarted => {}
+        }
+        r
+    }
+
+    fn pop_inner(&mut self, now_ms: u64) -> Playout {
+        // Hard bound on playout delay: whatever the cause (late bursts after a congested
+        // path, long gaps), never trail the newest buffered audio by more than
+        // max_delay + 100 ms. Re-anchor at the target delay and drop what is older.
+        let slack = if self.catchup() {
+            self.cfg.max_catchup_ms
+        } else {
+            100
+        };
+        if self.next_ts.is_some()
+            && self.level_ms() > self.cfg.max_delay_ms.max(self.floor_ms) + slack
+        {
+            let newest = self.buf.last_ts().unwrap();
+            let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
+            let anchor = self
+                .buf
+                .at_or_after(keep_from)
+                .map_or(newest, |p| p.timestamp);
+            let i = self.buf.index(anchor).unwrap_or_else(|i| i);
+            self.buf.0.drain(..i);
+            self.stats.resyncs += 1;
+            self.plc_run = 0;
+            self.unhold();
+            self.next_ts = Some(anchor);
+            return self.take(anchor);
+        }
+        let Some(next_ts) = self.next_ts else {
+            // Start (or restart after silence) once the target delay has been buffered.
+            let Some(started) = self.started_at_ms else {
+                return Playout::NotStarted;
+            };
+            let Some(first) = self.buf.first_ts() else {
+                return Playout::NotStarted;
+            };
+            let prime_ms = if self.last_seq.is_some() {
+                self.target_ms.min(self.cfg.start_delay_ms.max(60))
+            } else {
+                self.target_ms
+            };
+            if now_ms.saturating_sub(started) < prime_ms as u64 && self.level_ms() < prime_ms + 20 {
+                return if self.last_seq.is_some() {
+                    Playout::Silence
+                } else {
+                    Playout::NotStarted
+                };
+            }
+            self.next_ts = Some(first);
+            self.in_silence = false;
+            return self.take(first);
+        };
+        if self.buf.contains_key(&next_ts) {
+            // Below the owner's floor while talking: grow by one concealed frame, at most
+            // every 100 ms (the floor only applies while losing packets, where the
+            // concealment is cheaper than the losses it gives time to repair).
+            let below_floor = self.floor_ms > 0 && self.level_ms() + 20 <= self.floor_ms;
+            let below_target = self.catchup()
+                && self.target_ms > self.cfg.start_delay_ms
+                && self.level_ms() + 20 <= self.target_ms;
+            let late = self.grow && self.level_ms() < self.cfg.max_delay_ms;
+            if (below_floor || below_target || late)
+                && self
+                    .last_stretch_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= 100)
+            {
+                if late {
+                    self.grow = false;
+                    self.stats.late_grows += 1;
+                }
+                self.last_stretch_ms = Some(now_ms);
+                return Playout::Stretch;
+            }
+            // Trim excess delay while talking: drop one frame if far above target (in
+            // catch-up mode the caller compresses time instead).
+            if !self.catchup() && self.level_ms() > self.target_ms + 60 && self.buf.0.len() > 2 {
+                self.buf.remove(&next_ts);
+                self.stats.trimmed += 1;
+                let n = next_ts + FRAME_TS;
+                self.next_ts = Some(n);
+                if self.buf.contains_key(&n) {
+                    return self.take(n);
+                }
+            } else {
+                return self.take(next_ts);
+            }
+        }
+        #[cfg_attr(not(feature = "tsm"), allow(unused_mut))]
+        let mut next_ts = self.next_ts.unwrap();
+        // Nothing for this slot.
+        if let Some(p) = self.buf.at_or_after(next_ts) {
+            let ts = p.timestamp;
+            let contiguous = self.last_seq.is_some_and(|s| p.ext_seq == s + 1);
+            #[cfg(feature = "tsm")]
+            let p = p.clone();
+            #[cfg(feature = "tsm")]
+            if self.held() > 0 && !contiguous && !self.in_silence {
+                // Resuming after a hold with packets missing: the hold already filled
+                // the time of up to `held` of them, so skip those (merge) rather than
+                // conceal them again and keep the extra delay.
+                let skip = ((ts - next_ts) / FRAME_TS).min(self.held() as u64);
+                self.held = 0;
+                self.stats.merged += skip;
+                next_ts += skip * FRAME_TS;
+                self.next_ts = Some(next_ts);
+                if ts == next_ts {
+                    return self.take(ts);
+                }
+            }
+            if contiguous || self.in_silence {
+                // Intentional silence (timestamp gap, contiguous sequence): re-anchor to the
+                // next talkspurt so it plays out at the current target delay.
+                self.in_silence = true;
+                self.next_ts = None;
+                self.started_at_ms = Some(now_ms);
+                self.unhold();
+                return Playout::Silence;
+            }
+            #[cfg(not(feature = "tsm"))]
+            let p = p.clone();
+            self.next_ts = Some(next_ts + FRAME_TS);
+            self.plc_run += 1;
+            return Playout::Lost {
+                timestamp: next_ts,
+                next: Some((p, ts - next_ts)),
+            };
+        }
+        // Buffer empty.
+        if self.in_silence {
+            return Playout::Silence;
+        }
+        if self.catchup() && self.held < self.cfg.max_hold_ms / 20 {
+            // Late or lost, it cannot be told yet: hold the position. Conceal the first
+            // frames, then play silence (concealment past ~100 ms is no better).
+            self.held += 1;
+            return if self.held <= self.cfg.max_plc_frames {
+                Playout::Hold
+            } else {
+                Playout::Silence
+            };
+        }
+        if self.plc_run >= self.cfg.max_plc_frames || self.held() > 0 {
+            // Stream stopped (outage or DTX without a DTX packet): stop concealing.
+            self.in_silence = true;
+            self.next_ts = None;
+            self.started_at_ms = None;
+            self.unhold();
+            return Playout::Silence;
+        }
+        self.plc_run += 1;
+        self.next_ts = Some(next_ts + FRAME_TS);
+        Playout::Lost {
+            timestamp: next_ts,
+            next: None,
+        }
+    }
+
+    fn take(&mut self, ts: u64) -> Playout {
+        let p = self.buf.remove(&ts).unwrap();
+        self.next_ts = Some(ts + FRAME_TS);
+        self.last_seq = Some(p.ext_seq);
+        self.last_played_ts = Some(ts);
+        self.plc_run = 0;
+        self.unhold();
+        if p.dtx {
+            // The sender entered DTX: subsequent empty slots are silence, not loss.
+            self.in_silence = true;
+        } else {
+            self.in_silence = false;
+        }
+        Playout::Frame(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use alloc::vec;
+
+    fn pkt(seq: u64, ts_frames: u64) -> Packet {
+        Packet {
+            ext_seq: seq,
+            timestamp: 1_000_000 + ts_frames * FRAME_TS,
+            payload: vec![seq as u8; 40],
+            dtx: false,
+        }
+    }
+
+    /// Feed packets with given arrival times; run the playout clock; return the slot kinds.
+    fn run(jb: &mut JitterBuffer, arrivals: &[(Packet, u64)], ticks: u64) -> Vec<char> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        for t in 0..ticks {
+            let now = t * 20;
+            while i < arrivals.len() && arrivals[i].1 <= now {
+                jb.push(arrivals[i].0.clone(), arrivals[i].1);
+                i += 1;
+            }
+            out.push(match jb.pop(now) {
+                Playout::Frame(_) => 'F',
+                Playout::Lost { .. } => 'L',
+                Playout::Silence => 'S',
+                Playout::NotStarted => '-',
+                Playout::Stretch => 'X',
+                Playout::Hold => 'H',
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn floor_grows_delay_by_stretching_and_resends_skip_the_estimate() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut s = String::new();
+        for i in 0..100u64 {
+            if i == 20 {
+                jb.set_floor_ms(100); // mid-talkspurt
+            }
+            jb.push(pkt(i, i), i * 20);
+            s.push(match jb.pop(i * 20) {
+                Playout::Frame(_) => 'F',
+                Playout::Stretch => 'X',
+                _ => '?',
+            });
+        }
+        // Grows towards the floor one frame at a time, at most every 100 ms, then stops.
+        assert!((2..=3).contains(&s.matches('X').count()), "{s}");
+        let at: Vec<usize> = s.match_indices('X').map(|(i, _)| i).collect();
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= 5), "{s}");
+        assert!(!s[50..].contains('X'), "{s}");
+        assert_eq!(jb.target_ms(), 100);
+        assert_eq!(jb.stats.lost, 0);
+        // A resend arriving 300 ms late is late, and does not move the estimate.
+        let target = jb.target_ms();
+        assert!(!jb.accepts(pkt(50, 50).timestamp));
+        jb.push_retransmit(pkt(50, 50), 2_300);
+        assert_eq!(jb.stats.late, 1);
+        jb.set_floor_ms(0);
+        jb.pop(2_000);
+        assert!(jb.target_ms() <= target);
+        assert!(jb.accepts(pkt(200, 200).timestamp));
+    }
+
+    #[test]
+    fn clean_stream_plays_every_frame_after_start_delay() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let arr: Vec<_> = (0..50).map(|i| (pkt(i, i), i * 20)).collect();
+        let s: String = run(&mut jb, &arr, 52).into_iter().collect();
+        assert!(s.starts_with("--F"), "{s}");
+        assert_eq!(s.matches('F').count(), 50, "{s}");
+        assert_eq!(jb.stats.lost, 0, "{s}");
+    }
+
+    #[test]
+    fn loss_is_reported_with_next_packet_for_dred() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let arr: Vec<_> = (0..30)
+            .filter(|i| *i != 10 && *i != 11)
+            .map(|i| (pkt(i, i), i * 20))
+            .collect();
+        let mut lost_with_next = 0;
+        let mut i = 0;
+        for t in 0..40u64 {
+            while i < arr.len() && arr[i].1 <= t * 20 {
+                jb.push(arr[i].0.clone(), arr[i].1);
+                i += 1;
+            }
+            if let Playout::Lost {
+                next: Some((p, dist)),
+                ..
+            } = jb.pop(t * 20)
+            {
+                assert_eq!(p.ext_seq, 12);
+                assert!(dist == 2 * FRAME_TS || dist == FRAME_TS);
+                lost_with_next += 1;
+            }
+        }
+        assert_eq!(lost_with_next, 2);
+        assert_eq!(jb.stats.frames, 28);
+    }
+
+    #[test]
+    fn dtx_gap_is_silence_not_loss() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        // Talk 0..10, DTX packet at 10, silence until frame 40 (seq contiguous), talk again.
+        let mut arr: Vec<_> = (0..10).map(|i| (pkt(i, i), i * 20)).collect();
+        let mut d = pkt(10, 10);
+        d.dtx = true;
+        d.payload = vec![0];
+        arr.push((d, 200));
+        arr.extend((0..10).map(|k| (pkt(11 + k, 40 + k), (40 + k) * 20)));
+        let mut d2 = pkt(21, 50);
+        d2.dtx = true;
+        arr.push((d2, 1000));
+        let s: String = run(&mut jb, &arr, 60).into_iter().collect();
+        assert_eq!(jb.stats.lost, 0, "{s}");
+        assert_eq!(s.matches('F').count(), 22, "{s}");
+        assert!(s.contains("SSSS"), "{s}");
+    }
+
+    #[test]
+    fn outage_conceals_briefly_then_goes_silent_then_recovers() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut arr: Vec<_> = (0..10).map(|i| (pkt(i, i), i * 20)).collect();
+        arr.extend((30..40).map(|i| (pkt(i, i), i * 20))); // 400 ms outage, seq gap
+        let s: String = run(&mut jb, &arr, 50).into_iter().collect();
+        let first_l = s.find('L').unwrap();
+        assert_eq!(&s[first_l..first_l + 5], "LLLLL", "{s}");
+        assert!(s[first_l..].contains('S'), "{s}");
+        assert!(s.matches('F').count() >= 18, "{s}");
+    }
+
+    #[test]
+    fn jitter_raises_target_and_late_packets_counted() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut arr = Vec::new();
+        for i in 0..200u64 {
+            let jit = if i % 5 == 0 { 70 } else { (i * 7) % 15 };
+            arr.push((pkt(i, i), i * 20 + jit));
+        }
+        arr.sort_by_key(|a| a.1);
+        run(&mut jb, &arr, 210);
+        assert!(jb.target_ms() >= 80, "target {}", jb.target_ms());
+        assert!(jb.stats.frames > 150);
+        jb.push(pkt(0, 0), 5000);
+        assert!(jb.stats.late >= 1);
+        jb.push(pkt(500, 500), 5000);
+        jb.push(pkt(500, 500), 5000);
+        assert!(jb.stats.duplicate >= 1);
+    }
+
+    #[test]
+    fn bounded_memory_and_reordering() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            max_packets: 8,
+            ..Default::default()
+        });
+        for i in 0..100 {
+            jb.push(pkt(i, i), 0);
+        }
+        assert!(jb.buf.0.len() <= 8);
+        assert!(jb.stats.overflow >= 92);
+        // Reordered pair still plays in order.
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let arr = [
+            (pkt(0, 0), 0),
+            (pkt(2, 2), 40),
+            (pkt(1, 1), 45),
+            (pkt(3, 3), 60),
+            (pkt(4, 4), 80),
+        ];
+        let mut seqs = Vec::new();
+        let mut i = 0;
+        for t in 0..10u64 {
+            while i < arr.len() && arr[i].1 <= t * 20 {
+                jb.push(arr[i].0.clone(), arr[i].1);
+                i += 1;
+            }
+            if let Playout::Frame(p) = jb.pop(t * 20) {
+                seqs.push(p.ext_seq);
+            }
+        }
+        assert_eq!(seqs, vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn playout_delay_is_hard_bounded_after_long_gap() {
+        // Playing normally, then 8 s of media missing while newer packets keep arriving on
+        // time: playout must not walk the gap and trail by ~8 s; it re-anchors.
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut now = 0u64;
+        let mut seq = 0u64;
+        for _ in 0..50 {
+            jb.push(pkt(seq, seq), now + 30);
+            seq += 1;
+            now += 20;
+            jb.pop(now);
+        }
+        seq += 400; // 8 s of media never delivered (e.g. shed by a congested path)
+        for _ in 0..100 {
+            jb.push(pkt(seq, seq), now + 30);
+            seq += 1;
+            now += 20;
+            jb.pop(now);
+        }
+        assert!(jb.stats.resyncs >= 1, "expected a resync");
+        assert!(
+            jb.level_ms() <= jb.cfg.max_delay_ms,
+            "level {} ms",
+            jb.level_ms()
+        );
+        assert!(matches!(
+            jb.pop(now + 20),
+            Playout::Frame(_) | Playout::Lost { .. }
+        ));
+    }
+
+    #[cfg(feature = "tsm")]
+    fn catchup() -> JitterBuffer {
+        JitterBuffer::new(JitterConfig {
+            catchup: true,
+            ..Default::default()
+        })
+    }
+
+    /// Packets 0..60 sent every 20 ms over a 20 ms path; those sent in `stall` (ms)
+    /// all arrive when the stall ends (a clump); `lost` never arrive.
+    #[cfg(feature = "tsm")]
+    fn stalled(stall: core::ops::Range<u64>, lost: &[u64]) -> Vec<(Packet, u64)> {
+        let mut arr: Vec<_> = (0..60u64)
+            .filter(|i| !lost.contains(i))
+            .map(|i| {
+                let sent = i * 20;
+                let at = if stall.contains(&sent) {
+                    stall.end
+                } else {
+                    sent + 20
+                };
+                (pkt(i, i), at)
+            })
+            .collect();
+        arr.sort_by_key(|a| a.1);
+        arr
+    }
+
+    #[cfg(feature = "tsm")]
+    #[test]
+    fn catchup_holds_through_a_stall_and_plays_the_clump() {
+        let arr = stalled(400..700, &[]);
+        let mut jb = catchup();
+        let s: String = run(&mut jb, &arr, 90).into_iter().collect();
+        // Every packet plays: none late, none lost, no resync, no trim.
+        assert_eq!(jb.stats.frames, 60, "{s}");
+        assert_eq!(
+            (
+                jb.stats.late,
+                jb.stats.lost,
+                jb.stats.resyncs,
+                jb.stats.trimmed
+            ),
+            (0, 0, 0, 0),
+            "{s}"
+        );
+        // The stall is held: concealed for max_plc_frames, then silent.
+        assert!(s.contains("HHHHHS"), "{s}");
+        // The clump left ~300 ms of excess for the caller to play out faster.
+        let mut jb = catchup();
+        run(&mut jb, &arr, 37);
+        assert!(jb.excess_ms() >= 150, "excess {}", jb.excess_ms());
+
+        // Without catch-up the stall is concealed ahead, then dropped (late or resync).
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        run(&mut jb, &arr, 90);
+        assert!(jb.stats.frames < 60, "{:?}", jb.stats);
+        assert_eq!(jb.excess_ms(), 0);
+    }
+
+    #[cfg(feature = "tsm")]
+    #[test]
+    fn catchup_merges_a_hold_with_packets_that_never_come() {
+        // Packets 20..26 are lost: the hold covers their time, and playout resumes at 26
+        // with the delay it had before (no extra latency for a burst loss).
+        let arr = stalled(0..0, &[20, 21, 22, 23, 24, 25]);
+        let mut jb = catchup();
+        let mut level_before = 0;
+        let mut i = 0;
+        let mut kinds = String::new();
+        for t in 0..64u64 {
+            while i < arr.len() && arr[i].1 <= t * 20 {
+                jb.push(arr[i].0.clone(), arr[i].1);
+                i += 1;
+            }
+            kinds.push(match jb.pop(t * 20) {
+                Playout::Frame(_) => 'F',
+                Playout::Hold => 'H',
+                Playout::Lost { .. } => 'L',
+                _ => '.',
+            });
+            if t == 18 {
+                level_before = jb.level_ms();
+            }
+            if t == 45 {
+                assert_eq!(jb.level_ms(), level_before, "{kinds}");
+            }
+        }
+        assert_eq!(jb.stats.frames, 54, "{kinds}");
+        assert_eq!(jb.stats.merged + jb.stats.lost, 6, "{:?} {kinds}", jb.stats);
+        assert!(jb.stats.merged >= 4, "{:?}", jb.stats);
+        assert_eq!(jb.stats.late, 0);
+    }
+
+    #[cfg(feature = "tsm")]
+    #[test]
+    fn catchup_keeps_dtx_and_mute_gaps_silent() {
+        // DTX: the sender says it stops; no hold at all.
+        let mut jb = catchup();
+        let mut arr: Vec<_> = (0..10).map(|i| (pkt(i, i), i * 20)).collect();
+        let mut d = pkt(10, 10);
+        d.dtx = true;
+        arr.push((d, 200));
+        arr.extend((0..10).map(|k| (pkt(11 + k, 40 + k), (40 + k) * 20)));
+        let mut d2 = pkt(21, 50);
+        d2.dtx = true;
+        arr.push((d2, 1000));
+        let s: String = run(&mut jb, &arr, 60).into_iter().collect();
+        assert_eq!((jb.stats.held, jb.stats.lost), (0, 0), "{s}");
+        // Mute (no DTX packet; the sequence stays contiguous across the timestamp jump):
+        // concealment is bounded as before, and talk resumes at the target delay with
+        // nothing to catch up.
+        let mut jb = catchup();
+        let mut arr: Vec<_> = (0..10).map(|i| (pkt(i, i), i * 20)).collect();
+        arr.extend((0..20).map(|k| (pkt(10 + k, 60 + k), (60 + k) * 20)));
+        let mut d = pkt(30, 80);
+        d.dtx = true;
+        arr.push((d, 1600));
+        let mut excess = 0;
+        let mut i = 0;
+        for t in 0..90u64 {
+            while i < arr.len() && arr[i].1 <= t * 20 {
+                jb.push(arr[i].0.clone(), arr[i].1);
+                i += 1;
+            }
+            jb.pop(t * 20);
+            excess = excess.max(jb.excess_ms());
+        }
+        assert!(
+            jb.stats.held <= jb.cfg.max_plc_frames as u64,
+            "{:?}",
+            jb.stats
+        );
+        assert_eq!(
+            (jb.stats.merged, jb.stats.late, jb.stats.lost),
+            (0, 0, 0),
+            "{:?}",
+            jb.stats
+        );
+        assert_eq!(jb.stats.frames, 31);
+        assert!(excess <= 20, "excess {excess}");
+    }
+
+    #[test]
+    fn a_late_packet_grows_the_delay_by_a_frame() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let pkt = |i: u64| Packet {
+            ext_seq: i,
+            timestamp: i * FRAME_TS,
+            payload: vec![0; 10],
+            dtx: false,
+        };
+        // Playout with no margin: each packet arrives just after its slot was popped.
+        let mut now = 0;
+        for i in 0..3 {
+            jb.push(pkt(i), now);
+            now += 20;
+        }
+        while !matches!(jb.pop(now), Playout::Lost { .. }) {
+            now += 20;
+        }
+        let slot = jb.next_ts.unwrap() / FRAME_TS - 1; // just concealed
+        jb.push(pkt(slot), now + 5);
+        assert_eq!(jb.stats.late, 1);
+        // The next packets are on time: the first pop stretches instead of playing, and
+        // the delay is one frame larger from then on.
+        jb.push(pkt(slot + 1), now + 10);
+        jb.push(pkt(slot + 2), now + 15);
+        assert_eq!(jb.pop(now + 20), Playout::Stretch);
+        assert!(matches!(jb.pop(now + 40), Playout::Frame(p) if p.ext_seq == slot + 1));
+        assert_eq!(jb.level_ms(), 20);
+        assert_eq!(jb.stats.late_grows, 1);
+        // A copy of a frame that already played does not grow it, whether a network
+        // duplicate or a resend that lost the race with its original.
+        jb.push(pkt(slot + 1), now + 45);
+        assert_eq!(jb.stats.late, 2);
+        assert!(matches!(jb.pop(now + 60), Playout::Frame(p) if p.ext_seq == slot + 2));
+        assert_eq!(jb.stats.late_grows, 1);
+        // Nor does a resend that arrives late (the NACK floor handles repair).
+        jb.push_retransmit(pkt(slot - 1), now + 70);
+        jb.push(pkt(slot + 3), now + 75);
+        assert!(matches!(jb.pop(now + 80), Playout::Frame(p) if p.ext_seq == slot + 3));
+        assert_eq!(jb.stats.late_grows, 1);
+    }
+
+    #[cfg(feature = "tsm")]
+    #[test]
+    fn stream_profile_recovers_300_600_800ms_stalls_in_order() {
+        for stall_ms in [300u64, 600, 800] {
+            let total = 100u64;
+            let stall_start = 400u64;
+            let stall_end = stall_start + stall_ms;
+            let mut arr: Vec<_> = (0..total)
+                .map(|i| {
+                    let sent = i * 20;
+                    let at = if (stall_start..stall_end).contains(&sent) {
+                        stall_end
+                    } else {
+                        sent + 20
+                    };
+                    (pkt(i, i), at)
+                })
+                .collect();
+            arr.sort_by_key(|a| a.1);
+
+            let mut jb = JitterBuffer::new(JitterConfig::stream());
+            let mut played = Vec::new();
+            let mut peak_excess = 0u32;
+            let mut held_during = 0u64;
+            let mut i = 0;
+            let ticks = total + stall_ms / 20 + 20;
+            for t in 0..ticks {
+                let now = t * 20;
+                while i < arr.len() && arr[i].1 <= now {
+                    jb.push(arr[i].0.clone(), arr[i].1);
+                    i += 1;
+                }
+                match jb.pop(now) {
+                    Playout::Frame(p) => {
+                        played.push(p.ext_seq);
+                        if played.len() as u64 == total {
+                            held_during = jb.stats.held;
+                        }
+                    }
+                    Playout::Lost { .. } => panic!("unexpected loss for {stall_ms}ms stall"),
+                    _ => {}
+                }
+                peak_excess = peak_excess.max(jb.excess_ms());
+            }
+            let expected: Vec<u64> = (0..total).collect();
+            assert_eq!(played, expected, "stall {stall_ms}ms");
+            assert_eq!(
+                (
+                    jb.stats.late,
+                    jb.stats.lost,
+                    jb.stats.resyncs,
+                    jb.stats.trimmed,
+                    jb.stats.merged,
+                ),
+                (0, 0, 0, 0, 0),
+                "stall {stall_ms}ms: {:?}",
+                jb.stats
+            );
+            assert!(held_during <= 2, "stall {stall_ms}ms held {held_during}");
+            assert!(
+                peak_excess >= (stall_ms as u32).saturating_sub(jb.cfg.max_delay_ms + 40),
+                "stall {stall_ms}ms peak_excess {peak_excess}"
+            );
+            assert_eq!(jb.level_ms(), 0, "backlog must drain after talkspurt");
+        }
+    }
+
+    #[cfg(feature = "tsm")]
+    #[test]
+    fn stream_profile_dtx_expiry_and_resync() {
+        // DTX: no hold, no loss.
+        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        let mut arr: Vec<_> = (0..10).map(|i| (pkt(i, i), i * 20)).collect();
+        let mut d = pkt(10, 10);
+        d.dtx = true;
+        d.payload = vec![0];
+        arr.push((d, 200));
+        arr.extend((0..10).map(|k| (pkt(11 + k, 40 + k), (40 + k) * 20)));
+        let mut d2 = pkt(21, 50);
+        d2.dtx = true;
+        d2.payload = vec![0];
+        arr.push((d2, 1000));
+        let s: String = run(&mut jb, &arr, 60).into_iter().collect();
+        assert_eq!((jb.stats.held, jb.stats.lost), (0, 0), "{s}");
+        assert_eq!(jb.stats.frames, 22, "{s}");
+
+        // 820 ms stall (> max_hold_ms 800 ms): hold expires to silence and re-anchors.
+        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        for i in 0..10u64 {
+            jb.push(pkt(i, i), i * 20);
+            jb.pop(i * 20);
+        }
+        // Drain remaining buffered frames so buffer empties.
+        let mut now = 200u64;
+        while matches!(jb.pop(now), Playout::Frame(_)) {
+            now += 20;
+        }
+        // We just popped the first Hold slot (held == 1). Hold 39 more slots (total 40 = 800 ms),
+        // then the 41st slot (820 ms) expires the hold and drops next_ts.
+        assert_eq!(jb.stats.held, 1);
+        for _ in 1..40 {
+            now += 20;
+            let p = jb.pop(now);
+            assert!(matches!(p, Playout::Hold | Playout::Silence), "{p:?}");
+        }
+        assert!(jb.next_ts.is_some());
+        now += 20;
+        assert_eq!(jb.pop(now), Playout::Silence);
+        assert!(jb.next_ts.is_none(), "hold must expire after 820 ms");
+
+        // > max_delay_ms + max_catchup_ms (260 + 1200 = 1460 ms) ahead of playout: resync.
+        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        for i in 0..5u64 {
+            jb.push(pkt(i, i), i * 20);
+            jb.pop(i * 20);
+        }
+        // Push a packet 1560 ms ahead of next_ts.
+        jb.push(pkt(78, 78), 200);
+        let p = jb.pop(200);
+        assert!(
+            matches!(p, Playout::Frame(ref f) if f.ext_seq == 78),
+            "{p:?}"
+        );
+        assert_eq!(jb.stats.resyncs, 1);
+    }
+
+    #[cfg(feature = "tsm")]
+    #[test]
+    fn mid_call_restart_caps_reprime_wait() {
+        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        // Feed >20 frames with ~160 ms jitter so target_ms climbs high (~180 ms).
+        let mut now = 0u64;
+        for i in 0..30u64 {
+            let jitter = if i >= 27 { 160 } else { 0 };
+            jb.push(pkt(i, i), i * 20 + jitter);
+            jb.pop(now);
+            now += 20;
+        }
+        assert!(jb.target_ms() >= 160, "target_ms={}", jb.target_ms());
+        // Drain into an outage (> max_hold_ms) so next_ts resets to None while last_seq stays Some.
+        while jb.next_ts.is_some() {
+            jb.pop(now);
+            now += 20;
+        }
+        // Post-stall packet arrives: resumes after at most 60 ms instead of waiting 180 ms.
+        jb.push(pkt(30, 80), now);
+        assert_eq!(jb.pop(now), Playout::Silence);
+        assert_eq!(jb.pop(now + 20), Playout::Silence);
+        assert_eq!(jb.pop(now + 40), Playout::Silence);
+        assert!(matches!(jb.pop(now + 60), Playout::Frame(ref f) if f.ext_seq == 30));
+    }
+
+    #[test]
+    fn bundled_jitter_window_decays_by_time() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            max_delay_ms: 200,
+            max_packets: 96,
+            ..JitterConfig::default()
+        });
+        // Feed 3-frame bundled packets arriving every 60 ms (3 frames * 20 ms), with an initial 160 ms spike.
+        let mut seq = 0u64;
+        let mut ts = 0u64;
+        let mut now = 0u64;
+        for b in 0..45u64 {
+            for k in 0..3u64 {
+                let jitter = if b == 2 && k >= 1 { 160 } else { 0 };
+                jb.push(pkt(seq, ts), now + jitter);
+                seq += 1;
+                ts += 1;
+            }
+            if b == 10 {
+                jb.pop(now);
+                assert!(
+                    jb.target_ms() >= 140,
+                    "spike should raise target_ms={}",
+                    jb.target_ms()
+                );
+            }
+            now += 60;
+        }
+        // Spike was at arrival ~280 ms; after 45 bursts (now = 2700 ms > 2000 ms), only the 40 ms
+        // bundle spread (+20 ms margin = 60 ms) remains — decayed completely instead of 6 s hold.
+        jb.pop(now);
+        assert!(
+            jb.target_ms() <= 60,
+            "expected spike decay after 2s wall time, got target_ms={}",
+            jb.target_ms()
+        );
+    }
+}

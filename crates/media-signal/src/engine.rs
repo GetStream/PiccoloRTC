@@ -1,0 +1,3866 @@
+//! Sans-IO `#![no_std]` Signal v2 client state machine engine.
+//!
+//! Single authoritative protocol engine for non-Tokio hosts (iOS / C FFI / WASM).
+//! Shares [`crate::policy::SubscriptionTracker`], [`crate::policy::validate_publish_tracks`],
+//! [`crate::policy::validate_subscriptions`], [`crate::state::CallStateStore`], and
+//! [`crate::wire::VarintFrameReader`] with the async Tokio [`crate::client::Client`].
+//!
+//! All state transitions are driven synchronously by caller-supplied monotonic `now_ms`
+//! timestamps; side effects are returned via [`EngineCommand`] and [`EngineEvent`] queues.
+
+use alloc::collections::VecDeque;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use media_protocol::framing::{
+    decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
+};
+
+use crate::fsm::{
+    is_valid_migrate_url, parse_connector_target, valid_client_transition, ClientState,
+};
+use crate::policy::{
+    same_host, validate_publish_tracks, validate_subscriptions, AttachedInfo, SubscriptionTracker,
+};
+use crate::proto::{
+    validate_custom_event, AttachMode, Attached, CallState, Close, CloseCode, CodecId, CustomEvent,
+    InboundTrack, Join, LiveState, Resume, SessionUpdate, SfuEvent, SfuRequest, Track,
+    TrackSubscription, TrackType,
+};
+use crate::state::{
+    estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
+    ResolvedMediaRoute, StateDelta, TrackRoute, MAX_PENDING_BYTES, MAX_PENDING_CHUNKS,
+};
+use crate::wire::{decode_flow, encode_flow_into, write_varint_frame_into, VarintFrameReader};
+use crate::{
+    action_for_close_code, CloseAction, SignalError, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP,
+    FLOW_STATS, MAX_TUNNEL_MEDIA_FRAME, WS_PATH,
+};
+
+const DEFAULT_ATTACH_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_TOKEN_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MIGRATE_DEADLINE_MS: u64 = 10_000;
+const MAX_MIGRATE_DEADLINE_MS: u64 = 30_000;
+const MIGRATE_RETRY_BASE_MS: u64 = 150;
+const MIGRATE_RETRY_MAX_MS: u64 = 1_200;
+const DEFAULT_RECONNECT_BACKOFF_MS: u64 = 100;
+const DEFAULT_MAX_BACKOFF_MS: u64 = 5_000;
+const MAX_QUEUED_EVENTS: usize = 1024;
+const MAX_QUEUED_COMMANDS: usize = 1024;
+const MAX_INBOUND_TUNNELED: usize = 64;
+
+/// Transport selection mode for [`SignalEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportMode {
+    #[default]
+    Auto,
+    Quic,
+    Tcp,
+    Ws,
+}
+
+/// Concrete underlying transport type for a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Quic,
+    Tcp,
+    Ws,
+}
+
+impl TransportKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quic => "quic",
+            Self::Tcp => "tcp",
+            Self::Ws => "ws",
+        }
+    }
+
+    pub const fn media_capable(self) -> bool {
+        matches!(self, Self::Quic | Self::Tcp | Self::Ws)
+    }
+
+    pub const fn uses_datagrams(self) -> bool {
+        matches!(self, Self::Quic)
+    }
+}
+
+/// Role of a link in the active/handover lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkRole {
+    Primary,
+    Candidate,
+}
+
+/// Configuration for [`SignalEngine`].
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub url: String,
+    pub call_cid: String,
+    pub unified_session_id: String,
+    pub transport_mode: TransportMode,
+    pub include_metadata: bool,
+    pub e2ee: bool,
+    pub allow_cross_host_migrate: bool,
+    pub has_token_provider: bool,
+    pub wants_state_snapshots: bool,
+    pub wants_state_deltas: bool,
+    pub reconnect_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub max_retries: u32,
+    pub attach_timeout_ms: u64,
+    pub token_timeout_ms: u64,
+    pub codecs: Vec<CodecId>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            call_cid: String::new(),
+            unified_session_id: String::new(),
+            transport_mode: TransportMode::Auto,
+            include_metadata: false,
+            e2ee: false,
+            allow_cross_host_migrate: false,
+            has_token_provider: true,
+            wants_state_snapshots: true,
+            wants_state_deltas: false,
+            reconnect_backoff_ms: DEFAULT_RECONNECT_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            max_retries: 0,
+            attach_timeout_ms: DEFAULT_ATTACH_TIMEOUT_MS,
+            token_timeout_ms: DEFAULT_TOKEN_TIMEOUT_MS,
+            codecs: Vec::new(),
+        }
+    }
+}
+
+/// Side-effect commands emitted by [`SignalEngine`] for the platform host to execute.
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    Dial {
+        link_id: u32,
+        transport: TransportKind,
+        url: String,
+    },
+    SendStream {
+        link_id: u32,
+        transport: TransportKind,
+        bytes: Vec<u8>,
+    },
+    SendDatagram {
+        link_id: u32,
+        bytes: Vec<u8>,
+    },
+    CloseLink {
+        link_id: u32,
+    },
+    RequestToken {
+        req_id: u64,
+        link_id: u32,
+        reason: &'static str,
+    },
+    InboundRtp {
+        link_id: u32,
+        generation: u32,
+        ssrc: u32,
+        payload_type: u8,
+        participant_id: u32,
+        track_id: u32,
+        receiver_id: u32,
+        layer_index: u32,
+        is_rtx: bool,
+        is_red: bool,
+        track_type: TrackType,
+        codec: CodecId,
+        bytes: Vec<u8>,
+    },
+    InboundRtcp {
+        link_id: u32,
+        generation: u32,
+        bytes: Vec<u8>,
+    },
+    InboundStats {
+        link_id: u32,
+        seq: u64,
+        is_final: bool,
+        tracks: Vec<TrackRxStats>,
+        health: AudioHealthStats,
+    },
+}
+
+/// Zero-copy classified inbound QUIC datagram returned by [`SignalEngine::classify_datagram`].
+///
+/// For RTP and RTCP, `payload` borrows directly from the caller's datagram buffer with zero
+/// heap allocations and zero payload copies.
+#[derive(Debug, Clone)]
+pub enum InboundDatagram<'a> {
+    Rtp {
+        link_id: u32,
+        generation: u32,
+        ssrc: u32,
+        payload_type: u8,
+        route: Option<ResolvedMediaRoute>,
+        payload: &'a [u8],
+    },
+    Rtcp {
+        link_id: u32,
+        generation: u32,
+        payload: &'a [u8],
+    },
+    Stats {
+        link_id: u32,
+        seq: u64,
+        is_final: bool,
+        tracks: Vec<TrackRxStats>,
+        health: AudioHealthStats,
+    },
+    LiveState {
+        link_id: u32,
+        state: LiveState,
+    },
+    CustomEvent {
+        link_id: u32,
+        event: CustomEvent,
+    },
+}
+
+/// Protocol and lifecycle events emitted by [`SignalEngine`] for the application.
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    Attached(AttachedInfo),
+    CallState {
+        snapshot: Option<CallSnapshot>,
+        delta: Option<StateDelta>,
+    },
+    SessionUpdate(SessionUpdate),
+    LiveState(LiveState),
+    CustomEvent(CustomEvent),
+    ConnectionState {
+        from: ClientState,
+        to: ClientState,
+    },
+    Closed(CloseCode),
+    Error {
+        code: &'static str,
+        message: String,
+    },
+}
+
+struct Link {
+    id: u32,
+    role: LinkRole,
+    transport: TransportKind,
+    fallback_transports: Vec<TransportKind>,
+    url: String,
+    connected: bool,
+    attached: bool,
+    is_fresh_join: bool,
+    gen: u32,
+    attach_deadline_ms: u64,
+    transport_deadline_ms: u64,
+    attach_tracks_rev: u64,
+    attach_subs_rev: u64,
+    attach_sent_subs: bool,
+    reader: VarintFrameReader,
+    rx_buf: Vec<u8>,
+    staged_call_state: Vec<CallState>,
+    staged_bytes: usize,
+    staged_overflow: bool,
+    on_entrypoint: bool,
+    allow_fresh_on_unauth: bool,
+    attach_token: Vec<u8>,
+}
+
+impl Link {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        id: u32,
+        role: LinkRole,
+        transport: TransportKind,
+        fallback_transports: Vec<TransportKind>,
+        url: String,
+        on_entrypoint: bool,
+        allow_fresh_on_unauth: bool,
+        deadline_ms: u64,
+        now_ms: u64,
+        attach_token: Vec<u8>,
+    ) -> Self {
+        let transport_deadline_ms = if fallback_transports.is_empty() {
+            deadline_ms
+        } else {
+            let remaining = deadline_ms.saturating_sub(now_ms);
+            let step = (remaining / 2).clamp(250, 2_000).min(remaining);
+            now_ms.saturating_add(step)
+        };
+        Self {
+            id,
+            role,
+            transport,
+            fallback_transports,
+            url,
+            connected: false,
+            attached: false,
+            is_fresh_join: false,
+            gen: 0,
+            attach_deadline_ms: deadline_ms,
+            transport_deadline_ms,
+            attach_tracks_rev: 0,
+            attach_subs_rev: 0,
+            attach_sent_subs: false,
+            reader: VarintFrameReader::new(),
+            rx_buf: Vec::new(),
+            staged_call_state: Vec::new(),
+            staged_bytes: 0,
+            staged_overflow: false,
+            on_entrypoint,
+            allow_fresh_on_unauth,
+            attach_token,
+        }
+    }
+
+    fn stage_call_state(&mut self, cs: CallState) {
+        if self.staged_overflow {
+            return;
+        }
+        let est = estimate_call_state_bytes(&cs);
+        if self.staged_call_state.len() >= MAX_PENDING_CHUNKS
+            || self.staged_bytes.saturating_add(est) > MAX_PENDING_BYTES
+        {
+            self.staged_call_state.clear();
+            self.staged_bytes = 0;
+            self.staged_overflow = true;
+            return;
+        }
+        self.staged_bytes = self.staged_bytes.saturating_add(est);
+        self.staged_call_state.push(cs);
+    }
+}
+
+struct HandoverState {
+    target: String,
+    tok: Vec<u8>,
+    allow_fresh_on_unauth: bool,
+    deadline_ms: u64,
+    retry_delay_ms: u64,
+    next_retry_ms: u64,
+    use_fresh: bool,
+    waiting_token: bool,
+    source_lost: bool,
+    source_lost_code: CloseCode,
+    terminal_code: Option<CloseCode>,
+    unauth_rejected: bool,
+    resume_expired: bool,
+}
+
+struct HandoverSeed {
+    target: String,
+    tok: Vec<u8>,
+    allow_fresh_on_unauth: bool,
+    use_fresh: bool,
+    resume_expired: bool,
+    unauth_rejected: bool,
+}
+
+struct ReconnectState {
+    primary_url: String,
+    primary_allow_fresh_on_unauth: bool,
+    primary_resume_tok: Vec<u8>,
+    entrypoint_resume_tok: Vec<u8>,
+    resume_expired_on_primary: bool,
+    primary_unauth_rejected: bool,
+    primary_failures: usize,
+    try_entrypoint: bool,
+    need_fresh: bool,
+    backoff_ms: u64,
+    next_attempt_ms: u64,
+    attempts: u32,
+    waiting_token: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenWaiter {
+    InitialJoin,
+    Handover,
+    Reconnect,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingToken {
+    req_id: u64,
+    waiter: TokenWaiter,
+    deadline_ms: u64,
+}
+
+/// Sans-IO Signal v2 client engine.
+pub struct SignalEngine {
+    cfg: EngineConfig,
+    state: ClientState,
+    store: CallStateStore,
+    gen: u32,
+    next_link_id: u32,
+    next_token_req_id: u64,
+    active_url: String,
+    resume_token: Vec<u8>,
+    initial_token: Option<Vec<u8>>,
+    primary: Option<Link>,
+    candidate: Option<Link>,
+    handover: Option<HandoverState>,
+    reconnect: Option<ReconnectState>,
+    pending_token: Option<PendingToken>,
+    tracks: Vec<Track>,
+    tracks_rev: u64,
+    sub_tracker: SubscriptionTracker,
+    last_live_seq: u32,
+    has_live_seq: bool,
+    last_stats_seq: Option<u64>,
+    closed_emitted: bool,
+    inbound_tunneled: VecDeque<(u32, Vec<u8>)>,
+    commands: VecDeque<EngineCommand>,
+    events: VecDeque<EngineEvent>,
+}
+
+impl SignalEngine {
+    /// Construct a new engine in [`ClientState::Idle`]. Rejects invalid target URLs
+    /// and fail-closes unsupported `e2ee: true`.
+    pub fn new(mut cfg: EngineConfig) -> Result<Self, SignalError> {
+        if cfg.e2ee {
+            return Err(SignalError::Invalid("e2ee is not supported"));
+        }
+        parse_connector_target(&cfg.url, WS_PATH)?;
+        if cfg.reconnect_backoff_ms == 0 {
+            cfg.reconnect_backoff_ms = DEFAULT_RECONNECT_BACKOFF_MS;
+        }
+        if cfg.max_backoff_ms == 0 {
+            cfg.max_backoff_ms = DEFAULT_MAX_BACKOFF_MS;
+        }
+        if cfg.attach_timeout_ms == 0 {
+            cfg.attach_timeout_ms = DEFAULT_ATTACH_TIMEOUT_MS;
+        }
+        if cfg.token_timeout_ms == 0 {
+            cfg.token_timeout_ms = DEFAULT_TOKEN_TIMEOUT_MS;
+        }
+        let active_url = cfg.url.clone();
+        Ok(Self {
+            cfg,
+            state: ClientState::Idle,
+            store: CallStateStore::new(),
+            gen: 0,
+            next_link_id: 0,
+            next_token_req_id: 0,
+            active_url,
+            resume_token: Vec::new(),
+            initial_token: None,
+            primary: None,
+            candidate: None,
+            handover: None,
+            reconnect: None,
+            pending_token: None,
+            tracks: Vec::new(),
+            tracks_rev: 0,
+            sub_tracker: SubscriptionTracker::new(),
+            last_live_seq: 0,
+            has_live_seq: false,
+            last_stats_seq: None,
+            closed_emitted: false,
+            inbound_tunneled: VecDeque::new(),
+            commands: VecDeque::new(),
+            events: VecDeque::new(),
+        })
+    }
+
+    pub fn state(&self) -> ClientState {
+        self.state
+    }
+
+    /// Committed attachment generation of the active link (0 before attach).
+    pub fn generation(&self) -> u32 {
+        self.primary
+            .as_ref()
+            .filter(|p| p.attached)
+            .map_or(0, |p| p.gen)
+    }
+
+    pub fn active_url(&self) -> &str {
+        &self.active_url
+    }
+
+    pub fn active_transport(&self) -> Option<TransportKind> {
+        self.primary.as_ref().map(|l| l.transport)
+    }
+
+    pub fn media_capable(&self) -> bool {
+        self.primary
+            .as_ref()
+            .is_some_and(|l| l.attached && l.transport.media_capable())
+    }
+
+    pub fn snapshot(&self) -> CallSnapshot {
+        self.store.snapshot()
+    }
+
+    pub fn resolve_ssrc(&self, ssrc: u32) -> Option<TrackRoute> {
+        self.store.resolve_ssrc(ssrc)
+    }
+
+    pub fn resolve_ssrc_media(&self, ssrc: u32, payload_type: u8) -> Option<ResolvedMediaRoute> {
+        self.store.resolve_ssrc_media(ssrc, payload_type)
+    }
+
+    pub fn inbound_track(&self, receiver_id: u32) -> Option<InboundTrack> {
+        self.store.inbound_track(receiver_id)
+    }
+
+    pub fn inbound_tracks(&self) -> Vec<InboundTrack> {
+        self.store.inbound_tracks()
+    }
+
+    pub fn drain_commands(&mut self) -> Vec<EngineCommand> {
+        self.commands.drain(..).collect()
+    }
+
+    pub fn drain_events(&mut self) -> Vec<EngineEvent> {
+        self.events.drain(..).collect()
+    }
+
+    /// Zero-allocation draining iterator over queued [`EngineCommand`] entries.
+    pub fn drain_commands_iter(
+        &mut self,
+    ) -> alloc::collections::vec_deque::Drain<'_, EngineCommand> {
+        self.commands.drain(..)
+    }
+
+    /// Zero-allocation draining iterator over queued [`EngineEvent`] entries.
+    pub fn drain_events_iter(&mut self) -> alloc::collections::vec_deque::Drain<'_, EngineEvent> {
+        self.events.drain(..)
+    }
+
+    /// Pop one queued inbound tunneled media frame (`FLOW_RTP`, `FLOW_RTCP`, or `FLOW_STATS`)
+    /// received over TCP or WSS, ready to pass straight into [`Self::classify_datagram`].
+    pub fn pop_tunneled_datagram(&mut self) -> Option<(u32, Vec<u8>)> {
+        self.inbound_tunneled.pop_front()
+    }
+
+    /// Zero-allocation encoding of an outbound RTP packet (`FLOW_RTP`) into `dst`.
+    /// Returns the active primary `link_id` on success.
+    pub fn encode_rtp_into(&self, pkt: &[u8], dst: &mut Vec<u8>) -> Option<u32> {
+        self.encode_flow_into(FLOW_RTP, pkt, dst)
+    }
+
+    /// Zero-allocation encoding of an outbound RTCP packet (`FLOW_RTCP`) into `dst`.
+    /// Returns the active primary `link_id` on success.
+    pub fn encode_rtcp_into(&self, pkt: &[u8], dst: &mut Vec<u8>) -> Option<u32> {
+        self.encode_flow_into(FLOW_RTCP, pkt, dst)
+    }
+
+    /// Encode an outbound `QST1` stats report (`FLOW_STATS`) into caller-owned `dst`.
+    /// Returns the active primary `link_id` on success.
+    pub fn encode_stats_into(
+        &self,
+        seq: u64,
+        is_final: bool,
+        tracks: &[TrackRxStats],
+        health: AudioHealthStats,
+        dst: &mut Vec<u8>,
+    ) -> Result<u32, SignalError> {
+        let Some(p) = &self.primary else {
+            return Err(SignalError::Unavailable("not attached".into()));
+        };
+        if !p.attached || !p.transport.media_capable() {
+            return Err(SignalError::Unavailable("not media-capable".into()));
+        }
+        dst.clear();
+        dst.push(FLOW_STATS as u8);
+        encode_stats_report(seq, is_final, tracks, health, dst)?;
+        Ok(p.id)
+    }
+
+    fn encode_flow_into(&self, flow: u64, payload: &[u8], dst: &mut Vec<u8>) -> Option<u32> {
+        let p = self.primary.as_ref()?;
+        if !p.attached || !p.transport.media_capable() || payload.is_empty() {
+            return None;
+        }
+        if !p.transport.uses_datagrams()
+            && (flow > FLOW_STATS || (flow == FLOW_RTP && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
+        {
+            return None;
+        }
+        encode_flow_into(flow, payload, dst).ok()?;
+        Some(p.id)
+    }
+
+    /// Earliest active timer deadline in milliseconds, or `None` when idle/closed.
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        if self.state == ClientState::Closed {
+            return None;
+        }
+        let mut min_dl: Option<u64> = None;
+        let mut consider = |dl: u64| {
+            min_dl = Some(match min_dl {
+                Some(cur) => cur.min(dl),
+                None => dl,
+            });
+        };
+        if let Some(p) = &self.primary {
+            if !p.attached {
+                let dl = if !p.connected {
+                    p.transport_deadline_ms.min(p.attach_deadline_ms)
+                } else {
+                    p.attach_deadline_ms
+                };
+                consider(dl);
+            }
+        }
+        if let Some(c) = &self.candidate {
+            if !c.attached {
+                let dl = if !c.connected {
+                    c.transport_deadline_ms.min(c.attach_deadline_ms)
+                } else {
+                    c.attach_deadline_ms
+                };
+                consider(dl);
+            }
+        }
+        if let Some(h) = &self.handover {
+            consider(h.deadline_ms);
+            if self.candidate.is_none() && !h.waiting_token {
+                consider(h.next_retry_ms);
+            }
+        }
+        if let Some(r) = &self.reconnect {
+            if self.primary.is_none() && !r.waiting_token {
+                consider(r.next_attempt_ms);
+            }
+        }
+        if let Some(pt) = self.pending_token {
+            consider(pt.deadline_ms);
+        }
+        min_dl
+    }
+
+    /// Begin initial connection from [`ClientState::Idle`].
+    pub fn join(&mut self, initial_token: Option<Vec<u8>>, now_ms: u64) -> Result<(), SignalError> {
+        if self.state != ClientState::Idle {
+            return Err(SignalError::Invalid("client not idle"));
+        }
+        self.initial_token = initial_token.filter(|t| !t.is_empty());
+        self.transition(ClientState::Connecting);
+        if let Some(tok) = self.initial_token.take() {
+            let url = self.cfg.url.clone();
+            self.start_primary_link(url, true, true, true, tok, now_ms);
+        } else {
+            self.request_token(TokenWaiter::InitialJoin, 0, "initial_join", now_ms);
+        }
+        Ok(())
+    }
+
+    /// Supply a token matching the outstanding `req_id`. Stale or unknown IDs are ignored.
+    pub fn supply_token(&mut self, req_id: u64, jwt: Vec<u8>, now_ms: u64) -> bool {
+        if self.state == ClientState::Closed {
+            return false;
+        }
+        let Some(pt) = self.pending_token else {
+            return false;
+        };
+        if pt.req_id != req_id {
+            return false;
+        }
+        self.pending_token = None;
+        if now_ms >= pt.deadline_ms {
+            self.handle_token_failure(pt.waiter, now_ms);
+            return false;
+        }
+        if jwt.is_empty() {
+            self.handle_token_failure(pt.waiter, now_ms);
+            return false;
+        }
+        match pt.waiter {
+            TokenWaiter::InitialJoin => {
+                let url = self.cfg.url.clone();
+                self.start_primary_link(url, true, true, true, jwt, now_ms);
+            }
+            TokenWaiter::Handover => {
+                let Some(h) = self.handover.as_mut() else {
+                    return false;
+                };
+                h.waiting_token = false;
+                if now_ms >= h.deadline_ms {
+                    self.abort_handover(now_ms);
+                    return false;
+                }
+                let url = h.target.clone();
+                let allow_fresh = h.allow_fresh_on_unauth;
+                let deadline_ms = h.deadline_ms;
+                let on_entry = same_host(&self.cfg.url, &url) && url == self.cfg.url;
+                self.start_candidate_link(
+                    url,
+                    on_entry,
+                    allow_fresh,
+                    true,
+                    jwt,
+                    deadline_ms,
+                    now_ms,
+                );
+            }
+            TokenWaiter::Reconnect => {
+                let Some(r) = self.reconnect.as_mut() else {
+                    return false;
+                };
+                r.waiting_token = false;
+                let (url, on_entry, allow_fresh) = if r.try_entrypoint {
+                    (self.cfg.url.clone(), true, true)
+                } else {
+                    (
+                        r.primary_url.clone(),
+                        r.primary_url == self.cfg.url,
+                        r.primary_allow_fresh_on_unauth,
+                    )
+                };
+                self.start_primary_link(url, on_entry, allow_fresh, true, jwt, now_ms);
+            }
+        }
+        true
+    }
+
+    /// Report token fetch failure for `req_id`. Stale or unknown IDs are ignored.
+    pub fn fail_token(&mut self, req_id: u64, now_ms: u64) -> bool {
+        if self.state == ClientState::Closed {
+            return false;
+        }
+        let Some(pt) = self.pending_token else {
+            return false;
+        };
+        if pt.req_id != req_id {
+            return false;
+        }
+        self.pending_token = None;
+        self.handle_token_failure(pt.waiter, now_ms);
+        true
+    }
+
+    /// Declaratively replace published tracks using shared `#![no_std]` validation.
+    pub fn publish(&mut self, tracks: Vec<Track>) -> Result<(), SignalError> {
+        if self.state == ClientState::Closed {
+            return Err(SignalError::ClientClosed);
+        }
+        validate_publish_tracks(
+            &tracks,
+            &self.cfg.call_cid,
+            &self.cfg.unified_session_id,
+            &self.cfg.codecs,
+        )?;
+        self.tracks = tracks;
+        self.tracks_rev += 1;
+        if let Some(link_id) = self.attached_primary_id() {
+            let mut frame = Vec::with_capacity(256);
+            SfuRequest::encode_publish_frame_into(&self.tracks, &mut frame)?;
+            if let Some(transport) = self.primary.as_ref().map(|p| p.transport) {
+                self.send_payload_on(link_id, transport, &frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// Declaratively replace desired subscriptions using shared [`SubscriptionTracker`].
+    pub fn subscribe(&mut self, subscriptions: Vec<TrackSubscription>) -> Result<(), SignalError> {
+        if self.state == ClientState::Closed {
+            return Err(SignalError::ClientClosed);
+        }
+        validate_subscriptions(&subscriptions)?;
+        let defer = self.sub_tracker.set_desired(subscriptions, &self.store);
+        if defer {
+            return Ok(());
+        }
+        if let Some(link_id) = self.attached_primary_id() {
+            if self.sub_tracker.is_pending_remap() {
+                return Ok(());
+            }
+            let cur_epoch = self.store.epoch();
+            let sub_epoch = self.sub_tracker.subs_epoch();
+            if sub_epoch != 0 && cur_epoch != sub_epoch {
+                return Ok(());
+            }
+            let wire = self.sub_tracker.wire_subs().to_vec();
+            let mut frame = Vec::with_capacity(256);
+            SfuRequest::encode_subscribe_frame_into(&wire, &mut frame)?;
+            if let Some(transport) = self.primary.as_ref().map(|p| p.transport) {
+                self.send_payload_on(link_id, transport, &frame);
+                self.sub_tracker.note_subscribe_sent(&wire);
+            }
+        }
+        Ok(())
+    }
+
+    /// Trigger a make-before-break handover on the current `active_url` (Wi-Fi <-> 5G),
+    /// or immediately wake reconnect backoff when [`ClientState::Reconnecting`].
+    pub fn network_changed(&mut self, now_ms: u64) {
+        if self.state == ClientState::Reconnecting {
+            if let Some(r) = self.reconnect.as_mut() {
+                r.backoff_ms = self.cfg.reconnect_backoff_ms;
+                r.next_attempt_ms = now_ms;
+                if self.primary.is_none() && !r.waiting_token {
+                    self.launch_reconnect_attempt(now_ms);
+                }
+            }
+            return;
+        }
+        if self.state != ClientState::Attached || self.handover.is_some() {
+            return;
+        }
+        let target = self.active_url.clone();
+        let tok = self.resume_token.clone();
+        self.begin_handover(target, tok, 0, now_ms, false);
+    }
+
+    /// Send an RTP packet on `FLOW_RTP` (0) over the active link.
+    pub fn send_rtp(&mut self, pkt: &[u8]) -> bool {
+        self.send_flow(FLOW_RTP, pkt)
+    }
+
+    /// Send a compound RTCP packet on `FLOW_RTCP` (1) over the active link.
+    pub fn send_rtcp(&mut self, pkt: &[u8]) -> bool {
+        self.send_flow(FLOW_RTCP, pkt)
+    }
+
+    /// Encode and send a `QST1` stats report on `FLOW_STATS` (2) over the active link.
+    pub fn send_stats(
+        &mut self,
+        seq: u64,
+        is_final: bool,
+        tracks: &[TrackRxStats],
+        health: AudioHealthStats,
+    ) -> Result<(), SignalError> {
+        let Some(p) = &self.primary else {
+            return Err(SignalError::Unavailable("not attached".into()));
+        };
+        if !p.attached || !p.transport.media_capable() {
+            return Err(SignalError::Unavailable("not media-capable".into()));
+        }
+        let (link_id, transport) = (p.id, p.transport);
+        let mut raw = Vec::with_capacity(256);
+        raw.push(FLOW_STATS as u8);
+        encode_stats_report(seq, is_final, tracks, health, &mut raw)?;
+        self.emit_media_frame(link_id, transport, raw);
+        Ok(())
+    }
+
+    /// Send an unreliable ephemeral frame on `FLOW_EPHEMERAL` (3) over the active QUIC link.
+    pub fn send_ephemeral(&mut self, frame: &[u8]) -> Result<(), SignalError> {
+        if !self
+            .primary
+            .as_ref()
+            .is_some_and(|p| p.attached && p.transport.uses_datagrams())
+        {
+            return Err(SignalError::Unavailable("not connected over QUIC".into()));
+        }
+        if !self.send_flow(FLOW_EPHEMERAL, frame) {
+            return Err(SignalError::Unavailable("not connected over QUIC".into()));
+        }
+        Ok(())
+    }
+
+    /// Send a `CustomEvent` reliably on the ordered stream or unreliably on `FLOW_EPHEMERAL`.
+    pub fn send_event(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        reliable: bool,
+    ) -> Result<(), SignalError> {
+        if self.state == ClientState::Closed {
+            return Err(SignalError::ClientClosed);
+        }
+        if !validate_custom_event(name, data, reliable) {
+            return Err(SignalError::Invalid("invalid custom event"));
+        }
+        let Some((link_id, transport)) = self
+            .primary
+            .as_ref()
+            .filter(|p| p.attached)
+            .map(|p| (p.id, p.transport))
+        else {
+            return Err(SignalError::Unavailable("not attached".into()));
+        };
+        let mut frame = Vec::with_capacity(name.len() + data.len() + 12);
+        SfuRequest::encode_custom_event_frame_into(name, data, &mut frame)?;
+        if reliable {
+            self.send_payload_on(link_id, transport, &frame);
+        } else {
+            frame.insert(0, FLOW_EPHEMERAL as u8);
+            self.emit_media_frame(link_id, transport, frame);
+        }
+        Ok(())
+    }
+
+    /// Notify the engine that the native socket for `link_id` finished connecting.
+    pub fn on_link_connected(&mut self, link_id: u32, now_ms: u64) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        // Check absolute attempt and handover deadlines before sending Attach.
+        let expired = match self.link_ref(link_id) {
+            None => return,
+            Some(l) if l.attached => return,
+            Some(l) => {
+                now_ms >= l.attach_deadline_ms
+                    || (l.role == LinkRole::Candidate
+                        && self
+                            .handover
+                            .as_ref()
+                            .is_none_or(|h| now_ms >= h.deadline_ms))
+            }
+        };
+        if expired {
+            self.push_cmd(EngineCommand::CloseLink { link_id });
+            self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+            return;
+        }
+        let Some((role, is_fresh, tok, url, transport, tracks, tracks_rev)) =
+            self.prepare_attach(link_id)
+        else {
+            return;
+        };
+        let resume_epoch = if is_fresh { 0 } else { self.store.epoch() };
+        let (attach_sub, attach_subs_rev) = self.sub_tracker.build_attach_subscribe(resume_epoch);
+        let mode = if is_fresh {
+            AttachMode::Join(Join {
+                token: tok,
+                call_cid: self.cfg.call_cid.clone(),
+                unified_session_id: self.cfg.unified_session_id.clone(),
+                client_details: None,
+            })
+        } else {
+            let (epoch, state_version) = if !self.store.has_snapshot() || self.store.needs_resync()
+            {
+                (0, 0)
+            } else {
+                (self.store.epoch(), self.store.version())
+            };
+            AttachMode::Resume(Resume {
+                token: tok,
+                epoch,
+                state_version,
+            })
+        };
+
+        self.gen = self.gen.wrapping_add(1).max(1);
+        let gen = self.gen;
+        let mut frame = Vec::with_capacity(256);
+        let mut sent_subs = attach_sub.is_some();
+        let mut enc = SfuRequest::encode_attach_frame_into(
+            Some(&mode),
+            gen,
+            self.cfg.include_metadata,
+            self.cfg.e2ee,
+            &self.cfg.codecs,
+            &tracks,
+            attach_sub.as_ref(),
+            &mut frame,
+        );
+        // Size guard: omit Attach.subscribe if adding it exceeds MAX_MESSAGE_BYTES so
+        // post-snapshot reconciliation sends Subscribe separately.
+        if matches!(enc, Err(SignalError::InvalidFrameLength(_))) && attach_sub.is_some() {
+            sent_subs = false;
+            frame.clear();
+            enc = SfuRequest::encode_attach_frame_into(
+                Some(&mode),
+                gen,
+                self.cfg.include_metadata,
+                self.cfg.e2ee,
+                &self.cfg.codecs,
+                &tracks,
+                None,
+                &mut frame,
+            );
+        }
+        if let Err(e) = enc {
+            self.push_event(EngineEvent::Error {
+                code: "attach_encode_failed",
+                message: e.to_string(),
+            });
+            self.push_cmd(EngineCommand::CloseLink { link_id });
+            self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+            return;
+        }
+        let link = match role {
+            LinkRole::Primary => self.primary.as_mut(),
+            LinkRole::Candidate => self.candidate.as_mut(),
+        };
+        if let Some(l) = link {
+            l.connected = true;
+            l.gen = gen;
+            l.attach_tracks_rev = tracks_rev;
+            l.attach_subs_rev = attach_subs_rev;
+            l.attach_sent_subs = sent_subs;
+            l.url = url;
+        }
+        self.send_payload_on(link_id, transport, &frame);
+    }
+
+    /// Feed one complete unframed protobuf `SfuEvent` message (or tunneled media
+    /// frame on TCP/WSS when `payload[0] < 0x08`) received on a message-framed
+    /// transport (e.g. binary WebSocket).
+    pub fn on_link_message(&mut self, link_id: u32, payload: &[u8], now_ms: u64) {
+        if self.state == ClientState::Closed || payload.is_empty() {
+            return;
+        }
+        if payload[0] < 0x08
+            && self
+                .link_ref(link_id)
+                .is_some_and(|l| !l.transport.uses_datagrams())
+        {
+            if self
+                .primary
+                .as_ref()
+                .is_some_and(|p| p.id == link_id && p.attached)
+            {
+                push_tunneled_into(&mut self.inbound_tunneled, link_id, payload);
+            }
+            return;
+        }
+        match SfuEvent::decode(payload) {
+            Ok(Some(ev)) => self.handle_sfu_event(link_id, ev, now_ms),
+            Ok(None) => {}
+            Err(e) => {
+                self.push_event(EngineEvent::Error {
+                    code: "event_decode_failed",
+                    message: e.to_string(),
+                });
+                self.push_cmd(EngineCommand::CloseLink { link_id });
+                self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+            }
+        }
+    }
+
+    /// Feed reliable ordered bytes received on `link_id`.
+    /// Decodes protobuf events directly out of the link's reusable `rx_buf` without
+    /// cloning raw frame bytes. Tunneled media frames (`frame[0] < 0x08`) on TCP/WSS
+    /// links are queued for [`Self::pop_tunneled_datagram`].
+    pub fn on_link_stream_bytes(&mut self, link_id: u32, bytes: &[u8], now_ms: u64) {
+        if self.state == ClientState::Closed || bytes.is_empty() {
+            return;
+        }
+        if let Err(e) = {
+            let Some(link) = self.link_mut(link_id) else {
+                return;
+            };
+            link.reader.try_push(bytes)
+        } {
+            self.push_event(EngineEvent::Error {
+                code: "stream_decode_failed",
+                message: e.to_string(),
+            });
+            self.push_cmd(EngineCommand::CloseLink { link_id });
+            self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+            return;
+        }
+        // Process frames one by one so a later decode error never discards earlier valid events.
+        loop {
+            let is_attached_primary = self
+                .primary
+                .as_ref()
+                .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams());
+            let step = {
+                let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
+                    self.primary.as_mut()
+                } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
+                    self.candidate.as_mut()
+                } else {
+                    None
+                };
+                let Some(link) = link else {
+                    return;
+                };
+                match link.reader.next_frame_into(&mut link.rx_buf) {
+                    Ok(true) => {
+                        if !link.transport.uses_datagrams()
+                            && !link.rx_buf.is_empty()
+                            && link.rx_buf[0] < 0x08
+                        {
+                            if is_attached_primary {
+                                push_tunneled_into(
+                                    &mut self.inbound_tunneled,
+                                    link_id,
+                                    &link.rx_buf,
+                                );
+                            }
+                            Ok(None)
+                        } else {
+                            match SfuEvent::decode(&link.rx_buf) {
+                                Ok(Some(ev)) => Ok(Some(ev)),
+                                Ok(None) => Ok(None),
+                                Err(e) => Err(("event_decode_failed", SignalError::Proto(e))),
+                            }
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(e) => Err(("stream_decode_failed", e)),
+                }
+            };
+            match step {
+                Ok(Some(ev)) => {
+                    self.handle_sfu_event(link_id, ev, now_ms);
+                    if self.state == ClientState::Closed || self.link_ref(link_id).is_none() {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err((code, e)) => {
+                    self.push_event(EngineEvent::Error {
+                        code,
+                        message: e.to_string(),
+                    });
+                    self.push_cmd(EngineCommand::CloseLink { link_id });
+                    self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Zero-copy classification of one inbound QUIC datagram (Flows 0–3) on `link_id`.
+    ///
+    /// For RTP and RTCP packets, the returned slice borrows directly from `dg` with zero
+    /// heap allocations and zero payload copies. For `FLOW_EPHEMERAL` (`LiveState`), applies
+    /// monotonic sequence gating and emits [`EngineEvent::LiveState`] before returning it.
+    pub fn classify_datagram<'a>(
+        &mut self,
+        link_id: u32,
+        dg: &'a [u8],
+    ) -> Option<InboundDatagram<'a>> {
+        let (uses_datagrams, gen) = {
+            let p = self.primary.as_ref()?;
+            if p.id != link_id || !p.attached || !p.transport.media_capable() {
+                return None;
+            }
+            (p.transport.uses_datagrams(), p.gen)
+        };
+        let (flow, payload) = decode_flow(dg).ok()?;
+        match flow {
+            FLOW_RTP => {
+                if payload.len() < 12 || (payload[0] >> 6) != 2 {
+                    return None;
+                }
+                if !uses_datagrams && payload.len() > MAX_TUNNEL_MEDIA_FRAME {
+                    return None;
+                }
+                let pt = payload[1] & 0x7f;
+                let ssrc = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let route = self.store.resolve_ssrc_media(ssrc, pt);
+                Some(InboundDatagram::Rtp {
+                    link_id,
+                    generation: gen,
+                    ssrc,
+                    payload_type: pt,
+                    route,
+                    payload,
+                })
+            }
+            FLOW_RTCP => {
+                if payload.len() < 8 || (payload[0] >> 6) != 2 {
+                    return None;
+                }
+                Some(InboundDatagram::Rtcp {
+                    link_id,
+                    generation: gen,
+                    payload,
+                })
+            }
+            FLOW_STATS => {
+                let (seq, is_final, tracks, health) = decode_stats_report(payload).ok()?;
+                if self.last_stats_seq.is_some_and(|last| seq <= last) {
+                    return None;
+                }
+                self.last_stats_seq = Some(seq);
+                Some(InboundDatagram::Stats {
+                    link_id,
+                    seq,
+                    is_final,
+                    tracks,
+                    health,
+                })
+            }
+            FLOW_EPHEMERAL => match SfuEvent::decode(payload) {
+                Ok(Some(SfuEvent::LiveState(ls))) => {
+                    if self.deliver_live_state(link_id, ls.clone()) {
+                        Some(InboundDatagram::LiveState { link_id, state: ls })
+                    } else {
+                        None
+                    }
+                }
+                Ok(Some(SfuEvent::CustomEvent(ev)))
+                    if validate_custom_event(&ev.name, &ev.data, false) =>
+                {
+                    self.push_event(EngineEvent::CustomEvent(ev.clone()));
+                    Some(InboundDatagram::CustomEvent { link_id, event: ev })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Feed one QUIC datagram (Flows 0–3) received on `link_id`, enqueueing owned
+    /// [`EngineCommand`] entries for callers that prefer queued dispatch.
+    /// Zero-allocation hosts should call [`Self::classify_datagram`] directly.
+    pub fn on_link_datagram(&mut self, link_id: u32, dg: &[u8]) {
+        let cmd = match self.classify_datagram(link_id, dg) {
+            Some(InboundDatagram::Rtp {
+                link_id,
+                generation,
+                ssrc,
+                payload_type,
+                route,
+                payload,
+            }) => {
+                let resolved = route.unwrap_or_default();
+                Some(EngineCommand::InboundRtp {
+                    link_id,
+                    generation,
+                    ssrc,
+                    payload_type,
+                    participant_id: resolved.participant_id,
+                    track_id: resolved.track_id,
+                    receiver_id: resolved.receiver_id,
+                    layer_index: resolved.layer_index,
+                    is_rtx: resolved.is_rtx,
+                    is_red: resolved.is_red,
+                    track_type: resolved.track_type,
+                    codec: resolved.codec,
+                    bytes: payload.to_vec(),
+                })
+            }
+            Some(InboundDatagram::Rtcp {
+                link_id,
+                generation,
+                payload,
+            }) => Some(EngineCommand::InboundRtcp {
+                link_id,
+                generation,
+                bytes: payload.to_vec(),
+            }),
+            Some(InboundDatagram::Stats {
+                link_id,
+                seq,
+                is_final,
+                tracks,
+                health,
+            }) => Some(EngineCommand::InboundStats {
+                link_id,
+                seq,
+                is_final,
+                tracks,
+                health,
+            }),
+            Some(InboundDatagram::LiveState { .. } | InboundDatagram::CustomEvent { .. })
+            | None => None,
+        };
+        if let Some(c) = cmd {
+            self.push_cmd(c);
+        }
+    }
+
+    /// Notify the engine that `link_id` failed or closed cleanly.
+    pub fn on_link_failed(&mut self, link_id: u32, code: CloseCode, now_ms: u64) {
+        self.handle_link_failure(link_id, code, false, now_ms);
+    }
+
+    /// Advance transport fallback, attach timeout, handover retry, reconnect backoff,
+    /// and token request deadlines.
+    pub fn poll_timers(&mut self, now_ms: u64) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        if let Some(pt) = self.pending_token {
+            if now_ms >= pt.deadline_ms {
+                self.pending_token = None;
+                self.handle_token_failure(pt.waiter, now_ms);
+            }
+        }
+        if let Some(p_id) = self.primary.as_ref().filter(|l| !l.attached).map(|l| l.id) {
+            let (dl, tdl, has_fb, connected) = {
+                let p = self.primary.as_ref().unwrap();
+                (
+                    p.attach_deadline_ms,
+                    p.transport_deadline_ms,
+                    !p.fallback_transports.is_empty(),
+                    p.connected,
+                )
+            };
+            if now_ms >= dl || (!connected && has_fb && now_ms >= tdl) {
+                self.push_cmd(EngineCommand::CloseLink { link_id: p_id });
+                self.handle_link_failure(p_id, CloseCode::Unavailable, false, now_ms);
+            }
+        }
+        if let Some(c_id) = self
+            .candidate
+            .as_ref()
+            .filter(|l| !l.attached)
+            .map(|l| l.id)
+        {
+            let (dl, tdl, has_fb, connected) = {
+                let c = self.candidate.as_ref().unwrap();
+                (
+                    c.attach_deadline_ms,
+                    c.transport_deadline_ms,
+                    !c.fallback_transports.is_empty(),
+                    c.connected,
+                )
+            };
+            if now_ms >= dl || (!connected && has_fb && now_ms >= tdl) {
+                self.push_cmd(EngineCommand::CloseLink { link_id: c_id });
+                self.handle_link_failure(c_id, CloseCode::Unavailable, false, now_ms);
+            }
+        }
+        if let Some(dl) = self.handover.as_ref().map(|h| h.deadline_ms) {
+            if now_ms >= dl {
+                self.abort_handover(now_ms);
+            } else if self.candidate.is_none() {
+                let should_retry = self
+                    .handover
+                    .as_ref()
+                    .is_some_and(|h| !h.waiting_token && now_ms >= h.next_retry_ms);
+                if should_retry {
+                    self.launch_handover_attempt(now_ms);
+                }
+            }
+        }
+        if self.primary.is_none() {
+            let should_reconnect = self
+                .reconnect
+                .as_ref()
+                .is_some_and(|r| !r.waiting_token && now_ms >= r.next_attempt_ms);
+            if should_reconnect {
+                self.launch_reconnect_attempt(now_ms);
+            }
+        }
+    }
+
+    /// Gracefully leave the call and close all active links.
+    pub fn leave(&mut self, _reason: Option<&str>) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        if let Some(p) = self.primary.take() {
+            if p.attached {
+                let mut frame = Vec::with_capacity(16);
+                let close = SfuRequest::Close(Close {
+                    code: CloseCode::Leave,
+                });
+                if close.encode_frame_into(&mut frame).is_ok() {
+                    self.send_payload_on(p.id, p.transport, &frame);
+                }
+            }
+            self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
+        }
+        if let Some(c) = self.candidate.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
+        }
+        self.finish_close(CloseCode::Leave);
+    }
+
+    /// Force-close immediately without sending `Close(LEAVE)`.
+    pub fn force_close(&mut self, code: CloseCode) {
+        if let Some(p) = self.primary.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
+        }
+        if let Some(c) = self.candidate.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
+        }
+        self.finish_close(code);
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal event handling
+    // -------------------------------------------------------------------------
+
+    fn handle_sfu_event(&mut self, link_id: u32, ev: SfuEvent, now_ms: u64) {
+        let role = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
+            LinkRole::Primary
+        } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
+            LinkRole::Candidate
+        } else {
+            return;
+        };
+
+        match ev {
+            SfuEvent::Attached(att) => {
+                // Ignore duplicate Attached frames on an already-attached link.
+                if self.link_ref(link_id).is_some_and(|l| l.attached) {
+                    return;
+                }
+                if self
+                    .link_ref(link_id)
+                    .is_some_and(|l| now_ms >= l.attach_deadline_ms)
+                {
+                    self.push_cmd(EngineCommand::CloseLink { link_id });
+                    self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+                    return;
+                }
+                if role == LinkRole::Candidate {
+                    // Fence expired candidates — never let them win migration.
+                    if self
+                        .handover
+                        .as_ref()
+                        .is_none_or(|h| now_ms >= h.deadline_ms)
+                    {
+                        self.push_cmd(EngineCommand::CloseLink { link_id });
+                        self.candidate = None;
+                        return;
+                    }
+                }
+                if att.e2ee_enabled && !self.cfg.e2ee {
+                    self.push_event(EngineEvent::Error {
+                        code: "e2ee_unsupported",
+                        message: "server requires e2ee which this client does not support".into(),
+                    });
+                    self.push_cmd(EngineCommand::CloseLink { link_id });
+                    self.handle_link_failure(link_id, CloseCode::E2eeRequired, true, now_ms);
+                    return;
+                }
+                if let Err(e) = validate_attached(&att) {
+                    self.push_event(EngineEvent::Error {
+                        code: "invalid_attached",
+                        message: e.to_string(),
+                    });
+                    self.push_cmd(EngineCommand::CloseLink { link_id });
+                    self.handle_link_failure(link_id, CloseCode::Unavailable, true, now_ms);
+                    return;
+                }
+                self.install_attached(role, link_id, att, now_ms);
+            }
+            SfuEvent::CallState(cs) => {
+                let is_attached = self.link_ref(link_id).is_some_and(|l| l.attached);
+                if !is_attached {
+                    if let Some(l) = self.link_mut(link_id) {
+                        l.stage_call_state(cs);
+                    }
+                    return;
+                }
+                if role != LinkRole::Primary {
+                    return;
+                }
+                self.apply_committed_call_state(link_id, cs, now_ms);
+            }
+            SfuEvent::SessionUpdate(dir) => {
+                if role != LinkRole::Primary {
+                    return;
+                }
+                self.apply_session_update(dir);
+            }
+            SfuEvent::LiveState(ls) => {
+                if role != LinkRole::Primary {
+                    return;
+                }
+                self.deliver_live_state(link_id, ls);
+            }
+            SfuEvent::CustomEvent(ev) => {
+                if role != LinkRole::Primary || !validate_custom_event(&ev.name, &ev.data, true) {
+                    return;
+                }
+                self.push_event(EngineEvent::CustomEvent(ev));
+            }
+            SfuEvent::Migrate(mig) => {
+                if role != LinkRole::Primary {
+                    return;
+                }
+                let target = if mig.url.is_empty() {
+                    self.active_url.clone()
+                } else {
+                    mig.url
+                };
+                if !is_valid_migrate_url(&self.cfg.url, &target) {
+                    self.push_event(EngineEvent::Error {
+                        code: "invalid_migrate_url",
+                        message: "rejected invalid or downgraded migrate url".into(),
+                    });
+                    return;
+                }
+                if !self.cfg.allow_cross_host_migrate && !same_host(&self.cfg.url, &target) {
+                    self.push_event(EngineEvent::Error {
+                        code: "migrate_host_denied",
+                        message: "cross-host migrate denied by config".into(),
+                    });
+                    return;
+                }
+                self.begin_handover(target, mig.resume_token, mig.deadline_ms, now_ms, true);
+            }
+            SfuEvent::Close(close) => {
+                self.push_cmd(EngineCommand::CloseLink { link_id });
+                self.handle_link_failure(link_id, close.code, true, now_ms);
+            }
+        }
+    }
+
+    fn install_attached(&mut self, role: LinkRole, link_id: u32, att: Attached, now_ms: u64) {
+        let (mut link, old_primary) = match role {
+            LinkRole::Candidate => (self.candidate.take().unwrap(), self.primary.take()),
+            LinkRole::Primary => (self.primary.take().unwrap(), None),
+        };
+        let prev_epoch = self.store.epoch();
+        let prev_session = self.store.session_id().to_string();
+        if let Some(old) = old_primary {
+            if old.attached {
+                let retire_code = if !prev_session.is_empty() && prev_session == att.session_id {
+                    CloseCode::Replaced
+                } else {
+                    CloseCode::Leave
+                };
+                let mut frame = Vec::with_capacity(16);
+                if SfuRequest::Close(Close { code: retire_code })
+                    .encode_frame_into(&mut frame)
+                    .is_ok()
+                {
+                    self.send_payload_on(old.id, old.transport, &frame);
+                }
+            }
+            self.clear_tunneled_for(old.id);
+            self.push_cmd(EngineCommand::CloseLink { link_id: old.id });
+        }
+        link.attached = true;
+        let gen = link.gen;
+        let url = link.url.clone();
+        let transport = link.transport;
+        let media_capable = transport.media_capable();
+        let attach_tracks_rev = link.attach_tracks_rev;
+        let attach_subs_rev = link.attach_subs_rev;
+        let attach_sent_subs = link.attach_sent_subs;
+        let staged = core::mem::take(&mut link.staged_call_state);
+        let staged_overflow = link.staged_overflow;
+        link.staged_overflow = false;
+        link.staged_bytes = 0;
+
+        self.active_url = url.clone();
+        self.resume_token = att.resume_token.clone();
+        self.last_live_seq = 0;
+        self.has_live_seq = false;
+        self.last_stats_seq = None;
+        self.handover = None;
+        self.reconnect = None;
+
+        let session_update = att.session_update;
+        self.store.apply_attached_session(
+            &att.session_id,
+            att.epoch,
+            session_update
+                .as_ref()
+                .and_then(|d| d.inbound_tracks.as_ref()),
+        );
+        let staged_invalid =
+            staged_overflow || (att.epoch != 0 && staged.iter().any(|cs| cs.epoch != att.epoch));
+        if staged_invalid {
+            self.store.mark_resync_needed();
+        }
+        let epoch_changed_on_attach = prev_epoch != 0 && att.epoch != 0 && att.epoch != prev_epoch;
+        let session_changed_on_attach = !prev_session.is_empty()
+            && !att.session_id.is_empty()
+            && prev_session != att.session_id;
+        self.sub_tracker.note_attached(
+            epoch_changed_on_attach,
+            session_changed_on_attach,
+            attach_sent_subs,
+            attach_subs_rev,
+        );
+        self.sub_tracker.reset_link_sent();
+
+        self.primary = Some(link);
+        self.transition(ClientState::Attached);
+        self.push_event(EngineEvent::Attached(AttachedInfo {
+            session_id: att.session_id,
+            self_participant_id: att.self_participant_id,
+            epoch: att.epoch,
+            state_version: att.state_version,
+            started_at_unix: att.started_at_unix,
+            e2ee_enabled: att.e2ee_enabled,
+            generation: gen,
+            url,
+            transport: transport.as_str(),
+            media_capable,
+            session_update: session_update.clone(),
+        }));
+        if let Some(dir) = session_update {
+            self.apply_session_update(dir);
+        }
+
+        if staged_invalid {
+            self.trigger_resync(link_id, now_ms);
+            return;
+        }
+        for cs in staged {
+            self.apply_committed_call_state(link_id, cs, now_ms);
+            if self.primary.as_ref().is_none_or(|p| p.id != link_id) {
+                return;
+            }
+        }
+        self.reconcile_after_attach(
+            link_id,
+            attach_tracks_rev,
+            attach_subs_rev,
+            attach_sent_subs,
+        );
+    }
+
+    fn apply_committed_call_state(&mut self, link_id: u32, cs: CallState, now_ms: u64) {
+        let (res, delta) = self.store.apply_with_delta(cs, self.cfg.wants_state_deltas);
+        match res.outcome {
+            ApplyOutcome::Incomplete => {}
+            ApplyOutcome::ResyncNeeded => {
+                self.trigger_resync(link_id, now_ms);
+            }
+            ApplyOutcome::Committed => {
+                let snap = self
+                    .cfg
+                    .wants_state_snapshots
+                    .then(|| self.store.snapshot());
+                if snap.is_some() || delta.is_some() {
+                    self.push_event(EngineEvent::CallState {
+                        snapshot: snap,
+                        delta,
+                    });
+                }
+                let new_epoch = self.store.epoch();
+                if self
+                    .sub_tracker
+                    .remap_on_commit(&self.store, res.epoch_changed, new_epoch)
+                    && self.sub_tracker.should_send_followup_subscribe(&self.store)
+                {
+                    let wire = self.sub_tracker.wire_subs().to_vec();
+                    let mut frame = Vec::with_capacity(256);
+                    if SfuRequest::encode_subscribe_frame_into(&wire, &mut frame).is_ok() {
+                        if let Some(transport) = self
+                            .primary
+                            .as_ref()
+                            .filter(|p| p.id == link_id)
+                            .map(|p| p.transport)
+                        {
+                            self.send_payload_on(link_id, transport, &frame);
+                            self.sub_tracker.note_subscribe_sent(&wire);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reconcile_after_attach(
+        &mut self,
+        link_id: u32,
+        attach_tracks_rev: u64,
+        attach_subs_rev: u64,
+        attach_sent_subs: bool,
+    ) {
+        let Some(transport) = self
+            .primary
+            .as_ref()
+            .filter(|p| p.id == link_id)
+            .map(|p| p.transport)
+        else {
+            return;
+        };
+        if self.tracks_rev > attach_tracks_rev {
+            let mut frame = Vec::with_capacity(256);
+            if SfuRequest::encode_publish_frame_into(&self.tracks, &mut frame).is_ok() {
+                self.send_payload_on(link_id, transport, &frame);
+            }
+        }
+        if self
+            .sub_tracker
+            .should_send_after_attach(&self.store, attach_sent_subs, attach_subs_rev)
+        {
+            let wire = self.sub_tracker.wire_subs().to_vec();
+            let mut frame = Vec::with_capacity(256);
+            if SfuRequest::encode_subscribe_frame_into(&wire, &mut frame).is_ok() {
+                self.send_payload_on(link_id, transport, &frame);
+                self.sub_tracker.note_subscribe_sent(&wire);
+            }
+        }
+    }
+
+    /// Authoritative path for both embedded `Attached.session_update` and subsequent
+    /// `SfuEvent::SessionUpdate` frames: rotates `resume_token` when non-empty, updates
+    /// inbound track bindings, and emits `EngineEvent::SessionUpdate`.
+    fn apply_session_update(&mut self, dir: SessionUpdate) {
+        if !dir.resume_token.is_empty() {
+            self.resume_token = dir.resume_token.clone();
+        }
+        let epoch = self.store.epoch();
+        let _ = self
+            .store
+            .apply_inbound_tracks(epoch, dir.inbound_tracks.as_ref());
+        self.push_event(EngineEvent::SessionUpdate(dir));
+    }
+
+    /// Tear down the live link (and any competing handover) and reconnect with `Resume(0, 0)`.
+    fn trigger_resync(&mut self, link_id: u32, now_ms: u64) {
+        self.store.mark_resync_needed();
+        if let Some(c) = self.candidate.take() {
+            self.clear_tunneled_for(c.id);
+            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
+        }
+        self.handover = None;
+        if let Some(pt) = self.pending_token {
+            if pt.waiter == TokenWaiter::Handover {
+                self.pending_token = None;
+            }
+        }
+        self.clear_tunneled_for(link_id);
+        self.push_cmd(EngineCommand::CloseLink { link_id });
+        if let Some(p) = self.primary.take() {
+            if p.id != link_id {
+                self.primary = Some(p);
+                return;
+            }
+        }
+        self.start_reconnect(CloseCode::Unavailable, None, now_ms);
+    }
+
+    fn deliver_live_state(&mut self, link_id: u32, ls: LiveState) -> bool {
+        if self.primary.as_ref().is_none_or(|p| p.id != link_id) || ls.seq == 0 {
+            return false;
+        }
+        if self.has_live_seq && (ls.seq.wrapping_sub(self.last_live_seq) as i32) <= 0 {
+            return false;
+        }
+        self.last_live_seq = ls.seq;
+        self.has_live_seq = true;
+        self.push_event(EngineEvent::LiveState(ls));
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Handover & Reconnect FSM
+    // -------------------------------------------------------------------------
+
+    fn begin_handover(
+        &mut self,
+        target: String,
+        resume_token: Vec<u8>,
+        deadline_ms: u32,
+        now_ms: u64,
+        supersede: bool,
+    ) {
+        let allowed = match self.state {
+            ClientState::Attached => true,
+            ClientState::Handover => supersede,
+            _ => false,
+        };
+        if !allowed {
+            return;
+        }
+        if let Some(old_c) = self.candidate.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: old_c.id });
+        }
+        if let Some(pt) = self.pending_token {
+            if pt.waiter == TokenWaiter::Handover {
+                self.pending_token = None;
+            }
+        }
+        let budget = if deadline_ms == 0 {
+            DEFAULT_MIGRATE_DEADLINE_MS
+        } else {
+            (deadline_ms as u64).min(MAX_MIGRATE_DEADLINE_MS)
+        };
+        let allow_fresh = self.cfg.allow_cross_host_migrate || same_host(&self.cfg.url, &target);
+        let tok = if resume_token.is_empty() {
+            self.resume_token.clone()
+        } else {
+            resume_token
+        };
+        self.handover = Some(HandoverState {
+            target,
+            tok,
+            allow_fresh_on_unauth: allow_fresh,
+            deadline_ms: now_ms.saturating_add(budget),
+            retry_delay_ms: MIGRATE_RETRY_BASE_MS,
+            next_retry_ms: now_ms,
+            use_fresh: false,
+            waiting_token: false,
+            source_lost: false,
+            source_lost_code: CloseCode::Unavailable,
+            terminal_code: None,
+            unauth_rejected: false,
+            resume_expired: false,
+        });
+        self.transition(ClientState::Handover);
+        self.launch_handover_attempt(now_ms);
+    }
+
+    fn launch_handover_attempt(&mut self, now_ms: u64) {
+        let Some(h) = self.handover.as_mut() else {
+            return;
+        };
+        if now_ms >= h.deadline_ms {
+            self.abort_handover(now_ms);
+            return;
+        }
+        let need_fresh = h.use_fresh || h.tok.is_empty();
+        if need_fresh {
+            if !self.cfg.has_token_provider {
+                self.abort_handover(now_ms);
+                return;
+            }
+            h.waiting_token = true;
+            self.request_token(TokenWaiter::Handover, 0, "handover_join", now_ms);
+            return;
+        }
+        let url = h.target.clone();
+        let allow_fresh = h.allow_fresh_on_unauth;
+        let tok = h.tok.clone();
+        let dl = h.deadline_ms;
+        let on_entry = url == self.cfg.url;
+        self.start_candidate_link(url, on_entry, allow_fresh, false, tok, dl, now_ms);
+    }
+
+    fn abort_handover(&mut self, now_ms: u64) {
+        if let Some(c) = self.candidate.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
+        }
+        if let Some(pt) = self.pending_token {
+            if pt.waiter == TokenWaiter::Handover {
+                self.pending_token = None;
+            }
+        }
+        let Some(h) = self.handover.take() else {
+            return;
+        };
+        if h.source_lost || self.primary.is_none() {
+            if let Some(term) = h.terminal_code {
+                self.force_close(term);
+                return;
+            }
+            let seed = HandoverSeed {
+                target: h.target,
+                tok: h.tok,
+                allow_fresh_on_unauth: h.allow_fresh_on_unauth,
+                use_fresh: h.use_fresh,
+                resume_expired: h.resume_expired,
+                unauth_rejected: h.unauth_rejected,
+            };
+            self.start_reconnect(h.source_lost_code, Some(seed), now_ms);
+        } else {
+            self.transition(ClientState::Attached);
+        }
+    }
+
+    fn start_reconnect(&mut self, code: CloseCode, seed: Option<HandoverSeed>, now_ms: u64) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        if action_for_close_code(code) == CloseAction::Terminal {
+            self.force_close(code);
+            return;
+        }
+        let (
+            primary_url,
+            allow_fresh,
+            primary_tok,
+            need_fresh,
+            resume_expired_on_primary,
+            primary_unauth_rejected,
+        ) = if let Some(s) = seed {
+            let need_fresh = s.use_fresh
+                || s.resume_expired
+                || code == CloseCode::ResumeExpired
+                || code == CloseCode::Unauthorized
+                || s.tok.is_empty();
+            let tok = if need_fresh { Vec::new() } else { s.tok };
+            (
+                s.target,
+                s.allow_fresh_on_unauth,
+                tok,
+                need_fresh,
+                s.resume_expired || code == CloseCode::ResumeExpired,
+                s.unauth_rejected || code == CloseCode::Unauthorized,
+            )
+        } else {
+            let url = self.active_url.clone();
+            let allow_fresh = self.cfg.allow_cross_host_migrate || same_host(&self.cfg.url, &url);
+            let need_fresh = code == CloseCode::ResumeExpired
+                || code == CloseCode::Unauthorized
+                || self.resume_token.is_empty();
+            let tok = if need_fresh {
+                Vec::new()
+            } else {
+                self.resume_token.clone()
+            };
+            (
+                url,
+                allow_fresh,
+                tok,
+                need_fresh,
+                code == CloseCode::ResumeExpired,
+                code == CloseCode::Unauthorized,
+            )
+        };
+        if (code == CloseCode::Unauthorized || need_fresh) && !self.cfg.has_token_provider {
+            self.force_close(CloseCode::Unauthorized);
+            return;
+        }
+        let entry_tok = if primary_url == self.cfg.url {
+            primary_tok.clone()
+        } else {
+            Vec::new()
+        };
+        self.reconnect = Some(ReconnectState {
+            primary_url,
+            primary_allow_fresh_on_unauth: allow_fresh,
+            primary_resume_tok: primary_tok,
+            entrypoint_resume_tok: entry_tok,
+            resume_expired_on_primary,
+            primary_unauth_rejected,
+            primary_failures: 0,
+            try_entrypoint: false,
+            need_fresh,
+            backoff_ms: self.cfg.reconnect_backoff_ms,
+            next_attempt_ms: now_ms,
+            attempts: 0,
+            waiting_token: false,
+        });
+        self.transition(ClientState::Reconnecting);
+        self.launch_reconnect_attempt(now_ms);
+    }
+
+    fn launch_reconnect_attempt(&mut self, now_ms: u64) {
+        let Some(r) = self.reconnect.as_mut() else {
+            return;
+        };
+        if self.cfg.max_retries > 0 && r.attempts >= self.cfg.max_retries {
+            self.force_close(CloseCode::Unavailable);
+            return;
+        }
+        r.attempts += 1;
+        let (url, on_entry, allow_fresh, tok) = if r.try_entrypoint {
+            (
+                self.cfg.url.clone(),
+                true,
+                true,
+                r.entrypoint_resume_tok.clone(),
+            )
+        } else {
+            (
+                r.primary_url.clone(),
+                r.primary_url == self.cfg.url,
+                r.primary_allow_fresh_on_unauth,
+                r.primary_resume_tok.clone(),
+            )
+        };
+        let use_fresh = r.need_fresh || tok.is_empty();
+        if use_fresh {
+            if !self.cfg.has_token_provider {
+                self.force_close(CloseCode::Unauthorized);
+                return;
+            }
+            r.waiting_token = true;
+            self.request_token(TokenWaiter::Reconnect, 0, "reconnect_join", now_ms);
+            return;
+        }
+        self.start_primary_link(url, on_entry, allow_fresh, false, tok, now_ms);
+    }
+
+    fn handle_link_failure(
+        &mut self,
+        link_id: u32,
+        code: CloseCode,
+        from_server: bool,
+        now_ms: u64,
+    ) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        if self.candidate.as_ref().is_some_and(|c| c.id == link_id) {
+            let mut c = self.candidate.take().unwrap();
+            self.clear_tunneled_for(link_id);
+            // Transport fallback before spending handover retry budget.
+            if !from_server && !c.connected && !c.fallback_transports.is_empty() {
+                let next = c.fallback_transports.remove(0);
+                let new_id = self.alloc_link_id();
+                let mut fb = Link::new(
+                    new_id,
+                    LinkRole::Candidate,
+                    next,
+                    c.fallback_transports,
+                    c.url.clone(),
+                    c.on_entrypoint,
+                    c.allow_fresh_on_unauth,
+                    c.attach_deadline_ms,
+                    now_ms,
+                    c.attach_token,
+                );
+                fb.is_fresh_join = c.is_fresh_join;
+                self.push_cmd(EngineCommand::Dial {
+                    link_id: new_id,
+                    transport: next,
+                    url: Self::dial_url_for(&fb.url, next),
+                });
+                self.candidate = Some(fb);
+                return;
+            }
+            let Some(h) = self.handover.as_mut() else {
+                return;
+            };
+            match action_for_close_code(code) {
+                CloseAction::Terminal => {
+                    h.terminal_code = Some(code);
+                    self.abort_handover(now_ms);
+                    return;
+                }
+                CloseAction::RefreshToken => {
+                    if code == CloseCode::ResumeExpired {
+                        h.resume_expired = true;
+                        h.tok.clear();
+                        h.use_fresh = true;
+                    } else if code == CloseCode::Unauthorized {
+                        if h.unauth_rejected
+                            || !h.allow_fresh_on_unauth
+                            || !self.cfg.has_token_provider
+                        {
+                            self.abort_handover(now_ms);
+                            return;
+                        }
+                        h.unauth_rejected = true;
+                        h.use_fresh = true;
+                    }
+                }
+                CloseAction::RetryBackoff => {}
+            }
+            h.next_retry_ms = now_ms.saturating_add(h.retry_delay_ms);
+            h.retry_delay_ms = (h.retry_delay_ms.saturating_mul(2)).min(MIGRATE_RETRY_MAX_MS);
+            if h.next_retry_ms >= h.deadline_ms {
+                self.abort_handover(now_ms);
+            }
+            return;
+        }
+
+        if self.primary.as_ref().is_none_or(|p| p.id != link_id) {
+            return;
+        }
+        let mut p = self.primary.take().unwrap();
+        self.clear_tunneled_for(link_id);
+        // Transport fallback during initial/reconnect dial before marking failure.
+        if !from_server && !p.connected && !p.fallback_transports.is_empty() {
+            let next = p.fallback_transports.remove(0);
+            let new_id = self.alloc_link_id();
+            let mut fb = Link::new(
+                new_id,
+                LinkRole::Primary,
+                next,
+                p.fallback_transports,
+                p.url.clone(),
+                p.on_entrypoint,
+                p.allow_fresh_on_unauth,
+                p.attach_deadline_ms,
+                now_ms,
+                p.attach_token,
+            );
+            fb.is_fresh_join = p.is_fresh_join;
+            self.push_cmd(EngineCommand::Dial {
+                link_id: new_id,
+                transport: next,
+                url: Self::dial_url_for(&fb.url, next),
+            });
+            self.primary = Some(fb);
+            return;
+        }
+
+        // Source Close(REPLACED) or transient drop during handover keeps the candidate alive;
+        // terminal source close codes (e.g. Kicked, CallEnded) terminate immediately.
+        if self.handover.is_some() {
+            if code != CloseCode::Replaced && action_for_close_code(code) == CloseAction::Terminal {
+                if let Some(c) = self.candidate.take() {
+                    self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
+                }
+                self.handover = None;
+                self.force_close(code);
+                return;
+            }
+            if let Some(h) = self.handover.as_mut() {
+                h.source_lost = true;
+                h.source_lost_code = if code == CloseCode::Replaced {
+                    CloseCode::Unavailable
+                } else {
+                    code
+                };
+            }
+            return;
+        }
+
+        if self.state == ClientState::Reconnecting {
+            let action = action_for_close_code(code);
+            if action == CloseAction::Terminal {
+                self.force_close(code);
+                return;
+            }
+            let Some(r) = self.reconnect.as_mut() else {
+                self.start_reconnect(code, None, now_ms);
+                return;
+            };
+            let has_distinct_entry = r.primary_url != self.cfg.url;
+            if code == CloseCode::ResumeExpired {
+                if p.on_entrypoint {
+                    r.entrypoint_resume_tok.clear();
+                    r.need_fresh = true;
+                } else {
+                    r.primary_resume_tok.clear();
+                    r.resume_expired_on_primary = true;
+                    r.need_fresh = true;
+                }
+            } else if code == CloseCode::Unauthorized {
+                if !self.cfg.has_token_provider {
+                    self.force_close(CloseCode::Unauthorized);
+                    return;
+                }
+                if !p.on_entrypoint {
+                    if !p.is_fresh_join && p.allow_fresh_on_unauth && !r.primary_unauth_rejected {
+                        r.primary_unauth_rejected = true;
+                        r.need_fresh = true;
+                    } else if has_distinct_entry {
+                        r.try_entrypoint = true;
+                        r.need_fresh = true;
+                    } else {
+                        self.force_close(CloseCode::Unauthorized);
+                        return;
+                    }
+                } else if p.is_fresh_join {
+                    self.force_close(CloseCode::Unauthorized);
+                    return;
+                } else {
+                    r.need_fresh = true;
+                }
+            } else {
+                if p.on_entrypoint {
+                    r.try_entrypoint = false;
+                } else if has_distinct_entry {
+                    r.primary_failures += 1;
+                    if r.primary_failures >= 2 {
+                        r.try_entrypoint = true;
+                    }
+                }
+                // Preserve need_fresh across transient retries so we never fall back to a dead resume token.
+                if p.is_fresh_join {
+                    r.need_fresh = true;
+                }
+            }
+            r.next_attempt_ms = now_ms.saturating_add(r.backoff_ms);
+            r.backoff_ms = (r.backoff_ms.saturating_mul(2)).min(self.cfg.max_backoff_ms);
+            return;
+        }
+
+        if self.state == ClientState::Connecting
+            && from_server
+            && action_for_close_code(code) == CloseAction::Terminal
+        {
+            self.force_close(code);
+            return;
+        }
+        self.start_reconnect(code, None, now_ms);
+    }
+
+    fn handle_token_failure(&mut self, waiter: TokenWaiter, now_ms: u64) {
+        match waiter {
+            TokenWaiter::InitialJoin => {
+                self.force_close(CloseCode::Unauthorized);
+            }
+            TokenWaiter::Handover => {
+                self.abort_handover(now_ms);
+            }
+            TokenWaiter::Reconnect => {
+                if let Some(r) = self.reconnect.as_mut() {
+                    r.waiting_token = false;
+                    r.next_attempt_ms = now_ms.saturating_add(r.backoff_ms);
+                    r.backoff_ms = (r.backoff_ms.saturating_mul(2)).min(self.cfg.max_backoff_ms);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    fn start_primary_link(
+        &mut self,
+        url: String,
+        on_entrypoint: bool,
+        allow_fresh_on_unauth: bool,
+        is_fresh_join: bool,
+        token: Vec<u8>,
+        now_ms: u64,
+    ) {
+        if let Some(old) = self.primary.take() {
+            self.clear_tunneled_for(old.id);
+            self.push_cmd(EngineCommand::CloseLink { link_id: old.id });
+        }
+        let (first, rest) = self.transport_chain(&url);
+        let id = self.alloc_link_id();
+        let mut link = Link::new(
+            id,
+            LinkRole::Primary,
+            first,
+            rest,
+            url.clone(),
+            on_entrypoint,
+            allow_fresh_on_unauth,
+            now_ms.saturating_add(self.cfg.attach_timeout_ms),
+            now_ms,
+            token,
+        );
+        link.is_fresh_join = is_fresh_join;
+        self.primary = Some(link);
+        self.push_cmd(EngineCommand::Dial {
+            link_id: id,
+            transport: first,
+            url: Self::dial_url_for(&url, first),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_candidate_link(
+        &mut self,
+        url: String,
+        on_entrypoint: bool,
+        allow_fresh_on_unauth: bool,
+        is_fresh_join: bool,
+        token: Vec<u8>,
+        deadline_ms: u64,
+        now_ms: u64,
+    ) {
+        if let Some(old) = self.candidate.take() {
+            self.clear_tunneled_for(old.id);
+            self.push_cmd(EngineCommand::CloseLink { link_id: old.id });
+        }
+        let (first, rest) = self.transport_chain(&url);
+        let id = self.alloc_link_id();
+        let mut link = Link::new(
+            id,
+            LinkRole::Candidate,
+            first,
+            rest,
+            url.clone(),
+            on_entrypoint,
+            allow_fresh_on_unauth,
+            deadline_ms,
+            now_ms,
+            token,
+        );
+        link.is_fresh_join = is_fresh_join;
+        self.candidate = Some(link);
+        self.push_cmd(EngineCommand::Dial {
+            link_id: id,
+            transport: first,
+            url: Self::dial_url_for(&url, first),
+        });
+    }
+
+    fn dial_url_for(target: &str, transport: TransportKind) -> String {
+        if let Ok(parsed) = parse_connector_target(target, WS_PATH) {
+            match transport {
+                TransportKind::Ws => parsed.ws_url,
+                TransportKind::Quic | TransportKind::Tcp => parsed.host_port,
+            }
+        } else {
+            target.to_string()
+        }
+    }
+
+    fn send_payload_on(&mut self, link_id: u32, transport: TransportKind, payload: &[u8]) {
+        let bytes = match transport {
+            TransportKind::Ws => payload.to_vec(),
+            TransportKind::Quic | TransportKind::Tcp => {
+                let mut framed = Vec::with_capacity(payload.len() + 10);
+                if write_varint_frame_into(payload, &mut framed).is_err() {
+                    return;
+                }
+                framed
+            }
+        };
+        self.push_cmd(EngineCommand::SendStream {
+            link_id,
+            transport,
+            bytes,
+        });
+    }
+
+    fn transport_chain(&self, url: &str) -> (TransportKind, Vec<TransportKind>) {
+        let ws_only = parse_connector_target(url, WS_PATH).is_ok_and(|p| p.ws_only);
+        if ws_only {
+            return (TransportKind::Ws, Vec::new());
+        }
+        match self.cfg.transport_mode {
+            TransportMode::Auto => (
+                TransportKind::Quic,
+                vec![TransportKind::Tcp, TransportKind::Ws],
+            ),
+            TransportMode::Quic => (TransportKind::Quic, Vec::new()),
+            TransportMode::Tcp => (TransportKind::Tcp, Vec::new()),
+            TransportMode::Ws => (TransportKind::Ws, Vec::new()),
+        }
+    }
+
+    fn request_token(
+        &mut self,
+        waiter: TokenWaiter,
+        link_id: u32,
+        reason: &'static str,
+        now_ms: u64,
+    ) {
+        self.next_token_req_id = self.next_token_req_id.wrapping_add(1).max(1);
+        let req_id = self.next_token_req_id;
+        self.pending_token = Some(PendingToken {
+            req_id,
+            waiter,
+            deadline_ms: now_ms.saturating_add(self.cfg.token_timeout_ms),
+        });
+        self.push_cmd(EngineCommand::RequestToken {
+            req_id,
+            link_id,
+            reason,
+        });
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_attach(
+        &mut self,
+        link_id: u32,
+    ) -> Option<(
+        LinkRole,
+        bool,
+        Vec<u8>,
+        String,
+        TransportKind,
+        Vec<Track>,
+        u64,
+    )> {
+        let link = self.link_mut(link_id)?;
+        if link.attached {
+            return None;
+        }
+        let role = link.role;
+        let is_fresh = link.is_fresh_join;
+        let tok = link.attach_token.clone();
+        let url = link.url.clone();
+        let transport = link.transport;
+        Some((
+            role,
+            is_fresh,
+            tok,
+            url,
+            transport,
+            self.tracks.clone(),
+            self.tracks_rev,
+        ))
+    }
+
+    fn emit_media_frame(&mut self, link_id: u32, transport: TransportKind, raw: Vec<u8>) {
+        match transport {
+            TransportKind::Quic => self.push_cmd(EngineCommand::SendDatagram {
+                link_id,
+                bytes: raw,
+            }),
+            TransportKind::Tcp => {
+                let mut bytes = Vec::with_capacity(raw.len() + 10);
+                if write_varint_frame_into(&raw, &mut bytes).is_ok() {
+                    self.push_cmd(EngineCommand::SendStream {
+                        link_id,
+                        transport,
+                        bytes,
+                    });
+                }
+            }
+            TransportKind::Ws => self.push_cmd(EngineCommand::SendStream {
+                link_id,
+                transport,
+                bytes: raw,
+            }),
+        }
+    }
+
+    fn clear_tunneled_for(&mut self, link_id: u32) {
+        self.inbound_tunneled.retain(|(id, _)| *id != link_id);
+    }
+
+    fn send_flow(&mut self, flow: u64, payload: &[u8]) -> bool {
+        let Some(p) = &self.primary else {
+            return false;
+        };
+        if !p.attached || !p.transport.media_capable() || payload.is_empty() {
+            return false;
+        }
+        if !p.transport.uses_datagrams()
+            && (flow > FLOW_STATS || (flow == FLOW_RTP && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
+        {
+            return false;
+        }
+        let (link_id, transport) = (p.id, p.transport);
+        let mut raw = Vec::with_capacity(payload.len() + 2);
+        if encode_flow_into(flow, payload, &mut raw).is_err() {
+            return false;
+        }
+        self.emit_media_frame(link_id, transport, raw);
+        true
+    }
+
+    fn attached_primary_id(&self) -> Option<u32> {
+        self.primary.as_ref().filter(|p| p.attached).map(|p| p.id)
+    }
+
+    fn link_ref(&self, link_id: u32) -> Option<&Link> {
+        if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
+            self.primary.as_ref()
+        } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
+            self.candidate.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn link_mut(&mut self, link_id: u32) -> Option<&mut Link> {
+        if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
+            self.primary.as_mut()
+        } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
+            self.candidate.as_mut()
+        } else {
+            None
+        }
+    }
+
+    fn alloc_link_id(&mut self) -> u32 {
+        self.next_link_id = self.next_link_id.wrapping_add(1).max(1);
+        self.next_link_id
+    }
+
+    fn transition(&mut self, to: ClientState) {
+        let from = self.state;
+        if from == to || !valid_client_transition(from, to) {
+            return;
+        }
+        self.state = to;
+        self.push_event(EngineEvent::ConnectionState { from, to });
+    }
+
+    fn finish_close(&mut self, code: CloseCode) {
+        self.handover = None;
+        self.reconnect = None;
+        self.pending_token = None;
+        self.inbound_tunneled.clear();
+        let prev = self.state;
+        if prev != ClientState::Closed {
+            self.state = ClientState::Closed;
+            self.push_event(EngineEvent::ConnectionState {
+                from: prev,
+                to: ClientState::Closed,
+            });
+        }
+        if !self.closed_emitted {
+            self.closed_emitted = true;
+            self.push_event(EngineEvent::Closed(code));
+        }
+    }
+
+    fn push_cmd(&mut self, cmd: EngineCommand) {
+        if self.commands.len() >= MAX_QUEUED_COMMANDS {
+            if matches!(
+                cmd,
+                EngineCommand::InboundRtp { .. } | EngineCommand::InboundRtcp { .. }
+            ) {
+                return;
+            }
+            let _ = self.commands.pop_front();
+        }
+        self.commands.push_back(cmd);
+    }
+
+    fn push_event(&mut self, ev: EngineEvent) {
+        if self.events.len() >= MAX_QUEUED_EVENTS {
+            if matches!(ev, EngineEvent::LiveState(_)) {
+                return;
+            }
+            let _ = self.events.pop_front();
+        }
+        self.events.push_back(ev);
+    }
+}
+
+fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame: &[u8]) {
+    if frame.is_empty()
+        || frame[0] > FLOW_EPHEMERAL as u8
+        || (matches!(frame[0], 0 | 3) && frame.len() - 1 > MAX_TUNNEL_MEDIA_FRAME)
+    {
+        return;
+    }
+    if queue.len() >= MAX_INBOUND_TUNNELED {
+        let _ = queue.pop_front();
+    }
+    queue.push_back((link_id, frame.to_vec()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{GoAwayReason, InboundTracks, Migrate, Participant, TrackList};
+    use crate::wire::write_varint_frame_into;
+
+    fn test_cfg() -> EngineConfig {
+        EngineConfig {
+            url: "wss://sfu-a.example/signal/v2".into(),
+            call_cid: "default:call-1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn encode_event_frame(ev: &SfuEvent) -> Vec<u8> {
+        let mut body = Vec::new();
+        ev.encode_into(&mut body);
+        let mut frame = Vec::new();
+        write_varint_frame_into(&body, &mut frame).unwrap();
+        frame
+    }
+
+    fn decode_req(bytes: &[u8]) -> SfuRequest {
+        let mut r = VarintFrameReader::new();
+        r.push(bytes);
+        let mut dst = Vec::new();
+        assert!(r.next_frame_into(&mut dst).unwrap());
+        SfuRequest::decode(&dst).unwrap().unwrap()
+    }
+
+    fn attached(epoch: u32, tok: &[u8]) -> SfuEvent {
+        SfuEvent::Attached(Attached {
+            session_id: alloc::format!("sess-{epoch}"),
+            self_participant_id: 1,
+            epoch,
+            resume_token: tok.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn source_close_replaced_during_handover_keeps_candidate_alive() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        assert_eq!(eng.state(), ClientState::Attached);
+
+        // Server sends Migrate to same host.
+        let mig = SfuEvent::Migrate(Migrate {
+            url: "wss://sfu-a.example/signal/v2".into(),
+            resume_token: b"mig1".to_vec(),
+            deadline_ms: 2_000,
+            reason: GoAwayReason::Rebalance,
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&mig), 30);
+        assert_eq!(eng.state(), ClientState::Handover);
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+
+        // Source closes with REPLACED while candidate is still attaching.
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::Close(Close {
+                code: CloseCode::Replaced,
+            })),
+            40,
+        );
+        assert_eq!(eng.state(), ClientState::Handover);
+
+        // Candidate attaches and wins!
+        eng.on_link_connected(c_id, 50);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(c_id, &encode_event_frame(&attached(2, b"r2")), 60);
+        assert_eq!(eng.state(), ClientState::Attached);
+        assert_eq!(eng.snapshot().epoch, 2);
+    }
+
+    #[test]
+    fn pre_attached_call_state_is_staged_and_committed_on_attach() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+
+        let cs = SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 1,
+            is_snapshot: true,
+            participants: vec![Participant {
+                participant_id: 7,
+                user_id: "bob".into(),
+                session_id: "sess-bob".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&cs), 15);
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        assert_eq!(eng.snapshot().participants.len(), 1);
+        assert_eq!(eng.snapshot().version, 1);
+    }
+
+    #[test]
+    fn resync_closes_link_and_resumes_with_zero_cursor() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let _ = eng.drain_commands();
+
+        // Out-of-order delta (version 5 with no snapshot) triggers ResyncNeeded.
+        let gap = SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 5,
+            is_snapshot: false,
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&gap), 30);
+        assert_eq!(eng.state(), ClientState::Reconnecting);
+        let cmds = eng.drain_commands();
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
+        let r_id = cmds
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(r_id, 40);
+        let sent = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        match decode_req(&sent) {
+            SfuRequest::Attach(a) => match a.mode {
+                Some(AttachMode::Resume(r)) => assert_eq!((r.epoch, r.state_version), (0, 0)),
+                other => panic!("expected Resume(0,0), got {other:?}"),
+            },
+            other => panic!("expected Attach, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn expired_candidate_cannot_win_migration() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let _ = eng.drain_commands();
+
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::Migrate(Migrate {
+                url: "wss://sfu-a.example/signal/v2".into(),
+                resume_token: b"m1".to_vec(),
+                deadline_ms: 500,
+                reason: GoAwayReason::Rebalance,
+            })),
+            100,
+        );
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_id, 200);
+        let _ = eng.drain_commands();
+        // Attached arrives AFTER deadline (600ms).
+        eng.on_link_stream_bytes(c_id, &encode_event_frame(&attached(2, b"r2")), 700);
+        assert_eq!(eng.snapshot().epoch, 1);
+    }
+
+    #[test]
+    fn token_request_id_and_timeout_fencing() {
+        let mut cfg = test_cfg();
+        cfg.token_timeout_ms = 500;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(None, 100).unwrap();
+        let req_id = match eng.drain_commands().remove(0) {
+            EngineCommand::RequestToken { req_id, .. } => req_id,
+            other => panic!("expected RequestToken, got {other:?}"),
+        };
+        // Stale req_id ignored.
+        assert!(!eng.supply_token(req_id + 99, b"stale".to_vec(), 150));
+        assert_eq!(eng.state(), ClientState::Connecting);
+        // Timeout closes client cleanly.
+        eng.poll_timers(600);
+        assert_eq!(eng.state(), ClientState::Closed);
+    }
+
+    #[test]
+    fn static_token_unauthorized_closes_instead_of_looping() {
+        let mut cfg = test_cfg();
+        cfg.has_token_provider = false;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::Close(Close {
+                code: CloseCode::Unauthorized,
+            })),
+            20,
+        );
+        assert_eq!(eng.state(), ClientState::Closed);
+    }
+
+    #[test]
+    fn reject_e2ee_in_config_and_attached() {
+        let mut cfg = test_cfg();
+        cfg.e2ee = true;
+        assert!(SignalEngine::new(cfg).is_err());
+
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let ev = SfuEvent::Attached(Attached {
+            session_id: "s1".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            e2ee_enabled: true,
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&ev), 20);
+        assert_eq!(eng.state(), ClientState::Closed);
+    }
+
+    #[test]
+    fn late_publisher_and_1rtt_attach_subscribe_zero_followup() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.subscribe(vec![TrackSubscription {
+            session_id: "sess-bob".into(),
+            track_type: TrackType::Video,
+            rid: "h".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let att_bytes = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        match decode_req(&att_bytes) {
+            SfuRequest::Attach(a) => {
+                let s = &a.subscribe.unwrap().subscriptions[0];
+                assert_eq!((s.participant_id, s.session_id.as_str()), (0, "sess-bob"));
+            }
+            other => panic!("expected Attach, got {other:?}"),
+        }
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        // Empty snapshot without Bob -> no spurious Subscribe.
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::CallState(CallState {
+                epoch: 1,
+                version: 1,
+                is_snapshot: true,
+                ..Default::default()
+            })),
+            25,
+        );
+        assert!(eng.drain_commands().is_empty());
+
+        // Delta introduces Bob -> Subscribe((10, 2)).
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::CallState(CallState {
+                epoch: 1,
+                version: 2,
+                is_snapshot: false,
+                participants: vec![Participant {
+                    participant_id: 10,
+                    user_id: "bob".into(),
+                    session_id: "sess-bob".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 2,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            30,
+        );
+        let sub_bytes = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        match decode_req(&sub_bytes) {
+            SfuRequest::Subscribe(sub) => {
+                assert_eq!(sub.subscriptions.len(), 1);
+                assert_eq!(
+                    (
+                        sub.subscriptions[0].participant_id,
+                        sub.subscriptions[0].track_id
+                    ),
+                    (10, 2)
+                );
+                assert!(sub.subscriptions[0].session_id.is_empty());
+            }
+            other => panic!("expected Subscribe, got {other:?}"),
+        }
+
+        // Migrate -> Attach.subscribe carries sess-bob; SFU-B binds (42, 7) -> 0 follow-up!
+        eng.network_changed(40);
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_id, 50);
+        let _ = eng.drain_commands();
+        let att_b = SfuEvent::Attached(Attached {
+            session_id: "sess-2".into(),
+            self_participant_id: 1,
+            epoch: 2,
+            resume_token: b"r2".to_vec(),
+            session_update: Some(SessionUpdate {
+                inbound_tracks: Some(InboundTracks {
+                    is_snapshot: true,
+                    tracks: vec![InboundTrack {
+                        receiver_id: 1,
+                        participant_id: 42,
+                        track_id: 7,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(c_id, &encode_event_frame(&att_b), 60);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(
+            c_id,
+            &encode_event_frame(&SfuEvent::CallState(CallState {
+                epoch: 2,
+                version: 1,
+                is_snapshot: true,
+                participants: vec![Participant {
+                    participant_id: 42,
+                    user_id: "bob".into(),
+                    session_id: "sess-bob".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 7,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            70,
+        );
+        assert!(eng
+            .drain_commands()
+            .into_iter()
+            .all(|c| !matches!(c, EngineCommand::SendStream { .. })));
+    }
+
+    #[test]
+    fn leave_encodes_valid_sfu_close_request() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let _ = eng.drain_commands();
+
+        eng.leave(Some("bye"));
+        let sent = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .expect("expected Close frame on leave");
+        match decode_req(&sent) {
+            SfuRequest::Close(c) => assert_eq!(c.code, CloseCode::Leave),
+            other => panic!("expected Close(Leave), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn embedded_and_subsequent_session_updates_rotate_resume_token() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let att = SfuEvent::Attached(Attached {
+            session_id: "s1".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            resume_token: b"r1".to_vec(),
+            session_update: Some(SessionUpdate {
+                resume_token: b"r-embedded".to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+        let _ = eng.drain_commands();
+        eng.on_link_failed(p_id, CloseCode::Unavailable, 30);
+        let r_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(r_id, 40);
+        let sent = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        match decode_req(&sent) {
+            SfuRequest::Attach(a) => match a.mode {
+                Some(AttachMode::Resume(r)) => assert_eq!(r.token, b"r-embedded"),
+                other => panic!("expected Resume(r-embedded), got {other:?}"),
+            },
+            other => panic!("expected Attach, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handover_seed_preserves_use_fresh_into_reconnect() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let _ = eng.drain_commands();
+
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::Migrate(Migrate {
+                url: "wss://sfu-a.example/signal/v2".into(),
+                resume_token: b"m1".to_vec(),
+                deadline_ms: 500,
+                reason: GoAwayReason::Rebalance,
+            })),
+            100,
+        );
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_stream_bytes(
+            c_id,
+            &encode_event_frame(&SfuEvent::Close(Close {
+                code: CloseCode::ResumeExpired,
+            })),
+            120,
+        );
+        eng.on_link_failed(p_id, CloseCode::Unavailable, 130);
+        eng.poll_timers(650);
+        assert!(eng.drain_commands().into_iter().any(|c| matches!(
+            c,
+            EngineCommand::RequestToken {
+                reason: "reconnect_join",
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn expired_candidate_rejected_before_sending_attach() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let _ = eng.drain_commands();
+
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::Migrate(Migrate {
+                url: "wss://sfu-a.example/signal/v2".into(),
+                resume_token: b"m1".to_vec(),
+                deadline_ms: 200,
+                reason: GoAwayReason::Rebalance,
+            })),
+            100,
+        );
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_id, 350);
+        let cmds = eng.drain_commands();
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == c_id)));
+        assert!(cmds
+            .iter()
+            .all(|c| !matches!(c, EngineCommand::SendStream { .. })));
+    }
+
+    #[test]
+    fn classify_datagram_zero_copy_rtp_and_rtcp() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let att = SfuEvent::Attached(Attached {
+            session_id: "s1".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            session_update: Some(SessionUpdate {
+                inbound_tracks: Some(InboundTracks {
+                    is_snapshot: true,
+                    tracks: vec![InboundTrack {
+                        receiver_id: 3,
+                        participant_id: 10,
+                        track_id: 2,
+                        ssrc: 0x1122_3344,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+        let _ = eng.drain_commands();
+
+        let mut dg = vec![0x00u8]; // FLOW_RTP
+        dg.extend_from_slice(&[
+            0x80, 96, 0x00, 0x01, 0, 0, 0, 160, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb,
+        ]);
+        match eng.classify_datagram(p_id, &dg) {
+            Some(InboundDatagram::Rtp {
+                ssrc,
+                payload_type,
+                route,
+                payload,
+                ..
+            }) => {
+                assert_eq!((ssrc, payload_type), (0x1122_3344, 96));
+                assert_eq!(route.unwrap().receiver_id, 3);
+                assert_eq!(payload.as_ptr(), dg[1..].as_ptr());
+            }
+            other => panic!("expected zero-copy Rtp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handover_retires_old_link_with_replaced_or_leave_and_keeps_active_gen() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        assert_eq!(eng.generation(), 0);
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let g1 = eng.generation();
+        assert!(g1 > 0);
+        let _ = eng.drain_commands();
+
+        // Failed handover must NOT advance active generation().
+        eng.network_changed(30);
+        let c_fail = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_fail, 40);
+        let _ = eng.drain_commands();
+        assert_eq!(eng.generation(), g1);
+        eng.poll_timers(12_000);
+        assert_eq!(eng.generation(), g1);
+        let _ = eng.drain_commands();
+
+        // Successful same-session handover sends Close(Replaced) before CloseLink.
+        eng.network_changed(12_100);
+        let c_same = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_same, 12_110);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(c_same, &encode_event_frame(&attached(1, b"r2")), 12_120);
+        let cmds = eng.drain_commands();
+        let close_req = cmds
+            .iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { link_id, bytes, .. } if *link_id == p_id => {
+                    Some(decode_req(bytes))
+                }
+                _ => None,
+            })
+            .expect("expected retired-link Close(Replaced)");
+        assert!(matches!(
+            close_req,
+            SfuRequest::Close(Close {
+                code: CloseCode::Replaced
+            })
+        ));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
+
+        // Different-session handover sends Close(Leave) before CloseLink.
+        eng.network_changed(12_200);
+        let c_diff = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_diff, 12_210);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(c_diff, &encode_event_frame(&attached(2, b"r3")), 12_220);
+        let cmds2 = eng.drain_commands();
+        let close_req2 = cmds2
+            .iter()
+            .find_map(|c| match c {
+                EngineCommand::SendStream { link_id, bytes, .. } if *link_id == c_same => {
+                    Some(decode_req(bytes))
+                }
+                _ => None,
+            })
+            .expect("expected retired-link Close(Leave)");
+        assert!(matches!(
+            close_req2,
+            SfuRequest::Close(Close {
+                code: CloseCode::Leave
+            })
+        ));
+    }
+
+    #[test]
+    fn terminal_source_close_and_stats_dedup_and_per_frame_decode() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        // Connected link must NOT be killed by 2s dial timer.
+        eng.poll_timers(3_000);
+        assert_eq!(eng.state(), ClientState::Connecting);
+        assert!(eng.drain_commands().is_empty());
+
+        // Batch valid Attached + malformed trailing frame: Attached commits first!
+        let mut batch = encode_event_frame(&attached(1, b"r1"));
+        batch.extend_from_slice(&[0x03, 0x07, 0xff, 0xff]); // invalid proto frame
+        eng.on_link_stream_bytes(p_id, &batch, 3_010);
+        assert_eq!(eng.snapshot().epoch, 1);
+        let _ = eng.drain_commands();
+
+        // Re-join cleanly to verify terminal source close during handover & StatsGate.
+        let mut eng2 = SignalEngine::new(test_cfg()).unwrap();
+        eng2.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p2 = match eng2.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng2.on_link_connected(p2, 10);
+        let _ = eng2.drain_commands();
+        eng2.on_link_stream_bytes(p2, &encode_event_frame(&attached(1, b"r1")), 20);
+        // Duplicate Attached is ignored.
+        let _ = eng2.drain_events();
+        eng2.on_link_stream_bytes(p2, &encode_event_frame(&attached(9, b"r9")), 25);
+        assert_eq!(eng2.snapshot().epoch, 1);
+        assert!(eng2.drain_events().is_empty());
+
+        // StatsGate drops duplicate/older FLOW_STATS reports.
+        let mut qst = vec![FLOW_STATS as u8];
+        encode_stats_report(5, false, &[], AudioHealthStats::default(), &mut qst).unwrap();
+        assert!(matches!(
+            eng2.classify_datagram(p2, &qst),
+            Some(InboundDatagram::Stats { seq: 5, .. })
+        ));
+        assert!(eng2.classify_datagram(p2, &qst).is_none());
+
+        // Terminal source close (Kicked) during handover closes client immediately.
+        eng2.network_changed(30);
+        let _ = eng2.drain_commands();
+        eng2.on_link_stream_bytes(
+            p2,
+            &encode_event_frame(&SfuEvent::Close(Close {
+                code: CloseCode::Kicked,
+            })),
+            40,
+        );
+        assert_eq!(eng2.state(), ClientState::Closed);
+    }
+
+    #[test]
+    fn network_changed_wakes_reconnect_and_migrate_supersedes_handover() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&attached(1, b"r1")), 20);
+        let _ = eng.drain_commands();
+
+        // Server Migrate supersedes an in-flight handover.
+        eng.network_changed(30);
+        let c1 = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_stream_bytes(
+            p_id,
+            &encode_event_frame(&SfuEvent::Migrate(Migrate {
+                url: "wss://sfu-a.example/signal/v2".into(),
+                resume_token: b"m-new".to_vec(),
+                deadline_ms: 2_000,
+                reason: GoAwayReason::Rebalance,
+            })),
+            40,
+        );
+        let cmds = eng.drain_commands();
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == c1)));
+        let c2 = cmds
+            .iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } if *link_id != c1 => Some(*link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c2, 42);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(c2, &encode_event_frame(&attached(2, b"r2")), 44);
+        let _ = eng.drain_commands();
+
+        // Reconnect backoff wakes immediately on network_changed().
+        eng.on_link_failed(c2, CloseCode::Unavailable, 50);
+        let r1 = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(r1, 55);
+        let _ = eng.drain_commands();
+        eng.on_link_failed(r1, CloseCode::Unavailable, 60);
+        assert!(eng.drain_commands().is_empty());
+        // Walk onto 5G -> wakes immediately without waiting for backoff timer!
+        eng.network_changed(65);
+        assert!(eng
+            .drain_commands()
+            .into_iter()
+            .any(|c| matches!(c, EngineCommand::Dial { .. })));
+    }
+
+    #[test]
+    fn tcp_and_ws_tunnel_outbound_and_inbound_media() {
+        assert!(TransportKind::Quic.media_capable());
+        assert!(TransportKind::Tcp.media_capable());
+        assert!(TransportKind::Ws.media_capable());
+        assert!(TransportKind::Quic.uses_datagrams());
+        assert!(!TransportKind::Tcp.uses_datagrams());
+        assert!(!TransportKind::Ws.uses_datagrams());
+
+        let rtp_pkt = [
+            0x80u8, 96, 0x00, 0x07, 0, 0, 0, 160, 0x11, 0x22, 0x33, 0x44, 0xde, 0xad,
+        ];
+        let rtcp_pkt = [0x80u8, 200, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44];
+
+        // --- TCP ---
+        let mut tcp_cfg = test_cfg();
+        tcp_cfg.transport_mode = TransportMode::Tcp;
+        let mut eng = SignalEngine::new(tcp_cfg).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial {
+                link_id, transport, ..
+            } => {
+                assert_eq!(transport, TransportKind::Tcp);
+                link_id
+            }
+            other => panic!("expected TCP Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let att = SfuEvent::Attached(Attached {
+            session_id: "s-tcp".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            resume_token: b"r1".to_vec(),
+            session_update: Some(SessionUpdate {
+                inbound_tracks: Some(InboundTracks {
+                    is_snapshot: true,
+                    tracks: vec![InboundTrack {
+                        receiver_id: 9,
+                        participant_id: 10,
+                        track_id: 2,
+                        ssrc: 0x1122_3344,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+        assert!(eng.media_capable());
+        assert!(eng
+            .drain_events()
+            .into_iter()
+            .any(|e| matches!(e, EngineEvent::Attached(i) if i.media_capable)));
+        let _ = eng.drain_commands();
+
+        // Outbound RTP/RTCP/QST1 are varint-prefixed SendStream commands on TCP.
+        assert!(eng.send_rtp(&rtp_pkt));
+        assert!(eng.send_rtp(&vec![0x80u8; MAX_TUNNEL_MEDIA_FRAME]));
+        assert!(!eng.send_rtp(&vec![0x80u8; MAX_TUNNEL_MEDIA_FRAME + 1]));
+        assert!(eng.send_rtcp(&rtcp_pkt));
+        eng.send_stats(1, false, &[], AudioHealthStats::default())
+            .unwrap();
+        assert!(eng.send_ephemeral(&[0x32, 0x00]).is_err());
+
+        let mut enc_buf = Vec::new();
+        assert_eq!(eng.encode_rtp_into(&rtp_pkt, &mut enc_buf), Some(p_id));
+        assert_eq!(enc_buf[0], FLOW_RTP as u8);
+        assert_eq!(eng.encode_rtcp_into(&rtcp_pkt, &mut enc_buf), Some(p_id));
+        assert_eq!(enc_buf[0], FLOW_RTCP as u8);
+        assert_eq!(
+            eng.encode_stats_into(2, false, &[], AudioHealthStats::default(), &mut enc_buf)
+                .unwrap(),
+            p_id
+        );
+        assert_eq!(enc_buf[0], FLOW_STATS as u8);
+
+        let cmds = eng.drain_commands();
+        assert_eq!(cmds.len(), 4);
+        let mut r = VarintFrameReader::new();
+        let mut dst = Vec::new();
+        for (i, c) in cmds.into_iter().enumerate() {
+            let EngineCommand::SendStream {
+                link_id,
+                transport,
+                bytes,
+            } = c
+            else {
+                panic!("expected SendStream, got {c:?}");
+            };
+            assert_eq!((link_id, transport), (p_id, TransportKind::Tcp));
+            r.push(&bytes);
+            assert!(r.next_frame_into(&mut dst).unwrap());
+            match i {
+                0 => {
+                    assert_eq!(dst[0], FLOW_RTP as u8);
+                    assert_eq!(&dst[1..], &rtp_pkt);
+                }
+                1 => {
+                    assert_eq!(dst[0], FLOW_RTP as u8);
+                    assert_eq!(dst.len() - 1, MAX_TUNNEL_MEDIA_FRAME);
+                }
+                2 => {
+                    assert_eq!(dst[0], FLOW_RTCP as u8);
+                    assert_eq!(&dst[1..], &rtcp_pkt);
+                }
+                3 => {
+                    assert_eq!(dst[0], FLOW_STATS as u8);
+                    assert_eq!(decode_stats_report(&dst[1..]).unwrap().0, 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Inbound TCP stream: RTP, RTCP, QST1, reserved 0x03..=0x07, oversize RTP, LiveState.
+        let mut stream = Vec::new();
+        let mut raw = Vec::new();
+        let mut framed = Vec::new();
+        let mut push_frame = |payload: &[u8]| {
+            write_varint_frame_into(payload, &mut framed).unwrap();
+            stream.extend_from_slice(&framed);
+        };
+        raw.push(FLOW_RTP as u8);
+        raw.extend_from_slice(&rtp_pkt);
+        push_frame(&raw);
+        raw.clear();
+        raw.push(FLOW_RTCP as u8);
+        raw.extend_from_slice(&rtcp_pkt);
+        push_frame(&raw);
+        raw.clear();
+        raw.push(FLOW_STATS as u8);
+        encode_stats_report(7, true, &[], AudioHealthStats::default(), &mut raw).unwrap();
+        push_frame(&raw);
+        for rsv in 0x04u8..=0x07 {
+            push_frame(&[rsv, 0xaa, 0xbb]);
+        }
+        raw.clear();
+        raw.push(FLOW_RTP as u8);
+        raw.extend(core::iter::repeat_n(0x80u8, MAX_TUNNEL_MEDIA_FRAME + 1));
+        push_frame(&raw);
+        stream.extend_from_slice(&encode_event_frame(&SfuEvent::LiveState(LiveState {
+            seq: 42,
+            ..Default::default()
+        })));
+
+        eng.on_link_stream_bytes(p_id, &stream, 30);
+        assert_eq!(eng.state(), ClientState::Attached);
+        assert!(eng
+            .drain_events()
+            .into_iter()
+            .any(|e| matches!(e, EngineEvent::LiveState(ls) if ls.seq == 42)));
+
+        let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
+        assert_eq!(id0, p_id);
+        assert!(matches!(
+            eng.classify_datagram(id0, &f0),
+            Some(InboundDatagram::Rtp {
+                ssrc: 0x1122_3344,
+                route: Some(r),
+                ..
+            }) if r.receiver_id == 9
+        ));
+        let (id1, f1) = eng.pop_tunneled_datagram().unwrap();
+        assert!(matches!(
+            eng.classify_datagram(id1, &f1),
+            Some(InboundDatagram::Rtcp { .. })
+        ));
+        let (id2, f2) = eng.pop_tunneled_datagram().unwrap();
+        assert!(matches!(
+            eng.classify_datagram(id2, &f2),
+            Some(InboundDatagram::Stats {
+                seq: 7,
+                is_final: true,
+                ..
+            })
+        ));
+        assert!(eng.pop_tunneled_datagram().is_none());
+
+        // Queue cap 64 drops oldest; link failure clears queued tunneled entries.
+        let mut rtp_frame = vec![FLOW_RTP as u8];
+        rtp_frame.extend_from_slice(&rtp_pkt);
+        for seq in 0u16..70 {
+            rtp_frame[3] = (seq >> 8) as u8;
+            rtp_frame[4] = seq as u8;
+            write_varint_frame_into(&rtp_frame, &mut framed).unwrap();
+            eng.on_link_stream_bytes(p_id, &framed, 40);
+        }
+        let mut count = 0;
+        let mut first_seq = None;
+        while let Some((_, f)) = eng.pop_tunneled_datagram() {
+            if first_seq.is_none() {
+                first_seq = Some(u16::from_be_bytes([f[3], f[4]]));
+            }
+            count += 1;
+        }
+        assert_eq!((count, first_seq), (MAX_INBOUND_TUNNELED, Some(6)));
+
+        write_varint_frame_into(&rtp_frame, &mut framed).unwrap();
+        eng.on_link_stream_bytes(p_id, &framed, 45);
+        eng.on_link_failed(p_id, CloseCode::Unavailable, 50);
+        assert!(eng.pop_tunneled_datagram().is_none());
+
+        // --- WS ---
+        let mut ws_cfg = test_cfg();
+        ws_cfg.transport_mode = TransportMode::Ws;
+        let mut ws = SignalEngine::new(ws_cfg).unwrap();
+        ws.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let w_id = match ws.drain_commands().remove(0) {
+            EngineCommand::Dial {
+                link_id, transport, ..
+            } => {
+                assert_eq!(transport, TransportKind::Ws);
+                link_id
+            }
+            other => panic!("expected WS Dial, got {other:?}"),
+        };
+        ws.on_link_connected(w_id, 10);
+        let _ = ws.drain_commands();
+        let mut att_raw = Vec::new();
+        attached(1, b"rw").encode_into(&mut att_raw);
+        ws.on_link_message(w_id, &att_raw, 20);
+        assert!(ws.media_capable());
+        let _ = ws.drain_commands();
+
+        assert!(ws.send_rtp(&rtp_pkt));
+        let ws_cmd = ws.drain_commands().remove(0);
+        match ws_cmd {
+            EngineCommand::SendStream {
+                link_id,
+                transport,
+                bytes,
+            } => {
+                assert_eq!((link_id, transport), (w_id, TransportKind::Ws));
+                assert_eq!(bytes[0], FLOW_RTP as u8);
+                assert_eq!(&bytes[1..], &rtp_pkt);
+            }
+            other => panic!("expected raw WS SendStream, got {other:?}"),
+        }
+
+        // Inbound WS message-framed: reserved ignored, RTP queued, LiveState decoded.
+        for rsv in 0x04u8..=0x07 {
+            ws.on_link_message(w_id, &[rsv, 1, 2], 25);
+        }
+        let mut ws_rtp = vec![FLOW_RTP as u8];
+        ws_rtp.extend_from_slice(&rtp_pkt);
+        ws.on_link_message(w_id, &ws_rtp, 26);
+        let mut ls_raw = Vec::new();
+        SfuEvent::LiveState(LiveState {
+            seq: 9,
+            ..Default::default()
+        })
+        .encode_into(&mut ls_raw);
+        ws.on_link_message(w_id, &ls_raw, 27);
+        assert_eq!(ws.state(), ClientState::Attached);
+        assert!(ws
+            .drain_events()
+            .into_iter()
+            .any(|e| matches!(e, EngineEvent::LiveState(ls) if ls.seq == 9)));
+        let (wid, wf) = ws.pop_tunneled_datagram().unwrap();
+        assert_eq!(wid, w_id);
+        assert!(matches!(
+            ws.classify_datagram(wid, &wf),
+            Some(InboundDatagram::Rtp { .. })
+        ));
+        assert!(ws.pop_tunneled_datagram().is_none());
+    }
+
+    #[test]
+    fn custom_event_reliable_unreliable_and_bounds() {
+        for mode in [TransportMode::Quic, TransportMode::Tcp, TransportMode::Ws] {
+            let mut cfg = test_cfg();
+            cfg.transport_mode = mode;
+            let mut eng = SignalEngine::new(cfg).unwrap();
+            assert!(eng.send_event("ev", b"early", true).is_err());
+            eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+            let (link_id, transport) = match eng.drain_commands().remove(0) {
+                EngineCommand::Dial {
+                    link_id, transport, ..
+                } => (link_id, transport),
+                other => panic!("expected Dial, got {other:?}"),
+            };
+            eng.on_link_connected(link_id, 1);
+            let _ = eng.drain_commands();
+            match transport {
+                TransportKind::Ws => {
+                    let mut raw = Vec::new();
+                    attached(1, b"r").encode_into(&mut raw);
+                    eng.on_link_message(link_id, &raw, 2);
+                }
+                _ => eng.on_link_stream_bytes(link_id, &encode_event_frame(&attached(1, b"r")), 2),
+            }
+            let _ = eng.drain_events();
+            let _ = eng.drain_commands();
+
+            // Bounds checks.
+            assert!(matches!(
+                eng.send_event("", b"x", true),
+                Err(SignalError::Invalid(_))
+            ));
+            assert!(matches!(
+                eng.send_event(&"n".repeat(65), b"x", false),
+                Err(SignalError::Invalid(_))
+            ));
+            assert!(matches!(
+                eng.send_event("ok", &vec![1u8; 1101], false),
+                Err(SignalError::Invalid(_))
+            ));
+            assert!(matches!(
+                eng.send_event("ok", &vec![1u8; 4097], true),
+                Err(SignalError::Invalid(_))
+            ));
+
+            // Outbound reliable + unreliable.
+            eng.send_event("rel", b"abc", true).unwrap();
+            eng.send_event("unrel", b"xyz", false).unwrap();
+            let cmds = eng.drain_commands();
+            assert_eq!(cmds.len(), 2);
+
+            let decode_req = |cmd: EngineCommand| -> (bool, SfuRequest) {
+                match cmd {
+                    EngineCommand::SendDatagram { bytes, .. } => {
+                        let (flow, body) = decode_flow(&bytes).unwrap();
+                        assert_eq!(flow, FLOW_EPHEMERAL);
+                        (false, SfuRequest::decode(body).unwrap().unwrap())
+                    }
+                    EngineCommand::SendStream {
+                        transport: TransportKind::Ws,
+                        bytes,
+                        ..
+                    } => {
+                        if bytes[0] == FLOW_EPHEMERAL as u8 {
+                            (false, SfuRequest::decode(&bytes[1..]).unwrap().unwrap())
+                        } else {
+                            (true, SfuRequest::decode(&bytes).unwrap().unwrap())
+                        }
+                    }
+                    EngineCommand::SendStream { bytes, .. } => {
+                        let mut r = VarintFrameReader::new();
+                        let mut out = Vec::new();
+                        r.push(&bytes);
+                        assert!(r.next_frame_into(&mut out).unwrap());
+                        if out[0] == FLOW_EPHEMERAL as u8 {
+                            (false, SfuRequest::decode(&out[1..]).unwrap().unwrap())
+                        } else {
+                            (true, SfuRequest::decode(&out).unwrap().unwrap())
+                        }
+                    }
+                    other => panic!("unexpected cmd: {other:?}"),
+                }
+            };
+            assert_eq!(
+                decode_req(cmds[0].clone()),
+                (
+                    true,
+                    SfuRequest::CustomEvent(CustomEvent {
+                        name: "rel".into(),
+                        data: b"abc".to_vec(),
+                    })
+                )
+            );
+            assert_eq!(
+                decode_req(cmds[1].clone()),
+                (
+                    false,
+                    SfuRequest::CustomEvent(CustomEvent {
+                        name: "unrel".into(),
+                        data: b"xyz".to_vec(),
+                    })
+                )
+            );
+
+            // Inbound reliable CustomEvent + empty-name ignored.
+            let rel_ev = CustomEvent {
+                name: "srv.rel".into(),
+                data: b"123".to_vec(),
+            };
+            let mut rel_raw = Vec::new();
+            SfuEvent::CustomEvent(rel_ev.clone()).encode_into(&mut rel_raw);
+            let mut bad_raw = Vec::new();
+            SfuEvent::CustomEvent(CustomEvent::default()).encode_into(&mut bad_raw);
+            match transport {
+                TransportKind::Ws => {
+                    eng.on_link_message(link_id, &bad_raw, 3);
+                    eng.on_link_message(link_id, &rel_raw, 3);
+                }
+                _ => {
+                    let mut framed = Vec::new();
+                    write_varint_frame_into(&bad_raw, &mut framed).unwrap();
+                    eng.on_link_stream_bytes(link_id, &framed, 3);
+                    write_varint_frame_into(&rel_raw, &mut framed).unwrap();
+                    eng.on_link_stream_bytes(link_id, &framed, 3);
+                }
+            }
+            let rel_evs: Vec<_> = eng
+                .drain_events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    EngineEvent::CustomEvent(ev) => Some(ev),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rel_evs, vec![rel_ev]);
+
+            // Inbound FLOW_EPHEMERAL CustomEvent + LiveState + reserved 0x04..=0x07 ignored.
+            let eph_ev = CustomEvent {
+                name: "srv.eph".into(),
+                data: b"456".to_vec(),
+            };
+            let mut eph_frame = vec![FLOW_EPHEMERAL as u8];
+            SfuEvent::CustomEvent(eph_ev.clone()).encode_into(&mut eph_frame);
+            let mut ls_frame = vec![FLOW_EPHEMERAL as u8];
+            SfuEvent::LiveState(LiveState {
+                seq: 5,
+                ..Default::default()
+            })
+            .encode_into(&mut ls_frame);
+
+            match transport {
+                TransportKind::Quic => {
+                    assert!(matches!(
+                        eng.classify_datagram(link_id, &eph_frame),
+                        Some(InboundDatagram::CustomEvent { event, .. }) if event == eph_ev
+                    ));
+                    assert!(matches!(
+                        eng.classify_datagram(link_id, &ls_frame),
+                        Some(InboundDatagram::LiveState { state, .. }) if state.seq == 5
+                    ));
+                    for rsv in 0x04u8..=0x07 {
+                        assert!(eng.classify_datagram(link_id, &[rsv, 1, 2]).is_none());
+                    }
+                }
+                TransportKind::Tcp => {
+                    let mut framed = Vec::new();
+                    for rsv in 0x04u8..=0x07 {
+                        write_varint_frame_into(&[rsv, 1, 2], &mut framed).unwrap();
+                        eng.on_link_stream_bytes(link_id, &framed, 4);
+                    }
+                    write_varint_frame_into(&eph_frame, &mut framed).unwrap();
+                    eng.on_link_stream_bytes(link_id, &framed, 4);
+                    write_varint_frame_into(&ls_frame, &mut framed).unwrap();
+                    eng.on_link_stream_bytes(link_id, &framed, 4);
+                    let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
+                    assert!(matches!(
+                        eng.classify_datagram(id0, &f0),
+                        Some(InboundDatagram::CustomEvent { event, .. }) if event == eph_ev
+                    ));
+                    let (id1, f1) = eng.pop_tunneled_datagram().unwrap();
+                    assert!(matches!(
+                        eng.classify_datagram(id1, &f1),
+                        Some(InboundDatagram::LiveState { state, .. }) if state.seq == 5
+                    ));
+                    assert!(eng.pop_tunneled_datagram().is_none());
+                }
+                TransportKind::Ws => {
+                    for rsv in 0x04u8..=0x07 {
+                        eng.on_link_message(link_id, &[rsv, 1, 2], 4);
+                    }
+                    eng.on_link_message(link_id, &eph_frame, 4);
+                    eng.on_link_message(link_id, &ls_frame, 4);
+                    let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
+                    assert!(matches!(
+                        eng.classify_datagram(id0, &f0),
+                        Some(InboundDatagram::CustomEvent { event, .. }) if event == eph_ev
+                    ));
+                    let (id1, f1) = eng.pop_tunneled_datagram().unwrap();
+                    assert!(matches!(
+                        eng.classify_datagram(id1, &f1),
+                        Some(InboundDatagram::LiveState { state, .. }) if state.seq == 5
+                    ));
+                    assert!(eng.pop_tunneled_datagram().is_none());
+                }
+            }
+            let evs = eng.drain_events();
+            assert!(evs
+                .iter()
+                .any(|e| matches!(e, EngineEvent::CustomEvent(ev) if ev == &eph_ev)));
+            assert!(evs
+                .iter()
+                .any(|e| matches!(e, EngineEvent::LiveState(ls) if ls.seq == 5)));
+
+            // Oversized unreliable CustomEvent (1101 B) rejected on FLOW_EPHEMERAL.
+            let mut big_eph = vec![FLOW_EPHEMERAL as u8];
+            SfuEvent::CustomEvent(CustomEvent {
+                name: "srv.big".into(),
+                data: vec![7u8; 1101],
+            })
+            .encode_into(&mut big_eph);
+            assert!(eng.classify_datagram(link_id, &big_eph).is_none());
+        }
+    }
+}

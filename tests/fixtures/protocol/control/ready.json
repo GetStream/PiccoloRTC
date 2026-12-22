@@ -1,0 +1,1 @@
+{"v":1,"type":"MEDIA_READY","request_id":"x1","body":{"attachment_id":"a_1","attachment_generation":"1","source_epoch":1,"track":{"track_id":1,"participant_id":"alice","device_id":"alice-1","source_epoch":1,"ssrc":305419896,"payload_type":96,"codec":"opus","dred_profile":null},"max_audio_message":1100,"liveness_interval_ms":2000}}

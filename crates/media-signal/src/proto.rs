@@ -1,0 +1,3147 @@
+//! Hand-coded, single-pass, `#![no_std]` proto3 wire codec for
+//! `stream.video.sfu.signal.v2` (`signal.proto`).
+//!
+//! Uses standard protobuf LEB128 varints (not QUIC varints), non-generic
+//! single-pass length backpatching ([`begin_len_delimited`] /
+//! [`finish_len_delimited`]), and preserves presence on optional submessages and
+//! `oneof` variants so empty messages like `TrackList {}`,
+//! `ParticipantMetadata {}`, and `PinList {}` encode their tag + zero-length
+//! byte and decode as `Some(...)`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::{SignalError, MAX_MESSAGE_BYTES};
+
+const MAX_DEPTH: usize = 16;
+const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
+
+/// Maximum tracks allowed in a single `Publish`, `Attach.active_tracks`, or `TrackList`.
+pub const MAX_TRACKS_PER_LIST: usize = 16;
+/// Maximum encodings allowed on a single `Track`.
+pub const MAX_ENCODINGS_PER_TRACK: usize = 8;
+/// Maximum layers allowed on a single `Track`.
+pub const MAX_LAYERS_PER_TRACK: usize = 4;
+/// Maximum subscriptions allowed in a single `Subscribe`.
+pub const MAX_SUBSCRIPTIONS: usize = 256;
+/// Maximum participants decoded from a single `CallState` frame.
+pub const MAX_PARTICIPANTS_PER_FRAME: usize = 1024;
+/// Maximum inbound track entries decoded from a single frame.
+pub const MAX_INBOUND_TRACKS_PER_FRAME: usize = 1024;
+/// Maximum remote mutes decoded from a single `SessionUpdate` frame.
+pub const MAX_REMOTE_MUTES_PER_FRAME: usize = 64;
+/// Maximum publish options decoded from a single `SessionUpdate` frame.
+pub const MAX_PUBLISH_OPTIONS_PER_FRAME: usize = 64;
+/// Maximum codecs decoded from a single `Attach` frame.
+pub const MAX_CODECS_PER_FRAME: usize = 32;
+/// Maximum roles decoded from a single `ParticipantMetadata`.
+pub const MAX_ROLES_PER_FRAME: usize = 32;
+/// Maximum active RIDs decoded from a single `PublishOption`.
+pub const MAX_ACTIVE_RIDS_PER_FRAME: usize = 16;
+/// Maximum u32 entries decoded from a single repeated u32 field.
+pub const MAX_U32_LIST_PER_FRAME: usize = 2048;
+/// Maximum estimated decoded memory per frame (prevents small-frame expansion bombs).
+pub const MAX_DECODED_BYTES_PER_FRAME: usize = 2 * 1024 * 1024;
+/// Maximum UTF-8 byte length of `CustomEvent.name` (must be non-empty).
+pub const MAX_CUSTOM_EVENT_NAME: usize = 64;
+/// Maximum byte length of `CustomEvent.data` on the reliable channel.
+pub const MAX_CUSTOM_EVENT_DATA: usize = 4096;
+/// Maximum byte length of `CustomEvent.data` on `FLOW_EPHEMERAL`.
+pub const MAX_UNRELIABLE_CUSTOM_EVENT_DATA: usize = 1100;
+
+/// Validate `CustomEvent` bounds for reliable or unreliable delivery.
+#[inline]
+pub fn validate_custom_event(name: &str, data: &[u8], reliable: bool) -> bool {
+    let max = if reliable {
+        MAX_CUSTOM_EVENT_DATA
+    } else {
+        MAX_UNRELIABLE_CUSTOM_EVENT_DATA
+    };
+    !name.is_empty() && name.len() <= MAX_CUSTOM_EVENT_NAME && data.len() <= max
+}
+
+/// Errors returned while decoding a proto3 Signal v2 frame.
+#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+pub enum ProtoError {
+    #[error("truncated proto buffer")]
+    Truncated,
+    #[error("invalid proto varint")]
+    InvalidVarint,
+    #[error("invalid proto tag")]
+    InvalidTag,
+    #[error("invalid proto wire type {0}")]
+    InvalidWireType(u8),
+    #[error("invalid utf-8 string")]
+    InvalidUtf8,
+    #[error("message nesting depth exceeded")]
+    DepthExceeded,
+    #[error("length-delimited field exceeds bounds")]
+    LengthOverflow,
+    #[error("decoded element or memory limit exceeded")]
+    LimitExceeded,
+}
+
+// -----------------------------------------------------------------------------
+// Low-level proto3 primitives
+// -----------------------------------------------------------------------------
+
+const WT_VARINT: u8 = 0;
+const WT_FIXED64: u8 = 1;
+const WT_BYTES: u8 = 2;
+const WT_START_GROUP: u8 = 3;
+const WT_END_GROUP: u8 = 4;
+const WT_FIXED32: u8 = 5;
+
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+fn put_varint(mut v: u64, dst: &mut Vec<u8>) {
+    while v >= 0x80 {
+        dst.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    dst.push(v as u8);
+}
+
+fn put_tag(field: u32, wt: u8, dst: &mut Vec<u8>) {
+    put_varint(((field as u64) << 3) | (wt as u64), dst);
+}
+
+/// Non-generic single-pass length-delimited framing: writes `field` tag and a
+/// 1-byte placeholder, returning the placeholder index for
+/// [`finish_len_delimited`].
+fn begin_len_delimited(field: u32, dst: &mut Vec<u8>) -> usize {
+    put_tag(field, WT_BYTES, dst);
+    let len_pos = dst.len();
+    dst.push(0);
+    len_pos
+}
+
+/// Backpatches the length byte reserved by [`begin_len_delimited`], shifting
+/// in-place only when the encoded body is >= 128 bytes.
+#[inline(never)]
+fn finish_len_delimited(len_pos: usize, dst: &mut Vec<u8>) {
+    let body_start = len_pos + 1;
+    let len = dst.len() - body_start;
+    if len < 0x80 {
+        dst[len_pos] = len as u8;
+    } else {
+        let vlen = varint_len(len as u64);
+        let extra = vlen - 1;
+        dst.resize(dst.len() + extra, 0);
+        dst.copy_within(body_start..body_start + len, body_start + extra);
+        let mut v = len as u64;
+        for i in 0..vlen {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            dst[len_pos + i] = b;
+        }
+    }
+}
+
+fn put_u32_field(field: u32, v: u32, dst: &mut Vec<u8>) {
+    if v != 0 {
+        put_tag(field, WT_VARINT, dst);
+        put_varint(v as u64, dst);
+    }
+}
+
+#[inline]
+fn put_enum_varint(v: u32, dst: &mut Vec<u8>) {
+    // Protobuf enums are signed int32; negative values sign-extend to 10-byte varints.
+    put_varint(v as i32 as i64 as u64, dst);
+}
+
+fn put_enum_field(field: u32, v: u32, dst: &mut Vec<u8>) {
+    if v != 0 {
+        put_tag(field, WT_VARINT, dst);
+        put_enum_varint(v, dst);
+    }
+}
+
+fn charge_budget(budget: &mut usize, bytes: usize) -> Result<(), ProtoError> {
+    if *budget < bytes {
+        return Err(ProtoError::LimitExceeded);
+    }
+    *budget -= bytes;
+    Ok(())
+}
+
+fn check_vec_cap(len: usize, max: usize) -> Result<(), ProtoError> {
+    if len >= max {
+        Err(ProtoError::LimitExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+fn put_bool_field(field: u32, v: bool, dst: &mut Vec<u8>) {
+    if v {
+        put_tag(field, WT_VARINT, dst);
+        dst.push(1);
+    }
+}
+
+fn put_fixed32_field(field: u32, v: u32, dst: &mut Vec<u8>) {
+    if v != 0 {
+        put_tag(field, WT_FIXED32, dst);
+        dst.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn put_bytes_field(field: u32, b: &[u8], dst: &mut Vec<u8>) {
+    if !b.is_empty() {
+        put_tag(field, WT_BYTES, dst);
+        put_varint(b.len() as u64, dst);
+        dst.extend_from_slice(b);
+    }
+}
+
+fn put_str_field(field: u32, s: &str, dst: &mut Vec<u8>) {
+    put_bytes_field(field, s.as_bytes(), dst);
+}
+
+fn put_str_always(field: u32, s: &str, dst: &mut Vec<u8>) {
+    put_tag(field, WT_BYTES, dst);
+    put_varint(s.len() as u64, dst);
+    dst.extend_from_slice(s.as_bytes());
+}
+
+fn put_packed_u32_field(field: u32, vals: &[u32], dst: &mut Vec<u8>) {
+    if vals.is_empty() {
+        return;
+    }
+    let pos = begin_len_delimited(field, dst);
+    for &v in vals {
+        put_varint(v as u64, dst);
+    }
+    finish_len_delimited(pos, dst);
+}
+
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    #[inline(never)]
+    fn read_varint(&mut self) -> Result<u64, ProtoError> {
+        let mut val: u64 = 0;
+        let mut shift: u32 = 0;
+        let start = self.pos;
+        for i in 0..10usize {
+            let idx = start + i;
+            if idx >= self.buf.len() {
+                return Err(ProtoError::Truncated);
+            }
+            let b = self.buf[idx];
+            if i == 9 && b > 1 {
+                return Err(ProtoError::InvalidVarint);
+            }
+            val |= ((b & 0x7f) as u64) << shift;
+            if b < 0x80 {
+                self.pos = idx + 1;
+                return Ok(val);
+            }
+            shift += 7;
+        }
+        Err(ProtoError::InvalidVarint)
+    }
+
+    fn read_tag(&mut self) -> Result<(u32, u8), ProtoError> {
+        let raw = self.read_varint()?;
+        let field = raw >> 3;
+        if field == 0 || field > MAX_FIELD_NUMBER {
+            return Err(ProtoError::InvalidTag);
+        }
+        Ok((field as u32, (raw & 0x07) as u8))
+    }
+
+    fn read_fixed32(&mut self) -> Result<u32, ProtoError> {
+        let end = self.pos.checked_add(4).ok_or(ProtoError::LengthOverflow)?;
+        if end > self.buf.len() {
+            return Err(ProtoError::Truncated);
+        }
+        let v = u32::from_le_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos = end;
+        Ok(v)
+    }
+
+    #[inline(never)]
+    fn read_bytes(&mut self) -> Result<&'a [u8], ProtoError> {
+        let len = self.read_varint()?;
+        if len > (self.buf.len() - self.pos) as u64 {
+            return Err(ProtoError::Truncated);
+        }
+        let end = self.pos + len as usize;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline(never)]
+    fn read_str(&mut self) -> Result<String, ProtoError> {
+        let b = self.read_bytes()?;
+        let s = core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)?;
+        Ok(String::from(s))
+    }
+
+    #[inline(never)]
+    fn u32_val(&mut self, wt: u8) -> Result<u32, ProtoError> {
+        if wt != WT_VARINT {
+            return Err(ProtoError::InvalidWireType(wt));
+        }
+        Ok(self.read_varint()? as u32)
+    }
+
+    #[inline(never)]
+    fn bool_val(&mut self, wt: u8) -> Result<bool, ProtoError> {
+        if wt != WT_VARINT {
+            return Err(ProtoError::InvalidWireType(wt));
+        }
+        Ok(self.read_varint()? != 0)
+    }
+
+    #[inline(never)]
+    fn fixed32_val(&mut self, wt: u8) -> Result<u32, ProtoError> {
+        if wt != WT_FIXED32 {
+            return Err(ProtoError::InvalidWireType(wt));
+        }
+        self.read_fixed32()
+    }
+
+    #[inline(never)]
+    fn bytes_val(&mut self, wt: u8) -> Result<&'a [u8], ProtoError> {
+        if wt != WT_BYTES {
+            return Err(ProtoError::InvalidWireType(wt));
+        }
+        self.read_bytes()
+    }
+
+    #[inline(never)]
+    fn str_val(&mut self, wt: u8) -> Result<String, ProtoError> {
+        if wt != WT_BYTES {
+            return Err(ProtoError::InvalidWireType(wt));
+        }
+        self.read_str()
+    }
+
+    #[inline(never)]
+    fn read_u32_list(
+        &mut self,
+        wt: u8,
+        out: &mut Vec<u32>,
+        max: usize,
+        budget: &mut usize,
+    ) -> Result<(), ProtoError> {
+        match wt {
+            WT_VARINT => {
+                check_vec_cap(out.len(), max)?;
+                charge_budget(budget, core::mem::size_of::<u32>())?;
+                out.push(self.read_varint()? as u32);
+                Ok(())
+            }
+            WT_BYTES => {
+                let mut sub = Reader::new(self.read_bytes()?);
+                while !sub.is_empty() {
+                    check_vec_cap(out.len(), max)?;
+                    charge_budget(budget, core::mem::size_of::<u32>())?;
+                    out.push(sub.read_varint()? as u32);
+                }
+                Ok(())
+            }
+            _ => Err(ProtoError::InvalidWireType(wt)),
+        }
+    }
+
+    #[inline(never)]
+    fn skip_non_group(&mut self, wt: u8) -> Result<(), ProtoError> {
+        match wt {
+            WT_VARINT => {
+                let _ = self.read_varint()?;
+                Ok(())
+            }
+            WT_FIXED64 => {
+                let end = self.pos.checked_add(8).ok_or(ProtoError::LengthOverflow)?;
+                if end > self.buf.len() {
+                    return Err(ProtoError::Truncated);
+                }
+                self.pos = end;
+                Ok(())
+            }
+            WT_BYTES => {
+                let _ = self.read_bytes()?;
+                Ok(())
+            }
+            WT_FIXED32 => {
+                let _ = self.read_fixed32()?;
+                Ok(())
+            }
+            _ => Err(ProtoError::InvalidWireType(wt)),
+        }
+    }
+
+    #[inline(never)]
+    fn skip_group(&mut self, start_field: u32, depth: usize) -> Result<(), ProtoError> {
+        if depth >= MAX_DEPTH {
+            return Err(ProtoError::DepthExceeded);
+        }
+        let mut stack = [0u32; MAX_DEPTH];
+        let mut sp = 1usize;
+        stack[0] = start_field;
+        while sp > 0 {
+            let (f, wt) = self.read_tag()?;
+            match wt {
+                WT_START_GROUP => {
+                    if depth + sp >= MAX_DEPTH {
+                        return Err(ProtoError::DepthExceeded);
+                    }
+                    stack[sp] = f;
+                    sp += 1;
+                }
+                WT_END_GROUP => {
+                    sp -= 1;
+                    if stack[sp] != f {
+                        return Err(ProtoError::InvalidTag);
+                    }
+                }
+                _ => self.skip_non_group(wt)?,
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn skip(&mut self, field: u32, wt: u8, depth: usize) -> Result<(), ProtoError> {
+        if wt == WT_START_GROUP {
+            self.skip_group(field, depth)
+        } else {
+            self.skip_non_group(wt)
+        }
+    }
+}
+
+fn check_depth(depth: usize) -> Result<usize, ProtoError> {
+    if depth >= MAX_DEPTH {
+        Err(ProtoError::DepthExceeded)
+    } else {
+        Ok(depth + 1)
+    }
+}
+
+macro_rules! put_msg {
+    ($field:expr, $msg:expr, $dst:expr) => {{
+        let p = begin_len_delimited($field, $dst);
+        $msg.encode_into($dst);
+        finish_len_delimited(p, $dst);
+    }};
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackType {
+    #[default]
+    Unspecified,
+    Audio,
+    Video,
+    ScreenShare,
+    ScreenShareAudio,
+    Unknown(u32),
+}
+
+impl TrackType {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Audio => 1,
+            Self::Video => 2,
+            Self::ScreenShare => 3,
+            Self::ScreenShareAudio => 4,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Unspecified,
+            1 => Self::Audio,
+            2 => Self::Video,
+            3 => Self::ScreenShare,
+            4 => Self::ScreenShareAudio,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodecId {
+    #[default]
+    Unspecified,
+    Opus,
+    Vp8,
+    H264,
+    Vp9,
+    Av1,
+    Pcmu,
+    Pcma,
+    Unknown(u32),
+}
+
+impl CodecId {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Opus => 1,
+            Self::Vp8 => 2,
+            Self::H264 => 3,
+            Self::Vp9 => 4,
+            Self::Av1 => 5,
+            Self::Pcmu => 6,
+            Self::Pcma => 7,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Unspecified,
+            1 => Self::Opus,
+            2 => Self::Vp8,
+            3 => Self::H264,
+            4 => Self::Vp9,
+            5 => Self::Av1,
+            6 => Self::Pcmu,
+            7 => Self::Pcma,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseCode {
+    #[default]
+    Unspecified,
+    Leave,
+    Replaced,
+    Kicked,
+    CallEnded,
+    Drain,
+    ResumeExpired,
+    Unauthorized,
+    Forbidden,
+    CallFull,
+    E2eeRequired,
+    StaleGeneration,
+    Invalid,
+    Unavailable,
+    Unknown(u32),
+}
+
+impl CloseCode {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::Leave => 1,
+            Self::Replaced => 2,
+            Self::Kicked => 3,
+            Self::CallEnded => 4,
+            Self::Drain => 5,
+            Self::ResumeExpired => 6,
+            Self::Unauthorized => 7,
+            Self::Forbidden => 8,
+            Self::CallFull => 9,
+            Self::E2eeRequired => 10,
+            Self::StaleGeneration => 11,
+            Self::Invalid => 12,
+            Self::Unavailable => 13,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Unspecified,
+            1 => Self::Leave,
+            2 => Self::Replaced,
+            3 => Self::Kicked,
+            4 => Self::CallEnded,
+            5 => Self::Drain,
+            6 => Self::ResumeExpired,
+            7 => Self::Unauthorized,
+            8 => Self::Forbidden,
+            9 => Self::CallFull,
+            10 => Self::E2eeRequired,
+            11 => Self::StaleGeneration,
+            12 => Self::Invalid,
+            13 => Self::Unavailable,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrackUnpublishReason {
+    #[default]
+    Unspecified,
+    UserMuted,
+    PermissionRevoked,
+    Moderation,
+    UnsupportedCodec,
+    Unknown(u32),
+}
+
+impl TrackUnpublishReason {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::UserMuted => 1,
+            Self::PermissionRevoked => 2,
+            Self::Moderation => 3,
+            Self::UnsupportedCodec => 4,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Unspecified,
+            1 => Self::UserMuted,
+            2 => Self::PermissionRevoked,
+            3 => Self::Moderation,
+            4 => Self::UnsupportedCodec,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GoAwayReason {
+    #[default]
+    Unspecified,
+    ShuttingDown,
+    Rebalance,
+    Unknown(u32),
+}
+
+impl GoAwayReason {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Self::Unspecified => 0,
+            Self::ShuttingDown => 1,
+            Self::Rebalance => 2,
+            Self::Unknown(v) => v,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Unspecified,
+            1 => Self::ShuttingDown,
+            2 => Self::Rebalance,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Envelopes
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum SfuRequest {
+    Attach(Attach),
+    Publish(Publish),
+    Subscribe(Subscribe),
+    Close(Close),
+    CustomEvent(CustomEvent),
+}
+
+impl SfuRequest {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        match self {
+            Self::Attach(m) => put_msg!(1, m, dst),
+            Self::Publish(m) => put_msg!(2, m, dst),
+            Self::Subscribe(m) => put_msg!(3, m, dst),
+            Self::Close(m) => put_msg!(4, m, dst),
+            Self::CustomEvent(m) => put_msg!(5, m, dst),
+        }
+    }
+
+    /// Clear `dst` and encode this request into it, enforcing `1..=MAX_MESSAGE_BYTES`.
+    /// On error, `dst` is left empty.
+    pub fn encode_frame_into(&self, dst: &mut Vec<u8>) -> Result<(), SignalError> {
+        dst.clear();
+        self.encode_into(dst);
+        finish_frame(dst)
+    }
+
+    /// Encode an `Attach` request from borrowed slices without cloning tracks/codecs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_attach_frame_into(
+        mode: Option<&AttachMode>,
+        generation: u32,
+        include_metadata: bool,
+        e2ee: bool,
+        codecs: &[CodecId],
+        active_tracks: &[Track],
+        subscribe: Option<&Subscribe>,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), SignalError> {
+        dst.clear();
+        let p = begin_len_delimited(1, dst);
+        encode_attach_fields(
+            mode,
+            generation,
+            include_metadata,
+            e2ee,
+            codecs,
+            active_tracks,
+            subscribe,
+            dst,
+        );
+        finish_len_delimited(p, dst);
+        finish_frame(dst)
+    }
+
+    /// Encode a `Publish` request from a borrowed track slice without cloning.
+    pub fn encode_publish_frame_into(
+        tracks: &[Track],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), SignalError> {
+        dst.clear();
+        let p = begin_len_delimited(2, dst);
+        for t in tracks {
+            put_msg!(1, t, dst);
+        }
+        finish_len_delimited(p, dst);
+        finish_frame(dst)
+    }
+
+    /// Encode a `Subscribe` request from a borrowed slice without cloning.
+    pub fn encode_subscribe_frame_into(
+        subscriptions: &[TrackSubscription],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), SignalError> {
+        dst.clear();
+        let p = begin_len_delimited(3, dst);
+        for s in subscriptions {
+            put_msg!(1, s, dst);
+        }
+        finish_len_delimited(p, dst);
+        finish_frame(dst)
+    }
+
+    /// Encode a `CustomEvent` request from borrowed slices without cloning.
+    pub fn encode_custom_event_frame_into(
+        name: &str,
+        data: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), SignalError> {
+        dst.clear();
+        let p = begin_len_delimited(5, dst);
+        put_str_field(1, name, dst);
+        put_bytes_field(2, data, dst);
+        finish_len_delimited(p, dst);
+        finish_frame(dst)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Option<Self>, ProtoError> {
+        let mut r = Reader::new(buf);
+        let mut budget = MAX_DECODED_BYTES_PER_FRAME;
+        let mut out: Option<Self> = None;
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Attach(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Attach::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Attach(m));
+                }
+                2 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Publish(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Publish::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Publish(m));
+                }
+                3 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Subscribe(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Subscribe::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Subscribe(m));
+                }
+                4 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Close(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Close::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Close(m));
+                }
+                5 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::CustomEvent(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => CustomEvent::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::CustomEvent(m));
+                }
+                _ => r.skip(f, wt, 0)?,
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn finish_frame(dst: &mut Vec<u8>) -> Result<(), SignalError> {
+    let len = dst.len();
+    if len == 0 || len > MAX_MESSAGE_BYTES {
+        dst.clear();
+        return Err(SignalError::InvalidFrameLength(len));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_attach_fields(
+    mode: Option<&AttachMode>,
+    generation: u32,
+    include_metadata: bool,
+    e2ee: bool,
+    codecs: &[CodecId],
+    active_tracks: &[Track],
+    subscribe: Option<&Subscribe>,
+    dst: &mut Vec<u8>,
+) {
+    // Emit regular fields before oneof `mode` to match vtproto's exact byte order.
+    put_u32_field(3, generation, dst);
+    put_bool_field(4, include_metadata, dst);
+    put_bool_field(5, e2ee, dst);
+    if !codecs.is_empty() {
+        let p = begin_len_delimited(6, dst);
+        for c in codecs {
+            put_enum_varint(c.to_u32(), dst);
+        }
+        finish_len_delimited(p, dst);
+    }
+    for tr in active_tracks {
+        put_msg!(7, tr, dst);
+    }
+    if let Some(sub) = subscribe {
+        put_msg!(8, sub, dst);
+    }
+    match mode {
+        Some(AttachMode::Join(j)) => put_msg!(1, j, dst),
+        Some(AttachMode::Resume(r)) => put_msg!(2, r, dst),
+        None => {}
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SfuEvent {
+    Attached(Attached),
+    CallState(CallState),
+    SessionUpdate(SessionUpdate),
+    Migrate(Migrate),
+    Close(Close),
+    LiveState(LiveState),
+    CustomEvent(CustomEvent),
+}
+
+impl SfuEvent {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        match self {
+            Self::Attached(m) => put_msg!(1, m, dst),
+            Self::CallState(m) => put_msg!(2, m, dst),
+            Self::SessionUpdate(m) => put_msg!(3, m, dst),
+            Self::Migrate(m) => put_msg!(4, m, dst),
+            Self::Close(m) => put_msg!(5, m, dst),
+            Self::LiveState(m) => put_msg!(6, m, dst),
+            Self::CustomEvent(m) => put_msg!(7, m, dst),
+        }
+    }
+
+    /// Clear `dst` and encode this event into it, enforcing `1..=MAX_MESSAGE_BYTES`.
+    /// On error, `dst` is left empty.
+    pub fn encode_frame_into(&self, dst: &mut Vec<u8>) -> Result<(), SignalError> {
+        dst.clear();
+        self.encode_into(dst);
+        finish_frame(dst)
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Option<Self>, ProtoError> {
+        let mut r = Reader::new(buf);
+        let mut budget = MAX_DECODED_BYTES_PER_FRAME;
+        let mut out: Option<Self> = None;
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Attached(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Attached::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Attached(m));
+                }
+                2 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::CallState(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => CallState::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::CallState(m));
+                }
+                3 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::SessionUpdate(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => SessionUpdate::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::SessionUpdate(m));
+                }
+                4 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Migrate(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Migrate::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Migrate(m));
+                }
+                5 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::Close(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => Close::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::Close(m));
+                }
+                6 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::LiveState(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => LiveState::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::LiveState(m));
+                }
+                7 => {
+                    let sub = r.bytes_val(wt)?;
+                    let m = match out {
+                        Some(Self::CustomEvent(mut prev)) => {
+                            prev.merge(sub, 1, &mut budget)?;
+                            prev
+                        }
+                        _ => CustomEvent::decode_at(sub, 1, &mut budget)?,
+                    };
+                    out = Some(Self::CustomEvent(m));
+                }
+                _ => r.skip(f, wt, 0)?,
+            }
+        }
+        Ok(out)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Messages
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClientDetails {
+    pub sdk: String,
+    pub sdk_version: String,
+    pub os: String,
+    pub device: String,
+}
+
+impl ClientDetails {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_str_field(1, &self.sdk, dst);
+        put_str_field(2, &self.sdk_version, dst);
+        put_str_field(3, &self.os, dst);
+        put_str_field(4, &self.device, dst);
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.sdk = s;
+                }
+                2 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.sdk_version = s;
+                }
+                3 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.os = s;
+                }
+                4 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.device = s;
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CallGrants {
+    pub can_publish_audio: bool,
+    pub can_publish_video: bool,
+    pub can_screenshare: bool,
+}
+
+impl CallGrants {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_bool_field(1, self.can_publish_audio, dst);
+        put_bool_field(2, self.can_publish_video, dst);
+        put_bool_field(3, self.can_screenshare, dst);
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, _budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.can_publish_audio = r.bool_val(wt)?,
+                2 => self.can_publish_video = r.bool_val(wt)?,
+                3 => self.can_screenshare = r.bool_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Join {
+    pub token: Vec<u8>,
+    pub call_cid: String,
+    pub unified_session_id: String,
+    pub client_details: Option<ClientDetails>,
+}
+
+impl Join {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_bytes_field(1, &self.token, dst);
+        put_str_field(2, &self.call_cid, dst);
+        put_str_field(3, &self.unified_session_id, dst);
+        if let Some(d) = &self.client_details {
+            put_msg!(4, d, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let b = r.bytes_val(wt)?;
+                    charge_budget(budget, b.len())?;
+                    self.token = b.to_vec();
+                }
+                2 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.call_cid = s;
+                }
+                3 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.unified_session_id = s;
+                }
+                4 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.client_details
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Resume {
+    pub token: Vec<u8>,
+    pub epoch: u32,
+    pub state_version: u32,
+}
+
+impl Resume {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_bytes_field(1, &self.token, dst);
+        put_fixed32_field(2, self.epoch, dst);
+        put_u32_field(3, self.state_version, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let b = r.bytes_val(wt)?;
+                    charge_budget(budget, b.len())?;
+                    self.token = b.to_vec();
+                }
+                2 => self.epoch = r.fixed32_val(wt)?,
+                3 => self.state_version = r.u32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachMode {
+    Join(Join),
+    Resume(Resume),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Attach {
+    pub mode: Option<AttachMode>,
+    pub generation: u32,
+    pub include_metadata: bool,
+    pub e2ee: bool,
+    pub codecs: Vec<CodecId>,
+    pub active_tracks: Vec<Track>,
+    pub subscribe: Option<Subscribe>,
+}
+
+impl Attach {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        encode_attach_fields(
+            self.mode.as_ref(),
+            self.generation,
+            self.include_metadata,
+            self.e2ee,
+            &self.codecs,
+            &self.active_tracks,
+            self.subscribe.as_ref(),
+            dst,
+        );
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let sub = r.bytes_val(wt)?;
+                    let j = match self.mode.take() {
+                        Some(AttachMode::Join(mut prev)) => {
+                            prev.merge(sub, next, budget)?;
+                            prev
+                        }
+                        _ => Join::decode_at(sub, next, budget)?,
+                    };
+                    self.mode = Some(AttachMode::Join(j));
+                }
+                2 => {
+                    let sub = r.bytes_val(wt)?;
+                    let res = match self.mode.take() {
+                        Some(AttachMode::Resume(mut prev)) => {
+                            prev.merge(sub, next, budget)?;
+                            prev
+                        }
+                        _ => Resume::decode_at(sub, next, budget)?,
+                    };
+                    self.mode = Some(AttachMode::Resume(res));
+                }
+                3 => self.generation = r.u32_val(wt)?,
+                4 => self.include_metadata = r.bool_val(wt)?,
+                5 => self.e2ee = r.bool_val(wt)?,
+                6 => match wt {
+                    WT_VARINT => {
+                        check_vec_cap(self.codecs.len(), MAX_CODECS_PER_FRAME)?;
+                        charge_budget(budget, core::mem::size_of::<CodecId>())?;
+                        self.codecs.push(CodecId::from_u32(r.read_varint()? as u32));
+                    }
+                    WT_BYTES => {
+                        let mut sub = Reader::new(r.read_bytes()?);
+                        while !sub.is_empty() {
+                            check_vec_cap(self.codecs.len(), MAX_CODECS_PER_FRAME)?;
+                            charge_budget(budget, core::mem::size_of::<CodecId>())?;
+                            self.codecs
+                                .push(CodecId::from_u32(sub.read_varint()? as u32));
+                        }
+                    }
+                    _ => return Err(ProtoError::InvalidWireType(wt)),
+                },
+                7 => {
+                    check_vec_cap(self.active_tracks.len(), MAX_TRACKS_PER_LIST)?;
+                    charge_budget(budget, core::mem::size_of::<Track>())?;
+                    self.active_tracks
+                        .push(Track::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                8 => {
+                    let sub = r.bytes_val(wt)?;
+                    match self.subscribe.as_mut() {
+                        Some(prev) => prev.merge(sub, next, budget)?,
+                        None => self.subscribe = Some(Subscribe::decode_at(sub, next, budget)?),
+                    }
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Attached {
+    pub session_id: String,
+    pub resume_token: Vec<u8>,
+    pub resume_ttl_seconds: u32,
+    pub self_participant_id: u32,
+    pub epoch: u32,
+    pub state_version: u32,
+    pub started_at_unix: u32,
+    pub e2ee_enabled: bool,
+    pub session_update: Option<SessionUpdate>,
+}
+
+impl Attached {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_str_field(1, &self.session_id, dst);
+        put_bytes_field(2, &self.resume_token, dst);
+        put_u32_field(3, self.resume_ttl_seconds, dst);
+        put_u32_field(4, self.self_participant_id, dst);
+        put_fixed32_field(5, self.epoch, dst);
+        put_u32_field(6, self.state_version, dst);
+        put_fixed32_field(7, self.started_at_unix, dst);
+        put_bool_field(8, self.e2ee_enabled, dst);
+        if let Some(d) = &self.session_update {
+            put_msg!(9, d, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.session_id = s;
+                }
+                2 => {
+                    let b = r.bytes_val(wt)?;
+                    charge_budget(budget, b.len())?;
+                    self.resume_token = b.to_vec();
+                }
+                3 => self.resume_ttl_seconds = r.u32_val(wt)?,
+                4 => self.self_participant_id = r.u32_val(wt)?,
+                5 => self.epoch = r.fixed32_val(wt)?,
+                6 => self.state_version = r.u32_val(wt)?,
+                7 => self.started_at_unix = r.fixed32_val(wt)?,
+                8 => self.e2ee_enabled = r.bool_val(wt)?,
+                9 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.session_update
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PinList {
+    pub participant_ids: Vec<u32>,
+}
+
+impl PinList {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_packed_u32_field(1, &self.participant_ids, dst);
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => r.read_u32_list(
+                    wt,
+                    &mut self.participant_ids,
+                    MAX_U32_LIST_PER_FRAME,
+                    budget,
+                )?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackList {
+    pub tracks: Vec<Track>,
+}
+
+impl TrackList {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        for t in &self.tracks {
+            put_msg!(1, t, dst);
+        }
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    check_vec_cap(self.tracks.len(), MAX_TRACKS_PER_LIST)?;
+                    charge_budget(budget, core::mem::size_of::<Track>())?;
+                    self.tracks
+                        .push(Track::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublishOptionList {
+    pub publish_options: Vec<PublishOption>,
+}
+
+impl PublishOptionList {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        for o in &self.publish_options {
+            put_msg!(1, o, dst);
+        }
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    check_vec_cap(self.publish_options.len(), MAX_PUBLISH_OPTIONS_PER_FRAME)?;
+                    charge_budget(budget, core::mem::size_of::<PublishOption>())?;
+                    self.publish_options.push(PublishOption::decode_at(
+                        r.bytes_val(wt)?,
+                        next,
+                        budget,
+                    )?);
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParticipantCount {
+    pub total: u32,
+    pub anonymous: u32,
+}
+
+impl ParticipantCount {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.total, dst);
+        put_u32_field(2, self.anonymous, dst);
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, _budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.total = r.u32_val(wt)?,
+                2 => self.anonymous = r.u32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CallState {
+    pub epoch: u32,
+    pub version: u32,
+    pub is_snapshot: bool,
+    pub chunk_index: u32,
+    pub more_chunks: bool,
+    pub truncated: bool,
+    pub participant_count: Option<ParticipantCount>,
+    pub pins: Option<PinList>,
+    pub removed_participant_ids: Vec<u32>,
+    pub participants: Vec<Participant>,
+}
+
+impl CallState {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_fixed32_field(1, self.epoch, dst);
+        put_u32_field(2, self.version, dst);
+        put_bool_field(3, self.is_snapshot, dst);
+        put_u32_field(4, self.chunk_index, dst);
+        put_bool_field(5, self.more_chunks, dst);
+        put_bool_field(6, self.truncated, dst);
+        if let Some(c) = &self.participant_count {
+            put_msg!(7, c, dst);
+        }
+        if let Some(pins) = &self.pins {
+            put_msg!(8, pins, dst);
+        }
+        put_packed_u32_field(9, &self.removed_participant_ids, dst);
+        for part in &self.participants {
+            put_msg!(10, part, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.epoch = r.fixed32_val(wt)?,
+                2 => self.version = r.u32_val(wt)?,
+                3 => self.is_snapshot = r.bool_val(wt)?,
+                4 => self.chunk_index = r.u32_val(wt)?,
+                5 => self.more_chunks = r.bool_val(wt)?,
+                6 => self.truncated = r.bool_val(wt)?,
+                7 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.participant_count
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                8 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.pins
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                9 => r.read_u32_list(
+                    wt,
+                    &mut self.removed_participant_ids,
+                    MAX_U32_LIST_PER_FRAME,
+                    budget,
+                )?,
+                10 => {
+                    check_vec_cap(self.participants.len(), MAX_PARTICIPANTS_PER_FRAME)?;
+                    charge_budget(budget, core::mem::size_of::<Participant>())?;
+                    self.participants
+                        .push(Participant::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Participant {
+    pub participant_id: u32,
+    pub backstage: bool,
+    pub user_id: String,
+    pub session_id: String,
+    pub tracks: Option<TrackList>,
+    pub metadata: Option<ParticipantMetadata>,
+}
+
+impl Participant {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.participant_id, dst);
+        put_bool_field(2, self.backstage, dst);
+        put_str_field(3, &self.user_id, dst);
+        put_str_field(4, &self.session_id, dst);
+        if let Some(t) = &self.tracks {
+            put_msg!(5, t, dst);
+        }
+        if let Some(m) = &self.metadata {
+            put_msg!(6, m, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    #[inline(never)]
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.participant_id = r.u32_val(wt)?,
+                2 => self.backstage = r.bool_val(wt)?,
+                3 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.user_id = s;
+                }
+                4 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.session_id = s;
+                }
+                5 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.tracks
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                6 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.metadata
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParticipantMetadata {
+    pub name: String,
+    pub image: String,
+    pub roles: Vec<String>,
+    pub custom: Vec<u8>,
+    pub joined_at_offset_seconds: u32,
+}
+
+impl ParticipantMetadata {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_str_field(1, &self.name, dst);
+        put_str_field(2, &self.image, dst);
+        for role in &self.roles {
+            put_str_always(3, role, dst);
+        }
+        put_bytes_field(4, &self.custom, dst);
+        put_u32_field(5, self.joined_at_offset_seconds, dst);
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.name = s;
+                }
+                2 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.image = s;
+                }
+                3 => {
+                    check_vec_cap(self.roles.len(), MAX_ROLES_PER_FRAME)?;
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, core::mem::size_of::<String>() + s.len())?;
+                    self.roles.push(s);
+                }
+                4 => {
+                    let b = r.bytes_val(wt)?;
+                    charge_budget(budget, b.len())?;
+                    self.custom = b.to_vec();
+                }
+                5 => self.joined_at_offset_seconds = r.u32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Track {
+    pub track_id: u32,
+    pub track_type: TrackType,
+    pub muted: bool,
+    pub paused: bool,
+    pub encodings: Vec<Encoding>,
+    pub layers: Vec<Layer>,
+}
+
+impl Track {
+    #[inline(never)]
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.track_id, dst);
+        put_enum_field(2, self.track_type.to_u32(), dst);
+        put_bool_field(3, self.muted, dst);
+        put_bool_field(4, self.paused, dst);
+        for e in &self.encodings {
+            put_msg!(5, e, dst);
+        }
+        for l in &self.layers {
+            put_msg!(6, l, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    #[inline(never)]
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.track_id = r.u32_val(wt)?,
+                2 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
+                3 => self.muted = r.bool_val(wt)?,
+                4 => self.paused = r.bool_val(wt)?,
+                5 => {
+                    check_vec_cap(self.encodings.len(), MAX_ENCODINGS_PER_TRACK)?;
+                    charge_budget(budget, core::mem::size_of::<Encoding>())?;
+                    self.encodings
+                        .push(Encoding::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                6 => {
+                    check_vec_cap(self.layers.len(), MAX_LAYERS_PER_TRACK)?;
+                    charge_budget(budget, core::mem::size_of::<Layer>())?;
+                    self.layers
+                        .push(Layer::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Encoding {
+    pub codec: CodecId,
+    pub payload_type: u32,
+    pub rtx_payload_type: u32,
+    pub red_payload_type: u32,
+    pub clock_rate: u32,
+    pub channels: u32,
+    pub dtx: bool,
+    pub fmtp: String,
+}
+
+impl Encoding {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_enum_field(1, self.codec.to_u32(), dst);
+        put_u32_field(2, self.payload_type, dst);
+        put_u32_field(3, self.rtx_payload_type, dst);
+        put_u32_field(4, self.red_payload_type, dst);
+        put_u32_field(5, self.clock_rate, dst);
+        put_u32_field(6, self.channels, dst);
+        put_bool_field(7, self.dtx, dst);
+        put_str_field(8, &self.fmtp, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.codec = CodecId::from_u32(r.u32_val(wt)?),
+                2 => self.payload_type = r.u32_val(wt)?,
+                3 => self.rtx_payload_type = r.u32_val(wt)?,
+                4 => self.red_payload_type = r.u32_val(wt)?,
+                5 => self.clock_rate = r.u32_val(wt)?,
+                6 => self.channels = r.u32_val(wt)?,
+                7 => self.dtx = r.bool_val(wt)?,
+                8 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.fmtp = s;
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Layer {
+    pub ssrc: u32,
+    pub rtx_ssrc: u32,
+    pub rid: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub max_bitrate_bps: u32,
+    pub inactive: bool,
+}
+
+impl Layer {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_fixed32_field(1, self.ssrc, dst);
+        put_fixed32_field(2, self.rtx_ssrc, dst);
+        put_str_field(3, &self.rid, dst);
+        put_u32_field(4, self.width, dst);
+        put_u32_field(5, self.height, dst);
+        put_u32_field(6, self.fps, dst);
+        put_u32_field(7, self.max_bitrate_bps, dst);
+        put_bool_field(8, self.inactive, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.ssrc = r.fixed32_val(wt)?,
+                2 => self.rtx_ssrc = r.fixed32_val(wt)?,
+                3 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.rid = s;
+                }
+                4 => self.width = r.u32_val(wt)?,
+                5 => self.height = r.u32_val(wt)?,
+                6 => self.fps = r.u32_val(wt)?,
+                7 => self.max_bitrate_bps = r.u32_val(wt)?,
+                8 => self.inactive = r.bool_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PublishOption {
+    pub track_type: TrackType,
+    pub codec: CodecId,
+    pub max_bitrate_bps: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u32,
+    pub paused: bool,
+    pub active_rids: Vec<String>,
+    pub track_id: u32,
+}
+
+impl PublishOption {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_enum_field(1, self.track_type.to_u32(), dst);
+        put_enum_field(2, self.codec.to_u32(), dst);
+        put_u32_field(3, self.max_bitrate_bps, dst);
+        put_u32_field(4, self.max_width, dst);
+        put_u32_field(5, self.max_height, dst);
+        put_u32_field(6, self.max_fps, dst);
+        put_bool_field(7, self.paused, dst);
+        for rid in &self.active_rids {
+            put_str_always(8, rid, dst);
+        }
+        put_u32_field(9, self.track_id, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
+                2 => self.codec = CodecId::from_u32(r.u32_val(wt)?),
+                3 => self.max_bitrate_bps = r.u32_val(wt)?,
+                4 => self.max_width = r.u32_val(wt)?,
+                5 => self.max_height = r.u32_val(wt)?,
+                6 => self.max_fps = r.u32_val(wt)?,
+                7 => self.paused = r.bool_val(wt)?,
+                8 => {
+                    check_vec_cap(self.active_rids.len(), MAX_ACTIVE_RIDS_PER_FRAME)?;
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, core::mem::size_of::<String>() + s.len())?;
+                    self.active_rids.push(s);
+                }
+                9 => self.track_id = r.u32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Publish {
+    pub tracks: Vec<Track>,
+}
+
+impl Publish {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        for t in &self.tracks {
+            put_msg!(1, t, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    check_vec_cap(self.tracks.len(), MAX_TRACKS_PER_LIST)?;
+                    charge_budget(budget, core::mem::size_of::<Track>())?;
+                    self.tracks
+                        .push(Track::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Subscribe {
+    pub subscriptions: Vec<TrackSubscription>,
+}
+
+impl Subscribe {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        for s in &self.subscriptions {
+            put_msg!(1, s, dst);
+        }
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    check_vec_cap(self.subscriptions.len(), MAX_SUBSCRIPTIONS)?;
+                    charge_budget(budget, core::mem::size_of::<TrackSubscription>())?;
+                    self.subscriptions.push(TrackSubscription::decode_at(
+                        r.bytes_val(wt)?,
+                        next,
+                        budget,
+                    )?);
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrackSubscription {
+    pub participant_id: u32,
+    pub track_id: u32,
+    pub rid: String,
+    pub width: u32,
+    pub height: u32,
+    pub max_fps: u32,
+    pub session_id: String,
+    pub track_type: TrackType,
+}
+
+impl TrackSubscription {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.participant_id, dst);
+        put_u32_field(2, self.track_id, dst);
+        put_str_field(3, &self.rid, dst);
+        put_u32_field(4, self.width, dst);
+        put_u32_field(5, self.height, dst);
+        put_u32_field(6, self.max_fps, dst);
+        put_str_field(7, &self.session_id, dst);
+        put_enum_field(8, self.track_type.to_u32(), dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.participant_id = r.u32_val(wt)?,
+                2 => self.track_id = r.u32_val(wt)?,
+                3 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.rid = s;
+                }
+                4 => self.width = r.u32_val(wt)?,
+                5 => self.height = r.u32_val(wt)?,
+                6 => self.max_fps = r.u32_val(wt)?,
+                7 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.session_id = s;
+                }
+                8 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionUpdate {
+    pub grants: Option<CallGrants>,
+    pub publish_options: Option<PublishOptionList>,
+    pub remote_mutes: Vec<RemoteMute>,
+    pub inbound_tracks: Option<InboundTracks>,
+    pub resume_token: Vec<u8>,
+    pub resume_ttl_seconds: u32,
+}
+
+impl SessionUpdate {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        if let Some(g) = &self.grants {
+            put_msg!(1, g, dst);
+        }
+        if let Some(opts) = &self.publish_options {
+            put_msg!(2, opts, dst);
+        }
+        for m in &self.remote_mutes {
+            put_msg!(3, m, dst);
+        }
+        if let Some(it) = &self.inbound_tracks {
+            put_msg!(4, it, dst);
+        }
+        put_bytes_field(5, &self.resume_token, dst);
+        put_u32_field(6, self.resume_ttl_seconds, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    #[inline(never)]
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.grants
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                2 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.publish_options
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                3 => {
+                    check_vec_cap(self.remote_mutes.len(), MAX_REMOTE_MUTES_PER_FRAME)?;
+                    charge_budget(budget, core::mem::size_of::<RemoteMute>())?;
+                    self.remote_mutes
+                        .push(RemoteMute::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                4 => {
+                    let sub = r.bytes_val(wt)?;
+                    self.inbound_tracks
+                        .get_or_insert_with(Default::default)
+                        .merge(sub, next, budget)?;
+                }
+                5 => {
+                    let b = r.bytes_val(wt)?;
+                    charge_budget(budget, b.len())?;
+                    self.resume_token = b.to_vec();
+                }
+                6 => self.resume_ttl_seconds = r.u32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemoteMute {
+    pub track_id: u32,
+    pub reason: TrackUnpublishReason,
+}
+
+impl RemoteMute {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.track_id, dst);
+        put_enum_field(2, self.reason.to_u32(), dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, _budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.track_id = r.u32_val(wt)?,
+                2 => self.reason = TrackUnpublishReason::from_u32(r.u32_val(wt)?),
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InboundTracks {
+    pub is_snapshot: bool,
+    pub tracks: Vec<InboundTrack>,
+    pub removed_receiver_ids: Vec<u32>,
+}
+
+impl InboundTracks {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_bool_field(1, self.is_snapshot, dst);
+        for t in &self.tracks {
+            put_msg!(2, t, dst);
+        }
+        put_packed_u32_field(3, &self.removed_receiver_ids, dst);
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let next = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.is_snapshot = r.bool_val(wt)?,
+                2 => {
+                    check_vec_cap(self.tracks.len(), MAX_INBOUND_TRACKS_PER_FRAME)?;
+                    charge_budget(budget, core::mem::size_of::<InboundTrack>())?;
+                    self.tracks
+                        .push(InboundTrack::decode_at(r.bytes_val(wt)?, next, budget)?);
+                }
+                3 => r.read_u32_list(
+                    wt,
+                    &mut self.removed_receiver_ids,
+                    MAX_U32_LIST_PER_FRAME,
+                    budget,
+                )?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InboundTrack {
+    pub receiver_id: u32,
+    pub participant_id: u32,
+    pub track_id: u32,
+    pub paused: bool,
+    pub ssrc: u32,
+    pub rtx_ssrc: u32,
+}
+
+impl InboundTrack {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.receiver_id, dst);
+        put_u32_field(2, self.participant_id, dst);
+        put_u32_field(3, self.track_id, dst);
+        put_bool_field(4, self.paused, dst);
+        put_fixed32_field(5, self.ssrc, dst);
+        put_fixed32_field(6, self.rtx_ssrc, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, _budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.receiver_id = r.u32_val(wt)?,
+                2 => self.participant_id = r.u32_val(wt)?,
+                3 => self.track_id = r.u32_val(wt)?,
+                4 => self.paused = r.bool_val(wt)?,
+                5 => self.ssrc = r.fixed32_val(wt)?,
+                6 => self.rtx_ssrc = r.fixed32_val(wt)?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Migrate {
+    pub url: String,
+    pub resume_token: Vec<u8>,
+    pub deadline_ms: u32,
+    pub reason: GoAwayReason,
+}
+
+impl Migrate {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_str_field(1, &self.url, dst);
+        put_bytes_field(2, &self.resume_token, dst);
+        put_u32_field(3, self.deadline_ms, dst);
+        put_enum_field(4, self.reason.to_u32(), dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let s = r.str_val(wt)?;
+                    charge_budget(budget, s.len())?;
+                    self.url = s;
+                }
+                2 => {
+                    let b = r.bytes_val(wt)?;
+                    charge_budget(budget, b.len())?;
+                    self.resume_token = b.to_vec();
+                }
+                3 => self.deadline_ms = r.u32_val(wt)?,
+                4 => self.reason = GoAwayReason::from_u32(r.u32_val(wt)?),
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Close {
+    pub code: CloseCode,
+}
+
+impl Close {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_enum_field(1, self.code.to_u32(), dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, _budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.code = CloseCode::from_u32(r.u32_val(wt)?),
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LiveState {
+    pub seq: u32,
+    pub dominant_speaker_id: u32,
+    pub participant_states: Vec<u32>,
+}
+
+impl LiveState {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_u32_field(1, self.seq, dst);
+        put_u32_field(2, self.dominant_speaker_id, dst);
+        put_packed_u32_field(3, &self.participant_states, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => self.seq = r.u32_val(wt)?,
+                2 => self.dominant_speaker_id = r.u32_val(wt)?,
+                3 => r.read_u32_list(
+                    wt,
+                    &mut self.participant_states,
+                    MAX_U32_LIST_PER_FRAME,
+                    budget,
+                )?,
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CustomEvent {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+impl CustomEvent {
+    pub fn encode_into(&self, dst: &mut Vec<u8>) {
+        put_str_field(1, &self.name, dst);
+        put_bytes_field(2, &self.data, dst);
+    }
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
+        let mut m = Self::default();
+        m.merge(buf, depth, budget)?;
+        Ok(m)
+    }
+    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
+        let _ = check_depth(depth)?;
+        let mut r = Reader::new(buf);
+        while !r.is_empty() {
+            let (f, wt) = r.read_tag()?;
+            match f {
+                1 => {
+                    let b = r.bytes_val(wt)?;
+                    if b.len() > MAX_CUSTOM_EVENT_NAME {
+                        return Err(ProtoError::LimitExceeded);
+                    }
+                    let s = core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)?;
+                    charge_budget(budget, s.len())?;
+                    self.name = String::from(s);
+                }
+                2 => {
+                    let b = r.bytes_val(wt)?;
+                    if b.len() > MAX_CUSTOM_EVENT_DATA {
+                        return Err(ProtoError::LimitExceeded);
+                    }
+                    charge_budget(budget, b.len())?;
+                    self.data = b.to_vec();
+                }
+                _ => r.skip(f, wt, depth)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack_participant_state;
+    use crate::wire::write_varint_frame_into;
+    use alloc::vec;
+
+    fn sample_track() -> Track {
+        Track {
+            track_id: 7,
+            track_type: TrackType::Video,
+            muted: true,
+            paused: false,
+            encodings: vec![
+                Encoding {
+                    codec: CodecId::Vp8,
+                    payload_type: 96,
+                    rtx_payload_type: 97,
+                    red_payload_type: 63,
+                    clock_rate: 90_000,
+                    channels: 0,
+                    dtx: false,
+                    fmtp: "x=1".into(),
+                },
+                Encoding {
+                    codec: CodecId::Pcmu,
+                    payload_type: 0,
+                    channels: 1,
+                    dtx: true,
+                    ..Default::default()
+                },
+            ],
+            layers: vec![Layer {
+                ssrc: 0x1234_5678,
+                rtx_ssrc: 0x89ab_cdef,
+                rid: "f".into(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                max_bitrate_bps: 1_500_000,
+                inactive: false,
+            }],
+        }
+    }
+
+    fn sample_session_update() -> SessionUpdate {
+        SessionUpdate {
+            grants: Some(CallGrants {
+                can_publish_audio: true,
+                can_publish_video: true,
+                can_screenshare: false,
+            }),
+            publish_options: Some(PublishOptionList {
+                publish_options: vec![PublishOption {
+                    track_type: TrackType::Video,
+                    codec: CodecId::Vp8,
+                    max_bitrate_bps: 800_000,
+                    max_width: 1280,
+                    max_height: 720,
+                    max_fps: 30,
+                    paused: false,
+                    active_rids: vec!["q".into(), "h".into()],
+                    track_id: 7,
+                }],
+            }),
+            remote_mutes: vec![RemoteMute {
+                track_id: 3,
+                reason: TrackUnpublishReason::Moderation,
+            }],
+            inbound_tracks: Some(InboundTracks {
+                is_snapshot: true,
+                tracks: vec![InboundTrack {
+                    receiver_id: 1,
+                    participant_id: 9,
+                    track_id: 2,
+                    paused: true,
+                    ssrc: 0x1122_3344,
+                    rtx_ssrc: 0x5566_7788,
+                }],
+                removed_receiver_ids: vec![4, 5],
+            }),
+            resume_token: vec![0xde, 0xad],
+            resume_ttl_seconds: 60,
+        }
+    }
+
+    fn assert_req_golden(msg: &SfuRequest, go_hex: &str) {
+        let want = hex::decode(go_hex).unwrap();
+        let decoded = SfuRequest::decode(&want).unwrap().unwrap();
+        assert_eq!(&decoded, msg);
+        let mut buf = Vec::new();
+        msg.encode_frame_into(&mut buf).unwrap();
+        assert_eq!(buf, want, "encoded SfuRequest mismatch for {go_hex}");
+    }
+
+    fn assert_ev_golden(msg: &SfuEvent, go_hex: &str) {
+        let want = hex::decode(go_hex).unwrap();
+        let decoded = SfuEvent::decode(&want).unwrap().unwrap();
+        assert_eq!(&decoded, msg);
+        let mut buf = Vec::new();
+        msg.encode_frame_into(&mut buf).unwrap();
+        assert_eq!(buf, want, "encoded SfuEvent mismatch for {go_hex}");
+    }
+
+    #[test]
+    fn go_vtproto_goldens_match_byte_for_byte() {
+        let track = sample_track();
+        let dir = sample_session_update();
+
+        assert_req_golden(
+            &SfuRequest::Attach(Attach {
+                mode: Some(AttachMode::Join(Join {
+                    token: vec![0xaa, 0xbb, 0xcc],
+                    call_cid: "default:call-1".into(),
+                    unified_session_id: "usid-1".into(),
+                    client_details: Some(ClientDetails {
+                        sdk: "rust".into(),
+                        sdk_version: "0.1.0".into(),
+                        os: "ios".into(),
+                        device: "iphone".into(),
+                    }),
+                })),
+                generation: 2,
+                include_metadata: true,
+                e2ee: true,
+                codecs: vec![CodecId::Opus, CodecId::Vp8, CodecId::H264],
+                active_tracks: vec![track.clone()],
+                subscribe: None,
+            }),
+            "0a840118022001280132030102033a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b0a390a03aabbcc120e64656661756c743a63616c6c2d311a06757369642d31221a0a04727573741205302e312e301a03696f7322066970686f6e65",
+        );
+
+        assert_req_golden(
+            &SfuRequest::Attach(Attach {
+                mode: Some(AttachMode::Resume(Resume {
+                    token: vec![0x01, 0x02, 0x03, 0x04],
+                    epoch: 0xdead_beef,
+                    state_version: 42,
+                })),
+                generation: 5,
+                ..Default::default()
+            }),
+            "0a111805120d0a040102030415efbeadde182a",
+        );
+
+        assert_req_golden(&SfuRequest::Publish(Publish::default()), "1200");
+        assert_req_golden(
+            &SfuRequest::Publish(Publish {
+                tracks: vec![track.clone()],
+            }),
+            "123e0a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b",
+        );
+
+        assert_req_golden(&SfuRequest::Subscribe(Subscribe::default()), "1a00");
+        assert_req_golden(
+            &SfuRequest::Subscribe(Subscribe {
+                subscriptions: vec![TrackSubscription {
+                    participant_id: 42,
+                    track_id: 7,
+                    rid: "h".into(),
+                    width: 640,
+                    height: 360,
+                    max_fps: 15,
+                    ..Default::default()
+                }],
+            }),
+            "1a110a0f082a10071a016820800528e802300f",
+        );
+
+        assert_req_golden(
+            &SfuRequest::Close(Close {
+                code: CloseCode::Leave,
+            }),
+            "22020801",
+        );
+
+        assert_ev_golden(
+            &SfuEvent::Attached(Attached {
+                session_id: "sess-1".into(),
+                resume_token: vec![0x10, 0x20],
+                resume_ttl_seconds: 120,
+                self_participant_id: 11,
+                epoch: 0x0102_0304,
+                state_version: 9,
+                started_at_unix: 1_700_000_000,
+                e2ee_enabled: true,
+                session_update: Some(dir.clone()),
+            }),
+            "0a6a0a06736573732d31120210201878200b2d0403020130093d00f1536540014a4a0a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
+        );
+
+        assert_ev_golden(
+            &SfuEvent::CallState(CallState {
+                epoch: 0x0a0b_0c0d,
+                version: 12,
+                is_snapshot: true,
+                chunk_index: 0,
+                more_chunks: true,
+                truncated: true,
+                participant_count: Some(ParticipantCount {
+                    total: 150,
+                    anonymous: 12,
+                }),
+                pins: Some(PinList {
+                    participant_ids: vec![1, 200],
+                }),
+                removed_participant_ids: vec![5, 6],
+                participants: vec![
+                    Participant {
+                        participant_id: 1,
+                        backstage: true,
+                        user_id: "alice".into(),
+                        session_id: "sa".into(),
+                        tracks: Some(TrackList::default()),
+                        metadata: Some(ParticipantMetadata::default()),
+                    },
+                    Participant {
+                        participant_id: 2,
+                        backstage: false,
+                        user_id: "bob".into(),
+                        session_id: "sb".into(),
+                        tracks: Some(TrackList {
+                            tracks: vec![track],
+                        }),
+                        metadata: Some(ParticipantMetadata {
+                            name: "Bob".into(),
+                            image: "https://x/b.png".into(),
+                            roles: vec!["host".into(), "mod".into()],
+                            custom: br#"{"k":1}"#.to_vec(),
+                            joined_at_offset_seconds: 15,
+                        }),
+                    },
+                ],
+            }),
+            "12af010d0d0c0b0a100c1801280130013a05089601100c42050a0301c8014a0205065213080110011a05616c696365220273612a003200527908021a03626f62220273622a3e0a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b322c0a03426f62120f68747470733a2f2f782f622e706e671a04686f73741a036d6f6422077b226b223a317d280f",
+        );
+
+        assert_ev_golden(
+            &SfuEvent::SessionUpdate(dir),
+            "1a4a0a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
+        );
+
+        assert_ev_golden(
+            &SfuEvent::Migrate(Migrate {
+                url: "wss://sfu2.stream.io/signal/v2".into(),
+                resume_token: vec![0xca, 0xfe],
+                deadline_ms: 3000,
+                reason: GoAwayReason::Rebalance,
+            }),
+            "22290a1e7773733a2f2f736675322e73747265616d2e696f2f7369676e616c2f76321202cafe18b8172002",
+        );
+
+        assert_ev_golden(
+            &SfuEvent::Close(Close {
+                code: CloseCode::StaleGeneration,
+            }),
+            "2a02080b",
+        );
+
+        let ls = SfuEvent::LiveState(LiveState {
+            seq: 77,
+            dominant_speaker_id: 2,
+            participant_states: vec![
+                pack_participant_state(1, 3, true, 20),
+                pack_participant_state(2, 2, false, 5),
+            ],
+        });
+        assert_ev_golden(&ls, "320a084d10021a04f4038505");
+
+        let mut raw = Vec::new();
+        let mut framed = Vec::new();
+        ls.encode_frame_into(&mut raw).unwrap();
+        write_varint_frame_into(&raw, &mut framed).unwrap();
+        assert_eq!(framed, hex::decode("0c320a084d10021a04f4038505").unwrap());
+    }
+
+    #[test]
+    fn large_nested_message_length_backpatch() {
+        let mut big = Vec::new();
+        let ev = SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 1,
+            is_snapshot: true,
+            participants: (1..=30)
+                .map(|i| Participant {
+                    participant_id: i,
+                    user_id: "user-with-a-long-identifier".into(),
+                    session_id: "session-identifier".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        ev.encode_frame_into(&mut big).unwrap();
+        assert!(big.len() > 1000);
+        assert_eq!(SfuEvent::decode(&big).unwrap().unwrap(), ev);
+    }
+
+    #[test]
+    fn unpacked_repeated_and_unknown_fields_and_errors() {
+        let mut buf = Vec::new();
+        put_u32_field(1, 9, &mut buf);
+        put_tag(3, WT_VARINT, &mut buf);
+        put_varint(111, &mut buf);
+        put_tag(3, WT_VARINT, &mut buf);
+        put_varint(222, &mut buf);
+        put_tag(99, WT_VARINT, &mut buf);
+        put_varint(42, &mut buf);
+        put_tag(100, WT_FIXED64, &mut buf);
+        buf.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        put_bytes_field(101, b"skip", &mut buf);
+        put_fixed32_field(102, 0x1122_3344, &mut buf);
+
+        let mut env = Vec::new();
+        let p = begin_len_delimited(6, &mut env);
+        env.extend_from_slice(&buf);
+        finish_len_delimited(p, &mut env);
+        assert_eq!(
+            SfuEvent::decode(&env).unwrap().unwrap(),
+            SfuEvent::LiveState(LiveState {
+                seq: 9,
+                dominant_speaker_id: 0,
+                participant_states: vec![111, 222],
+            })
+        );
+
+        for bad_wt in [4u8, 6, 7] {
+            let b = [(1u8 << 3) | bad_wt];
+            assert_eq!(
+                SfuEvent::decode(&b),
+                Err(ProtoError::InvalidWireType(bad_wt))
+            );
+        }
+        // Unclosed group is Truncated.
+        let mut unclosed = Vec::new();
+        put_tag(99, WT_START_GROUP, &mut unclosed);
+        assert_eq!(SfuEvent::decode(&unclosed), Err(ProtoError::Truncated));
+        // Valid nested unknown group is skipped cleanly.
+        let mut grp = Vec::new();
+        put_tag(99, WT_START_GROUP, &mut grp);
+        put_u32_field(1, 7, &mut grp);
+        put_tag(100, WT_START_GROUP, &mut grp);
+        put_fixed32_field(2, 42, &mut grp);
+        put_tag(100, WT_END_GROUP, &mut grp);
+        put_tag(99, WT_END_GROUP, &mut grp);
+        put_tag(5, WT_BYTES, &mut grp);
+        let mut close_body = Vec::new();
+        Close {
+            code: CloseCode::Leave,
+        }
+        .encode_into(&mut close_body);
+        put_varint(close_body.len() as u64, &mut grp);
+        grp.extend_from_slice(&close_body);
+        assert_eq!(
+            SfuEvent::decode(&grp).unwrap().unwrap(),
+            SfuEvent::Close(Close {
+                code: CloseCode::Leave
+            })
+        );
+        // Mismatched group end tag fails.
+        let mut bad_grp = Vec::new();
+        put_tag(99, WT_START_GROUP, &mut bad_grp);
+        put_tag(100, WT_END_GROUP, &mut bad_grp);
+        assert_eq!(SfuEvent::decode(&bad_grp), Err(ProtoError::InvalidTag));
+        // Over-deep nested groups fail with DepthExceeded.
+        let mut deep_grp = Vec::new();
+        for i in 0..=(MAX_DEPTH as u32) {
+            put_tag(99 + i, WT_START_GROUP, &mut deep_grp);
+        }
+        assert_eq!(SfuEvent::decode(&deep_grp), Err(ProtoError::DepthExceeded));
+
+        // 29-bit field number limit enforced.
+        let mut too_big_field = Vec::new();
+        put_varint(((1u64 << 29) << 3) | WT_VARINT as u64, &mut too_big_field);
+        too_big_field.push(0);
+        assert_eq!(
+            SfuEvent::decode(&too_big_field),
+            Err(ProtoError::InvalidTag)
+        );
+
+        // Negative unknown enum sign-extends to 10-byte varint on encode (matches vtproto).
+        let neg_close = SfuEvent::Close(Close {
+            code: CloseCode::Unknown((-1i32) as u32),
+        });
+        let mut neg_raw = Vec::new();
+        neg_close.encode_frame_into(&mut neg_raw).unwrap();
+        assert_eq!(neg_raw.len(), 13);
+        assert_eq!(SfuEvent::decode(&neg_raw).unwrap().unwrap(), neg_close);
+
+        // Per-frame element cap blocks 64 KiB empty-participant expansion bomb.
+        let mut bomb_body = Vec::new();
+        for _ in 0..=MAX_PARTICIPANTS_PER_FRAME {
+            bomb_body.push((10u8 << 3) | WT_BYTES);
+            bomb_body.push(0);
+        }
+        let mut bomb = Vec::new();
+        put_tag(2, WT_BYTES, &mut bomb);
+        put_varint(bomb_body.len() as u64, &mut bomb);
+        bomb.extend_from_slice(&bomb_body);
+        assert_eq!(SfuEvent::decode(&bomb), Err(ProtoError::LimitExceeded));
+
+        let mut bad_utf8 = Vec::new();
+        let p = begin_len_delimited(4, &mut bad_utf8);
+        put_bytes_field(1, &[0xff, 0xfe], &mut bad_utf8);
+        finish_len_delimited(p, &mut bad_utf8);
+        assert_eq!(SfuEvent::decode(&bad_utf8), Err(ProtoError::InvalidUtf8));
+
+        assert_eq!(SfuRequest::decode(&[0x80]), Err(ProtoError::Truncated));
+        assert_eq!(
+            SfuRequest::decode(&[0x80; 10]),
+            Err(ProtoError::InvalidVarint)
+        );
+        assert_eq!(SfuRequest::decode(&[0x00]), Err(ProtoError::InvalidTag));
+    }
+
+    #[test]
+    fn fuzz_decode_never_panics() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let seed = hex::decode("0a540a06736573732d31120210201878200b2d0403020130093d00f1536540014a340a040801100112180a16080210021880ea3020800a28d005301e4201714201681a040803100322060809100218012a02dead303c").unwrap();
+        let mut buf = Vec::with_capacity(96);
+        for i in 0..5000usize {
+            buf.clear();
+            if i % 2 == 0 {
+                buf.extend_from_slice(&seed);
+                let flips = (next_u64() as usize % 5) + 1;
+                for _ in 0..flips {
+                    let idx = next_u64() as usize % buf.len();
+                    buf[idx] ^= (next_u64() as u8).max(1);
+                }
+                let cut = next_u64() as usize % (buf.len() + 1);
+                buf.truncate(cut);
+            } else {
+                let len = next_u64() as usize % 64;
+                for _ in 0..len {
+                    buf.push(next_u64() as u8);
+                }
+            }
+            let _ = SfuRequest::decode(&buf);
+            let _ = SfuEvent::decode(&buf);
+        }
+    }
+
+    #[test]
+    fn stress_adversarial_proto3_and_dos_bombs() {
+        // 1. 64 KiB repeated empty-participant DoS bomb (CallState.participants = field 10).
+        let wrap_env = |field: u32, body: &[u8]| {
+            let mut out = Vec::with_capacity(body.len() + 16);
+            put_tag(field, WT_BYTES, &mut out);
+            put_varint(body.len() as u64, &mut out);
+            out.extend_from_slice(body);
+            out
+        };
+        let repeated_empty = |sub_field: u32, count: usize| {
+            let mut body = Vec::with_capacity(count * 3);
+            for _ in 0..count {
+                put_tag(sub_field, WT_BYTES, &mut body);
+                body.push(0);
+            }
+            body
+        };
+
+        // CallState (field 2) with 32_000 empty Participant (field 10) entries (~64 KiB).
+        let cs_bomb = wrap_env(2, &repeated_empty(10, 32_000));
+        assert_eq!(SfuEvent::decode(&cs_bomb), Err(ProtoError::LimitExceeded));
+
+        // Publish (field 2) with > MAX_TRACKS_PER_LIST empty Track (field 1) entries.
+        let pub_bomb = wrap_env(2, &repeated_empty(1, MAX_TRACKS_PER_LIST + 1));
+        assert_eq!(
+            SfuRequest::decode(&pub_bomb),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // Subscribe (field 3) with > MAX_SUBSCRIPTIONS empty TrackSubscription entries.
+        let sub_bomb = wrap_env(3, &repeated_empty(1, MAX_SUBSCRIPTIONS + 1));
+        assert_eq!(
+            SfuRequest::decode(&sub_bomb),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // SessionUpdate (field 3) with > MAX_INBOUND_TRACKS_PER_FRAME InboundTracks.
+        let it_body = repeated_empty(2, MAX_INBOUND_TRACKS_PER_FRAME + 1);
+        let dir_body = wrap_env(4, &it_body);
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(3, &dir_body)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // LiveState (field 6) with > MAX_U32_LIST_PER_FRAME packed u32 entries.
+        let mut ls_packed = Vec::with_capacity(MAX_U32_LIST_PER_FRAME + 1);
+        ls_packed.resize(MAX_U32_LIST_PER_FRAME + 1, 1);
+        let ls_body = wrap_env(3, &ls_packed);
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(6, &ls_body)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // 2. Track with > MAX_ENCODINGS_PER_TRACK or > MAX_LAYERS_PER_TRACK rejected.
+        let enc_bomb = wrap_env(1, &repeated_empty(5, MAX_ENCODINGS_PER_TRACK + 1));
+        assert_eq!(
+            SfuRequest::decode(&wrap_env(2, &enc_bomb)),
+            Err(ProtoError::LimitExceeded)
+        );
+        let layer_bomb = wrap_env(1, &repeated_empty(6, MAX_LAYERS_PER_TRACK + 1));
+        assert_eq!(
+            SfuRequest::decode(&wrap_env(2, &layer_bomb)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // 3. 29-bit field number overflow and u32::MAX tag rejected.
+        for bad_field in [0u64, 1u64 << 29, u32::MAX as u64, (1u64 << 32) + 5] {
+            let mut raw = Vec::new();
+            put_varint((bad_field << 3) | WT_VARINT as u64, &mut raw);
+            raw.push(0);
+            assert_eq!(SfuEvent::decode(&raw), Err(ProtoError::InvalidTag));
+            assert_eq!(SfuRequest::decode(&raw), Err(ProtoError::InvalidTag));
+        }
+
+        // 4. 10-byte continuation varint overflow rejected.
+        assert_eq!(
+            SfuEvent::decode(&[0x80; 10]),
+            Err(ProtoError::InvalidVarint)
+        );
+        assert_eq!(
+            SfuRequest::decode(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]),
+            Err(ProtoError::InvalidVarint)
+        );
+
+        // 5. Negative unknown enums sign-extend to 10-byte varints and roundtrip losslessly.
+        let neg = (-42i32) as u32;
+        let evs = [
+            SfuEvent::Close(Close {
+                code: CloseCode::Unknown(neg),
+            }),
+            SfuEvent::Migrate(Migrate {
+                reason: GoAwayReason::Unknown(neg),
+                ..Default::default()
+            }),
+            SfuEvent::SessionUpdate(SessionUpdate {
+                remote_mutes: vec![RemoteMute {
+                    track_id: 1,
+                    reason: TrackUnpublishReason::Unknown(neg),
+                }],
+                ..Default::default()
+            }),
+        ];
+        for ev in &evs {
+            let mut raw = Vec::new();
+            ev.encode_frame_into(&mut raw).unwrap();
+            assert_eq!(SfuEvent::decode(&raw).unwrap().as_ref(), Some(ev));
+        }
+        let att_neg = SfuRequest::Attach(Attach {
+            codecs: vec![CodecId::Unknown(neg)],
+            ..Default::default()
+        });
+        let mut att_raw = Vec::new();
+        att_neg.encode_frame_into(&mut att_raw).unwrap();
+        assert_eq!(
+            SfuRequest::decode(&att_raw).unwrap().as_ref(),
+            Some(&att_neg)
+        );
+        // Packed negative CodecId takes 10 bytes inside field 6.
+        assert!(att_raw.len() >= 14);
+
+        // Attach.subscribe (field 8) + TrackSubscription.session_id (7) + track_type (8) roundtrip.
+        let att_sub = SfuRequest::Attach(Attach {
+            mode: Some(AttachMode::Join(Join {
+                token: b"jwt".to_vec(),
+                call_cid: "default:call".into(),
+                ..Default::default()
+            })),
+            generation: 3,
+            subscribe: Some(Subscribe {
+                subscriptions: vec![TrackSubscription {
+                    participant_id: 0,
+                    track_id: 2,
+                    rid: "h".into(),
+                    width: 1280,
+                    height: 720,
+                    max_fps: 30,
+                    session_id: "sess-pub-1".into(),
+                    track_type: TrackType::Video,
+                }],
+            }),
+            ..Default::default()
+        });
+        let mut att_sub_raw = Vec::new();
+        att_sub.encode_frame_into(&mut att_sub_raw).unwrap();
+        let decoded = SfuRequest::decode(&att_sub_raw).unwrap().unwrap();
+        assert_eq!(decoded, att_sub);
+        // Empty Attach.subscribe is present on wire (distinct from None).
+        let att_empty_sub = SfuRequest::Attach(Attach {
+            generation: 4,
+            subscribe: Some(Subscribe::default()),
+            ..Default::default()
+        });
+        let mut empty_sub_raw = Vec::new();
+        att_empty_sub.encode_frame_into(&mut empty_sub_raw).unwrap();
+        let decoded_empty = SfuRequest::decode(&empty_sub_raw).unwrap().unwrap();
+        assert_eq!(decoded_empty, att_empty_sub);
+        assert!(matches!(
+            decoded_empty,
+            SfuRequest::Attach(a) if a.subscribe == Some(Subscribe::default())
+        ));
+
+        // 6. Group depth boundary: exactly MAX_DEPTH succeeds, MAX_DEPTH + 1 fails.
+        let mut ok_grp = Vec::new();
+        for i in 0..MAX_DEPTH as u32 {
+            put_tag(99 + i, WT_START_GROUP, &mut ok_grp);
+        }
+        for i in (0..MAX_DEPTH as u32).rev() {
+            put_tag(99 + i, WT_END_GROUP, &mut ok_grp);
+        }
+        assert_eq!(SfuEvent::decode(&ok_grp), Ok(None));
+
+        let mut too_deep = Vec::new();
+        for i in 0..=MAX_DEPTH as u32 {
+            put_tag(99 + i, WT_START_GROUP, &mut too_deep);
+        }
+        assert_eq!(SfuEvent::decode(&too_deep), Err(ProtoError::DepthExceeded));
+
+        // 7. 5,000+ randomized adversarial frames combining groups, bad UTF-8, overflows.
+        let mut state: u64 = 0xcafe_babe_dead_beef;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut scratch = Vec::with_capacity(128);
+        for i in 0..5_000usize {
+            scratch.clear();
+            let mode = i % 5;
+            match mode {
+                0 => {
+                    // Random group open/close sequences.
+                    let n = (next() as usize % 20) + 1;
+                    for _ in 0..n {
+                        let f = 99 + (next() as u32 % 4);
+                        let wt = if next() & 1 == 0 {
+                            WT_START_GROUP
+                        } else {
+                            WT_END_GROUP
+                        };
+                        put_tag(f, wt, &mut scratch);
+                    }
+                }
+                1 => {
+                    // Invalid UTF-8 in Migrate.url (field 4 -> field 1).
+                    let bad = wrap_env(1, &[0xff, 0xfe, 0x80 | (next() as u8 & 0x3f)]);
+                    scratch = wrap_env(4, &bad);
+                }
+                2 => {
+                    // Random varint tags with arbitrary wire types.
+                    let n = (next() as usize % 12) + 1;
+                    for _ in 0..n {
+                        put_varint(next(), &mut scratch);
+                    }
+                }
+                3 => {
+                    // Valid Close envelope with random extra trailing bytes.
+                    let mut c = Vec::new();
+                    Close {
+                        code: CloseCode::Unknown(next() as u32),
+                    }
+                    .encode_into(&mut c);
+                    scratch = wrap_env(5, &c);
+                    scratch.push(next() as u8);
+                    scratch.push(next() as u8);
+                }
+                _ => {
+                    // Repeated truncated length-delimited fields.
+                    put_tag(2, WT_BYTES, &mut scratch);
+                    put_varint((next() % 100_000) + 1, &mut scratch);
+                    scratch.push(next() as u8);
+                }
+            }
+            let _ = SfuEvent::decode(&scratch);
+            let _ = SfuRequest::decode(&scratch);
+        }
+    }
+
+    #[test]
+    fn custom_event_roundtrip_and_bounds() {
+        let ev = CustomEvent {
+            name: "chat.reaction".into(),
+            data: b"thumbs_up".to_vec(),
+        };
+        let mut buf = Vec::new();
+        SfuRequest::CustomEvent(ev.clone())
+            .encode_frame_into(&mut buf)
+            .unwrap();
+        assert_eq!(buf[0], (5 << 3) | WT_BYTES);
+        assert_eq!(
+            SfuRequest::decode(&buf).unwrap(),
+            Some(SfuRequest::CustomEvent(ev.clone()))
+        );
+        let mut borrowed = Vec::new();
+        SfuRequest::encode_custom_event_frame_into(&ev.name, &ev.data, &mut borrowed).unwrap();
+        assert_eq!(borrowed, buf);
+
+        SfuEvent::CustomEvent(ev.clone())
+            .encode_frame_into(&mut buf)
+            .unwrap();
+        assert_eq!(buf[0], (7 << 3) | WT_BYTES);
+        assert_eq!(
+            SfuEvent::decode(&buf).unwrap(),
+            Some(SfuEvent::CustomEvent(ev))
+        );
+
+        let max_name = "a".repeat(MAX_CUSTOM_EVENT_NAME);
+        let max_rel = vec![0x42u8; MAX_CUSTOM_EVENT_DATA];
+        let max_unrel = vec![0x43u8; MAX_UNRELIABLE_CUSTOM_EVENT_DATA];
+        assert!(validate_custom_event(&max_name, &max_rel, true));
+        assert!(validate_custom_event(&max_name, &max_unrel, false));
+        assert!(!validate_custom_event("", b"x", true));
+        assert!(!validate_custom_event("", b"x", false));
+        assert!(!validate_custom_event(
+            &"a".repeat(MAX_CUSTOM_EVENT_NAME + 1),
+            b"",
+            true
+        ));
+        assert!(!validate_custom_event(
+            "ok",
+            &vec![0u8; MAX_UNRELIABLE_CUSTOM_EVENT_DATA + 1],
+            false
+        ));
+        assert!(!validate_custom_event(
+            "ok",
+            &vec![0u8; MAX_CUSTOM_EVENT_DATA + 1],
+            true
+        ));
+
+        let mut bad_name = Vec::new();
+        SfuEvent::CustomEvent(CustomEvent {
+            name: "n".repeat(MAX_CUSTOM_EVENT_NAME + 1),
+            data: Vec::new(),
+        })
+        .encode_frame_into(&mut bad_name)
+        .unwrap();
+        assert_eq!(SfuEvent::decode(&bad_name), Err(ProtoError::LimitExceeded));
+
+        let mut bad_data = Vec::new();
+        SfuRequest::CustomEvent(CustomEvent {
+            name: "ok".into(),
+            data: vec![1u8; MAX_CUSTOM_EVENT_DATA + 1],
+        })
+        .encode_frame_into(&mut bad_data)
+        .unwrap();
+        assert_eq!(
+            SfuRequest::decode(&bad_data),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // Empty name + empty data round-trips at wire layer (rejected by validate_custom_event).
+        SfuEvent::CustomEvent(CustomEvent::default())
+            .encode_frame_into(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0x3a, 0x00]);
+        assert_eq!(
+            SfuEvent::decode(&buf).unwrap(),
+            Some(SfuEvent::CustomEvent(CustomEvent::default()))
+        );
+    }
+}

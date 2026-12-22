@@ -1,0 +1,41 @@
+[package]
+name = "media-signal"
+description = "Signal v2 (stream.video.sfu.signal.v2) thin call signaling protocol, proto3 codec, state store, FSM, and QUIC/TCP/WSS transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["transport"]
+transport = [
+  "dep:tokio",
+  "dep:quinn",
+  "dep:rustls",
+  "dep:tokio-rustls",
+  "dep:tokio-tungstenite",
+  "dep:futures-util",
+  "dep:bytes",
+]
+
+[dependencies]
+media-protocol = { path = "../media-protocol", default-features = false }
+thiserror = { version = "2", default-features = false }
+tokio = { workspace = true, optional = true }
+quinn = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+
+[dev-dependencies]
+hex = { workspace = true }
+
+[[test]]
+name = "client_integration"
+required-features = ["transport"]
+
+[lints]
+workspace = true

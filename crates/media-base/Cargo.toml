@@ -1,0 +1,22 @@
+[package]
+name = "media-base"
+description = "no_std + alloc media building blocks: jitter buffer, mixer, RTP packetizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Random initial RTP sequence/timestamp via `rand` (std). Without it, callers seed them.
+rand = ["dep:rand"]
+# Time-scale modification (playout catch-up) and the jitter buffer's catch-up mode.
+tsm = []
+
+[dependencies]
+media-rtp = { workspace = true }
+rand = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,4 @@
+module QuicAudioSignalCore {
+    header "qa_signal.h"
+    export *
+}

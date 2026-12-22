@@ -1,0 +1,32 @@
+[package]
+name = "media-codec-opus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "build.rs"
+links = "opus"
+
+[features]
+# Plain libopus by default (no 10 MB neural weights). Opt in with `--features neural`
+# for Deep PLC, DRED, and OSCE (also requires the audio test fixtures for `tests/codec.rs`).
+default = []
+neural = []
+
+[dependencies]
+thiserror = "2"
+
+[build-dependencies]
+cc = "1.2"
+sha2 = "0.10"
+
+[dev-dependencies]
+hound = "3.5"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "codec"
+required-features = ["neural"]

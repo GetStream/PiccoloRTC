@@ -1,0 +1,1605 @@
+//! Async Signal v2 transports: QUIC (`stream-sfu-v2` + Flows 0–3), TLS/TCP
+//! (`stream-sfu-v2`), and binary WebSocket (`/signal/v2`).
+//!
+//! All state and control messages travel on the mandatory reliable ordered
+//! channel (`ReliableReader` / `ReliableWriter`). Unreliable datagrams use
+//! [`QuicMediaConn`] (`FLOW_RTP = 0`, `FLOW_RTCP = 1`, `FLOW_STATS = 2`,
+//! `FLOW_EPHEMERAL = 3`).
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use media_protocol::framing::{
+    decode_stats_report, encode_stats_report, put_varint, varint_len, AudioHealthStats,
+    TrackRxStats,
+};
+use media_protocol::MAX_STATS_FRAME;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::fsm::parse_connector_target;
+use crate::wire::{decode_flow, write_varint_frame_into, VarintFrameReader};
+use crate::{
+    SignalError, ALPN, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP, FLOW_STATS, MAX_MESSAGE_BYTES,
+    MAX_TUNNEL_MEDIA_FRAME, WS_PATH,
+};
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(9);
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const MAX_HAPPY_EYEBALLS_ADDRS: usize = 4;
+const MAX_WS_CONTROL_PER_WINDOW: usize = 16;
+const WS_CONTROL_WINDOW: Duration = Duration::from_secs(1);
+const RX_CHUNK_SIZE: usize = 8192;
+const MAX_RETAINED_BUF: usize = 16 * 1024;
+const STATS_BUCKET_CAP: u32 = 4;
+const STATS_REFILL_INTERVAL: Duration = Duration::from_millis(100);
+const TUNNEL_MEDIA_QUEUE_CAP: usize = 64;
+const TUNNEL_SIG_QUEUE_CAP: usize = 64;
+
+#[inline]
+fn is_valid_rtp_header(pkt: &[u8]) -> bool {
+    pkt.len() >= 12 && (pkt[0] >> 6) == 2
+}
+
+#[inline]
+fn is_valid_rtcp_header(pkt: &[u8]) -> bool {
+    pkt.len() >= 8 && (pkt[0] >> 6) == 2
+}
+
+struct StatsGate {
+    last_seq: Option<u64>,
+    tokens: u32,
+    last_refill: tokio::time::Instant,
+}
+
+impl StatsGate {
+    fn new() -> Self {
+        Self {
+            last_seq: None,
+            tokens: STATS_BUCKET_CAP,
+            last_refill: tokio::time::Instant::now(),
+        }
+    }
+
+    fn allow(&mut self, seq: u64, is_final: bool) -> bool {
+        if self.last_seq.is_some_and(|last| seq <= last) {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        let add = (elapsed.as_millis() / STATS_REFILL_INTERVAL.as_millis()) as u32;
+        if add > 0 {
+            self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
+            self.last_refill = now;
+        }
+        if !is_final {
+            if self.tokens == 0 {
+                return false;
+            }
+            self.tokens -= 1;
+        }
+        self.last_seq = Some(seq);
+        true
+    }
+}
+
+/// Heap-allocated `Send` future used by object-safe transport traits.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Mandatory reliable, ordered frame reader (QUIC stream 0, TLS/TCP, or WSS).
+/// Implementations reuse `dst` when its capacity is sufficient.
+pub trait ReliableReader: Send {
+    fn read_frame<'a>(&'a mut self, dst: &'a mut Vec<u8>)
+        -> BoxFuture<'a, Result<(), SignalError>>;
+}
+
+/// Mandatory reliable, ordered frame writer (QUIC stream 0, TLS/TCP, or WSS).
+pub trait ReliableWriter: Send {
+    fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> BoxFuture<'a, Result<(), SignalError>>;
+    fn close<'a>(&'a mut self) -> BoxFuture<'a, ()>;
+}
+
+/// Split reliable signaling connection returned by a [`Connector`].
+pub struct ReliableLink {
+    pub transport: &'static str,
+    pub reader: Box<dyn ReliableReader>,
+    pub writer: Box<dyn ReliableWriter>,
+}
+
+/// Optional unreliable, drop-oldest sender (QUIC Flow 3: `FLOW_EPHEMERAL`).
+pub trait EphemeralSender: Send + Sync {
+    fn send_datagram(&self, frame: &[u8]) -> Result<(), SignalError>;
+}
+
+/// Optional unreliable, drop-oldest receiver (QUIC Flow 3: `FLOW_EPHEMERAL`).
+/// Implementations reuse `dst` when its capacity is sufficient.
+pub trait EphemeralReceiver: Send {
+    fn recv_datagram<'a>(
+        &'a mut self,
+        dst: &'a mut Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), SignalError>>;
+}
+
+/// Consumer for inbound QUIC datagram flows (0..=3).
+pub trait MediaSink: Send + Sync {
+    fn on_rtp(&self, _pkt: &[u8]) {}
+    fn on_rtcp(&self, _pkt: &[u8]) {}
+    /// Generation-tagged RTP callback. Defaults to [`Self::on_rtp`].
+    fn on_rtp_with_gen(&self, _generation: u32, pkt: &[u8]) {
+        self.on_rtp(pkt);
+    }
+    /// Generation-tagged RTCP callback. Defaults to [`Self::on_rtcp`].
+    fn on_rtcp_with_gen(&self, _generation: u32, pkt: &[u8]) {
+        self.on_rtcp(pkt);
+    }
+    /// Called outside the internal mutex when a higher generation sink is installed.
+    fn on_generation_changed(&self, _generation: u32) {}
+    fn on_stats(
+        &self,
+        _seq: u64,
+        _is_final: bool,
+        _tracks: &[TrackRxStats],
+        _health: AudioHealthStats,
+    ) {
+    }
+    fn on_ephemeral(&self, _frame: &[u8]) {}
+}
+
+struct SinkSlot {
+    sink: Option<Arc<dyn MediaSink>>,
+    generation: u32,
+}
+
+fn set_sink_slot(slot: &Arc<Mutex<SinkSlot>>, sink: Option<Arc<dyn MediaSink>>, generation: u32) {
+    let should_notify = {
+        let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if sink.is_some() && generation < guard.generation {
+            return;
+        }
+        if sink.is_none() && generation != 0 && generation < guard.generation {
+            return;
+        }
+        sink.is_some() && generation > guard.generation
+    };
+    // Notify outside the mutex BEFORE exposing `sink` so the first packet never
+    // races ahead of `on_generation_changed`.
+    if should_notify {
+        if let Some(s) = &sink {
+            s.on_generation_changed(generation);
+        }
+    }
+    let prev = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if sink.is_some() && generation < guard.generation {
+            return;
+        }
+        if sink.is_none() && generation != 0 && generation < guard.generation {
+            return;
+        }
+        if generation > guard.generation {
+            guard.generation = generation;
+        }
+        core::mem::replace(&mut guard.sink, sink)
+    };
+    drop(prev);
+}
+
+fn dispatch_media_flow(
+    flow: u64,
+    payload: &[u8],
+    sink: &Arc<Mutex<SinkSlot>>,
+    allow_stats: impl FnOnce(u64, bool) -> bool,
+) {
+    match flow {
+        FLOW_RTP => {
+            if !is_valid_rtp_header(payload) {
+                return;
+            }
+            let (target, generation) = {
+                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.sink.clone(), guard.generation)
+            };
+            if let Some(s) = target {
+                s.on_rtp_with_gen(generation, payload);
+            }
+        }
+        FLOW_RTCP => {
+            if !is_valid_rtcp_header(payload) {
+                return;
+            }
+            let (target, generation) = {
+                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.sink.clone(), guard.generation)
+            };
+            if let Some(s) = target {
+                s.on_rtcp_with_gen(generation, payload);
+            }
+        }
+        FLOW_STATS => {
+            if let Ok((seq, is_final, tracks, health)) = decode_stats_report(payload) {
+                if allow_stats(seq, is_final) {
+                    let target = {
+                        let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.sink.clone()
+                    };
+                    if let Some(s) = target {
+                        s.on_stats(seq, is_final, &tracks, health);
+                    }
+                }
+            }
+        }
+        FLOW_EPHEMERAL => {
+            let target = {
+                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                guard.sink.clone()
+            };
+            if let Some(s) = target {
+                s.on_ephemeral(payload);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn encode_stats_frame(
+    seq: u64,
+    is_final: bool,
+    tracks: &[TrackRxStats],
+    health: AudioHealthStats,
+    max_total: usize,
+) -> Result<Bytes, SignalError> {
+    if max_total <= 1 {
+        return Err(SignalError::InvalidFrameLength(max_total));
+    }
+    let mut raw = Vec::with_capacity((MAX_STATS_FRAME + 1).min(max_total));
+    raw.push(FLOW_STATS as u8);
+    encode_stats_report(seq, is_final, tracks, health, &mut raw)?;
+    if raw.len() > max_total {
+        return Err(SignalError::InvalidFrameLength(raw.len()));
+    }
+    Ok(Bytes::from(raw))
+}
+
+/// Multiplexes QUIC datagram Flows 0–3 (`RTP`, `RTCP`, `QST1`, `FlowEphemeral`)
+/// over a single `quinn::Connection`.
+pub struct QuicMediaConn {
+    conn: quinn::Connection,
+    sink: Arc<Mutex<SinkSlot>>,
+    tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+}
+
+impl QuicMediaConn {
+    /// Wrap a `quinn::Connection` and start forwarding inbound datagrams to the installed sink.
+    pub fn new(conn: quinn::Connection) -> Arc<Self> {
+        let sink = Arc::new(Mutex::new(SinkSlot {
+            sink: None,
+            generation: 0,
+        }));
+        let (eph_tx, mut eph_rx) = tokio::sync::watch::channel::<Option<Bytes>>(None);
+        let eph_sink = Arc::clone(&sink);
+        let eph_handle = tokio::spawn(async move {
+            while eph_rx.changed().await.is_ok() {
+                let latest = eph_rx.borrow_and_update().clone();
+                let Some(frame) = latest else {
+                    continue;
+                };
+                let target = {
+                    let guard = eph_sink.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.sink.clone()
+                };
+                if let Some(s) = target {
+                    s.on_ephemeral(&frame);
+                }
+            }
+        });
+        let task_conn = conn.clone();
+        let task_sink = Arc::clone(&sink);
+        let rx_handle = tokio::spawn(async move {
+            let mut stats_gate = StatsGate::new();
+            while let Ok(dg) = task_conn.read_datagram().await {
+                let (flow, payload) = match decode_flow(&dg) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                match flow {
+                    FLOW_RTP | FLOW_RTCP | FLOW_STATS => {
+                        dispatch_media_flow(flow, payload, &task_sink, |seq, is_final| {
+                            stats_gate.allow(seq, is_final)
+                        });
+                    }
+                    FLOW_EPHEMERAL => {
+                        let offset = dg.len() - payload.len();
+                        let _ = eph_tx.send(Some(dg.slice(offset..)));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Arc::new(Self {
+            conn,
+            sink,
+            tasks: Mutex::new(Some((rx_handle, eph_handle))),
+        })
+    }
+
+    /// Install or replace the inbound datagram sink, rejecting stale generations
+    /// when `sink.is_some()`. Passing `None` clears the sink if `generation == 0`
+    /// or `generation >= current`. Drops the previous sink outside the mutex.
+    pub fn set_sink(&self, sink: Option<Arc<dyn MediaSink>>, generation: u32) {
+        set_sink_slot(&self.sink, sink, generation);
+    }
+
+    /// Maximum datagram payload size currently permitted by the QUIC connection.
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    /// Send one RTP (or RFC 2198 RED) packet on `FLOW_RTP`.
+    pub fn send_rtp(&self, pkt: &[u8]) -> bool {
+        self.send_flow(FLOW_RTP, pkt).is_ok()
+    }
+
+    /// Send one compound RTCP packet on `FLOW_RTCP`.
+    pub fn send_rtcp(&self, pkt: &[u8]) -> bool {
+        self.send_flow(FLOW_RTCP, pkt).is_ok()
+    }
+
+    /// Send a caller-owned datagram that already includes its leading QUIC flow
+    /// varint and payload, avoiding payload copies and wrapper allocations
+    /// (`quinn-proto` may still grow its internal send queue).
+    pub fn send_flow_bytes(&self, datagram: Bytes) -> Result<(), SignalError> {
+        let (_flow, payload) = decode_flow(&datagram)?;
+        if payload.is_empty() {
+            return Err(SignalError::InvalidFrameLength(0));
+        }
+        self.check_datagram_size(datagram.len())?;
+        self.conn
+            .send_datagram(datagram)
+            .map_err(|e| SignalError::Unavailable(e.to_string()))
+    }
+
+    /// Send an RTP packet whose caller buffer reserves a leading `FLOW_RTP`
+    /// varint byte (`[0x00, rtp...]`), avoiding payload copies, wrapper
+    /// allocations, and error-string formatting on failure.
+    pub fn send_rtp_bytes(&self, pkt_with_flow0: Bytes) -> bool {
+        self.send_expected_flow_bytes_ok(FLOW_RTP, pkt_with_flow0)
+    }
+
+    /// Send an RTCP packet whose caller buffer reserves a leading `FLOW_RTCP`
+    /// varint byte (`[0x01, rtcp...]`), avoiding payload copies, wrapper
+    /// allocations, and error-string formatting on failure.
+    pub fn send_rtcp_bytes(&self, pkt_with_flow1: Bytes) -> bool {
+        self.send_expected_flow_bytes_ok(FLOW_RTCP, pkt_with_flow1)
+    }
+
+    /// Encode and send a `QST1` audio stats frame on `FLOW_STATS` in one allocation.
+    pub fn send_stats(
+        &self,
+        seq: u64,
+        is_final: bool,
+        tracks: &[TrackRxStats],
+        health: AudioHealthStats,
+    ) -> Result<(), SignalError> {
+        let max = self.conn.max_datagram_size().ok_or_else(|| {
+            SignalError::Unavailable("peer does not support QUIC datagrams".into())
+        })?;
+        let dg = encode_stats_frame(seq, is_final, tracks, health, max)?;
+        self.conn
+            .send_datagram(dg)
+            .map_err(|e| SignalError::Unavailable(e.to_string()))
+    }
+
+    /// Send one raw frame on `FLOW_EPHEMERAL` (flow 3).
+    pub fn send_ephemeral(&self, frame: &[u8]) -> Result<(), SignalError> {
+        self.send_flow(FLOW_EPHEMERAL, frame)
+    }
+
+    /// Access the underlying QUIC connection stats snapshot.
+    pub fn stats(&self) -> quinn::ConnectionStats {
+        self.conn.stats()
+    }
+
+    /// Stop the datagram receive and ephemeral dispatch loops and clear the sink
+    /// WITHOUT closing the underlying QUIC connection (used during graceful
+    /// migration retirement so `Close(LEAVE)` still reaches the old peer).
+    pub fn stop(&self) {
+        self.set_sink(None, 0);
+        if let Some((rx, eph)) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            rx.abort();
+            eph.abort();
+        }
+    }
+
+    /// Stop the datagram receive loop, clear the sink, and close the QUIC connection.
+    pub fn close(&self) {
+        self.stop();
+        self.conn.close(0u32.into(), b"closed");
+    }
+
+    fn check_datagram_size(&self, total: usize) -> Result<usize, SignalError> {
+        match self.conn.max_datagram_size() {
+            Some(max) if total <= max => Ok(max),
+            Some(_) => Err(SignalError::InvalidFrameLength(total)),
+            None => Err(SignalError::Unavailable(
+                "peer does not support QUIC datagrams".into(),
+            )),
+        }
+    }
+
+    fn send_expected_flow_bytes_ok(&self, expected_flow: u64, datagram: Bytes) -> bool {
+        let Ok((flow, payload)) = decode_flow(&datagram) else {
+            return false;
+        };
+        if flow != expected_flow || payload.is_empty() {
+            return false;
+        }
+        let max = match self.conn.max_datagram_size() {
+            Some(max) => max,
+            None => return false,
+        };
+        if datagram.len() > max {
+            return false;
+        }
+        self.conn.send_datagram(datagram).is_ok()
+    }
+
+    fn send_flow(&self, flow_id: u64, payload: &[u8]) -> Result<(), SignalError> {
+        if payload.is_empty() {
+            return Err(SignalError::InvalidFrameLength(0));
+        }
+        let total = varint_len(flow_id) + payload.len();
+        self.check_datagram_size(total)?;
+        let mut buf = Vec::with_capacity(total);
+        put_varint(flow_id, &mut buf)?;
+        buf.extend_from_slice(payload);
+        self.conn
+            .send_datagram(Bytes::from(buf))
+            .map_err(|e| SignalError::Unavailable(e.to_string()))
+    }
+}
+
+impl EphemeralSender for QuicMediaConn {
+    fn send_datagram(&self, frame: &[u8]) -> Result<(), SignalError> {
+        self.send_ephemeral(frame)
+    }
+}
+
+impl Drop for QuicMediaConn {
+    fn drop(&mut self) {
+        if let Some((rx, eph)) = self
+            .tasks
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            rx.abort();
+            eph.abort();
+        }
+    }
+}
+
+enum TunnelSigCmd {
+    Frame {
+        bytes: Bytes,
+        ack: oneshot::Sender<Result<(), SignalError>>,
+    },
+    Close {
+        ack: oneshot::Sender<()>,
+    },
+}
+
+/// Multiplexes tunneled media flows (`FLOW_RTP = 0`, `FLOW_RTCP = 1`, `FLOW_STATS = 2`)
+/// over a single reliable TLS/TCP or WSS connection with strict signaling write priority.
+pub struct TunnelMediaConn {
+    sink: Arc<Mutex<SinkSlot>>,
+    stats_gate: Mutex<StatsGate>,
+    media_tx: mpsc::Sender<Bytes>,
+    media_stopped: AtomicBool,
+    writer_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TunnelMediaConn {
+    /// Wrap a TCP or WSS [`ReliableLink`] so `FLOW_RTP`, `FLOW_RTCP`, and `FLOW_STATS`
+    /// share the single connection. Signaling writes strictly preempt queued media
+    /// frames; outbound media uses a bounded non-blocking queue (capacity 64, drop on full).
+    pub fn wrap(link: ReliableLink) -> (ReliableLink, Arc<Self>) {
+        let sink = Arc::new(Mutex::new(SinkSlot {
+            sink: None,
+            generation: 0,
+        }));
+        let (sig_tx, mut sig_rx) = mpsc::channel::<TunnelSigCmd>(TUNNEL_SIG_QUEUE_CAP);
+        let (media_tx, mut media_rx) = mpsc::channel::<Bytes>(TUNNEL_MEDIA_QUEUE_CAP);
+        let mut writer = link.writer;
+        let writer_task = tokio::spawn(async move {
+            let mut poisoned = false;
+            let mut media_open = true;
+            loop {
+                let cmd = tokio::select! {
+                    biased;
+                    s = sig_rx.recv() => match s {
+                        Some(cmd) => Ok(cmd),
+                        None => break,
+                    },
+                    m = media_rx.recv(), if !poisoned && media_open => match m {
+                        Some(frame) => Err(frame),
+                        None => {
+                            media_open = false;
+                            continue;
+                        }
+                    },
+                };
+                match cmd {
+                    Ok(TunnelSigCmd::Frame { bytes, ack }) => {
+                        let res = if poisoned {
+                            Err(SignalError::Transport("tunnel writer closed".into()))
+                        } else {
+                            writer.write_frame(&bytes).await
+                        };
+                        if res.is_err() {
+                            poisoned = true;
+                        }
+                        let _ = ack.send(res);
+                    }
+                    Ok(TunnelSigCmd::Close { ack }) => {
+                        writer.close().await;
+                        let _ = ack.send(());
+                        break;
+                    }
+                    Err(frame) => {
+                        if writer.write_frame(&frame).await.is_err() {
+                            poisoned = true;
+                        }
+                    }
+                }
+            }
+            while let Ok(cmd) = sig_rx.try_recv() {
+                match cmd {
+                    TunnelSigCmd::Frame { ack, .. } => {
+                        let _ =
+                            ack.send(Err(SignalError::Transport("tunnel writer closed".into())));
+                    }
+                    TunnelSigCmd::Close { ack } => {
+                        let _ = ack.send(());
+                    }
+                }
+            }
+        });
+        let tunnel = Arc::new(Self {
+            sink,
+            stats_gate: Mutex::new(StatsGate::new()),
+            media_tx,
+            media_stopped: AtomicBool::new(false),
+            writer_task: Mutex::new(Some(writer_task)),
+        });
+        let wrapped = ReliableLink {
+            transport: link.transport,
+            reader: Box::new(TunnelReliableReader {
+                inner: link.reader,
+                tunnel: Arc::clone(&tunnel),
+            }),
+            writer: Box::new(TunnelReliableWriter { sig_tx }),
+        };
+        (wrapped, tunnel)
+    }
+
+    /// Install or replace the inbound media sink with generation fencing.
+    pub fn set_sink(&self, sink: Option<Arc<dyn MediaSink>>, generation: u32) {
+        set_sink_slot(&self.sink, sink, generation);
+    }
+
+    /// Maximum tunneled media payload size ([`MAX_TUNNEL_MEDIA_FRAME`]).
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        Some(MAX_TUNNEL_MEDIA_FRAME)
+    }
+
+    /// Queue one RTP (or RFC 2198 RED) packet on `FLOW_RTP` (non-blocking; drops if full).
+    pub fn send_rtp(&self, pkt: &[u8]) -> bool {
+        self.send_flow(FLOW_RTP, pkt).is_ok()
+    }
+
+    /// Queue one compound RTCP packet on `FLOW_RTCP` (non-blocking; drops if full).
+    pub fn send_rtcp(&self, pkt: &[u8]) -> bool {
+        self.send_flow(FLOW_RTCP, pkt).is_ok()
+    }
+
+    /// Queue an RTP packet with leading `FLOW_RTP` byte reserved (zero-copy).
+    pub fn send_rtp_bytes(&self, pkt_with_flow0: Bytes) -> bool {
+        self.send_expected_flow_bytes_ok(FLOW_RTP, pkt_with_flow0)
+    }
+
+    /// Queue an RTCP packet with leading `FLOW_RTCP` byte reserved (zero-copy).
+    pub fn send_rtcp_bytes(&self, pkt_with_flow1: Bytes) -> bool {
+        self.send_expected_flow_bytes_ok(FLOW_RTCP, pkt_with_flow1)
+    }
+
+    /// Encode and queue a `QST1` audio stats frame on `FLOW_STATS` (non-blocking).
+    pub fn send_stats(
+        &self,
+        seq: u64,
+        is_final: bool,
+        tracks: &[TrackRxStats],
+        health: AudioHealthStats,
+    ) -> Result<(), SignalError> {
+        if self.media_stopped.load(Ordering::Acquire) {
+            return Err(SignalError::Unavailable("tunnel media stopped".into()));
+        }
+        let frame = encode_stats_frame(seq, is_final, tracks, health, MAX_TUNNEL_MEDIA_FRAME + 1)?;
+        self.media_tx
+            .try_send(frame)
+            .map_err(|_| SignalError::Unavailable("tunnel media queue full".into()))
+    }
+
+    /// Queue one raw frame on `FLOW_EPHEMERAL` (non-blocking; drops if full).
+    pub fn send_ephemeral(&self, frame: &[u8]) -> Result<(), SignalError> {
+        self.send_flow(FLOW_EPHEMERAL, frame)
+    }
+
+    /// Stop inbound and outbound media flow without killing the signaling writer
+    /// so `Close(REPLACED/LEAVE)` still reaches the retired peer.
+    pub fn stop(&self) {
+        self.media_stopped.store(true, Ordering::Release);
+        self.set_sink(None, 0);
+    }
+
+    /// Stop media flow and abort the prioritized writer task if still running.
+    pub fn close(&self) {
+        self.stop();
+        if let Some(handle) = self
+            .writer_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    fn handle_inbound(&self, frame: &[u8]) {
+        if frame.is_empty() || frame[0] > FLOW_EPHEMERAL as u8 {
+            return;
+        }
+        let flow = frame[0] as u64;
+        let payload = &frame[1..];
+        if matches!(flow, FLOW_RTP | FLOW_EPHEMERAL) && payload.len() > MAX_TUNNEL_MEDIA_FRAME {
+            return;
+        }
+        dispatch_media_flow(flow, payload, &self.sink, |seq, is_final| {
+            self.stats_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow(seq, is_final)
+        });
+    }
+
+    fn send_flow(&self, flow_id: u64, payload: &[u8]) -> Result<(), SignalError> {
+        if self.media_stopped.load(Ordering::Acquire) {
+            return Err(SignalError::Unavailable("tunnel media stopped".into()));
+        }
+        if payload.is_empty() || flow_id > FLOW_EPHEMERAL || payload.len() > MAX_TUNNEL_MEDIA_FRAME
+        {
+            return Err(SignalError::InvalidFrameLength(payload.len()));
+        }
+        let mut buf = Vec::with_capacity(1 + payload.len());
+        buf.push(flow_id as u8);
+        buf.extend_from_slice(payload);
+        self.media_tx
+            .try_send(Bytes::from(buf))
+            .map_err(|_| SignalError::Unavailable("tunnel media queue full".into()))
+    }
+
+    fn send_expected_flow_bytes_ok(&self, expected_flow: u64, frame: Bytes) -> bool {
+        if self.media_stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok((flow, payload)) = decode_flow(&frame) else {
+            return false;
+        };
+        if flow != expected_flow || payload.is_empty() || payload.len() > MAX_TUNNEL_MEDIA_FRAME {
+            return false;
+        }
+        self.media_tx.try_send(frame).is_ok()
+    }
+}
+
+impl Drop for TunnelMediaConn {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .writer_task
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+struct TunnelReliableReader {
+    inner: Box<dyn ReliableReader>,
+    tunnel: Arc<TunnelMediaConn>,
+}
+
+impl ReliableReader for TunnelReliableReader {
+    fn read_frame<'a>(
+        &'a mut self,
+        dst: &'a mut Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), SignalError>> {
+        Box::pin(async move {
+            loop {
+                self.inner.read_frame(dst).await?;
+                if !dst.is_empty() && dst[0] < 0x08 {
+                    self.tunnel.handle_inbound(dst);
+                    continue;
+                }
+                return Ok(());
+            }
+        })
+    }
+}
+
+struct TunnelReliableWriter {
+    sig_tx: mpsc::Sender<TunnelSigCmd>,
+}
+
+impl ReliableWriter for TunnelReliableWriter {
+    fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> BoxFuture<'a, Result<(), SignalError>> {
+        Box::pin(async move {
+            if frame.is_empty() || frame.len() > MAX_MESSAGE_BYTES {
+                return Err(SignalError::InvalidFrameLength(frame.len()));
+            }
+            let (ack_tx, ack_rx) = oneshot::channel();
+            self.sig_tx
+                .send(TunnelSigCmd::Frame {
+                    bytes: Bytes::copy_from_slice(frame),
+                    ack: ack_tx,
+                })
+                .await
+                .map_err(|_| SignalError::Transport("tunnel writer closed".into()))?;
+            ack_rx
+                .await
+                .map_err(|_| SignalError::Transport("tunnel writer closed".into()))?
+        })
+    }
+
+    fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if self
+                .sig_tx
+                .send(TunnelSigCmd::Close { ack: ack_tx })
+                .await
+                .is_ok()
+            {
+                let _ = ack_rx.await;
+            }
+        })
+    }
+}
+
+/// Dials a mandatory [`ReliableLink`] and an optional [`QuicMediaConn`].
+/// Returning `None` for the media connection is normal on TCP/WSS fallbacks.
+pub trait Connector: Send + Sync {
+    fn connect<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>;
+
+    /// Dial respecting an absolute deadline. Implementations that try multiple
+    /// transports override this to divide the remaining budget fairly.
+    fn connect_with_deadline<'a>(
+        &'a self,
+        target: &'a str,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>> {
+        Box::pin(async move {
+            tokio::time::timeout_at(deadline, self.connect(target))
+                .await
+                .map_err(|_| SignalError::Timeout)?
+        })
+    }
+}
+
+/// Default connector: tries QUIC (`stream-sfu-v2`), then TLS/TCP (`stream-sfu-v2`),
+/// then binary WSS (`/signal/v2`). Requires explicit trusted CA roots.
+pub struct DefaultConnector {
+    pub roots: Arc<rustls::RootCertStore>,
+    pub ws_path: String,
+}
+
+impl DefaultConnector {
+    pub fn new(roots: Arc<rustls::RootCertStore>) -> Self {
+        Self {
+            roots,
+            ws_path: WS_PATH.to_string(),
+        }
+    }
+}
+
+fn split_budget(deadline: tokio::time::Instant, divisor: u32, cap: Duration) -> Duration {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Duration::ZERO;
+    }
+    let slice = rem / divisor;
+    slice.max(Duration::from_millis(250)).min(rem).min(cap)
+}
+
+impl Connector for DefaultConnector {
+    fn connect<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>> {
+        self.connect_with_deadline(
+            target,
+            tokio::time::Instant::now() + DEFAULT_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn connect_with_deadline<'a>(
+        &'a self,
+        target: &'a str,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>> {
+        Box::pin(async move {
+            let parsed = parse_connector_target(target, &self.ws_path)?;
+            if deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                return Err(SignalError::Timeout);
+            }
+            if parsed.ws_only {
+                let link = tokio::time::timeout_at(deadline, dial_ws(&parsed.ws_url, &self.roots))
+                    .await
+                    .map_err(|_| SignalError::Timeout)??;
+                return Ok((link, None));
+            }
+
+            let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
+            if !quic_budget.is_zero() {
+                if let Ok(Ok((link, media))) = tokio::time::timeout(
+                    quic_budget,
+                    dial_quic(&parsed.host_port, &parsed.host, &self.roots),
+                )
+                .await
+                {
+                    return Ok((link, Some(media)));
+                }
+            }
+
+            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
+            if !tcp_budget.is_zero() {
+                if let Ok(Ok(link)) = tokio::time::timeout(
+                    tcp_budget,
+                    dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
+                )
+                .await
+                {
+                    return Ok((link, None));
+                }
+            }
+
+            if deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .is_zero()
+            {
+                return Err(SignalError::Timeout);
+            }
+            let link = tokio::time::timeout_at(deadline, dial_ws(&parsed.ws_url, &self.roots))
+                .await
+                .map_err(|_| SignalError::Timeout)??;
+            Ok((link, None))
+        })
+    }
+}
+
+/// Build a strict TLS 1.3 client config using `ring` and explicit CA roots.
+pub fn tls_client_config(
+    roots: &Arc<rustls::RootCertStore>,
+    alpns: &[&[u8]],
+) -> Result<rustls::ClientConfig, SignalError> {
+    if roots.is_empty() {
+        return Err(SignalError::Tls("empty root certificate store".into()));
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| SignalError::Tls(e.to_string()))?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    cfg.alpn_protocols = alpns.iter().map(|a| a.to_vec()).collect();
+    cfg.enable_early_data = false;
+    Ok(cfg)
+}
+
+struct ZeroLenCidGenerator;
+
+impl quinn::ConnectionIdGenerator for ZeroLenCidGenerator {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        quinn::ConnectionId::new(&[])
+    }
+    fn cid_len(&self) -> usize {
+        0
+    }
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+async fn resolve_addrs(addr: &str) -> Result<Vec<SocketAddr>, SignalError> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr)
+        .await
+        .map_err(|e| SignalError::Transport(e.to_string()))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(SignalError::Transport(format!(
+            "no address resolved for {addr}"
+        )));
+    }
+    Ok(addrs)
+}
+
+fn interleave_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if addrs.len() <= 1 {
+        return addrs;
+    }
+    let first_v6 = addrs[0].is_ipv6();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for addr in addrs {
+        if addr.is_ipv6() == first_v6 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(MAX_HAPPY_EYEBALLS_ADDRS.min(primary.len() + secondary.len()));
+    let mut i = 0usize;
+    while out.len() < MAX_HAPPY_EYEBALLS_ADDRS && (i < primary.len() || i < secondary.len()) {
+        if i < primary.len() {
+            out.push(primary[i]);
+        }
+        if out.len() < MAX_HAPPY_EYEBALLS_ADDRS && i < secondary.len() {
+            out.push(secondary[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+async fn dial_quic_one(
+    sock_addr: SocketAddr,
+    server_name: String,
+    client_cfg: quinn::ClientConfig,
+) -> Result<(ReliableLink, Arc<QuicMediaConn>), SignalError> {
+    let bind: SocketAddr = if sock_addr.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let mut ep_cfg = quinn::EndpointConfig::default();
+    ep_cfg.cid_generator(|| Box::new(ZeroLenCidGenerator));
+    let sock =
+        std::net::UdpSocket::bind(bind).map_err(|e| SignalError::Transport(e.to_string()))?;
+    let rt = quinn::default_runtime()
+        .ok_or_else(|| SignalError::Transport("no QUIC async runtime".into()))?;
+    let mut endpoint = quinn::Endpoint::new(ep_cfg, None, sock, rt)
+        .map_err(|e| SignalError::Transport(e.to_string()))?;
+    endpoint.set_default_client_config(client_cfg);
+
+    let conn = endpoint
+        .connect(sock_addr, &server_name)
+        .map_err(|e| SignalError::Transport(e.to_string()))?
+        .await
+        .map_err(|e| SignalError::Transport(e.to_string()))?;
+    if conn.max_datagram_size().is_none() {
+        conn.close(1u32.into(), b"no datagrams");
+        return Err(SignalError::Transport(
+            "peer does not support QUIC datagrams".into(),
+        ));
+    }
+    let (send, recv) = conn.open_bi().await.map_err(|e| {
+        conn.close(1u32.into(), b"open stream failed");
+        SignalError::Transport(e.to_string())
+    })?;
+    let media = QuicMediaConn::new(conn.clone());
+    let link = ReliableLink {
+        transport: "quic",
+        reader: Box::new(VarintAsyncReader::new(recv)),
+        writer: Box::new(QuicStreamWriter::new(send, conn)),
+    };
+    Ok((link, media))
+}
+
+/// Dial a QUIC connection with ALPN `stream-sfu-v2`, datagrams enabled, and one
+/// bidirectional control stream (stream 0). Uses RFC 8305 Happy Eyeballs
+/// interleaving and staggering so dual-stack hostnames (e.g. `localhost` ->
+/// `[::1, 127.0.0.1]`) connect quickly when only one address family is reachable.
+pub async fn dial_quic(
+    addr: &str,
+    server_name: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<(ReliableLink, Arc<QuicMediaConn>), SignalError> {
+    let sock_addrs = interleave_addrs(resolve_addrs(addr).await?);
+    let rustls_cfg = tls_client_config(roots, &[ALPN])?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
+        .map_err(|e| SignalError::Tls(e.to_string()))?;
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut tc = quinn::TransportConfig::default();
+    tc.keep_alive_interval(Some(Duration::from_secs(5)));
+    tc.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
+    tc.datagram_receive_buffer_size(Some(256 * 1024));
+    tc.datagram_send_buffer_size(16 * 1024);
+    client_cfg.transport_config(Arc::new(tc));
+
+    if sock_addrs.len() == 1 {
+        return dial_quic_one(sock_addrs[0], server_name.to_string(), client_cfg).await;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err = None;
+
+    set.spawn(dial_quic_one(
+        sock_addrs[next_idx],
+        server_name.to_string(),
+        client_cfg.clone(),
+    ));
+    next_idx += 1;
+
+    while next_idx < sock_addrs.len() {
+        tokio::select! {
+            res = set.join_next() => match res {
+                Some(Ok(Ok(v))) => {
+                    set.abort_all();
+                    return Ok(v);
+                }
+                Some(Ok(Err(e))) => {
+                    last_err = Some(e);
+                }
+                Some(Err(e)) => {
+                    last_err = Some(SignalError::Transport(e.to_string()));
+                }
+                None => {}
+            },
+            _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {}
+        }
+        set.spawn(dial_quic_one(
+            sock_addrs[next_idx],
+            server_name.to_string(),
+            client_cfg.clone(),
+        ));
+        next_idx += 1;
+    }
+
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(v)) => {
+                set.abort_all();
+                return Ok(v);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(SignalError::Transport(e.to_string())),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SignalError::Transport("QUIC dial failed".into())))
+}
+
+/// Dial a TLS/TCP connection with ALPN `stream-sfu-v2` and varint framing.
+pub async fn dial_tcp(
+    addr: &str,
+    server_name: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<ReliableLink, SignalError> {
+    let cfg = tls_client_config(roots, &[ALPN])?;
+    let connector = TlsConnector::from(Arc::new(cfg));
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+        .map_err(|e| SignalError::Tls(e.to_string()))?;
+    let tcp = TcpStream::connect(addr)
+        .await
+        .map_err(|e| SignalError::Transport(e.to_string()))?;
+    let _ = tcp.set_nodelay(true);
+    let stream = connector
+        .connect(name, tcp)
+        .await
+        .map_err(|e| SignalError::Tls(e.to_string()))?;
+    if stream.get_ref().1.alpn_protocol() != Some(ALPN) {
+        return Err(SignalError::Tls(format!(
+            "server negotiated unexpected ALPN {:?}",
+            stream.get_ref().1.alpn_protocol()
+        )));
+    }
+    let (rd, wr) = tokio::io::split(stream);
+    Ok(ReliableLink {
+        transport: "tcp",
+        reader: Box::new(VarintAsyncReader::new(rd)),
+        writer: Box::new(VarintAsyncWriter::new(wr)),
+    })
+}
+
+/// Dial a binary WebSocket (`wss://` or explicit `ws://`) Signal v2 connection.
+pub async fn dial_ws(
+    url: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<ReliableLink, SignalError> {
+    let req = url
+        .into_client_request()
+        .map_err(|e| SignalError::Transport(e.to_string()))?;
+    let is_ws = url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"ws://"));
+    let connector = if is_ws {
+        Some(tokio_tungstenite::Connector::Plain)
+    } else {
+        let tls_cfg = tls_client_config(roots, &[b"http/1.1"])?;
+        Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg)))
+    };
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let (ws, _) =
+        tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), true, connector)
+            .await
+            .map_err(|e| SignalError::Transport(e.to_string()))?;
+    let (wr, rd) = ws.split();
+    let wr = Arc::new(tokio::sync::Mutex::new(WsSinkState {
+        sink: wr,
+        poisoned: false,
+    }));
+    Ok(ReliableLink {
+        transport: "ws",
+        reader: Box::new(WsReader {
+            rd,
+            wr: Arc::clone(&wr),
+            ctrl_limiter: ControlRateLimiter::new(),
+        }),
+        writer: Box::new(WsWriter { wr }),
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Concrete stream adapters
+// -----------------------------------------------------------------------------
+
+struct QuicStreamWriter {
+    inner: VarintAsyncWriter<quinn::SendStream>,
+    conn: quinn::Connection,
+}
+
+impl QuicStreamWriter {
+    fn new(send: quinn::SendStream, conn: quinn::Connection) -> Self {
+        Self {
+            inner: VarintAsyncWriter::new(send),
+            conn,
+        }
+    }
+}
+
+impl ReliableWriter for QuicStreamWriter {
+    fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> BoxFuture<'a, Result<(), SignalError>> {
+        self.inner.write_frame(frame)
+    }
+
+    fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.inner.inner_mut().finish();
+            self.conn.close(0u32.into(), b"closed");
+        })
+    }
+}
+
+struct VarintAsyncReader<R> {
+    rd: R,
+    framer: VarintFrameReader,
+    scratch: Vec<u8>,
+}
+
+impl<R> VarintAsyncReader<R> {
+    fn new(rd: R) -> Self {
+        Self {
+            rd,
+            framer: VarintFrameReader::new(),
+            scratch: vec![0u8; RX_CHUNK_SIZE],
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin + Send> ReliableReader for VarintAsyncReader<R> {
+    fn read_frame<'a>(
+        &'a mut self,
+        dst: &'a mut Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), SignalError>> {
+        Box::pin(async move {
+            loop {
+                if self.framer.next_frame_into(dst)? {
+                    return Ok(());
+                }
+                match self.rd.read(&mut self.scratch).await {
+                    Ok(0) => return Err(SignalError::Eof),
+                    Ok(n) => self.framer.push(&self.scratch[..n]),
+                    Err(e) => return Err(SignalError::Transport(e.to_string())),
+                }
+            }
+        })
+    }
+}
+
+struct VarintAsyncWriter<W> {
+    wr: W,
+    tx_buf: Vec<u8>,
+    dirty: bool,
+}
+
+impl<W> VarintAsyncWriter<W> {
+    fn new(wr: W) -> Self {
+        Self {
+            wr,
+            tx_buf: Vec::with_capacity(512),
+            dirty: false,
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut W {
+        &mut self.wr
+    }
+}
+
+impl<W: AsyncWrite + Unpin + Send> ReliableWriter for VarintAsyncWriter<W> {
+    fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> BoxFuture<'a, Result<(), SignalError>> {
+        Box::pin(async move {
+            if self.dirty {
+                return Err(SignalError::Transport(
+                    "writer invalidated by interrupted write".into(),
+                ));
+            }
+            write_varint_frame_into(frame, &mut self.tx_buf)?;
+            self.dirty = true;
+            let res = tokio::time::timeout(WRITE_TIMEOUT, async {
+                self.wr.write_all(&self.tx_buf).await?;
+                self.wr.flush().await
+            })
+            .await
+            .map_err(|_| SignalError::Timeout)?
+            .map_err(|e| SignalError::Transport(e.to_string()));
+            if res.is_ok() {
+                self.dirty = false;
+            }
+            if self.tx_buf.capacity() > MAX_RETAINED_BUF {
+                self.tx_buf = Vec::with_capacity(512);
+            }
+            res
+        })
+    }
+
+    fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.wr.shutdown().await;
+        })
+    }
+}
+
+type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
+type WsSource = futures_util::stream::SplitStream<WsStream>;
+
+struct WsSinkState {
+    sink: WsSink,
+    poisoned: bool,
+}
+
+struct ControlRateLimiter {
+    window_start: tokio::time::Instant,
+    count: usize,
+}
+
+impl ControlRateLimiter {
+    fn new() -> Self {
+        Self {
+            window_start: tokio::time::Instant::now(),
+            count: 0,
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        self.allow_at(tokio::time::Instant::now())
+    }
+
+    fn allow_at(&mut self, now: tokio::time::Instant) -> bool {
+        if now.duration_since(self.window_start) >= WS_CONTROL_WINDOW {
+            self.window_start = now;
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count <= MAX_WS_CONTROL_PER_WINDOW
+    }
+}
+
+struct WsReader {
+    rd: WsSource,
+    wr: Arc<tokio::sync::Mutex<WsSinkState>>,
+    ctrl_limiter: ControlRateLimiter,
+}
+
+impl ReliableReader for WsReader {
+    fn read_frame<'a>(
+        &'a mut self,
+        dst: &'a mut Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), SignalError>> {
+        Box::pin(async move {
+            loop {
+                match self.rd.next().await {
+                    Some(Ok(Message::Binary(b))) => {
+                        if b.is_empty() || b.len() > MAX_MESSAGE_BYTES {
+                            return Err(SignalError::InvalidFrameLength(b.len()));
+                        }
+                        dst.clear();
+                        dst.extend_from_slice(&b);
+                        return Ok(());
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        if !self.ctrl_limiter.allow() {
+                            return Err(SignalError::Transport(
+                                "ws control frame rate exceeded".into(),
+                            ));
+                        }
+                        let mut w = self.wr.lock().await;
+                        if !w.poisoned {
+                            let res =
+                                tokio::time::timeout(WRITE_TIMEOUT, w.sink.send(Message::Pong(p)))
+                                    .await;
+                            if !matches!(res, Ok(Ok(()))) {
+                                w.poisoned = true;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        if !self.ctrl_limiter.allow() {
+                            return Err(SignalError::Transport(
+                                "ws control frame rate exceeded".into(),
+                            ));
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => return Err(SignalError::Eof),
+                    Some(Ok(other)) => {
+                        let (kind, len) = match &other {
+                            Message::Text(t) => ("Text", t.len()),
+                            Message::Binary(b) => ("Binary", b.len()),
+                            Message::Ping(p) => ("Ping", p.len()),
+                            Message::Pong(p) => ("Pong", p.len()),
+                            Message::Close(_) => ("Close", 0),
+                            Message::Frame(f) => ("Frame", f.payload().len()),
+                        };
+                        return Err(SignalError::Transport(format!(
+                            "unexpected ws message {kind} ({len} bytes)"
+                        )));
+                    }
+                    Some(Err(e)) => return Err(SignalError::Transport(e.to_string())),
+                }
+            }
+        })
+    }
+}
+
+struct WsWriter {
+    wr: Arc<tokio::sync::Mutex<WsSinkState>>,
+}
+
+impl ReliableWriter for WsWriter {
+    fn write_frame<'a>(&'a mut self, frame: &'a [u8]) -> BoxFuture<'a, Result<(), SignalError>> {
+        Box::pin(async move {
+            if frame.is_empty() || frame.len() > MAX_MESSAGE_BYTES {
+                return Err(SignalError::InvalidFrameLength(frame.len()));
+            }
+            let mut w = self.wr.lock().await;
+            if w.poisoned {
+                return Err(SignalError::Transport(
+                    "ws writer invalidated by interrupted write".into(),
+                ));
+            }
+            w.poisoned = true;
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT,
+                w.sink.send(Message::Binary(Bytes::copy_from_slice(frame))),
+            )
+            .await
+            .map_err(|_| SignalError::Timeout)?
+            .map_err(|e| SignalError::Transport(e.to_string()));
+            if res.is_ok() {
+                w.poisoned = false;
+            }
+            res
+        })
+    }
+
+    fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut w = self.wr.lock().await;
+            let _ = tokio::time::timeout(WRITE_TIMEOUT, w.sink.close()).await;
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleave_addrs_alternates_and_caps() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+
+        // Preserves initial family (IPv6 first) and alternates v6/v4, capping at 4.
+        let out = interleave_addrs(vec![
+            a("[::1]:443"),
+            a("[::2]:443"),
+            a("[::3]:443"),
+            a("127.0.0.1:443"),
+            a("127.0.0.2:443"),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                a("[::1]:443"),
+                a("127.0.0.1:443"),
+                a("[::2]:443"),
+                a("127.0.0.2:443"),
+            ]
+        );
+
+        // Preserves initial family (IPv4 first).
+        let out = interleave_addrs(vec![a("127.0.0.1:443"), a("127.0.0.2:443"), a("[::1]:443")]);
+        assert_eq!(
+            out,
+            vec![a("127.0.0.1:443"), a("[::1]:443"), a("127.0.0.2:443")]
+        );
+
+        // Single-family list keeps order and caps at 4.
+        let out = interleave_addrs(vec![
+            a("127.0.0.1:443"),
+            a("127.0.0.2:443"),
+            a("127.0.0.3:443"),
+            a("127.0.0.4:443"),
+            a("127.0.0.5:443"),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                a("127.0.0.1:443"),
+                a("127.0.0.2:443"),
+                a("127.0.0.3:443"),
+                a("127.0.0.4:443"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_control_rate_limiter_allows_periodic_and_blocks_burst() {
+        let mut rl = ControlRateLimiter::new();
+        let base = rl.window_start;
+        // 17 periodic pings spaced 100ms apart (1.6s total) are allowed across windows.
+        for i in 0..17u64 {
+            assert!(rl.allow_at(base + Duration::from_millis(i * 100)));
+        }
+        // In a fresh window, a burst of 17 pings rejects the 17th immediately.
+        let burst_start = base + Duration::from_secs(3);
+        for _ in 0..MAX_WS_CONTROL_PER_WINDOW {
+            assert!(rl.allow_at(burst_start));
+        }
+        assert!(!rl.allow_at(burst_start));
+    }
+
+    #[tokio::test]
+    async fn tunnel_writer_strictly_prioritizes_signaling_and_drops_overflow_media() {
+        struct GatedWriter {
+            gate: Arc<tokio::sync::Notify>,
+            first_started: Arc<tokio::sync::Notify>,
+            first: bool,
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+            closed: Arc<AtomicBool>,
+        }
+        impl ReliableWriter for GatedWriter {
+            fn write_frame<'a>(
+                &'a mut self,
+                frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                let frame = frame.to_vec();
+                Box::pin(async move {
+                    if self.first {
+                        self.first = false;
+                        self.first_started.notify_one();
+                        self.gate.notified().await;
+                    }
+                    self.written.lock().unwrap().push(frame);
+                    Ok(())
+                })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    self.closed.store(true, Ordering::Release);
+                })
+            }
+        }
+        struct NopReader;
+        impl ReliableReader for NopReader {
+            fn read_frame<'a>(
+                &'a mut self,
+                _dst: &'a mut Vec<u8>,
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Err(SignalError::Eof) })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (mut link, tunnel) = TunnelMediaConn::wrap(ReliableLink {
+            transport: "tcp",
+            reader: Box::new(NopReader),
+            writer: Box::new(GatedWriter {
+                gate: Arc::clone(&gate),
+                first_started: Arc::clone(&first_started),
+                first: true,
+                written: Arc::clone(&written),
+                closed: Arc::clone(&closed),
+            }),
+        });
+        assert_eq!(tunnel.max_datagram_size(), Some(MAX_TUNNEL_MEDIA_FRAME));
+
+        // First RTP frame enters the gated writer and pauses.
+        let mut rtp = [0x80u8; 16];
+        rtp[8] = 1;
+        assert!(tunnel.send_rtp(&rtp));
+        first_started.notified().await;
+
+        // Fill the bounded media queue (cap 64); 65th must drop non-blockingly.
+        for i in 0..TUNNEL_MEDIA_QUEUE_CAP {
+            rtp[8] = (i + 2) as u8;
+            assert!(tunnel.send_rtp(&rtp));
+        }
+        assert!(!tunnel.send_rtp(&rtp));
+
+        // Enqueue a signaling frame while all 64 media slots are queued.
+        let sig_frame = vec![0x0au8, 0x02, 0x08, 0x01];
+        let sig_task = tokio::spawn({
+            let sig = sig_frame.clone();
+            async move {
+                link.writer.write_frame(&sig).await.unwrap();
+                link.writer.close().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), sig_task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let got = written.lock().unwrap();
+        assert!(got.len() >= 2);
+        // Frame 0 was the in-flight RTP frame; frame 1 MUST be the signaling frame.
+        assert_eq!(got[0][0], FLOW_RTP as u8);
+        assert_eq!(got[1], sig_frame);
+        assert!(closed.load(Ordering::Acquire));
+        tunnel.close();
+    }
+}
