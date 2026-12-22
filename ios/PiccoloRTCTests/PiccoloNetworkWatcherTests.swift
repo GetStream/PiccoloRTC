@@ -69,13 +69,7 @@ final class NetworkWatcherTests: XCTestCase {
 
         // Rapid back-to-back networkChanged() calls must coalesce within 200ms.
         client.networkChanged()
-        let firstExp = expectation(description: "first timestamp recorded")
-        var firstTs: UInt64 = 0
-        client.engineQueue.async {
-            firstTs = client.core.lastNetworkChangedNs
-            firstExp.fulfill()
-        }
-        wait(for: [firstExp], timeout: 2.0)
+        let firstTs: UInt64 = client.engineQueue.sync { client.core.lastNetworkChangedNs }
         XCTAssertNotEqual(firstTs, 0)
 
         client.networkChanged()

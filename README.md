@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0" /></a>
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/QuicAudioSignalCore-224.8%20KiB-blue" alt="QuicAudioSignalCore 224.8 KiB" />
+  <img src="https://img.shields.io/badge/QuicAudioSignalCore-221.9%20KiB-blue" alt="QuicAudioSignalCore 221.9 KiB" />
   <img src="https://img.shields.io/badge/PiccoloOpusCore-345.2%20KiB-blue" alt="PiccoloOpusCore 345.2 KiB" />
 </p>
 
@@ -20,7 +20,7 @@ It exists because a voice call does not need all of WebRTC. A client that only e
 
 ## Highlights
 
-- **Tiny.** The iOS signaling core is a 224.8 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
+- **Tiny.** The iOS signaling core is a 221.9 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
 - **1-RTT join and resume.** One `Attach` message carries the join (or resume) and the subscription set, so there is no offer/answer exchange.
 - **One connection for everything.** Signaling and media share a single QUIC connection: a reliable stream for control, datagrams for media.
 - **Fallback that still carries audio.** If UDP is blocked, the client falls back to TLS/TCP, then WSS, and tunnels media over that same connection.
@@ -267,13 +267,25 @@ Neither platform lets a library keep sockets alive in the background on its own.
 - Start a `NetworkWatcher`. It calls `networkChanged()` when the default network changes or loses an address.
 - The library manifest declares `INTERNET`, `ACCESS_NETWORK_STATE`, `MODIFY_AUDIO_SETTINGS`, and `RECORD_AUDIO`. Requesting `RECORD_AUDIO` at runtime is up to the app.
 
+## TypeScript (Node.js and browser)
+
+`ts/` ships `@getstream/piccolo`, a zero-dependency TypeScript client and media peer with strict types and erasable syntax that runs directly on Node 22.6+, Bun, Deno, or any modern bundler.
+
+- **Node.js (`@getstream/piccolo/node`):** `createNodePeer` / `NodeConnector` using `node:tls` (TLS 1.3, strict verification, optional PEM/DER CA pinning) for TLS/TCP (`ALPN: stream-sfu-v2`) with automatic binary WSS (`/signal/v2`) fallback.
+- **Browser (`@getstream/piccolo/browser`):** `createBrowserPeer` / `WebSocketConnector` plus `BrowserNetworkWatcher` for debounced reconnects on connectivity changes.
+
+```bash
+cd ts && npm test        # unit + Go/Rust golden vector tests
+cd ts && npm run test:e2e # live interop test against examples/showcase/sfu
+```
+
 ## Binary size
 
 Measured on the `ios-arm64` slices checked into this repo. These are static archive sizes, before linking and dead-stripping, and exclude the Swift and Objective-C wrapper sources that SwiftPM compiles into your app.
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols |
 |---|---:|---:|---:|---|
-| `QuicAudioSignalCore.xcframework` | 230,240 B (224.8 KiB) | 102,416 B (100.0 KiB) | 117,228 B (114.5 KiB) | 46, all `_qa_signal_*` |
+| `QuicAudioSignalCore.xcframework` | 227,216 B (221.9 KiB) | 101,575 B (99.2 KiB) | 116,868 B (114.1 KiB) | 46, all `_qa_signal_*` |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` |
 
 Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.
@@ -293,6 +305,8 @@ Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. C
 | `ios/PiccoloRTC` | Swift sources for the `PiccoloRTC` product: `PiccoloClient`, `AudioEngine`, `NetworkWatcher`. |
 | `ios/PiccoloTransportBridge` | Objective-C TLS verification bridge and lock-free audio ring. |
 | `ios/PiccoloRTCTests` | XCTest suite. |
+| `ts/` | Zero-dependency TypeScript client and peer (`@getstream/piccolo`) for Node.js and browsers. |
+| `examples/showcase/` | Dual micro-SFU (Go), iOS SwiftUI app, and zero-build web showcase (`examples/showcase/web`). |
 | `ios/QuicAudioSignalCore.xcframework` | Prebuilt signaling core (device arm64, simulator arm64). |
 | `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | C wrapper (`qa_opus.h`) over libopus and its prebuilt XCFramework. |
 | `tests/c` | Sanitizer harness for the C ABI. |

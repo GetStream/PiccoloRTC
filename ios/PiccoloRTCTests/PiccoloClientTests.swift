@@ -509,8 +509,7 @@ final class PiccoloClientTests: XCTestCase {
         let evName = "welcome"
         let evPayload = Data([UInt8(evName.utf8.count)]) + Data(evName.utf8) + Data("hi".utf8)
         let customFrame = encodeFrame(type: 0x25, payload: evPayload)
-        var coalesced = attachedFrame
-        coalesced.append(customFrame)
+        let coalesced = attachedFrame + customFrame
 
         client.engineQueue.async {
             coalesced.withUnsafeBytes { raw in

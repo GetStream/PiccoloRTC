@@ -1,0 +1,20 @@
+{
+  "name": "@getstream/piccolo",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript Piccolo client and peer for Node.js and browsers",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./browser": "./src/browser.ts",
+    "./node": "./src/node.ts"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "test": "node --test test/proto.test.ts test/wire.test.ts test/rtp_qst1.test.ts test/state_policy.test.ts test/client_peer.test.ts",
+    "test:e2e": "node --test test/showcase_interop.test.ts",
+    "typecheck": "tsc --noEmit"
+  }
+}

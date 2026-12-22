@@ -89,3 +89,15 @@ jobs:
             -destination "platform=iOS Simulator,id=$SIM_ID" \
             OTHER_SWIFT_FLAGS="-strict-concurrency=complete -warnings-as-errors" \
             OTHER_CFLAGS="-Wall -Wextra -Werror"
+
+  typescript:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm test

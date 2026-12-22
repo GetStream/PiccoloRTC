@@ -46,6 +46,16 @@ xcodebuild \
 
 The Xcode project links the local `PiccoloRTC` SwiftPM product at `../../..` and needs no signing team for Simulator builds. Its `Info.plist` limits the ATS HTTP exception strictly to `127.0.0.1` for fetching `/ca.der` and talking to the local control API.
 
+## 3. Open and run the web showcase
+
+Zero dependencies and no build step (Node 22.6+):
+
+```sh
+node examples/showcase/web/server.ts --port 14546 --control http://127.0.0.1:14545
+```
+
+Open `http://127.0.0.1:14546` and click **Join Call**. The dev server strips TypeScript on the fly via `node:module`'s `stripTypeScriptTypes`, proxies `/api/*` to the Go control server, and bridges `/ws?target=...` to the micro-SFU's pinned-CA WSS endpoint. Pass a direct `wss://` URL in the top bar to connect directly to a public-CA SFU via `@getstream/piccolo/browser`.
+
 ## Control HTTP API (`http://127.0.0.1:14545`)
 
 | Method & Path | Request / Response | Purpose |

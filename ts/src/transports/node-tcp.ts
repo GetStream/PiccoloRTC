@@ -1,0 +1,441 @@
+import { Buffer } from "node:buffer";
+import { createHash, randomBytes } from "node:crypto";
+import tls from "node:tls";
+import { PiccoloError } from "../errors.ts";
+import { parseConnectorTarget } from "../policy.ts";
+import { MediaTunnelLink, type ReliableFrameChannel } from "../transport.ts";
+import {
+  ALPN,
+  MAX_MESSAGE_BYTES,
+  TransportKind,
+  TransportMode,
+  WS_PATH,
+  type Connector,
+  type TransportLink,
+} from "../types.ts";
+import { encodeVarintFrame, VarintFrameReader } from "../wire.ts";
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+export interface NodeConnectorOptions {
+  /** `"auto"` tries TLS/TCP (`ALPN: stream-sfu-v2`) then pinned-CA binary WSS (`/signal/v2`). */
+  transportMode?: TransportMode;
+  /** Optional pinned CA certificate(s) as PEM string/Buffer or raw DER Uint8Array. */
+  ca?: string | Uint8Array | ReadonlyArray<string | Uint8Array>;
+  /** Override TLS SNI servername (defaults to target host). */
+  serverName?: string;
+  wsPath?: string;
+  dialTimeoutMs?: number;
+}
+
+function normalizeCa(
+  ca: string | Uint8Array | ReadonlyArray<string | Uint8Array> | undefined,
+): string | Buffer | Array<string | Buffer> | undefined {
+  if (ca === undefined) return undefined;
+  const one = (entry: string | Uint8Array): string | Buffer => {
+    if (typeof entry === "string") return entry;
+    const buf = Buffer.from(entry.buffer, entry.byteOffset, entry.byteLength);
+    // Node `tls.connect` expects PEM rather than raw DER bytes.
+    if (buf[0] === 0x30) {
+      const b64 = buf.toString("base64").replace(/(.{64})/g, "$1\n");
+      return `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
+    }
+    return buf;
+  };
+  return Array.isArray(ca) ? ca.map(one) : one(ca as string | Uint8Array);
+}
+
+function connectTls(
+  host: string,
+  port: number,
+  alpn: string[],
+  serverName: string,
+  ca: string | Buffer | Array<string | Buffer> | undefined,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<tls.TLSSocket> {
+  if (signal.aborted) {
+    return Promise.reject(new PiccoloError("closed", "dial aborted"));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const opts: tls.ConnectionOptions = {
+      host,
+      port,
+      servername: serverName,
+      ALPNProtocols: alpn,
+      minVersion: "TLSv1.3",
+      rejectUnauthorized: true,
+      ...(ca !== undefined ? { ca } : {}),
+    };
+    const socket = tls.connect(opts);
+    socket.setNoDelay(true);
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      socket.removeListener("secureConnect", onSecure);
+      socket.removeListener("error", onErr);
+    };
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(err);
+    };
+    const onAbort = (): void => fail(new PiccoloError("closed", "dial aborted"));
+    const onErr = (err: Error): void => fail(new PiccoloError("transport", err.message, { cause: err }));
+    const onSecure = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(socket);
+    };
+    const timer = setTimeout(
+      () => fail(new PiccoloError("timeout", `TLS dial timed out after ${timeoutMs}ms`)),
+      timeoutMs,
+    );
+    signal.addEventListener("abort", onAbort, { once: true });
+    socket.once("secureConnect", onSecure);
+    socket.once("error", onErr);
+  });
+}
+
+function writeAll(socket: tls.TLSSocket, data: Uint8Array): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (socket.destroyed) {
+      reject(new PiccoloError("closed", "socket destroyed"));
+      return;
+    }
+    socket.write(data, (err) => {
+      if (err) reject(new PiccoloError("transport", err.message, { cause: err }));
+      else resolve();
+    });
+  });
+}
+
+function encodeClientWsFrame(opcode: number, payload: Uint8Array): Uint8Array {
+  const mask = randomBytes(4);
+  const len = payload.length;
+  let hdrLen = 2;
+  if (len >= 126 && len <= 0xffff) hdrLen = 4;
+  else if (len > 0xffff) hdrLen = 10;
+
+  const out = new Uint8Array(hdrLen + 4 + len);
+  out[0] = 0x80 | (opcode & 0x0f);
+  if (len < 126) {
+    out[1] = 0x80 | len;
+  } else if (len <= 0xffff) {
+    out[1] = 0x80 | 126;
+    out[2] = (len >>> 8) & 0xff;
+    out[3] = len & 0xff;
+  } else {
+    out[1] = 0x80 | 127;
+    const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    view.setBigUint64(2, BigInt(len), false);
+  }
+  out.set(mask, hdrLen);
+  const bodyOff = hdrLen + 4;
+  for (let i = 0; i < len; i++) {
+    out[bodyOff + i] = payload[i]! ^ mask[i & 3]!;
+  }
+  return out;
+}
+
+class WsFrameDecoder {
+  private buf = Buffer.alloc(0);
+
+  push(chunk: Buffer): void {
+    if (chunk.length === 0) return;
+    this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
+  }
+
+  next(): { fin: boolean; opcode: number; payload: Uint8Array } | undefined {
+    if (this.buf.length < 2) return undefined;
+    const b0 = this.buf[0]!;
+    const b1 = this.buf[1]!;
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let off = 2;
+
+    if (len === 126) {
+      if (this.buf.length < 4) return undefined;
+      len = this.buf.readUInt16BE(2);
+      off = 4;
+    } else if (len === 127) {
+      if (this.buf.length < 10) return undefined;
+      const big = this.buf.readBigUInt64BE(2);
+      if (big > BigInt(MAX_MESSAGE_BYTES)) {
+        throw new PiccoloError("protocol", `ws frame length ${big} exceeds limit`);
+      }
+      len = Number(big);
+      off = 10;
+    }
+    if (len > MAX_MESSAGE_BYTES) {
+      throw new PiccoloError("protocol", `ws frame length ${len} exceeds limit`);
+    }
+    const maskLen = masked ? 4 : 0;
+    const total = off + maskLen + len;
+    if (this.buf.length < total) return undefined;
+
+    let payload: Uint8Array;
+    if (masked) {
+      const m0 = this.buf[off]!;
+      const m1 = this.buf[off + 1]!;
+      const m2 = this.buf[off + 2]!;
+      const m3 = this.buf[off + 3]!;
+      const mask = [m0, m1, m2, m3];
+      payload = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        payload[i] = this.buf[off + 4 + i]! ^ mask[i & 3]!;
+      }
+    } else {
+      payload = new Uint8Array(this.buf.subarray(off, off + len));
+    }
+    this.buf = this.buf.subarray(total);
+    return { fin, opcode, payload };
+  }
+}
+
+/**
+ * Node.js TLS 1.3 connector supporting:
+ * - TLS/TCP (`ALPN: stream-sfu-v2`) with LEB128 varint framing + media tunnel
+ * - Pinned-CA RFC 6455 binary WSS (`/signal/v2`) + media tunnel
+ * - Strict `rejectUnauthorized: true` and optional PEM/DER CA pinning
+ */
+export class NodeConnector implements Connector {
+  private readonly mode: TransportMode;
+  private readonly ca: string | Buffer | Array<string | Buffer> | undefined;
+  private readonly serverNameOverride: string | undefined;
+  private readonly wsPath: string;
+  private readonly dialTimeoutMs: number;
+
+  constructor(options?: NodeConnectorOptions) {
+    this.mode = options?.transportMode ?? TransportMode.Auto;
+    this.ca = normalizeCa(options?.ca);
+    this.serverNameOverride = options?.serverName;
+    this.wsPath = options?.wsPath ?? WS_PATH;
+    this.dialTimeoutMs = options?.dialTimeoutMs ?? 10_000;
+  }
+
+  async connect(target: string, signal: AbortSignal): Promise<TransportLink> {
+    const parsed = parseConnectorTarget(target, this.wsPath);
+    const serverName = this.serverNameOverride ?? parsed.host;
+    const colon = parsed.hostPort.lastIndexOf(":");
+    const port = Number(parsed.hostPort.slice(colon + 1));
+
+    if (parsed.wsOnly) {
+      throw new PiccoloError("invalid_argument", "plaintext ws:// is refused by NodeConnector");
+    }
+    if (target.toLowerCase().startsWith("wss://") || this.mode === TransportMode.Ws) {
+      return this.dialWss(parsed.host, port, parsed.wsUrl, serverName, signal);
+    }
+    if (this.mode === TransportMode.Tcp) {
+      return this.dialTcp(parsed.host, port, serverName, signal);
+    }
+    try {
+      return await this.dialTcp(parsed.host, port, serverName, signal);
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return this.dialWss(parsed.host, port, parsed.wsUrl, serverName, signal);
+    }
+  }
+
+  private async dialTcp(
+    host: string,
+    port: number,
+    serverName: string,
+    signal: AbortSignal,
+  ): Promise<TransportLink> {
+    const socket = await connectTls(host, port, [ALPN], serverName, this.ca, this.dialTimeoutMs, signal);
+    if (socket.alpnProtocol !== ALPN) {
+      socket.destroy();
+      throw new PiccoloError("protocol", `unexpected ALPN "${socket.alpnProtocol}"`);
+    }
+    const reader = new VarintFrameReader(MAX_MESSAGE_BYTES);
+    let closed = false;
+    const emitClose = (err?: Error): void => {
+      if (closed) return;
+      closed = true;
+      channel.onClose?.(err);
+    };
+    const channel: ReliableFrameChannel = {
+      transport: TransportKind.Tcp,
+      onMessage: undefined,
+      onClose: undefined,
+      send(frame: Uint8Array): Promise<void> {
+        return writeAll(socket, encodeVarintFrame(frame, MAX_MESSAGE_BYTES));
+      },
+      close(): void {
+        if (!closed) {
+          closed = true;
+          socket.destroy();
+        }
+      },
+    };
+    socket.on("data", (chunk: Buffer) => {
+      try {
+        reader.push(chunk);
+        while (true) {
+          const frame = reader.nextFrame();
+          if (!frame) break;
+          channel.onMessage?.(frame);
+        }
+      } catch (err) {
+        const e = err instanceof Error ? err : new PiccoloError("protocol", String(err));
+        socket.destroy();
+        emitClose(e);
+      }
+    });
+    socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
+    socket.on("close", () => emitClose());
+    return new MediaTunnelLink(channel);
+  }
+
+  private async dialWss(
+    host: string,
+    port: number,
+    wsUrl: string,
+    serverName: string,
+    signal: AbortSignal,
+  ): Promise<TransportLink> {
+    const u = new URL(wsUrl);
+    const path = `${u.pathname}${u.search}`;
+    const socket = await connectTls(
+      host,
+      port,
+      ["http/1.1"],
+      serverName,
+      this.ca,
+      this.dialTimeoutMs,
+      signal,
+    );
+    const wsKey = randomBytes(16).toString("base64");
+    const expectedAccept = createHash("sha1").update(wsKey + WS_GUID).digest("base64");
+    const req =
+      `GET ${path} HTTP/1.1\r\n` +
+      `Host: ${u.host}\r\n` +
+      `Upgrade: websocket\r\n` +
+      `Connection: Upgrade\r\n` +
+      `Sec-WebSocket-Key: ${wsKey}\r\n` +
+      `Sec-WebSocket-Version: 13\r\n\r\n`;
+
+    const leftover = await new Promise<Buffer>((resolve, reject) => {
+      let headerBuf = Buffer.alloc(0);
+      let settled = false;
+      const fail = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        socket.destroy();
+        reject(err);
+      };
+      const onData = (chunk: Buffer): void => {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const idx = headerBuf.indexOf("\r\n\r\n");
+        if (idx < 0) {
+          if (headerBuf.length > 16 * 1024) {
+            fail(new PiccoloError("protocol", "websocket upgrade header too large"));
+          }
+          return;
+        }
+        const rawHdr = headerBuf.subarray(0, idx).toString("latin1");
+        const rest = headerBuf.subarray(idx + 4);
+        const lines = rawHdr.split("\r\n");
+        if (!/^HTTP\/1\.1 101\b/.test(lines[0] ?? "")) {
+          fail(new PiccoloError("transport", `websocket upgrade rejected: ${lines[0] ?? ""}`));
+          return;
+        }
+        const headers = new Map<string, string>();
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i]!;
+          const c = line.indexOf(":");
+          if (c > 0) {
+            headers.set(line.slice(0, c).trim().toLowerCase(), line.slice(c + 1).trim());
+          }
+        }
+        if (headers.get("sec-websocket-accept") !== expectedAccept) {
+          fail(new PiccoloError("protocol", "invalid Sec-WebSocket-Accept"));
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(rest);
+      };
+      const onErr = (err: Error): void => fail(new PiccoloError("transport", err.message, { cause: err }));
+      const onClose = (): void => fail(new PiccoloError("transport", "socket closed during ws upgrade"));
+      const onAbort = (): void => fail(new PiccoloError("closed", "dial aborted"));
+      const timer = setTimeout(
+        () => fail(new PiccoloError("timeout", "websocket upgrade timed out")),
+        this.dialTimeoutMs,
+      );
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        socket.removeListener("data", onData);
+        socket.removeListener("error", onErr);
+        socket.removeListener("close", onClose);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      socket.on("data", onData);
+      socket.once("error", onErr);
+      socket.once("close", onClose);
+      socket.write(req);
+    });
+
+    const decoder = new WsFrameDecoder();
+    let closed = false;
+    const emitClose = (err?: Error): void => {
+      if (closed) return;
+      closed = true;
+      channel.onClose?.(err);
+    };
+    const channel: ReliableFrameChannel = {
+      transport: TransportKind.Ws,
+      onMessage: undefined,
+      onClose: undefined,
+      send(frame: Uint8Array): Promise<void> {
+        return writeAll(socket, encodeClientWsFrame(0x2, frame));
+      },
+      close(): void {
+        if (closed) return;
+        closed = true;
+        if (!socket.destroyed) {
+          socket.write(encodeClientWsFrame(0x8, new Uint8Array([0x03, 0xe8])));
+          socket.end();
+        }
+      },
+    };
+    const handleChunk = (chunk: Buffer): void => {
+      try {
+        decoder.push(chunk);
+        while (true) {
+          const f = decoder.next();
+          if (!f) break;
+          if (f.opcode === 0x2) {
+            if (!f.fin) throw new PiccoloError("protocol", "fragmented ws frames unsupported");
+            channel.onMessage?.(f.payload);
+          } else if (f.opcode === 0x9) {
+            if (!socket.destroyed) socket.write(encodeClientWsFrame(0xa, f.payload));
+          } else if (f.opcode === 0x8) {
+            socket.end();
+            emitClose();
+            return;
+          }
+        }
+      } catch (err) {
+        const e = err instanceof Error ? err : new PiccoloError("protocol", String(err));
+        socket.destroy();
+        emitClose(e);
+      }
+    };
+    socket.on("data", handleChunk);
+    socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
+    socket.on("close", () => emitClose());
+    if (leftover.length > 0) handleChunk(leftover);
+    return new MediaTunnelLink(channel);
+  }
+}

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PiccoloRTC — Web Showcase</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="state-dot"></span>
+        <h1>PiccoloRTC Web</h1>
+        <span class="pill" id="state-pill">idle</span>
+        <span class="meta" id="conn-meta">—</span>
+      </div>
+      <div class="controls">
+        <input id="name-input" type="text" value="Web Guest" placeholder="Display name" />
+        <input id="url-override" type="text" placeholder="Optional direct wss:// URL" />
+        <button id="join-btn" class="primary">Join Call</button>
+        <button id="leave-btn" disabled>Leave</button>
+      </div>
+    </header>
+
+    <main class="grid">
+      <section class="card">
+        <h2>Audio &amp; Mic</h2>
+        <div class="row">
+          <button id="play-toggle">Enable Speaker</button>
+          <button id="mic-btn" disabled>Publish Mic</button>
+          <button id="mute-btn" disabled>Mute</button>
+        </div>
+        <div class="meter-wrap">
+          <span>Downlink</span>
+          <div class="meter"><div id="rx-meter" class="meter-fill"></div></div>
+          <span class="mono" id="rx-stats">0 pkt</span>
+        </div>
+        <p class="hint" id="codec-hint">Checking WebCodecs Opus support…</p>
+      </section>
+
+      <section class="card">
+        <h2>Cluster &amp; Migration</h2>
+        <div id="nodes-list" class="nodes"></div>
+      </section>
+
+      <section class="card span-2">
+        <h2>Participants &amp; Moderation</h2>
+        <div id="participants-list" class="participants"></div>
+      </section>
+
+      <section class="card">
+        <h2>Permissions</h2>
+        <div class="row">
+          <button id="req-mic-btn" disabled>Request Mic Access</button>
+        </div>
+        <div id="pending-perms" class="list"></div>
+      </section>
+
+      <section class="card">
+        <h2>Events &amp; Quality</h2>
+        <form id="chat-form" class="row">
+          <input id="chat-input" type="text" placeholder="Send chat.message to Aria…" />
+          <button type="submit" id="chat-btn" disabled>Send</button>
+        </form>
+        <div class="row">
+          <button class="react-btn" data-emoji="🔥" disabled>🔥</button>
+          <button class="react-btn" data-emoji="🎉" disabled>🎉</button>
+          <button class="react-btn" data-emoji="👏" disabled>👏</button>
+          <button id="large-ev-btn" disabled>Send 48 KiB Event</button>
+        </div>
+        <div class="row quality-row">
+          <span class="hint">Quality:</span>
+          <button class="q-btn" data-level="excellent">Excellent</button>
+          <button class="q-btn" data-level="good">Good</button>
+          <button class="q-btn" data-level="fair">Fair</button>
+          <button class="q-btn" data-level="poor">Poor</button>
+        </div>
+      </section>
+
+      <section class="card span-2">
+        <h2>Event Timeline</h2>
+        <div id="timeline" class="timeline mono"></div>
+      </section>
+    </main>
+
+    <script type="module" src="/app.ts"></script>
+  </body>
+</html>

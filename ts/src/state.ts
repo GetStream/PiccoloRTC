@@ -1,0 +1,404 @@
+import { PiccoloError } from "./errors.ts";
+import {
+  CodecId,
+  MAX_PENDING_BYTES,
+  MAX_PENDING_CHUNKS,
+  MAX_TRACKED_PARTICIPANTS,
+  MAX_TRACKED_RECEIVERS,
+  type Attached,
+  type CallSnapshot,
+  type CallState,
+  type CallStateDelta,
+  type InboundTrack,
+  type InboundTracks,
+  type Participant,
+  type ParticipantView,
+  type ResolvedMediaRoute,
+  type Track,
+  type TrackRoute,
+} from "./types.ts";
+
+export function validateAttached(att: Attached): void {
+  if (!att.sessionId) throw new PiccoloError("protocol", "empty attached session_id");
+  if (att.epoch === 0) throw new PiccoloError("protocol", "zero attached epoch");
+  if (att.selfParticipantId === 0) throw new PiccoloError("protocol", "zero self_participant_id");
+}
+
+function estimateCallStateBytes(cs: CallState): number {
+  let bytes = 64 + (cs.pins?.length ?? 0) * 4 + cs.removedParticipantIds.length * 4;
+  for (const p of cs.participants) {
+    bytes += 96 + p.userId.length + p.sessionId.length;
+    if (p.tracks) {
+      for (const tr of p.tracks) {
+        bytes += 48 + tr.encodings.length * 48 + tr.layers.length * 48;
+      }
+    }
+    if (p.metadata) {
+      bytes +=
+        (p.metadata.name?.length ?? 0) +
+        (p.metadata.image?.length ?? 0) +
+        (p.metadata.custom?.length ?? 0) +
+        p.metadata.roles.reduce((n, r) => n + 16 + r.length, 0);
+    }
+  }
+  return bytes;
+}
+
+export type ApplyResult =
+  | { outcome: "incomplete"; epochChanged: boolean }
+  | { outcome: "committed"; epochChanged: boolean; delta: CallStateDelta; snapshot: CallSnapshot }
+  | { outcome: "resync_needed"; epochChanged: boolean };
+
+interface PendingSeq {
+  epoch: number;
+  version: number;
+  isSnapshot: boolean;
+  truncated: boolean;
+  nextChunkIndex: number;
+  bytes: number;
+  chunks: CallState[];
+}
+
+/** Materialized `CallStateStore` with atomic multi-chunk commit semantics and O(1) lookup. */
+export class CallStateStore {
+  sessionId = "";
+  selfParticipantId = 0;
+  epoch = 0;
+  version = 0;
+  truncated = false;
+  total = 0;
+  anonymous = 0;
+  private pins: number[] = [];
+  private readonly byId = new Map<number, ParticipantView>();
+  private readonly bySession = new Map<string, number>();
+  private readonly inboundById = new Map<number, InboundTrack>();
+  private readonly ssrcIndex = new Map<number, TrackRoute>();
+  private pending: PendingSeq | undefined;
+  private hasSnapshot = false;
+
+  resetForEpoch(epoch: number, sessionId?: string, selfParticipantId?: number): void {
+    if (sessionId !== undefined) this.sessionId = sessionId;
+    if (selfParticipantId !== undefined) this.selfParticipantId = selfParticipantId;
+    if (this.epoch !== epoch) {
+      this.epoch = epoch;
+      this.version = 0;
+      this.truncated = false;
+      this.total = 0;
+      this.anonymous = 0;
+      this.pins = [];
+      this.byId.clear();
+      this.bySession.clear();
+      this.inboundById.clear();
+      this.ssrcIndex.clear();
+      this.pending = undefined;
+      this.hasSnapshot = false;
+    }
+  }
+
+  apply(cs: CallState): ApplyResult {
+    if (cs.epoch === 0) return { outcome: "resync_needed", epochChanged: false };
+    let epochChanged = false;
+    if (this.epoch !== 0 && cs.epoch < this.epoch) {
+      return { outcome: "incomplete", epochChanged: false };
+    }
+    if (cs.epoch > this.epoch) {
+      if (!cs.isSnapshot) {
+        return { outcome: "resync_needed", epochChanged: true };
+      }
+      this.resetForEpoch(cs.epoch);
+      epochChanged = true;
+    }
+    if (!cs.isSnapshot && !this.hasSnapshot) {
+      return { outcome: "resync_needed", epochChanged };
+    }
+    if (this.hasSnapshot && !cs.isSnapshot && cs.version <= this.version) {
+      return { outcome: "incomplete", epochChanged };
+    }
+    if (this.hasSnapshot && cs.isSnapshot && cs.version < this.version) {
+      return { outcome: "incomplete", epochChanged };
+    }
+    if (!this.pending) {
+      if (cs.chunkIndex !== 0) {
+        return { outcome: "resync_needed", epochChanged };
+      }
+      this.pending = {
+        epoch: cs.epoch,
+        version: cs.version,
+        isSnapshot: cs.isSnapshot,
+        truncated: cs.truncated,
+        nextChunkIndex: 0,
+        bytes: 0,
+        chunks: [],
+      };
+    } else if (
+      this.pending.epoch !== cs.epoch ||
+      this.pending.version !== cs.version ||
+      this.pending.isSnapshot !== cs.isSnapshot ||
+      this.pending.nextChunkIndex !== cs.chunkIndex
+    ) {
+      if (cs.isSnapshot && cs.chunkIndex === 0) {
+        this.pending = {
+          epoch: cs.epoch,
+          version: cs.version,
+          isSnapshot: true,
+          truncated: cs.truncated,
+          nextChunkIndex: 0,
+          bytes: 0,
+          chunks: [],
+        };
+      } else {
+        this.pending = undefined;
+        return { outcome: "resync_needed", epochChanged };
+      }
+    }
+
+    const est = estimateCallStateBytes(cs);
+    if (
+      this.pending.chunks.length >= MAX_PENDING_CHUNKS ||
+      this.pending.bytes + est > MAX_PENDING_BYTES
+    ) {
+      this.pending = undefined;
+      return { outcome: "resync_needed", epochChanged };
+    }
+    this.pending.chunks.push(cs);
+    this.pending.bytes += est;
+    this.pending.nextChunkIndex++;
+    if (cs.truncated) this.pending.truncated = true;
+    if (cs.moreChunks) {
+      return { outcome: "incomplete", epochChanged };
+    }
+
+    const seq = this.pending;
+    this.pending = undefined;
+    return this.commit(seq, epochChanged);
+  }
+
+  private commit(seq: PendingSeq, epochChanged: boolean): ApplyResult {
+    const upserted: ParticipantView[] = [];
+    const removed: number[] = [];
+    let pinsChanged = false;
+
+    if (seq.isSnapshot) {
+      this.byId.clear();
+      this.bySession.clear();
+      this.pins = [];
+      this.total = 0;
+      this.anonymous = 0;
+      this.truncated = seq.truncated;
+      this.hasSnapshot = true;
+    }
+
+    for (const chunk of seq.chunks) {
+      if (chunk.participantCount) {
+        this.total = chunk.participantCount.total;
+        this.anonymous = chunk.participantCount.anonymous;
+      }
+      if (chunk.pins !== undefined) {
+        this.pins = chunk.pins.slice();
+        pinsChanged = true;
+      }
+      for (const pid of chunk.removedParticipantIds) {
+        const prev = this.byId.get(pid);
+        if (prev) {
+          this.byId.delete(pid);
+          if (prev.sessionId && this.bySession.get(prev.sessionId) === pid) {
+            this.bySession.delete(prev.sessionId);
+          }
+          removed.push(pid);
+        }
+      }
+      for (const p of chunk.participants) {
+        const view = this.mergeParticipant(p);
+        upserted.push(view);
+      }
+    }
+
+    if (this.byId.size > MAX_TRACKED_PARTICIPANTS) {
+      return { outcome: "resync_needed", epochChanged };
+    }
+
+    this.version = seq.version;
+    this.epoch = seq.epoch;
+    this.rebuildSsrcIndex();
+
+    const snapshot = this.snapshot();
+    const delta: CallStateDelta = {
+      epoch: this.epoch,
+      version: this.version,
+      isSnapshot: seq.isSnapshot,
+      truncated: this.truncated,
+      total: this.total,
+      anonymous: this.anonymous,
+      pinsChanged,
+      pins: this.pins.slice(),
+      upserted,
+      removed,
+    };
+    return { outcome: "committed", epochChanged, delta, snapshot };
+  }
+
+  private mergeParticipant(p: Participant): ParticipantView {
+    const existing = this.byId.get(p.participantId);
+    if (existing?.sessionId && existing.sessionId !== p.sessionId) {
+      if (this.bySession.get(existing.sessionId) === p.participantId) {
+        this.bySession.delete(existing.sessionId);
+      }
+    }
+    const view: ParticipantView = {
+      participantId: p.participantId,
+      backstage: p.backstage,
+      userId: p.userId || existing?.userId || "",
+      sessionId: p.sessionId || existing?.sessionId || "",
+      tracks: p.tracks !== undefined ? p.tracks : existing?.tracks,
+      metadata: p.metadata !== undefined ? p.metadata : existing?.metadata,
+    };
+    this.byId.set(view.participantId, view);
+    if (view.sessionId) {
+      this.bySession.set(view.sessionId, view.participantId);
+    }
+    return view;
+  }
+
+  applyInboundTracks(it: InboundTracks): void {
+    if (it.isSnapshot) {
+      this.inboundById.clear();
+    }
+    for (const rid of it.removedReceiverIds) {
+      this.inboundById.delete(rid);
+    }
+    for (const tr of it.tracks) {
+      if (this.inboundById.size >= MAX_TRACKED_RECEIVERS && !this.inboundById.has(tr.receiverId)) {
+        continue;
+      }
+      this.inboundById.set(tr.receiverId, tr);
+    }
+    this.rebuildSsrcIndex();
+  }
+
+  private rebuildSsrcIndex(): void {
+    this.ssrcIndex.clear();
+    for (const it of this.inboundById.values()) {
+      if (it.ssrc !== 0) {
+        this.ssrcIndex.set(it.ssrc >>> 0, {
+          participantId: it.participantId,
+          trackId: it.trackId,
+          receiverId: it.receiverId,
+          layerIndex: 0,
+          isRtx: false,
+        });
+      }
+      if (it.rtxSsrc !== 0) {
+        this.ssrcIndex.set(it.rtxSsrc >>> 0, {
+          participantId: it.participantId,
+          trackId: it.trackId,
+          receiverId: it.receiverId,
+          layerIndex: 0,
+          isRtx: true,
+        });
+      }
+    }
+    for (const p of this.byId.values()) {
+      if (!p.tracks) continue;
+      for (const tr of p.tracks) {
+        for (let idx = 0; idx < tr.layers.length; idx++) {
+          const l = tr.layers[idx]!;
+          if (l.ssrc !== 0 && !this.ssrcIndex.has(l.ssrc >>> 0)) {
+            this.ssrcIndex.set(l.ssrc >>> 0, {
+              participantId: p.participantId,
+              trackId: tr.trackId,
+              receiverId: 0,
+              layerIndex: idx,
+              isRtx: false,
+            });
+          }
+          if (l.rtxSsrc && !this.ssrcIndex.has(l.rtxSsrc >>> 0)) {
+            this.ssrcIndex.set(l.rtxSsrc >>> 0, {
+              participantId: p.participantId,
+              trackId: tr.trackId,
+              receiverId: 0,
+              layerIndex: idx,
+              isRtx: true,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  participantById(pid: number): ParticipantView | undefined {
+    return this.byId.get(pid);
+  }
+
+  participantBySession(sessionId: string): ParticipantView | undefined {
+    const pid = this.bySession.get(sessionId);
+    return pid !== undefined ? this.byId.get(pid) : undefined;
+  }
+
+  inboundTrack(receiverId: number): InboundTrack | undefined {
+    return this.inboundById.get(receiverId);
+  }
+
+  inboundTracks(): InboundTrack[] {
+    return [...this.inboundById.values()].sort((a, b) => a.receiverId - b.receiverId);
+  }
+
+  resolveSSRC(ssrc: number): TrackRoute | undefined {
+    return this.ssrcIndex.get(ssrc >>> 0);
+  }
+
+  resolveSSRCMedia(ssrc: number, payloadType: number): ResolvedMediaRoute | undefined {
+    const route = this.ssrcIndex.get(ssrc >>> 0);
+    if (!route) return undefined;
+    const pt = payloadType & 0x7f;
+    const p = this.byId.get(route.participantId);
+    const track: Track | undefined = p?.tracks?.find((t) => t.trackId === route.trackId);
+    let codec: CodecId = pt === 0 ? CodecId.Pcmu : pt === 8 ? CodecId.Pcma : CodecId.Unspecified;
+    let isRed = false;
+    let isRtx = route.isRtx;
+    if (track) {
+      for (const e of track.encodings) {
+        if (e.payloadType === pt) {
+          codec = e.codec;
+          break;
+        }
+        if (e.rtxPayloadType && e.rtxPayloadType === pt) {
+          codec = e.codec;
+          isRtx = true;
+          break;
+        }
+        if (e.redPayloadType && e.redPayloadType === pt) {
+          codec = e.codec;
+          isRed = true;
+          break;
+        }
+      }
+    }
+    if (codec === CodecId.Unspecified && (pt === 96 || pt === 111)) {
+      codec = CodecId.Opus;
+    }
+    return {
+      participantId: route.participantId,
+      trackId: route.trackId,
+      receiverId: route.receiverId,
+      layerIndex: route.layerIndex,
+      isRtx,
+      isRed,
+      trackType: track?.trackType ?? 0,
+      codec,
+      payloadType: pt,
+    };
+  }
+
+  snapshot(): CallSnapshot {
+    const participants = [...this.byId.values()].sort((a, b) => a.participantId - b.participantId);
+    return {
+      epoch: this.epoch,
+      version: this.version,
+      truncated: this.truncated,
+      total: this.total,
+      anonymous: this.anonymous,
+      pins: this.pins.slice(),
+      participants,
+    };
+  }
+}
