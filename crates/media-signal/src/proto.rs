@@ -303,10 +303,9 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(never)]
-    fn read_str(&mut self) -> Result<String, ProtoError> {
+    fn read_str(&mut self) -> Result<&'a str, ProtoError> {
         let b = self.read_bytes()?;
-        let s = core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)?;
-        Ok(String::from(s))
+        core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)
     }
 
     #[inline(never)]
@@ -342,11 +341,25 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(never)]
-    fn str_val(&mut self, wt: u8) -> Result<String, ProtoError> {
+    fn str_val(&mut self, wt: u8) -> Result<&'a str, ProtoError> {
         if wt != WT_BYTES {
             return Err(ProtoError::InvalidWireType(wt));
         }
         self.read_str()
+    }
+
+    #[inline(never)]
+    fn read_str_into(
+        &mut self,
+        wt: u8,
+        dst: &mut String,
+        budget: &mut usize,
+    ) -> Result<(), ProtoError> {
+        let s = self.str_val(wt)?;
+        charge_budget(budget, s.len())?;
+        dst.clear();
+        dst.push_str(s);
+        Ok(())
     }
 
     #[inline(never)]
@@ -1033,26 +1046,10 @@ impl ClientDetails {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.sdk = s;
-                }
-                2 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.sdk_version = s;
-                }
-                3 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.os = s;
-                }
-                4 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.device = s;
-                }
+                1 => r.read_str_into(wt, &mut self.sdk, budget)?,
+                2 => r.read_str_into(wt, &mut self.sdk_version, budget)?,
+                3 => r.read_str_into(wt, &mut self.os, budget)?,
+                4 => r.read_str_into(wt, &mut self.device, budget)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -1122,16 +1119,8 @@ impl Join {
                     charge_budget(budget, b.len())?;
                     self.token = b.to_vec();
                 }
-                2 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.call_cid = s;
-                }
-                3 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.unified_session_id = s;
-                }
+                2 => r.read_str_into(wt, &mut self.call_cid, budget)?,
+                3 => r.read_str_into(wt, &mut self.unified_session_id, budget)?,
                 4 => {
                     let sub = r.bytes_val(wt)?;
                     self.client_details
@@ -1324,11 +1313,7 @@ impl Attached {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.session_id = s;
-                }
+                1 => r.read_str_into(wt, &mut self.session_id, budget)?,
                 2 => {
                     let b = r.bytes_val(wt)?;
                     charge_budget(budget, b.len())?;
@@ -1588,16 +1573,8 @@ impl Participant {
             match f {
                 1 => self.participant_id = r.u32_val(wt)?,
                 2 => self.backstage = r.bool_val(wt)?,
-                3 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.user_id = s;
-                }
-                4 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.session_id = s;
-                }
+                3 => r.read_str_into(wt, &mut self.user_id, budget)?,
+                4 => r.read_str_into(wt, &mut self.session_id, budget)?,
                 5 => {
                     let sub = r.bytes_val(wt)?;
                     self.tracks
@@ -1642,21 +1619,13 @@ impl ParticipantMetadata {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.name = s;
-                }
-                2 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.image = s;
-                }
+                1 => r.read_str_into(wt, &mut self.name, budget)?,
+                2 => r.read_str_into(wt, &mut self.image, budget)?,
                 3 => {
                     check_vec_cap(self.roles.len(), MAX_ROLES_PER_FRAME)?;
                     let s = r.str_val(wt)?;
                     charge_budget(budget, core::mem::size_of::<String>() + s.len())?;
-                    self.roles.push(s);
+                    self.roles.push(String::from(s));
                 }
                 4 => {
                     let b = r.bytes_val(wt)?;
@@ -1771,11 +1740,7 @@ impl Encoding {
                 5 => self.clock_rate = r.u32_val(wt)?,
                 6 => self.channels = r.u32_val(wt)?,
                 7 => self.dtx = r.bool_val(wt)?,
-                8 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.fmtp = s;
-                }
+                8 => r.read_str_into(wt, &mut self.fmtp, budget)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -1819,11 +1784,7 @@ impl Layer {
             match f {
                 1 => self.ssrc = r.fixed32_val(wt)?,
                 2 => self.rtx_ssrc = r.fixed32_val(wt)?,
-                3 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.rid = s;
-                }
+                3 => r.read_str_into(wt, &mut self.rid, budget)?,
                 4 => self.width = r.u32_val(wt)?,
                 5 => self.height = r.u32_val(wt)?,
                 6 => self.fps = r.u32_val(wt)?,
@@ -1885,7 +1846,7 @@ impl PublishOption {
                     check_vec_cap(self.active_rids.len(), MAX_ACTIVE_RIDS_PER_FRAME)?;
                     let s = r.str_val(wt)?;
                     charge_budget(budget, core::mem::size_of::<String>() + s.len())?;
-                    self.active_rids.push(s);
+                    self.active_rids.push(String::from(s));
                 }
                 9 => self.track_id = r.u32_val(wt)?,
                 _ => r.skip(f, wt, depth)?,
@@ -2004,19 +1965,11 @@ impl TrackSubscription {
             match f {
                 1 => self.participant_id = r.u32_val(wt)?,
                 2 => self.track_id = r.u32_val(wt)?,
-                3 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.rid = s;
-                }
+                3 => r.read_str_into(wt, &mut self.rid, budget)?,
                 4 => self.width = r.u32_val(wt)?,
                 5 => self.height = r.u32_val(wt)?,
                 6 => self.max_fps = r.u32_val(wt)?,
-                7 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.session_id = s;
-                }
+                7 => r.read_str_into(wt, &mut self.session_id, budget)?,
                 8 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
                 _ => r.skip(f, wt, depth)?,
             }
@@ -2242,11 +2195,7 @@ impl Migrate {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => {
-                    let s = r.str_val(wt)?;
-                    charge_budget(budget, s.len())?;
-                    self.url = s;
-                }
+                1 => r.read_str_into(wt, &mut self.url, budget)?,
                 2 => {
                     let b = r.bytes_val(wt)?;
                     charge_budget(budget, b.len())?;
@@ -2357,7 +2306,8 @@ impl CustomEvent {
                     }
                     let s = core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)?;
                     charge_budget(budget, s.len())?;
-                    self.name = String::from(s);
+                    self.name.clear();
+                    self.name.push_str(s);
                 }
                 2 => {
                     let b = r.bytes_val(wt)?;
@@ -2365,7 +2315,8 @@ impl CustomEvent {
                         return Err(ProtoError::LimitExceeded);
                     }
                     charge_budget(budget, b.len())?;
-                    self.data = b.to_vec();
+                    self.data.clear();
+                    self.data.extend_from_slice(b);
                 }
                 _ => r.skip(f, wt, depth)?,
             }
@@ -3143,5 +3094,296 @@ mod tests {
             SfuEvent::decode(&buf).unwrap(),
             Some(SfuEvent::CustomEvent(CustomEvent::default()))
         );
+    }
+
+    #[test]
+    fn adversarial_custom_event_session_update_and_call_state() {
+        let wrap_env = |field: u32, body: &[u8]| {
+            let mut out = Vec::with_capacity(body.len() + 16);
+            put_tag(field, WT_BYTES, &mut out);
+            put_varint(body.len() as u64, &mut out);
+            out.extend_from_slice(body);
+            out
+        };
+
+        // 1. CustomEvent exact boundary matrix: empty, 64B, 65B, invalid UTF-8, 4096B, 4097B, 1100B, 1101B.
+        for (name, data_len, rel_ok, unrel_ok, wire_res) in [
+            ("", 0usize, false, false, true),
+            ("n", 1100, true, true, true),
+            ("n", 1101, true, false, true),
+            ("n", 4096, true, false, true),
+            ("n", 4097, false, false, false),
+            (&"a".repeat(64), 0, true, true, true),
+            (&"a".repeat(64), 4096, true, false, true),
+            (&"a".repeat(65), 0, false, false, false),
+        ] {
+            let data = vec![0x5a; data_len];
+            assert_eq!(validate_custom_event(name, &data, true), rel_ok);
+            assert_eq!(validate_custom_event(name, &data, false), unrel_ok);
+            let mut raw = Vec::new();
+            SfuEvent::CustomEvent(CustomEvent {
+                name: name.into(),
+                data: data.clone(),
+            })
+            .encode_frame_into(&mut raw)
+            .unwrap();
+            let dec = SfuEvent::decode(&raw);
+            if wire_res {
+                assert_eq!(
+                    dec,
+                    Ok(Some(SfuEvent::CustomEvent(CustomEvent {
+                        name: name.into(),
+                        data,
+                    })))
+                );
+            } else {
+                assert_eq!(dec, Err(ProtoError::LimitExceeded));
+            }
+        }
+
+        // Invalid UTF-8 in CustomEvent.name (both SfuEvent and SfuRequest).
+        let mut bad_ce_utf8 = Vec::new();
+        put_bytes_field(1, &[0xc3, 0x28], &mut bad_ce_utf8);
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(7, &bad_ce_utf8)),
+            Err(ProtoError::InvalidUtf8)
+        );
+        assert_eq!(
+            SfuRequest::decode(&wrap_env(5, &bad_ce_utf8)),
+            Err(ProtoError::InvalidUtf8)
+        );
+
+        // Split/merged repeated fields inside CustomEvent and across repeated envelopes (last-wins).
+        let mut inner_rep = Vec::new();
+        put_str_field(1, "first", &mut inner_rep);
+        put_bytes_field(2, b"aaa", &mut inner_rep);
+        put_str_field(1, "second", &mut inner_rep);
+        put_bytes_field(2, b"bb", &mut inner_rep);
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(7, &inner_rep)),
+            Ok(Some(SfuEvent::CustomEvent(CustomEvent {
+                name: "second".into(),
+                data: b"bb".to_vec(),
+            })))
+        );
+
+        let mut split_env = Vec::new();
+        let mut part1 = Vec::new();
+        put_str_field(1, "part-name", &mut part1);
+        put_bytes_field(2, b"old", &mut part1);
+        let mut part2 = Vec::new();
+        put_bytes_field(2, b"new-payload", &mut part2);
+        split_env.extend_from_slice(&wrap_env(7, &part1));
+        split_env.extend_from_slice(&wrap_env(7, &part2));
+        assert_eq!(
+            SfuEvent::decode(&split_env),
+            Ok(Some(SfuEvent::CustomEvent(CustomEvent {
+                name: "part-name".into(),
+                data: b"new-payload".to_vec(),
+            })))
+        );
+
+        // Overlong name followed by valid name in repeated field must still reject.
+        let mut bad_then_good = Vec::new();
+        put_str_field(
+            1,
+            &"z".repeat(MAX_CUSTOM_EVENT_NAME + 1),
+            &mut bad_then_good,
+        );
+        put_str_field(1, "ok", &mut bad_then_good);
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(7, &bad_then_good)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // Overlong data followed by valid data across split envelopes must still reject.
+        let mut bad_data_env = Vec::new();
+        let mut d1 = Vec::new();
+        put_bytes_field(2, &vec![1u8; MAX_CUSTOM_EVENT_DATA + 1], &mut d1);
+        let mut d2 = Vec::new();
+        put_bytes_field(2, b"ok", &mut d2);
+        bad_data_env.extend_from_slice(&wrap_env(5, &d1));
+        bad_data_env.extend_from_slice(&wrap_env(5, &d2));
+        assert_eq!(
+            SfuRequest::decode(&bad_data_env),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // 2. SessionUpdate split/merged envelopes, caps, and unknown wire types.
+        let mut su1 = Vec::new();
+        SessionUpdate {
+            grants: Some(CallGrants {
+                can_publish_audio: true,
+                ..Default::default()
+            }),
+            remote_mutes: vec![RemoteMute {
+                track_id: 1,
+                reason: TrackUnpublishReason::UserMuted,
+            }],
+            resume_token: b"tok-1".to_vec(),
+            resume_ttl_seconds: 30,
+            ..Default::default()
+        }
+        .encode_into(&mut su1);
+        let mut su2 = Vec::new();
+        SessionUpdate {
+            grants: Some(CallGrants {
+                can_publish_video: true,
+                ..Default::default()
+            }),
+            publish_options: Some(PublishOptionList::default()),
+            remote_mutes: vec![RemoteMute {
+                track_id: 2,
+                reason: TrackUnpublishReason::Moderation,
+            }],
+            inbound_tracks: Some(InboundTracks {
+                is_snapshot: true,
+                tracks: vec![InboundTrack {
+                    receiver_id: 7,
+                    participant_id: 3,
+                    track_id: 9,
+                    ssrc: 0x1111,
+                    ..Default::default()
+                }],
+                removed_receiver_ids: vec![4],
+            }),
+            resume_token: b"tok-2".to_vec(),
+            resume_ttl_seconds: 60,
+        }
+        .encode_into(&mut su2);
+        let mut merged_su = wrap_env(3, &su1);
+        merged_su.extend_from_slice(&wrap_env(3, &su2));
+        let Some(SfuEvent::SessionUpdate(su)) = SfuEvent::decode(&merged_su).unwrap() else {
+            panic!("expected SessionUpdate");
+        };
+        assert!(su.grants.unwrap().can_publish_audio && su.grants.unwrap().can_publish_video);
+        assert_eq!(su.publish_options, Some(PublishOptionList::default()));
+        assert_eq!(su.remote_mutes.len(), 2);
+        assert_eq!(su.inbound_tracks.unwrap().removed_receiver_ids, vec![4]);
+        assert_eq!(su.resume_token, b"tok-2");
+        assert_eq!(su.resume_ttl_seconds, 60);
+
+        // SessionUpdate remote_mutes cap boundary.
+        let mut mute_bomb = Vec::new();
+        for _ in 0..=MAX_REMOTE_MUTES_PER_FRAME {
+            put_tag(3, WT_BYTES, &mut mute_bomb);
+            mute_bomb.push(0);
+        }
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(3, &mute_bomb)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // SessionUpdate publish_options cap boundary.
+        let mut po_list = Vec::new();
+        for _ in 0..=MAX_PUBLISH_OPTIONS_PER_FRAME {
+            put_tag(1, WT_BYTES, &mut po_list);
+            po_list.push(0);
+        }
+        let su_po = wrap_env(2, &po_list);
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(3, &su_po)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // 3. CallState split/merged envelopes and pre-budget oversized string rejection.
+        let mut cs1 = Vec::new();
+        CallState {
+            epoch: 3,
+            version: 1,
+            is_snapshot: true,
+            removed_participant_ids: vec![5],
+            pins: Some(PinList::default()),
+            ..Default::default()
+        }
+        .encode_into(&mut cs1);
+        let mut cs2 = Vec::new();
+        CallState {
+            epoch: 3,
+            version: 2,
+            removed_participant_ids: vec![6],
+            participants: vec![Participant {
+                participant_id: 1,
+                user_id: "u1".into(),
+                session_id: "s1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_into(&mut cs2);
+        let mut merged_cs = wrap_env(2, &cs1);
+        merged_cs.extend_from_slice(&wrap_env(2, &cs2));
+        let Some(SfuEvent::CallState(cs)) = SfuEvent::decode(&merged_cs).unwrap() else {
+            panic!("expected CallState");
+        };
+        assert_eq!((cs.epoch, cs.version, cs.is_snapshot), (3, 2, true));
+        assert_eq!(cs.removed_participant_ids, vec![5, 6]);
+        assert_eq!(cs.pins, Some(PinList::default()));
+        assert_eq!(cs.participants.len(), 1);
+
+        // Oversized string exceeding MAX_DECODED_BYTES_PER_FRAME fails before String allocation.
+        let mut huge_str_field = Vec::with_capacity(MAX_DECODED_BYTES_PER_FRAME + 32);
+        put_tag(1, WT_BYTES, &mut huge_str_field);
+        put_varint(
+            (MAX_DECODED_BYTES_PER_FRAME + 1) as u64,
+            &mut huge_str_field,
+        );
+        huge_str_field.resize(huge_str_field.len() + MAX_DECODED_BYTES_PER_FRAME + 1, b'x');
+        assert_eq!(
+            SfuEvent::decode(&wrap_env(4, &huge_str_field)),
+            Err(ProtoError::LimitExceeded)
+        );
+
+        // 4. Seeded xorshift fuzz targeting CustomEvent, SessionUpdate, CallState, deep groups & unknown wire types.
+        let mut state: u64 = 0x51a7_c0de_1234_5678;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut scratch = Vec::with_capacity(256);
+        for i in 0..4_000usize {
+            scratch.clear();
+            let env_field = match i % 3 {
+                0 => 7u32, // CustomEvent
+                1 => 3u32, // SessionUpdate
+                _ => 2u32, // CallState
+            };
+            let mut body = Vec::new();
+            let n = (next() as usize % 8) + 1;
+            for _ in 0..n {
+                let f = match next() % 6 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 3,
+                    3 => 9,
+                    4 => 10,
+                    _ => 99 + (next() as u32 % 8),
+                };
+                let wt = (next() & 0x07) as u8;
+                put_tag(f, wt, &mut body);
+                match wt {
+                    WT_VARINT => put_varint(next(), &mut body),
+                    WT_FIXED64 => body.extend_from_slice(&next().to_le_bytes()),
+                    WT_BYTES => {
+                        let len = (next() as usize) % 90;
+                        put_varint(len as u64, &mut body);
+                        for _ in 0..len {
+                            body.push(next() as u8);
+                        }
+                    }
+                    WT_FIXED32 => body.extend_from_slice(&(next() as u32).to_le_bytes()),
+                    _ => {}
+                }
+            }
+            scratch.extend_from_slice(&wrap_env(env_field, &body));
+            if i % 5 == 0 {
+                // Repeat envelope to exercise merge path.
+                scratch.extend_from_slice(&wrap_env(env_field, &body));
+            }
+            let _ = SfuEvent::decode(&scratch);
+            let _ = SfuRequest::decode(&scratch);
+        }
     }
 }

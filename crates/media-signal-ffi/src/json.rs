@@ -120,6 +120,33 @@ impl JsonWriter {
         self.end_arr();
     }
 
+    pub fn kv_base64(&mut self, k: &str, input: &[u8]) {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        self.key(k);
+        self.comma();
+        self.buf.reserve(input.len().div_ceil(3) * 4 + 2);
+        self.buf.push('"');
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            self.buf.push(TBL[b0 >> 2] as char);
+            self.buf.push(TBL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                self.buf.push(TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+            } else {
+                self.buf.push('=');
+            }
+            if chunk.len() > 2 {
+                self.buf.push(TBL[b2 & 0x3f] as char);
+            } else {
+                self.buf.push('=');
+            }
+        }
+        self.buf.push('"');
+        self.need_comma = true;
+    }
+
     fn write_str_raw(&mut self, s: &str) {
         self.buf.push('"');
         for ch in s.chars() {
@@ -139,29 +166,6 @@ impl JsonWriter {
         }
         self.buf.push('"');
     }
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        out.push(TBL[b0 >> 2] as char);
-        out.push(TBL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-        if chunk.len() > 1 {
-            out.push(TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TBL[b2 & 0x3f] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 pub fn close_code_str(code: CloseCode) -> &'static str {
@@ -250,7 +254,7 @@ pub fn format_custom_event(ev: &CustomEvent) -> String {
     w.begin_obj();
     w.kv_str("type", "custom_event");
     w.kv_str("name", &ev.name);
-    w.kv_str("data_b64", &encode_base64(&ev.data));
+    w.kv_base64("data_b64", &ev.data);
     w.end_obj();
     w.finish()
 }
@@ -426,7 +430,7 @@ fn write_participant(w: &mut JsonWriter, p: &ParticipantView) {
             if let Ok(custom) = core::str::from_utf8(&md.custom) {
                 w.kv_str("custom", custom);
             } else {
-                w.kv_str("custom_b64", &encode_base64(&md.custom));
+                w.kv_base64("custom_b64", &md.custom);
             }
         }
         w.end_obj();
@@ -575,7 +579,7 @@ impl<'a> JsonParser<'a> {
         Ok(val)
     }
 
-    fn parse_string(&mut self) -> Result<String, &'static str> {
+    fn parse_string(&mut self, max_len: usize) -> Result<String, &'static str> {
         self.skip_ws();
         if self.next() != Some(b'"') {
             return Err("expected string");
@@ -586,18 +590,18 @@ impl<'a> JsonParser<'a> {
                 b'"' => return Ok(out),
                 b'\\' => {
                     let esc = self.next().ok_or("truncated escape")?;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{08}',
+                        b'f' => '\u{0c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let code = self.parse_hex4()?;
-                            let ch = if (0xd800..=0xdbff).contains(&code) {
+                            if (0xd800..=0xdbff).contains(&code) {
                                 if self.next() != Some(b'\\') || self.next() != Some(b'u') {
                                     return Err("missing low surrogate");
                                 }
@@ -612,14 +616,22 @@ impl<'a> JsonParser<'a> {
                                 return Err("unpaired low surrogate");
                             } else {
                                 char::from_u32(code as u32).ok_or("invalid code point")?
-                            };
-                            out.push(ch);
+                            }
                         }
                         _ => return Err("invalid escape"),
+                    };
+                    if out.len() + ch.len_utf8() > max_len {
+                        return Err("string too long");
                     }
+                    out.push(ch);
                 }
                 0x00..=0x1f => return Err("unescaped control character"),
-                b if b < 0x80 => out.push(b as char),
+                b if b < 0x80 => {
+                    if out.len() >= max_len {
+                        return Err("string too long");
+                    }
+                    out.push(b as char);
+                }
                 b => {
                     let width = if b & 0xe0 == 0xc0 {
                         2
@@ -630,6 +642,9 @@ impl<'a> JsonParser<'a> {
                     } else {
                         return Err("invalid utf-8");
                     };
+                    if out.len() + width > max_len {
+                        return Err("string too long");
+                    }
                     let start = self.pos - 1;
                     let end = start + width;
                     let slice = self.bytes.get(start..end).ok_or("truncated utf-8")?;
@@ -719,11 +734,12 @@ impl<'a> JsonParser<'a> {
 
 /// Strictly parse a JSON object into [`ParsedConfigJson`].
 /// Rejects: trailing garbage, duplicate keys, unknown fields, wrong types,
-/// negative/fractional/overflow integers, invalid UTF-8, and `e2ee: true`.
+/// negative/fractional/overflow integers, invalid UTF-8, oversized keys, and `e2ee: true`.
 pub fn parse_config_json(src: &str) -> Result<ParsedConfigJson, &'static str> {
+    const MAX_KEY_LEN: usize = 64;
     let mut p = JsonParser::new(src);
     let mut cfg = ParsedConfigJson::default();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen_mask: u16 = 0;
 
     p.expect_byte(b'{')?;
     p.skip_ws();
@@ -737,11 +753,27 @@ pub fn parse_config_json(src: &str) -> Result<ParsedConfigJson, &'static str> {
     }
 
     loop {
-        let key = p.parse_string()?;
-        if seen.iter().any(|k| k == &key) {
+        let key = p.parse_string(MAX_KEY_LEN)?;
+        let bit = match key.as_str() {
+            "transport_mode" => 1u16 << 0,
+            "include_metadata" => 1u16 << 1,
+            "e2ee" => 1u16 << 2,
+            "allow_cross_host_migrate" => 1u16 << 3,
+            "has_token_provider" => 1u16 << 4,
+            "wants_state_snapshots" => 1u16 << 5,
+            "wants_state_deltas" => 1u16 << 6,
+            "reconnect_backoff_ms" => 1u16 << 7,
+            "max_backoff_ms" => 1u16 << 8,
+            "max_retries" => 1u16 << 9,
+            "attach_timeout_ms" => 1u16 << 10,
+            "token_timeout_ms" => 1u16 << 11,
+            "codecs" => 1u16 << 12,
+            _ => return Err("unknown field"),
+        };
+        if seen_mask & bit != 0 {
             return Err("duplicate key");
         }
-        seen.push(key.clone());
+        seen_mask |= bit;
         p.expect_byte(b':')?;
         match key.as_str() {
             "transport_mode" => {
@@ -769,7 +801,7 @@ pub fn parse_config_json(src: &str) -> Result<ParsedConfigJson, &'static str> {
             "attach_timeout_ms" => cfg.attach_timeout_ms = p.parse_u32()?,
             "token_timeout_ms" => cfg.token_timeout_ms = p.parse_u32()?,
             "codecs" => cfg.codecs = p.parse_u32_array(32)?,
-            _ => return Err("unknown field"),
+            _ => unreachable!(),
         }
         p.skip_ws();
         match p.next() {

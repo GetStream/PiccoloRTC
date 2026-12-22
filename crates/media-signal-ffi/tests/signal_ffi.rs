@@ -1426,3 +1426,132 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         unsafe { qa_signal_free(h) };
     }
 }
+
+#[test]
+fn strict_json_parser_adversarial_stress() {
+    let assert_reject = |s: &str| {
+        let c = CString::new(s).unwrap();
+        assert!(
+            unsafe { qa_signal_new_json(c.as_ptr()) }.is_null(),
+            "expected rejection for len={} sample={:?}",
+            s.len(),
+            &s[..s.len().min(80)]
+        );
+    };
+    let assert_accept = |s: &str| {
+        let c = CString::new(s).unwrap();
+        let h = unsafe { qa_signal_new_json(c.as_ptr()) };
+        assert!(!h.is_null(), "expected accept for {s:?}");
+        unsafe { qa_signal_free(h) };
+    };
+
+    // Valid boundaries: empty object, u32::MAX, unicode-escaped valid key, trailing ws.
+    assert_accept("{}");
+    assert_accept("  \t\r\n { \n } \t ");
+    assert_accept(r#"{"attach_timeout_ms":4294967295,"max_retries":0,"codecs":[0,1,4294967295]}"#);
+    assert_accept(r#"{"\u00652ee":false}"#);
+
+    // 1. Deep nesting (must reject in O(1) stack without overflow).
+    let deep_obj = format!("{}{}", "{".repeat(1024), "}".repeat(1024));
+    let deep_arr_val = format!("{{\"codecs\":{}{}}}", "[".repeat(1024), "]".repeat(1024));
+    let deep_bool_obj = r#"{"include_metadata":{"a":{"b":true}}}"#;
+    assert_reject(&deep_obj);
+    assert_reject(&deep_arr_val);
+    assert_reject(deep_bool_obj);
+
+    // 2. Duplicate keys (literal and Unicode-escaped alias).
+    assert_reject(r#"{"e2ee":false,"\u00652ee":false}"#);
+    assert_reject(r#"{"include_metadata":true,"max_retries":1,"include_metadata":false}"#);
+    assert_reject(r#"{"codecs":[1],"\u0063odecs":[2]}"#);
+
+    // 3. Escaped & unescaped control chars.
+    for ctrl in 0x01u8..=0x1fu8 {
+        let mut s = String::from("{\"a");
+        s.push(ctrl as char);
+        s.push_str("\":1}");
+        assert_reject(&s);
+    }
+    assert_reject(r#"{"bad\xescape":1}"#);
+    assert_reject(r#"{"bad\q":1}"#);
+    assert_reject(r#"{"unterminated"#);
+    // Valid escapes in unknown key still cleanly reject as unknown field.
+    assert_reject(r#"{"a\"b\\c\/d\be\ff\ng\rh\ti":1}"#);
+    assert_reject(r#"{"\u0000":1}"#);
+
+    // 4. Surrogate pairs (valid pair, unpaired high, high+non-low, unpaired low, bad hex).
+    assert_reject(r#"{"\uD83D\uDE00":1}"#);
+    assert_reject(r#"{"\uD800":1}"#);
+    assert_reject(r#"{"\uD800\u0041":1}"#);
+    assert_reject(r#"{"\uD800\n":1}"#);
+    assert_reject(r#"{"\uD800\uDC":1}"#);
+    assert_reject(r#"{"\uDC00":1}"#);
+    assert_reject(r#"{"\uDFFF":1}"#);
+    assert_reject(r#"{"\u123g":1}"#);
+    assert_reject(r#"{"\u12":1}"#);
+
+    // 5. Integer overflows & invalid number grammar (u32::MAX + 1, u64::MAX, huge digits).
+    assert_reject(r#"{"attach_timeout_ms":4294967296}"#);
+    assert_reject(r#"{"attach_timeout_ms":18446744073709551615}"#);
+    assert_reject(&format!("{{\"attach_timeout_ms\":{}}}", "9".repeat(1000)));
+    assert_reject(r#"{"attach_timeout_ms":-0}"#);
+    assert_reject(r#"{"attach_timeout_ms":+1}"#);
+    assert_reject(r#"{"attach_timeout_ms":00}"#);
+    assert_reject(r#"{"attach_timeout_ms":01}"#);
+    assert_reject(r#"{"attach_timeout_ms":0.0}"#);
+    assert_reject(r#"{"attach_timeout_ms":0e1}"#);
+    assert_reject(r#"{"attach_timeout_ms":1e2}"#);
+    assert_reject(r#"{"attach_timeout_ms":1E2}"#);
+    assert_reject(r#"{"codecs":[4294967296]}"#);
+    assert_reject(r#"{"include_metadata":truefalse}"#);
+
+    // 6. Trailing garbage.
+    for tail in [",", "{}", "[]", "null", "0", "true", "\x01"] {
+        assert_reject(&format!("{{}}{tail}"));
+    }
+
+    // 7. Oversized strings and codecs array.
+    let big_key = format!("{{\"{}\":1}}", "k".repeat(100_000));
+    let big_key_escaped = format!("{{\"{}\":1}}", "\\u0061".repeat(20_000));
+    assert_reject(&big_key);
+    assert_reject(&big_key_escaped);
+    let mut too_many_codecs = String::from("{\"codecs\":[");
+    for i in 0..33 {
+        if i > 0 {
+            too_many_codecs.push(',');
+        }
+        too_many_codecs.push('1');
+    }
+    too_many_codecs.push_str("]}");
+    assert_reject(&too_many_codecs);
+
+    // 8. Seeded xorshift mutation stress over valid JSON config.
+    let seed = br#"{"transport_mode":1,"include_metadata":true,"e2ee":false,"codecs":[1,2]}"#;
+    let mut state: u64 = 0xfeed_face_cafe_f00d;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut buf = Vec::with_capacity(seed.len() + 16);
+    for _ in 0..2000usize {
+        buf.clear();
+        buf.extend_from_slice(seed);
+        let flips = (next() as usize % 4) + 1;
+        for _ in 0..flips {
+            let idx = next() as usize % buf.len();
+            // Keep bytes valid ASCII non-NUL so CString is valid.
+            buf[idx] = 0x01 + (next() as u8 % 0x7e);
+        }
+        if next() & 3 == 0 {
+            let cut = next() as usize % buf.len();
+            buf.truncate(cut);
+        }
+        if let Ok(cs) = CString::new(buf.as_slice()) {
+            let h = unsafe { qa_signal_new_json(cs.as_ptr()) };
+            if !h.is_null() {
+                unsafe { qa_signal_free(h) };
+            }
+        }
+    }
+}

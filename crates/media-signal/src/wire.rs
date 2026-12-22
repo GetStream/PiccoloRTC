@@ -122,7 +122,7 @@ impl VarintFrameReader {
     pub fn try_push(&mut self, data: &[u8]) -> Result<(), SignalError> {
         if self.pos > 0
             && (self.pos == self.buf.len()
-                || self.buffered() + data.len() > MAX_READER_BUF
+                || self.buffered().saturating_add(data.len()) > MAX_READER_BUF
                 || self.pos >= 4096)
         {
             self.compact();
@@ -200,6 +200,7 @@ mod tests {
     use media_protocol::framing::{
         decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
     };
+    use media_protocol::WireError;
 
     #[test]
     fn uvarint_boundaries_and_overflow() {
@@ -333,5 +334,161 @@ mod tests {
         assert_eq!(flow, crate::FLOW_STATS);
         let (seq, is_final, tracks, _) = decode_stats_report(body).unwrap();
         assert_eq!((seq, is_final, tracks.len()), (3, true, 1));
+    }
+
+    #[test]
+    fn adversarial_varint_reader_random_splits_qst1_and_flow_ids() {
+        let mut state: u64 = 0x243f_6a88_85a3_08d3;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // 1. Flow IDs 0x00..=0xFF round-trip byte-for-byte, and empty payload is rejected for all.
+        let mut dg = Vec::with_capacity(64);
+        for flow in 0x00u64..=0xffu64 {
+            assert_eq!(
+                encode_flow_into(flow, &[], &mut dg),
+                Err(SignalError::InvalidFrameLength(0))
+            );
+            let payload = [flow as u8, 0xaa, 0x55];
+            encode_flow_into(flow, &payload, &mut dg).unwrap();
+            let (got_flow, got_body) = decode_flow(&dg).unwrap();
+            assert_eq!(got_flow, flow);
+            assert_eq!(got_body, payload.as_slice());
+        }
+
+        // 2. Random byte-split feeding into VarintFrameReader::try_push over back-to-back frames.
+        let mut expected = Vec::new();
+        let mut stream = Vec::new();
+        let mut frame = Vec::new();
+        for i in 0..80usize {
+            let len = match i % 5 {
+                0 => 1,
+                1 => 127,
+                2 => 128,
+                3 => 1024,
+                _ => ((next() as usize) % 512) + 1,
+            };
+            let payload: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            write_varint_frame_into(&payload, &mut frame).unwrap();
+            stream.extend_from_slice(&frame);
+            expected.push(payload);
+        }
+
+        // Exercise both 1-byte splits and random variable splits (1..=64).
+        for single_byte in [true, false] {
+            let mut r = VarintFrameReader::new();
+            let mut dst = Vec::new();
+            let mut got = Vec::new();
+            let mut off = 0usize;
+            while off < stream.len() {
+                let step = if single_byte {
+                    1
+                } else {
+                    ((next() as usize) % 64) + 1
+                };
+                let end = (off + step).min(stream.len());
+                r.try_push(&stream[off..end]).unwrap();
+                off = end;
+                while r.next_frame_into(&mut dst).unwrap() {
+                    got.push(dst.clone());
+                }
+            }
+            assert_eq!(got, expected);
+            assert_eq!(r.buffered(), 0);
+        }
+
+        // Adversarial corrupted varint streams never panic.
+        let mut dst = Vec::new();
+        for _ in 0..1000usize {
+            let mut r = VarintFrameReader::new();
+            let len = ((next() as usize) % 48) + 1;
+            let noise: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut off = 0usize;
+            while off < noise.len() {
+                let end = (off + ((next() as usize) % 7) + 1).min(noise.len());
+                if r.try_push(&noise[off..end]).is_err() {
+                    break;
+                }
+                off = end;
+                while let Ok(true) = r.next_frame_into(&mut dst) {}
+            }
+        }
+
+        // 3. Malformed QST1 TLVs.
+        let tr = TrackRxStats {
+            track_id: 1,
+            source_epoch: 1,
+            played_ms: 1000,
+            concealed_ms: 10,
+            underruns: 0,
+            buffer_ms: 20,
+            packets_lost: 0,
+            packets_recovered: 0,
+        };
+        let mut base = Vec::new();
+        encode_stats_report(1, false, &[tr], AudioHealthStats::default(), &mut base).unwrap();
+
+        let with_ext_header = |extra: &[u8]| {
+            let mut v = base.clone();
+            v[0] |= 0x02; // STATS_FLAG_HAS_EXT
+            v.extend_from_slice(extra);
+            v
+        };
+        for bad in [
+            // Truncated ext_type varint.
+            with_ext_header(&[0x40]),
+            // ext_type present, missing ext_len.
+            with_ext_header(&[0x01]),
+            // Truncated ext_len varint.
+            with_ext_header(&[0x01, 0x80]),
+            // ext_len exceeds remaining bytes (small and huge QUIC varint).
+            with_ext_header(&[0x01, 0x05, 0x01, 0x02]),
+            with_ext_header(&[0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // AudioHealth (ext_type = 1) with 0, 1, or 3 varints.
+            with_ext_header(&[0x01, 0x00]),
+            with_ext_header(&[0x01, 0x01, 0x05]),
+            with_ext_header(&[0x01, 0x03, 0x01, 0x02, 0x03]),
+            // AudioHealth with max_glitch_ms > u32::MAX (0x1_0000_0000).
+            with_ext_header(&[
+                0x01, 0x09, 0xc0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]),
+            // Unknown ext type truncated.
+            with_ext_header(&[0x09, 0x04, 0xde, 0xad]),
+            // Trailing bytes without HAS_EXT.
+            [base.as_slice(), &[0x01, 0x00]].concat(),
+            // Duplicate track_id.
+            vec![
+                0x10, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            // Count > MAX_STATS_TRACKS (17).
+            vec![0x10, 0x01, 17],
+        ] {
+            assert_eq!(decode_stats_report(&bad), Err(WireError::InvalidStats));
+        }
+
+        // Seeded xorshift fuzz on QST1 never panics.
+        let mut qbuf = Vec::with_capacity(64);
+        for i in 0..2000usize {
+            qbuf.clear();
+            if i % 2 == 0 {
+                qbuf.extend_from_slice(&base);
+                qbuf[0] |= (next() as u8) & 0x0f;
+                let extra = (next() as usize) % 24;
+                for _ in 0..extra {
+                    qbuf.push(next() as u8);
+                }
+            } else {
+                let len = (next() as usize) % 64;
+                for _ in 0..len {
+                    qbuf.push(next() as u8);
+                }
+            }
+            let _ = decode_stats_report(&qbuf);
+        }
     }
 }

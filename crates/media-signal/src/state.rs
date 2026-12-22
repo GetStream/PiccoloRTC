@@ -966,22 +966,28 @@ impl CallStateStore {
             if tr.ssrc != 0 && tr.rtx_ssrc != 0 {
                 continue;
             }
-            let key = (tr.participant_id, tr.track_id);
-            match inherited.binary_search_by_key(&key, |(k, _, _)| *k) {
-                Ok(idx) => {
-                    if tr.ssrc == 0 {
-                        inherited[idx].1 = tr.receiver_id;
+            let rx_ssrc = if tr.ssrc == 0 { tr.receiver_id } else { 0 };
+            let rx_rtx = if tr.rtx_ssrc == 0 { tr.receiver_id } else { 0 };
+            inherited.push(((tr.participant_id, tr.track_id), rx_ssrc, rx_rtx));
+        }
+        if inherited.len() > 1 {
+            // Stable sort preserves ascending receiver_id order within each key (O(R log R)).
+            inherited.sort_by_key(|(k, _, _)| *k);
+            let mut w = 0usize;
+            for i in 1..inherited.len() {
+                if inherited[i].0 == inherited[w].0 {
+                    if inherited[i].1 != 0 {
+                        inherited[w].1 = inherited[i].1;
                     }
-                    if tr.rtx_ssrc == 0 {
-                        inherited[idx].2 = tr.receiver_id;
+                    if inherited[i].2 != 0 {
+                        inherited[w].2 = inherited[i].2;
                     }
-                }
-                Err(idx) => {
-                    let rx_ssrc = if tr.ssrc == 0 { tr.receiver_id } else { 0 };
-                    let rx_rtx = if tr.rtx_ssrc == 0 { tr.receiver_id } else { 0 };
-                    inherited.insert(idx, (key, rx_ssrc, rx_rtx));
+                } else {
+                    w += 1;
+                    inherited[w] = inherited[i];
                 }
             }
+            inherited.truncate(w + 1);
         }
 
         // Pass 2: emit each publisher layer SSRC once (capped to SFU limits),
@@ -2652,5 +2658,355 @@ mod tests {
                 .committed
         );
         assert!(store.participant_by_session("sess-alice-2").is_none());
+    }
+
+    #[test]
+    fn adversarial_epoch_switches_chunk_drops_and_inbound_churn_invariants() {
+        use crate::proto::{Encoding, Layer, TrackList};
+
+        fn assert_invariants(store: &CallStateStore, known_ssrcs: &[u32], known_pts: &[u8]) {
+            assert!(store.by_id.len() <= MAX_TRACKED_PARTICIPANTS);
+            assert!(store.inbound.len() <= MAX_TRACKED_RECEIVERS);
+
+            // by_id strictly sorted and valid IDs.
+            let mut non_empty_sessions = 0usize;
+            for (i, p) in store.by_id.iter().enumerate() {
+                assert!(p.participant_id >= 1 && p.participant_id <= MAX_PARTICIPANT_ID);
+                if i > 0 {
+                    assert!(store.by_id[i - 1].participant_id < p.participant_id);
+                }
+                if !p.session_id.is_empty() {
+                    non_empty_sessions += 1;
+                    let found = store.participant_by_session(&p.session_id);
+                    assert!(
+                        found.is_some(),
+                        "session {} for participant {} missing from by_session",
+                        p.session_id,
+                        p.participant_id
+                    );
+                    assert_eq!(found.unwrap().session_id, p.session_id);
+                }
+            }
+
+            // by_session sorted by hash and matches non-empty session count exactly.
+            assert_eq!(store.by_session.len(), non_empty_sessions);
+            for i in 1..store.by_session.len() {
+                assert!(store.by_session[i - 1].0 <= store.by_session[i].0);
+            }
+            for &(_, pid) in &store.by_session {
+                assert!(store.participant(pid).is_some());
+            }
+
+            // inbound strictly sorted by receiver_id, no zero receiver_id.
+            for (i, tr) in store.inbound.iter().enumerate() {
+                assert!(tr.receiver_id != 0);
+                if i > 0 {
+                    assert!(store.inbound[i - 1].receiver_id < tr.receiver_id);
+                }
+                assert_eq!(store.inbound_track(tr.receiver_id), Some(*tr));
+            }
+
+            // by_ssrc strictly sorted with unique non-zero SSRCs.
+            for (i, &(ssrc, route)) in store.by_ssrc.iter().enumerate() {
+                assert!(ssrc != 0);
+                if i > 0 {
+                    assert!(store.by_ssrc[i - 1].0 < ssrc);
+                }
+                assert_eq!(store.resolve_ssrc(ssrc), Some(route));
+                if route.receiver_id != 0 {
+                    assert!(store.inbound_track(route.receiver_id).is_some());
+                }
+            }
+            assert_eq!(store.resolve_ssrc(0), None);
+            assert_eq!(store.resolve_ssrc_media(0, 111), None);
+
+            // resolve_ssrc_media agrees with resolve_ssrc for all probed SSRCs and PTs.
+            for &ssrc in known_ssrcs {
+                let raw = store.resolve_ssrc(ssrc);
+                for &pt in known_pts {
+                    let media = store.resolve_ssrc_media(ssrc, pt);
+                    if let Some(m) = media {
+                        let r = raw.expect(
+                            "resolve_ssrc_media returned Some while resolve_ssrc returned None",
+                        );
+                        assert_eq!(m.participant_id, r.participant_id);
+                        assert_eq!(m.track_id, r.track_id);
+                        assert_eq!(m.receiver_id, r.receiver_id);
+                        assert_eq!(m.layer_index, r.layer_index);
+                        assert_eq!(m.payload_type, pt);
+                    }
+                }
+            }
+        }
+
+        // First confirm descending (participant_id, track_id) inherited receivers collapse
+        // deterministically with highest receiver_id winning (exercises O(R log R) sort+collapse).
+        let mut desc = CallStateStore::new();
+        let desc_parts: Vec<Participant> = (1..=32u32)
+            .map(|pid| Participant {
+                participant_id: pid,
+                user_id: alloc::format!("u{pid}"),
+                session_id: alloc::format!("s{pid}"),
+                tracks: Some(TrackList {
+                    tracks: vec![Track {
+                        track_id: 1,
+                        track_type: TrackType::Audio,
+                        layers: vec![Layer {
+                            ssrc: 50_000 + pid,
+                            rtx_ssrc: 60_000 + pid,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            })
+            .collect();
+        assert!(desc.apply(snap_chunk(1, 1, 0, false, desc_parts)).committed);
+        let desc_in: Vec<InboundTrack> = (1..=64u32)
+            .map(|rx| {
+                // Reverse (participant_id, track_id) ordering as receiver_id increases.
+                let pid = 32 - ((rx - 1) % 32);
+                InboundTrack {
+                    receiver_id: rx,
+                    participant_id: pid,
+                    track_id: 1,
+                    ssrc: 0,
+                    rtx_ssrc: 0,
+                    paused: false,
+                }
+            })
+            .collect();
+        desc.apply_inbound_tracks(
+            1,
+            Some(&InboundTracks {
+                is_snapshot: true,
+                tracks: desc_in,
+                removed_receiver_ids: vec![],
+            }),
+        );
+        for pid in 1..=32u32 {
+            // Each pid appears at rx = (32 - pid + 1) and rx + 32; highest wins.
+            let expected_rx = (32 - pid + 1) + 32;
+            assert_eq!(
+                desc.resolve_ssrc(50_000 + pid).unwrap().receiver_id,
+                expected_rx
+            );
+            assert_eq!(
+                desc.resolve_ssrc(60_000 + pid).unwrap().receiver_id,
+                expected_rx
+            );
+        }
+
+        // Seeded xorshift simulation with interleaved epoch switches, chunk drops, and slot churn.
+        let mut store = CallStateStore::new();
+        let mut state: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let known_ssrcs: Vec<u32> = (0..24u32).map(|i| 10_000 + i).collect();
+        let known_pts: [u8; 4] = [0, 63, 96, 111];
+        let mut epoch = 1u32;
+        let mut ver = 1u32;
+        let mut sess_gen = 1u32;
+
+        for step in 0..400usize {
+            let op = next() % 10;
+            match op {
+                // Full snapshot (single or multi-chunk, sometimes with dropped middle chunk).
+                0..=2 => {
+                    if op == 0 && (next() % 3 == 0) {
+                        epoch = epoch.wrapping_add(1).max(1);
+                        ver = 1;
+                    } else {
+                        ver = ver.wrapping_add(1);
+                    }
+                    let count = (next() as usize % 8) + 1;
+                    let mut parts = Vec::with_capacity(count);
+                    let mut used = BTreeSet::new();
+                    for _ in 0..count {
+                        let pid = (next() as u32 % 16) + 1;
+                        if !used.insert(pid) {
+                            continue;
+                        }
+                        let ssrc = known_ssrcs[next() as usize % known_ssrcs.len()];
+                        let rtx = known_ssrcs[next() as usize % known_ssrcs.len()];
+                        let tracks = match next() % 3 {
+                            0 => None,
+                            1 => Some(TrackList::default()),
+                            _ => Some(TrackList {
+                                tracks: vec![Track {
+                                    track_id: (next() as u32 % 3) + 1,
+                                    track_type: TrackType::Audio,
+                                    encodings: if next() & 1 == 0 {
+                                        vec![Encoding {
+                                            codec: CodecId::Opus,
+                                            payload_type: 111,
+                                            rtx_payload_type: 96,
+                                            red_payload_type: 63,
+                                            ..Default::default()
+                                        }]
+                                    } else {
+                                        vec![Encoding {
+                                            codec: CodecId::Pcmu,
+                                            payload_type: 0,
+                                            ..Default::default()
+                                        }]
+                                    },
+                                    layers: vec![Layer {
+                                        ssrc,
+                                        rtx_ssrc: if rtx != ssrc { rtx } else { 0 },
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                }],
+                            }),
+                        };
+                        parts.push(Participant {
+                            participant_id: pid,
+                            user_id: alloc::format!("u-{pid}"),
+                            session_id: alloc::format!("sess-{pid}-{}", next() % 5),
+                            tracks,
+                            ..Default::default()
+                        });
+                    }
+                    if op == 1 && parts.len() >= 2 {
+                        let mid = parts.len() / 2;
+                        let second = parts.split_off(mid);
+                        let _ = store.apply_with_delta(
+                            snap_chunk(epoch, ver, 0, true, parts),
+                            step % 2 == 0,
+                        );
+                        if next() % 4 == 0 {
+                            // Drop chunk 1 and feed chunk 2 to force ResyncNeeded.
+                            let _ = store.apply_with_delta(
+                                snap_chunk(epoch, ver, 2, false, second),
+                                step % 2 == 0,
+                            );
+                        } else {
+                            let _ = store.apply_with_delta(
+                                snap_chunk(epoch, ver, 1, false, second),
+                                step % 2 == 0,
+                            );
+                        }
+                    } else {
+                        let _ = store.apply_with_delta(
+                            snap_chunk(epoch, ver, 0, false, parts),
+                            step % 2 == 0,
+                        );
+                    }
+                }
+                // Delta with removals, full upserts, session_id swaps, and patches.
+                3..=5 => {
+                    ver = ver.wrapping_add(1);
+                    let mut removed = Vec::new();
+                    let mut parts = Vec::new();
+                    if next() & 1 == 0 {
+                        removed.push((next() as u32 % 16) + 1);
+                    }
+                    let pid = (next() as u32 % 16) + 1;
+                    match next() % 3 {
+                        0 => parts.push(Participant {
+                            participant_id: pid,
+                            user_id: alloc::format!("u-{pid}"),
+                            session_id: alloc::format!("sess-{pid}-{}", next() % 7),
+                            tracks: Some(TrackList {
+                                tracks: vec![Track {
+                                    track_id: (next() as u32 % 3) + 1,
+                                    track_type: TrackType::Audio,
+                                    layers: vec![Layer {
+                                        ssrc: known_ssrcs[next() as usize % known_ssrcs.len()],
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                }],
+                            }),
+                            ..Default::default()
+                        }),
+                        1 => parts.push(Participant {
+                            participant_id: pid,
+                            backstage: next() & 1 == 0,
+                            tracks: Some(TrackList::default()),
+                            ..Default::default()
+                        }),
+                        _ => parts.push(Participant {
+                            participant_id: pid,
+                            backstage: next() & 1 == 0,
+                            ..Default::default()
+                        }),
+                    }
+                    let _ = store.apply_with_delta(
+                        CallState {
+                            epoch,
+                            version: ver,
+                            is_snapshot: false,
+                            chunk_index: 0,
+                            more_chunks: false,
+                            removed_participant_ids: removed,
+                            participants: parts,
+                            ..Default::default()
+                        },
+                        step % 3 == 0,
+                    );
+                }
+                // Inbound track churn (snapshot/delta, explicit/inherited SSRCs, remaps, removals).
+                6..=8 => {
+                    let is_snap = next() % 4 == 0;
+                    let n = (next() as usize % 6) + 1;
+                    let mut tracks = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let rx = (next() as u32 % 12) + 1;
+                        let unbind = next() % 5 == 0;
+                        let inherit = next() % 2 == 0;
+                        tracks.push(InboundTrack {
+                            receiver_id: rx,
+                            participant_id: if unbind { 0 } else { (next() as u32 % 16) + 1 },
+                            track_id: if unbind { 0 } else { (next() as u32 % 3) + 1 },
+                            paused: next() & 1 == 0,
+                            ssrc: if unbind || inherit {
+                                0
+                            } else {
+                                known_ssrcs[next() as usize % known_ssrcs.len()]
+                            },
+                            rtx_ssrc: if unbind || inherit || next() & 1 == 0 {
+                                0
+                            } else {
+                                known_ssrcs[next() as usize % known_ssrcs.len()]
+                            },
+                        });
+                    }
+                    let rm = if next() & 1 == 0 {
+                        vec![(next() as u32 % 12) + 1]
+                    } else {
+                        vec![]
+                    };
+                    let ep = if next() % 5 == 0 { epoch } else { 0 };
+                    store.apply_inbound_tracks(
+                        ep,
+                        Some(&InboundTracks {
+                            is_snapshot: is_snap,
+                            tracks,
+                            removed_receiver_ids: rm,
+                        }),
+                    );
+                }
+                // Attached session change / epoch jump.
+                _ => {
+                    if next() & 1 == 0 {
+                        epoch = epoch.wrapping_add(1).max(1);
+                        ver = 0;
+                    } else {
+                        sess_gen = sess_gen.wrapping_add(1);
+                    }
+                    let sid = alloc::format!("local-sess-{sess_gen}");
+                    store.apply_attached_session(&sid, epoch, None);
+                }
+            }
+            assert_invariants(&store, &known_ssrcs, &known_pts);
+        }
     }
 }
