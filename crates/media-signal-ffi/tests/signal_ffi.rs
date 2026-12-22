@@ -117,7 +117,7 @@ fn new_and_join_quic(url: &str, token: &[u8], now_ms: u64) -> (*mut QASignal, u3
     let h = unsafe { qa_signal_new(&cfg) };
     assert!(!h.is_null());
     let u = CString::new(url).unwrap();
-    let cid = CString::new("default:room-1").unwrap();
+    let cid = CString::new("default:call-1").unwrap();
     let rc = unsafe {
         qa_signal_join(
             h,
@@ -144,7 +144,7 @@ fn new_and_join_quic(url: &str, token: &[u8], now_ms: u64) -> (*mut QASignal, u3
 fn make_attached(
     session_id: &str,
     epoch: u32,
-    state_version: u32,
+    _state_version: u32,
     ssrc: u32,
     rtx_ssrc: u32,
 ) -> SfuEvent {
@@ -154,7 +154,6 @@ fn make_attached(
         resume_ttl_seconds: 60,
         self_participant_id: 1,
         epoch,
-        state_version,
         started_at_unix: 1_700_000_000,
         e2ee_enabled: false,
         session_update: Some(SessionUpdate {
@@ -422,22 +421,27 @@ fn attached_event_media_route_and_zero_copy_datagram() {
         "not zero-copy"
     );
 
-    // CustomEvent datagram emits custom_event.
+    // CustomEvent datagram emits binary QA_SIGNAL_CMD_CUSTOM_EVENT.
     let mut ce_payload = Vec::new();
-    SfuEvent::CustomEvent(CustomEvent {
-        name: "call.telemetry".into(),
-        data: b"{}".to_vec(),
-    })
-    .encode_into(&mut ce_payload);
+    media_signal::proto::encode_custom_event_payload_into(
+        "call.telemetry",
+        b"{}",
+        false,
+        &mut ce_payload,
+    )
+    .unwrap();
     let mut ce_dg = Vec::new();
     encode_flow_into(FLOW_EPHEMERAL, &ce_payload, &mut ce_dg).unwrap();
     let k2 =
         unsafe { qa_signal_classify_datagram(h, link_id, ce_dg.as_ptr(), ce_dg.len(), &mut res) };
     assert_eq!(k2, QA_SIGNAL_DG_CUSTOM_EVENT);
-    let ce_ev = drain_events(h);
-    assert!(ce_ev
-        .iter()
-        .any(|e| e.contains("\"type\":\"custom_event\"")));
+    let cmds = drain_cmds(h);
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0].0.kind, QA_SIGNAL_CMD_CUSTOM_EVENT);
+    let dec = media_signal::proto::decode_custom_event(&cmds[0].1, false).unwrap();
+    assert_eq!(dec.name, "call.telemetry");
+    assert_eq!(dec.data, b"{}");
+    assert!(drain_events(h).is_empty());
 
     unsafe { qa_signal_free(h) };
 }
@@ -1105,29 +1109,6 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
     unsafe { qa_signal_free(h2) };
 }
 
-fn b64_encode_test(input: &[u8]) -> String {
-    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        out.push(TBL[b0 >> 2] as char);
-        out.push(TBL[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-        out.push(if chunk.len() > 1 {
-            TBL[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TBL[b2 & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[test]
 fn custom_event_reliable_and_unreliable_all_transports() {
     // Null handle / args / unattached rejection.
@@ -1204,7 +1185,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         let empty = CString::new("").unwrap();
         let long_name = CString::new("n".repeat(65)).unwrap();
         let ok_name = CString::new("evt.test\"1").unwrap();
-        let too_big_rel = vec![0xAAu8; 4097];
+        let too_big_rel = vec![0xAAu8; media_signal::proto::MAX_CUSTOM_EVENT_DATA + 1];
         let too_big_unrel = vec![0xBBu8; 1101];
         assert_eq!(
             unsafe { qa_signal_send_event(h, empty.as_ptr(), b"x".as_ptr(), 1, true) },
@@ -1223,7 +1204,15 @@ fn custom_event_reliable_and_unreliable_all_transports() {
             -1
         );
         assert_eq!(
-            unsafe { qa_signal_send_event(h, ok_name.as_ptr(), too_big_rel.as_ptr(), 4097, true) },
+            unsafe {
+                qa_signal_send_event(
+                    h,
+                    ok_name.as_ptr(),
+                    too_big_rel.as_ptr(),
+                    too_big_rel.len(),
+                    true,
+                )
+            },
             -1
         );
         assert_eq!(
@@ -1276,13 +1265,13 @@ fn custom_event_reliable_and_unreliable_all_transports() {
             match (mode, c.kind) {
                 (1, QA_SIGNAL_CMD_SEND_DATAGRAM) => {
                     assert_eq!(bytes[0], FLOW_EPHEMERAL as u8);
-                    let req = SfuRequest::decode(&bytes[1..]).unwrap().unwrap();
+                    let ev = media_signal::proto::decode_custom_event(&bytes[1..], false).unwrap();
                     assert_eq!(
-                        req,
-                        SfuRequest::CustomEvent(CustomEvent {
+                        ev,
+                        CustomEvent {
                             name: "evt.test\"1".into(),
                             data: unrel_payload.clone(),
-                        })
+                        }
                     );
                     saw_unrel = true;
                 }
@@ -1295,13 +1284,14 @@ fn custom_event_reliable_and_unreliable_all_transports() {
                         other => panic!("bad varint: {other:?}"),
                     };
                     if mode == 2 && payload.first() == Some(&(FLOW_EPHEMERAL as u8)) {
-                        let req = SfuRequest::decode(&payload[1..]).unwrap().unwrap();
+                        let ev =
+                            media_signal::proto::decode_custom_event(&payload[1..], false).unwrap();
                         assert_eq!(
-                            req,
-                            SfuRequest::CustomEvent(CustomEvent {
+                            ev,
+                            CustomEvent {
                                 name: "evt.test\"1".into(),
                                 data: unrel_payload.clone(),
-                            })
+                            }
                         );
                         saw_unrel = true;
                     } else {
@@ -1322,13 +1312,14 @@ fn custom_event_reliable_and_unreliable_all_transports() {
                 }
                 (3, QA_SIGNAL_CMD_SEND_STREAM) => {
                     if bytes.first() == Some(&(FLOW_EPHEMERAL as u8)) {
-                        let req = SfuRequest::decode(&bytes[1..]).unwrap().unwrap();
+                        let ev =
+                            media_signal::proto::decode_custom_event(&bytes[1..], false).unwrap();
                         assert_eq!(
-                            req,
-                            SfuRequest::CustomEvent(CustomEvent {
+                            ev,
+                            CustomEvent {
                                 name: "evt.test\"1".into(),
                                 data: unrel_payload.clone(),
-                            })
+                            }
                         );
                         saw_unrel = true;
                     } else {
@@ -1368,24 +1359,34 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         } else {
             feed_event_chunked(h, link_id, &in_rel_ev, 16, 20);
         }
-        let expected_rel_json = format!(
-            "{{\"type\":\"custom_event\",\"name\":\"chat\\\"\\\\msg\",\"data_b64\":\"{}\"}}",
-            b64_encode_test(&in_rel.data)
+        let cmds_rel = drain_cmds(h);
+        assert_eq!(cmds_rel.len(), 1, "mode={mode}");
+        assert_eq!(
+            cmds_rel[0].0.kind, QA_SIGNAL_CMD_CUSTOM_EVENT,
+            "mode={mode}"
         );
-        let evs = drain_events(h);
-        assert_eq!(evs, vec![expected_rel_json], "mode={mode}");
+        let got_rel = media_signal::proto::decode_custom_event(&cmds_rel[0].1, true).unwrap();
+        assert_eq!(got_rel, in_rel, "mode={mode}");
+        assert!(
+            drain_events(h).is_empty(),
+            "mode={mode}: CustomEvent must be binary CMD, not JSON"
+        );
 
         // Inbound FLOW_EPHEMERAL CustomEvent via qa_signal_classify_datagram.
         let in_eph = CustomEvent {
             name: "cursor".into(),
             data: vec![1, 2, 3, 4, 5],
         };
-        let mut eph_proto = Vec::new();
-        SfuEvent::CustomEvent(in_eph.clone())
-            .encode_frame_into(&mut eph_proto)
-            .unwrap();
+        let mut eph_payload = Vec::new();
+        media_signal::proto::encode_custom_event_payload_into(
+            &in_eph.name,
+            &in_eph.data,
+            false,
+            &mut eph_payload,
+        )
+        .unwrap();
         let mut eph_dg = Vec::new();
-        encode_flow_into(FLOW_EPHEMERAL, &eph_proto, &mut eph_dg).unwrap();
+        encode_flow_into(FLOW_EPHEMERAL, &eph_payload, &mut eph_dg).unwrap();
         let mut dg_out = QASignalDatagramResult {
             kind: 0,
             link_id: 0,
@@ -1403,12 +1404,15 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         };
         assert_eq!(kind, QA_SIGNAL_DG_CUSTOM_EVENT, "mode={mode}");
         assert_eq!(dg_out.kind, QA_SIGNAL_DG_CUSTOM_EVENT, "mode={mode}");
-        let expected_eph_json = format!(
-            "{{\"type\":\"custom_event\",\"name\":\"cursor\",\"data_b64\":\"{}\"}}",
-            b64_encode_test(&in_eph.data)
+        let cmds_eph = drain_cmds(h);
+        assert_eq!(cmds_eph.len(), 1, "mode={mode}");
+        assert_eq!(
+            cmds_eph[0].0.kind, QA_SIGNAL_CMD_CUSTOM_EVENT,
+            "mode={mode}"
         );
-        let eph_evs = drain_events(h);
-        assert_eq!(eph_evs, vec![expected_eph_json], "mode={mode}");
+        let got_eph = media_signal::proto::decode_custom_event(&cmds_eph[0].1, false).unwrap();
+        assert_eq!(got_eph, in_eph, "mode={mode}");
+        assert!(drain_events(h).is_empty(), "mode={mode}");
 
         // Closed handle rejects with -3.
         unsafe { qa_signal_leave(h, 30) };

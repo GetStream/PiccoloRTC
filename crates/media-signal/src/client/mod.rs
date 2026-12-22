@@ -13,7 +13,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
@@ -26,9 +26,12 @@ use crate::fsm::{valid_client_transition, ClientState};
 pub use crate::policy::AttachedInfo;
 use crate::policy::{validate_publish_tracks, validate_subscriptions, SubscriptionTracker};
 use crate::proto::{
-    validate_custom_event, AttachMode, Attached, ClientDetails, Close, CloseCode, CodecId,
-    CustomEvent, GoAwayReason, InboundTrack, Join, Migrate, Resume, SessionUpdate, SfuEvent,
-    SfuRequest, Track, TrackSubscription,
+    decode_custom_event, encode_custom_event_into, encode_custom_event_payload_into,
+    encode_fragment_into, validate_custom_event, AttachMode, Attached, ClientDetails, Close,
+    CloseCode, CodecId, CustomEvent, GoAwayReason, InboundTrack, Join, Migrate, Resume,
+    SessionUpdate, SfuEvent, SfuRequest, Track, TrackSubscription, WireFragmentAssembler,
+    FRAME_CLIENT_EVENT, FRAME_FRAGMENT, FRAME_SERVER_EVENT, MAX_CUSTOM_EVENT_SINGLE_DATA,
+    MAX_TUNNEL_FRAGMENT_PAYLOAD, MAX_UNI_STREAM_MESSAGE_BYTES,
 };
 use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
@@ -146,6 +149,7 @@ impl LinkTx {
         if self.tx_buf.capacity() > MAX_RETAINED_RX {
             self.tx_buf = Vec::with_capacity(512);
         }
+        self.tx_buf.clear();
         &mut self.tx_buf
     }
 
@@ -254,6 +258,7 @@ struct ClientLink {
     transport: &'static str,
     tx: Arc<tokio::sync::Mutex<LinkTx>>,
     media: Option<MediaTransport>,
+    custom_msg_id: AtomicU32,
     read_done_tx: watch::Sender<bool>,
     read_done_rx: watch::Receiver<bool>,
     retired_tx: watch::Sender<bool>,
@@ -277,6 +282,7 @@ impl ClientLink {
                 tx_buf: Vec::with_capacity(512),
             })),
             media,
+            custom_msg_id: AtomicU32::new(0),
             read_done_tx,
             read_done_rx,
             retired_tx,
@@ -1139,18 +1145,16 @@ impl ClientInner {
                     return Ok((att, staged, staged_overflow));
                 }
                 SfuEvent::Close(c) => return Err(SignalError::Closed(c.code)),
-                SfuEvent::CallState(cs) => {
-                    if !staged_overflow {
-                        let b = estimate_call_state_bytes(&cs);
-                        if staged.len() >= MAX_PENDING_CHUNKS
-                            || staged_bytes.saturating_add(b) > MAX_PENDING_BYTES
-                        {
-                            staged.clear();
-                            staged_overflow = true;
-                        } else {
-                            staged_bytes = staged_bytes.saturating_add(b);
-                            staged.push(cs);
-                        }
+                SfuEvent::CallState(cs) if !staged_overflow => {
+                    let b = estimate_call_state_bytes(&cs);
+                    if staged.len() >= MAX_PENDING_CHUNKS
+                        || staged_bytes.saturating_add(b) > MAX_PENDING_BYTES
+                    {
+                        staged.clear();
+                        staged_overflow = true;
+                    } else {
+                        staged_bytes = staged_bytes.saturating_add(b);
+                        staged.push(cs);
                     }
                 }
                 _ => {}
@@ -1265,7 +1269,6 @@ impl ClientInner {
                     session_id: att.session_id,
                     self_participant_id: att.self_participant_id,
                     epoch: att.epoch,
-                    state_version: att.state_version,
                     started_at_unix: att.started_at_unix,
                     e2ee_enabled: att.e2ee_enabled,
                     generation: gen,
@@ -1448,6 +1451,8 @@ impl ClientInner {
 
     async fn read_loop(self: Arc<Self>, lnk: Arc<ClientLink>, mut reader: Box<dyn ReliableReader>) {
         let mut rx_buf = Vec::with_capacity(INITIAL_RX_CAP);
+        let mut assembler =
+            WireFragmentAssembler::new(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
         let mut shutdown = self.shutdown_rx.clone();
         let mut retired = lnk.retired_rx.clone();
         loop {
@@ -1491,7 +1496,104 @@ impl ClientInner {
                     }
                 }
             }
+            if rx_buf.first() == Some(&FRAME_FRAGMENT) {
+                let is_quic = matches!(lnk.media, Some(MediaTransport::Quic(_)));
+                let frag_res = if is_quic {
+                    Err(SignalError::Invalid("fragment frame not allowed on quic"))
+                } else {
+                    assembler.push(&rx_buf[1..])
+                };
+                let ev = match frag_res {
+                    Ok(None) => continue,
+                    Ok(Some(full)) => {
+                        if full.first() != Some(&FRAME_SERVER_EVENT) {
+                            Err(())
+                        } else {
+                            match SfuEvent::decode(&full) {
+                                Ok(Some(SfuEvent::CustomEvent(ev))) => Ok(ev),
+                                _ => Err(()),
+                            }
+                        }
+                    }
+                    Err(_) => Err(()),
+                };
+                let Ok(ev) = ev else {
+                    match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, true) {
+                        LinkCloseOutcome::Stale => break,
+                        LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
+                            let _ = lnk.read_done_tx.send(true);
+                            return;
+                        }
+                        LinkCloseOutcome::Reconnect {
+                            old,
+                            target,
+                            hc,
+                            ht,
+                        } => {
+                            let _ = lnk.read_done_tx.send(true);
+                            self.finish_reconnect_after_close(
+                                old,
+                                target,
+                                hc,
+                                ht,
+                                CloseCode::Unavailable,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                };
+                let still_current = {
+                    let mut st = lock_mu(&self.mu);
+                    if st.state == ClientState::Closed
+                        || st.lnk.as_ref().is_none_or(|l| l.id != lnk.id)
+                    {
+                        false
+                    } else {
+                        st.transition_queue.push_back(TransitionEvent::CustomEvent {
+                            link_id: lnk.id,
+                            ev,
+                        });
+                        true
+                    }
+                };
+                if !still_current {
+                    self.drain_retired(&mut reader, &mut rx_buf, &mut shutdown)
+                        .await;
+                    break;
+                }
+                self.drain_transitions();
+                continue;
+            }
             let ev = match SfuEvent::decode(&rx_buf) {
+                Ok(Some(SfuEvent::CustomEvent(ev)))
+                    if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA =>
+                {
+                    match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, true) {
+                        LinkCloseOutcome::Stale => break,
+                        LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
+                            let _ = lnk.read_done_tx.send(true);
+                            return;
+                        }
+                        LinkCloseOutcome::Reconnect {
+                            old,
+                            target,
+                            hc,
+                            ht,
+                        } => {
+                            let _ = lnk.read_done_tx.send(true);
+                            self.finish_reconnect_after_close(
+                                old,
+                                target,
+                                hc,
+                                ht,
+                                CloseCode::Unavailable,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
                 Ok(Some(ev)) => ev,
                 Ok(None) => continue,
                 Err(_) => {
@@ -1690,7 +1792,9 @@ impl ClientInner {
                     self.drain_transitions();
                 }
                 SfuEvent::CustomEvent(ev) => {
-                    if !validate_custom_event(&ev.name, &ev.data, true) {
+                    if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA
+                        || !validate_custom_event(&ev.name, &ev.data, true)
+                    {
                         continue;
                     }
                     let still_current = {
@@ -1803,11 +1907,21 @@ impl MediaSink for ClientMediaBridge {
 
     fn on_ephemeral(&self, frame: &[u8]) {
         if let Some(inner) = self.inner.upgrade() {
-            if let Ok(Some(SfuEvent::CustomEvent(ev))) = SfuEvent::decode(frame) {
-                if validate_custom_event(&ev.name, &ev.data, false)
-                    && inner.is_current(self.link_id)
-                {
+            if let Ok(ev) = decode_custom_event(frame, false) {
+                if inner.is_current(self.link_id) {
                     inner.listener.on_custom_event(ev);
+                }
+            }
+        }
+    }
+
+    fn on_uni_frame(&self, frame: &[u8]) {
+        if let Some(inner) = self.inner.upgrade() {
+            if let Some((&FRAME_SERVER_EVENT, body)) = frame.split_first() {
+                if let Ok(ev) = decode_custom_event(body, true) {
+                    if inner.is_current(self.link_id) {
+                        inner.listener.on_custom_event(ev);
+                    }
                 }
             }
         }
@@ -1990,7 +2104,8 @@ impl Client {
         media.send_stats(seq, is_final, tracks, health)
     }
 
-    /// Send a reliable `CustomEvent` on the ordered signaling stream.
+    /// Send a reliable `CustomEvent` (`<= 4 KiB` on Stream 0; `> 4 KiB..=256 KiB` on a
+    /// lower-priority QUIC uni-stream or `0x30` 4 KiB wire fragments on TCP/WSS).
     pub async fn send_event(&self, name: &str, data: &[u8]) -> Result<(), SignalError> {
         if !validate_custom_event(name, data, true) {
             return Err(SignalError::Invalid("invalid custom event"));
@@ -2003,6 +2118,21 @@ impl Client {
             st.lnk.clone()
         }
         .ok_or_else(|| SignalError::Unavailable("not attached".into()))?;
+        let mut raw = Vec::with_capacity(2 + name.len() + data.len());
+        encode_custom_event_into(FRAME_CLIENT_EVENT, name, data, &mut raw)?;
+        if data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA {
+            if let Some(MediaTransport::Quic(q)) = &lnk.media {
+                let res = q.send_uni_frame(&raw).await;
+                if let Err(e) = res {
+                    if q.is_closed() {
+                        self.inner
+                            .handle_link_failure_bg(lnk.id, CloseCode::Unavailable);
+                    }
+                    return Err(e);
+                }
+                return Ok(());
+            }
+        }
         let mut cancel_guard = WriteCancelGuard {
             inner: Arc::clone(&self.inner),
             link_id: lnk.id,
@@ -2019,13 +2149,39 @@ impl Client {
                     return Err(SignalError::Unavailable("not attached".into()));
                 }
             }
-            SfuRequest::encode_custom_event_frame_into(name, data, tx.prepare_buf())?;
-            cancel_guard.armed = true;
-            let res = tx.flush_buf().await;
-            if res.is_ok() {
-                cancel_guard.armed = false;
+            if data.len() <= MAX_CUSTOM_EVENT_SINGLE_DATA {
+                let buf = tx.prepare_buf();
+                buf.extend_from_slice(&raw);
+                cancel_guard.armed = true;
+                let res = tx.flush_buf().await;
+                if res.is_ok() {
+                    cancel_guard.armed = false;
+                }
+                res
+            } else {
+                let mut msg_id = lnk
+                    .custom_msg_id
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                if msg_id == 0 {
+                    msg_id = lnk
+                        .custom_msg_id
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                }
+                let total = raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD).len();
+                let mut out = Ok(());
+                for (i, slice) in raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD).enumerate() {
+                    encode_fragment_into(msg_id, i as u8, i + 1 < total, slice, tx.prepare_buf());
+                    cancel_guard.armed = true;
+                    if let Err(e) = tx.flush_buf().await {
+                        out = Err(e);
+                        break;
+                    }
+                    cancel_guard.armed = false;
+                }
+                out
             }
-            res
         };
         if let Err(e) = write_res {
             cancel_guard.armed = false;
@@ -2036,7 +2192,7 @@ impl Client {
         Ok(())
     }
 
-    /// Send an unreliable `CustomEvent` on `FLOW_EPHEMERAL` (returns `Ok(false)` if dropped).
+    /// Send an unreliable `CustomEvent` on `FLOW_EPHEMERAL` as raw `[u8 name_len][name][data]`.
     pub fn send_unreliable_event(&self, name: &str, data: &[u8]) -> Result<bool, SignalError> {
         if !validate_custom_event(name, data, false) {
             return Err(SignalError::Invalid("invalid custom event"));
@@ -2049,8 +2205,8 @@ impl Client {
             st.lnk.as_ref().and_then(|l| l.media.clone())
         }
         .ok_or_else(|| SignalError::Unavailable("not media-capable".into()))?;
-        let mut buf = Vec::with_capacity(name.len() + data.len() + 12);
-        SfuRequest::encode_custom_event_frame_into(name, data, &mut buf)?;
+        let mut buf = Vec::with_capacity(1 + name.len() + data.len());
+        encode_custom_event_payload_into(name, data, false, &mut buf)?;
         Ok(media.send_ephemeral(&buf))
     }
 

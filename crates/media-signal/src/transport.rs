@@ -161,6 +161,8 @@ pub trait MediaSink: Send + Sync {
     ) {
     }
     fn on_ephemeral(&self, _frame: &[u8]) {}
+    /// Called with one raw `[type][payload]` frame received on a QUIC uni-stream (FIN-terminated).
+    fn on_uni_frame(&self, _frame: &[u8]) {}
 }
 
 struct SinkSlot {
@@ -283,7 +285,7 @@ pub(crate) fn encode_stats_frame(
 pub struct QuicMediaConn {
     conn: quinn::Connection,
     sink: Arc<Mutex<SinkSlot>>,
-    tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+    tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>, JoinHandle<()>)>>,
 }
 
 impl QuicMediaConn {
@@ -333,10 +335,44 @@ impl QuicMediaConn {
                 }
             }
         });
+        let uni_conn = conn.clone();
+        let uni_sink = Arc::clone(&sink);
+        let uni_handle = tokio::spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(crate::MAX_INCOMING_UNI_STREAMS));
+            while let Ok(mut rs) = uni_conn.accept_uni().await {
+                let Ok(permit) = sem.clone().try_acquire_owned() else {
+                    let _ = rs.stop(0u32.into());
+                    continue;
+                };
+                let sink = Arc::clone(&uni_sink);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        rs.read_to_end(crate::MAX_UNI_STREAM_MESSAGE_BYTES),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(buf)) if !buf.is_empty() => {
+                            let target = {
+                                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.sink.clone()
+                            };
+                            if let Some(s) = target {
+                                s.on_uni_frame(&buf);
+                            }
+                        }
+                        _ => {
+                            let _ = rs.stop(0u32.into());
+                        }
+                    }
+                });
+            }
+        });
         Arc::new(Self {
             conn,
             sink,
-            tasks: Mutex::new(Some((rx_handle, eph_handle))),
+            tasks: Mutex::new(Some((rx_handle, eph_handle, uni_handle))),
         })
     }
 
@@ -345,6 +381,49 @@ impl QuicMediaConn {
     /// or `generation >= current`. Drops the previous sink outside the mutex.
     pub fn set_sink(&self, sink: Option<Arc<dyn MediaSink>>, generation: u32) {
         set_sink_slot(&self.sink, sink, generation);
+    }
+
+    /// Write one raw `[type][payload]` frame on a lower-priority QUIC uni-stream + FIN.
+    pub async fn send_uni_frame(&self, frame: &[u8]) -> Result<(), SignalError> {
+        if frame.is_empty() || frame.len() > crate::MAX_UNI_STREAM_MESSAGE_BYTES {
+            return Err(SignalError::InvalidFrameLength(frame.len()));
+        }
+        // quinn finishes a `SendStream` on drop, so a timeout or caller cancellation
+        // mid-write would deliver a truncated frame with FIN. Reset unless finished.
+        struct ResetOnDrop(quinn::SendStream, bool);
+        impl Drop for ResetOnDrop {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.reset(0u32.into());
+                }
+            }
+        }
+        let conn = self.conn.clone();
+        let res = tokio::time::timeout(Duration::from_secs(10), async move {
+            let st = conn
+                .open_uni()
+                .await
+                .map_err(|e| SignalError::Transport(e.to_string()))?;
+            let mut st = ResetOnDrop(st, false);
+            let _ = st.0.set_priority(-1);
+            st.0.write_all(frame)
+                .await
+                .map_err(|e| SignalError::Transport(e.to_string()))?;
+            st.0.finish()
+                .map_err(|e| SignalError::Transport(e.to_string()))?;
+            st.1 = true;
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(inner) => inner,
+            Err(_) => Err(SignalError::Timeout),
+        }
+    }
+
+    /// Returns `true` if the underlying QUIC connection is closed.
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
     }
 
     /// Maximum datagram payload size currently permitted by the QUIC connection.
@@ -422,9 +501,10 @@ impl QuicMediaConn {
     /// migration retirement so `Close(LEAVE)` still reaches the old peer).
     pub fn stop(&self) {
         self.set_sink(None, 0);
-        if let Some((rx, eph)) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some((rx, eph, uni)) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).take() {
             rx.abort();
             eph.abort();
+            uni.abort();
         }
     }
 
@@ -484,7 +564,7 @@ impl EphemeralSender for QuicMediaConn {
 
 impl Drop for QuicMediaConn {
     fn drop(&mut self) {
-        if let Some((rx, eph)) = self
+        if let Some((rx, eph, uni)) = self
             .tasks
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
@@ -492,6 +572,7 @@ impl Drop for QuicMediaConn {
         {
             rx.abort();
             eph.abort();
+            uni.abort();
         }
     }
 }
@@ -1049,6 +1130,7 @@ pub async fn dial_quic(
     tc.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     tc.datagram_receive_buffer_size(Some(256 * 1024));
     tc.datagram_send_buffer_size(16 * 1024);
+    tc.max_concurrent_uni_streams((crate::MAX_INCOMING_UNI_STREAMS as u32).into());
     client_cfg.transport_config(Arc::new(tc));
 
     if sock_addrs.len() == 1 {

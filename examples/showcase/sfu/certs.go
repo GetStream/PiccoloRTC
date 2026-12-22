@@ -13,7 +13,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/GetStream/getstream-go-webrtc/signalv2"
+	"github.com/GetStream/getstream-go-webrtc/piccolo"
 )
 
 // devCA holds an ephemeral self-signed dev CA and leaf server certificate
@@ -139,7 +139,7 @@ func (c *devCA) QUICTLSConfig() *tls.Config {
 	return &tls.Config{
 		Certificates: []tls.Certificate{c.serverCert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{signalv2.ALPN},
+		NextProtos:   []string{piccolo.ALPN},
 	}
 }
 
@@ -147,7 +147,7 @@ func (c *devCA) TCPTLSConfig() *tls.Config {
 	return &tls.Config{
 		Certificates: []tls.Certificate{c.serverCert},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{signalv2.ALPN, "http/1.1"},
+		NextProtos:   []string{piccolo.ALPN, "http/1.1"},
 	}
 }
 

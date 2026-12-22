@@ -3,21 +3,21 @@
 // PiccoloRTC: Signal v2 + QUIC/TCP/WSS audio library for iOS.
 //
 //   .package(url: "https://github.com/GetStream/PiccoloRTC.git", branch: "main")
-//   .product(name: "QuicAudioSignal", package: "PiccoloRTC")
+//   .product(name: "PiccoloRTC", package: "PiccoloRTC")
 import PackageDescription
 
 let package = Package(
     name: "PiccoloRTC",
     platforms: [.iOS(.v17)],
     products: [
-        .library(name: "QuicAudioSignal", targets: ["QuicAudioSignal"]),
+        .library(name: "PiccoloRTC", targets: ["PiccoloRTC"]),
     ],
     targets: [
         .binaryTarget(name: "QuicAudioSignalCore", path: "ios/QuicAudioSignalCore.xcframework"),
         .binaryTarget(name: "PiccoloOpusCore", path: "ios/PiccoloOpusCore.xcframework"),
         .target(
-            name: "QASignalTransportBridge",
-            path: "ios/QASignalKitBridge",
+            name: "PiccoloTransportBridge",
+            path: "ios/PiccoloTransportBridge",
             publicHeadersPath: "include",
             linkerSettings: [
                 .linkedFramework("Network"),
@@ -25,9 +25,9 @@ let package = Package(
             ]
         ),
         .target(
-            name: "QuicAudioSignal",
-            dependencies: ["QuicAudioSignalCore", "PiccoloOpusCore", "QASignalTransportBridge"],
-            path: "ios/QASignalKit",
+            name: "PiccoloRTC",
+            dependencies: ["QuicAudioSignalCore", "PiccoloOpusCore", "PiccoloTransportBridge"],
+            path: "ios/PiccoloRTC",
             linkerSettings: [
                 .linkedFramework("Network"),
                 .linkedFramework("AVFoundation"),
@@ -35,9 +35,9 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "QASignalKitTests",
-            dependencies: ["QuicAudioSignal"],
-            path: "ios/QASignalKitTests"
+            name: "PiccoloRTCTests",
+            dependencies: ["PiccoloRTC"],
+            path: "ios/PiccoloRTCTests"
         ),
     ]
 )

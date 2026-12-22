@@ -38,7 +38,7 @@
 		</dict>
 	</dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Piccolo Showcase captures microphone audio to stream live Opus audio over Signal v2.</string>
+	<string>Piccolo Showcase captures microphone audio to stream live Opus audio over Piccolo.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

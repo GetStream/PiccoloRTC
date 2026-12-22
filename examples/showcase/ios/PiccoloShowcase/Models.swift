@@ -1,5 +1,5 @@
 import Foundation
-import QuicAudioSignal
+import PiccoloRTC
 import SwiftUI
 
 // MARK: - Transport & Quality Controls
@@ -21,7 +21,7 @@ enum TransportChoice: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var sdkMode: QASignalTransportMode {
+    var sdkMode: TransportMode {
         switch self {
         case .auto: return .auto
         case .quic: return .quic
@@ -107,203 +107,6 @@ enum ModerationAction: String, CaseIterable, Identifiable, Sendable {
 enum PermissionDecision: String, Sendable {
     case approve
     case deny
-}
-
-// MARK: - Signal v2 Event JSON Models (matching crates/media-signal-ffi/src/json.rs)
-
-struct SignalStateEnvelope: Decodable, Sendable {
-    let type: String?
-    let epoch: UInt32
-    let version: UInt32
-    let isSnapshot: Bool?
-    let truncated: Bool?
-    let total: UInt32?
-    let anonymous: UInt32?
-    let pinsChanged: Bool?
-    let pins: [UInt32]?
-    let participants: [SignalParticipantJSON]?
-    let upserted: [SignalParticipantJSON]?
-    let removed: [UInt32]?
-
-    enum CodingKeys: String, CodingKey {
-        case type, epoch, version, truncated, total, anonymous, pins, participants, upserted, removed
-        case isSnapshot = "is_snapshot"
-        case pinsChanged = "pins_changed"
-    }
-}
-
-struct SignalParticipantJSON: Decodable, Sendable, Equatable {
-    let participantID: UInt32
-    let backstage: Bool
-    let userID: String
-    let sessionID: String
-    var tracks: [SignalTrackJSON]?
-    var metadata: SignalMetadataJSON?
-
-    enum CodingKeys: String, CodingKey {
-        case participantID = "participant_id"
-        case backstage
-        case userID = "user_id"
-        case sessionID = "session_id"
-        case tracks
-        case metadata
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        participantID = try c.decodeIfPresent(UInt32.self, forKey: .participantID) ?? 0
-        backstage = try c.decodeIfPresent(Bool.self, forKey: .backstage) ?? false
-        userID = try c.decodeIfPresent(String.self, forKey: .userID) ?? ""
-        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID) ?? ""
-        tracks = try c.decodeIfPresent([SignalTrackJSON].self, forKey: .tracks)
-        metadata = try c.decodeIfPresent(SignalMetadataJSON.self, forKey: .metadata)
-    }
-
-    func merged(onto previous: SignalParticipantJSON?) -> SignalParticipantJSON {
-        var copy = self
-        if copy.tracks == nil {
-            copy.tracks = previous?.tracks
-        }
-        if copy.metadata == nil {
-            copy.metadata = previous?.metadata
-        }
-        return copy
-    }
-}
-
-struct SignalTrackJSON: Decodable, Sendable, Equatable {
-    let trackID: UInt32
-    let trackType: UInt32
-    let muted: Bool
-    let paused: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case trackID = "track_id"
-        case trackType = "track_type"
-        case muted
-        case paused
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        trackID = try c.decodeIfPresent(UInt32.self, forKey: .trackID) ?? 0
-        trackType = try c.decodeIfPresent(UInt32.self, forKey: .trackType) ?? 0
-        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? false
-        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
-    }
-}
-
-struct SignalMetadataJSON: Decodable, Sendable, Equatable {
-    let name: String
-    let image: String
-    let roles: [String]
-    let joinedAtOffsetSeconds: UInt32
-    let custom: String?
-    let customB64: String?
-
-    enum CodingKeys: String, CodingKey {
-        case name, image, roles, custom
-        case joinedAtOffsetSeconds = "joined_at_offset_seconds"
-        case customB64 = "custom_b64"
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        image = try c.decodeIfPresent(String.self, forKey: .image) ?? ""
-        roles = try c.decodeIfPresent([String].self, forKey: .roles) ?? []
-        joinedAtOffsetSeconds = try c.decodeIfPresent(UInt32.self, forKey: .joinedAtOffsetSeconds) ?? 0
-        custom = try c.decodeIfPresent(String.self, forKey: .custom)
-        customB64 = try c.decodeIfPresent(String.self, forKey: .customB64)
-    }
-}
-
-struct SignalSessionUpdateJSON: Decodable, Sendable {
-    let grants: SignalGrantsJSON?
-    let publishOptions: [SignalPublishOptionJSON]?
-    let remoteMutes: [SignalRemoteMuteJSON]?
-    let resumeTokenRotated: Bool?
-    let resumeTTLSeconds: UInt32?
-
-    enum CodingKeys: String, CodingKey {
-        case grants
-        case publishOptions = "publish_options"
-        case remoteMutes = "remote_mutes"
-        case resumeTokenRotated = "resume_token_rotated"
-        case resumeTTLSeconds = "resume_ttl_seconds"
-    }
-}
-
-struct SignalGrantsJSON: Decodable, Sendable, Equatable {
-    let canPublishAudio: Bool
-    let canPublishVideo: Bool
-    let canScreenshare: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case canPublishAudio = "can_publish_audio"
-        case canPublishVideo = "can_publish_video"
-        case canScreenshare = "can_screenshare"
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        canPublishAudio = try c.decodeIfPresent(Bool.self, forKey: .canPublishAudio) ?? false
-        canPublishVideo = try c.decodeIfPresent(Bool.self, forKey: .canPublishVideo) ?? false
-        canScreenshare = try c.decodeIfPresent(Bool.self, forKey: .canScreenshare) ?? false
-    }
-}
-
-struct SignalPublishOptionJSON: Decodable, Sendable, Equatable {
-    let trackID: UInt32
-    let trackType: UInt32
-    let codec: UInt32
-    let maxBitrateBps: UInt32
-    let maxWidth: UInt32
-    let maxHeight: UInt32
-    let maxFPS: UInt32
-    let paused: Bool
-    let activeRIDs: [String]
-
-    enum CodingKeys: String, CodingKey {
-        case trackID = "track_id"
-        case trackType = "track_type"
-        case codec
-        case maxBitrateBps = "max_bitrate_bps"
-        case maxWidth = "max_width"
-        case maxHeight = "max_height"
-        case maxFPS = "max_fps"
-        case paused
-        case activeRIDs = "active_rids"
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        trackID = try c.decodeIfPresent(UInt32.self, forKey: .trackID) ?? 0
-        trackType = try c.decodeIfPresent(UInt32.self, forKey: .trackType) ?? 0
-        codec = try c.decodeIfPresent(UInt32.self, forKey: .codec) ?? 0
-        maxBitrateBps = try c.decodeIfPresent(UInt32.self, forKey: .maxBitrateBps) ?? 0
-        maxWidth = try c.decodeIfPresent(UInt32.self, forKey: .maxWidth) ?? 0
-        maxHeight = try c.decodeIfPresent(UInt32.self, forKey: .maxHeight) ?? 0
-        maxFPS = try c.decodeIfPresent(UInt32.self, forKey: .maxFPS) ?? 0
-        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
-        activeRIDs = try c.decodeIfPresent([String].self, forKey: .activeRIDs) ?? []
-    }
-}
-
-struct SignalRemoteMuteJSON: Decodable, Sendable, Equatable {
-    let trackID: UInt32
-    let reason: UInt32
-
-    enum CodingKeys: String, CodingKey {
-        case trackID = "track_id"
-        case reason
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        trackID = try c.decodeIfPresent(UInt32.self, forKey: .trackID) ?? 0
-        reason = try c.decodeIfPresent(UInt32.self, forKey: .reason) ?? 0
-    }
 }
 
 struct CallTelemetryParticipant: Decodable, Sendable, Equatable {
@@ -633,8 +436,8 @@ struct PendingPermissionInfo: Decodable, Sendable, Identifiable, Equatable {
 struct LocalQST1Display: Sendable, Equatable {
     var seq: UInt64 = 0
     var lastIsFinal: Bool = false
-    var tracks: [QASignalRxStats] = []
-    var health: QASignalAudioHealth = .init()
+    var tracks: [RxStats] = []
+    var health: AudioHealth = .init()
     var lastSentAt: Date?
 }
 
@@ -697,7 +500,7 @@ struct TimelineEntry: Identifiable, Sendable, Equatable {
 
 // MARK: - Helpers
 
-extension QASignalState {
+extension ConnectionState {
     var displayName: String {
         switch self {
         case .idle: return "Idle"
@@ -721,7 +524,7 @@ extension QASignalState {
     }
 }
 
-extension QASignalTransportKind {
+extension TransportKind {
     var displayLabel: String {
         switch self {
         case .quic: return "QUIC"

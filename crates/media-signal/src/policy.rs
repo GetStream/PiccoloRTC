@@ -33,7 +33,6 @@ pub struct AttachedInfo {
     pub session_id: String,
     pub self_participant_id: u32,
     pub epoch: u32,
-    pub state_version: u32,
     pub started_at_unix: u32,
     pub e2ee_enabled: bool,
     pub generation: u32,

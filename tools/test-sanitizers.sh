@@ -41,9 +41,9 @@ COMMON_FLAGS=(
 )
 
 if [[ "$OS" == "Darwin" ]]; then
-    EXTRA_FLAGS=(-fobjc-arc -I"$ROOT/ios/QASignalKitBridge/include")
+    EXTRA_FLAGS=(-fobjc-arc -I"$ROOT/ios/PiccoloTransportBridge/include")
     LIBS=(-framework Foundation -framework Network -framework Security -lpthread -lm)
-    BRIDGE_SRC="$ROOT/ios/QASignalKitBridge/QASignalTransportBridge.m"
+    BRIDGE_SRC="$ROOT/ios/PiccoloTransportBridge/PiccoloTransportBridge.m"
 else
     EXTRA_FLAGS=()
     LIBS=(-lpthread -ldl -lm)

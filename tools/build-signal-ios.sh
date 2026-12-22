@@ -2,7 +2,7 @@
 # Build ios/QuicAudioSignalCore.xcframework, the Rust sans-IO Signal v2 core
 # (crates/media-signal-ffi) with `--no-default-features --features bare --profile size`
 # (no_std, panic = abort), localized via `ld -r -exported_symbols_list` so ONLY
-# `_qa_signal_*` symbols are exported (zero collisions with QuicAudioCore.xcframework),
+# `_qa_signal_*` symbols are exported (zero collisions with PiccoloOpusCore.xcframework),
 # for iOS devices (arm64) and the Apple-silicon simulator (arm64).
 #
 #   tools/build-signal-ios.sh

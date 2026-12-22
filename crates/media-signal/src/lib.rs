@@ -43,12 +43,19 @@ pub use policy::{
     same_host, validate_publish_tracks, validate_subscriptions, AttachedInfo, SubscriptionTracker,
 };
 pub use proto::{
+    decode_custom_event, encode_custom_event_into, encode_custom_event_payload_into,
     validate_custom_event, Attach, AttachMode, Attached, CallGrants, CallState, ClientDetails,
     Close, CloseCode, CodecId, CustomEvent, Encoding, GoAwayReason, InboundTrack, InboundTracks,
     Join, Layer, Migrate, Participant, ParticipantCount, ParticipantMetadata, PinList, ProtoError,
     Publish, PublishOption, PublishOptionList, RemoteMute, Resume, SessionUpdate, SfuEvent,
     SfuRequest, Subscribe, Track, TrackList, TrackSubscription, TrackType, TrackUnpublishReason,
-    MAX_CUSTOM_EVENT_DATA, MAX_CUSTOM_EVENT_NAME, MAX_UNRELIABLE_CUSTOM_EVENT_DATA,
+    WireFragmentAssembler, FRAGMENT_FLAG_MORE, FRAGMENT_HEADER_BYTES, FRAME_ATTACH, FRAME_ATTACHED,
+    FRAME_CALL_STATE, FRAME_CLIENT_CLOSE, FRAME_CLIENT_EVENT, FRAME_EPHEMERAL, FRAME_FRAGMENT,
+    FRAME_MIGRATE, FRAME_PUBLISH, FRAME_RTCP, FRAME_RTP, FRAME_SERVER_CLOSE, FRAME_SERVER_EVENT,
+    FRAME_SESSION_UPDATE, FRAME_STATS, FRAME_SUBSCRIBE, MAX_CUSTOM_EVENT_DATA,
+    MAX_CUSTOM_EVENT_NAME, MAX_CUSTOM_EVENT_SINGLE_DATA, MAX_INCOMING_UNI_STREAMS,
+    MAX_INFLIGHT_FRAGMENTS, MAX_INFLIGHT_FRAGMENT_BYTES, MAX_TUNNEL_FRAGMENT_PAYLOAD,
+    MAX_UNI_STREAM_MESSAGE_BYTES, MAX_UNRELIABLE_CUSTOM_EVENT_DATA, MAX_WIRE_FRAGMENTS,
 };
 pub use state::{
     validate_attached, ApplyOutcome, ApplyResult, CallSnapshot, CallStateStore, ParticipantView,
@@ -89,31 +96,31 @@ pub const FLOW_EPHEMERAL: u64 = 3;
 /// Errors returned by Signal v2 framing, codec, and transport operations.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SignalError {
-    #[error("signalv2: invalid request: {0}")]
+    #[error("invalid request: {0}")]
     Invalid(&'static str),
-    #[error("signalv2: proto decode error: {0}")]
+    #[error("proto decode error: {0}")]
     Proto(#[from] ProtoError),
-    #[error("signalv2: wire error: {0}")]
+    #[error("wire error: {0}")]
     Wire(#[from] media_protocol::WireError),
-    #[error("signalv2: invalid frame length {0}")]
+    #[error("invalid frame length {0}")]
     InvalidFrameLength(usize),
-    #[error("signalv2: invalid varint")]
+    #[error("invalid varint")]
     InvalidVarint,
-    #[error("signalv2: unexpected eof")]
+    #[error("unexpected eof")]
     Eof,
-    #[error("signalv2: unauthorized")]
+    #[error("unauthorized")]
     Unauthorized,
-    #[error("signalv2: unavailable: {0}")]
+    #[error("unavailable: {0}")]
     Unavailable(String),
-    #[error("signalv2: closed with {0:?}")]
+    #[error("closed with {0:?}")]
     Closed(CloseCode),
-    #[error("signalv2: client closed")]
+    #[error("client closed")]
     ClientClosed,
-    #[error("signalv2: transport error: {0}")]
+    #[error("transport error: {0}")]
     Transport(String),
-    #[error("signalv2: tls error: {0}")]
+    #[error("tls error: {0}")]
     Tls(String),
-    #[error("signalv2: timeout")]
+    #[error("timeout")]
     Timeout,
 }
 

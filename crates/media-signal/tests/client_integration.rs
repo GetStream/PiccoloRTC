@@ -291,7 +291,6 @@ fn attached_ev(epoch: u32, ver: u32, tok: &[u8]) -> SfuEvent {
         resume_ttl_seconds: 60,
         self_participant_id: 1,
         epoch,
-        state_version: ver,
         started_at_unix: 1_700_000_000,
         e2ee_enabled: false,
         session_update: Some(SessionUpdate {
@@ -749,7 +748,7 @@ impl MediaSink for LoopbackMediaSink {
 }
 
 #[tokio::test]
-async fn loopback_quic_signalv2_and_flows_0_to_3() {
+async fn loopback_quic_signal_and_flows_0_to_3() {
     let Some((roots, scfg)) = load_dev_tls() else {
         return;
     };
@@ -956,7 +955,7 @@ async fn loopback_quic_signalv2_and_flows_0_to_3() {
 }
 
 #[tokio::test]
-async fn loopback_tcp_signalv2_alpn_and_varint() {
+async fn loopback_tcp_signal_alpn_and_varint() {
     let Some((roots, scfg)) = load_dev_tls() else {
         return;
     };
@@ -1016,7 +1015,7 @@ async fn loopback_tcp_signalv2_alpn_and_varint() {
     let mut ev_raw = Vec::new();
     link.reader.read_frame(&mut ev_raw).await.unwrap();
     match SfuEvent::decode(&ev_raw).unwrap().unwrap() {
-        SfuEvent::Attached(a) => assert_eq!((a.epoch, a.state_version), (9, 2)),
+        SfuEvent::Attached(a) => assert_eq!(a.epoch, 9),
         other => panic!("expected Attached, got {other:?}"),
     }
 
@@ -1124,7 +1123,6 @@ async fn cold_rejoin_same_epoch_wipes_stale_inbound_routes() {
         resume_token: b"r1".to_vec(),
         self_participant_id: 1,
         epoch: 1,
-        state_version: 1,
         session_update: Some(SessionUpdate {
             inbound_tracks: Some(InboundTracks {
                 is_snapshot: true,
@@ -1160,7 +1158,6 @@ async fn cold_rejoin_same_epoch_wipes_stale_inbound_routes() {
         resume_token: b"r2".to_vec(),
         self_participant_id: 2,
         epoch: 1,
-        state_version: 1,
         ..Default::default()
     }));
     srv2.send_event(&SfuEvent::CallState(CallState {
@@ -1872,11 +1869,12 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
                 for i in 0..20u32 {
                     let mut ev_raw = Vec::new();
                     let mut dg = Vec::new();
-                    SfuEvent::CustomEvent(CustomEvent {
-                        name: "call.telemetry".into(),
-                        data: format!("{}", base_seq + i).into_bytes(),
-                    })
-                    .encode_frame_into(&mut ev_raw)
+                    media_signal::proto::encode_custom_event_payload_into(
+                        "call.telemetry",
+                        &format!("{}", base_seq + i).into_bytes(),
+                        false,
+                        &mut ev_raw,
+                    )
                     .unwrap();
                     encode_flow_into(FLOW_EPHEMERAL, &ev_raw, &mut dg).unwrap();
                     let _ = dg_conn.send_datagram(Bytes::from(dg));
@@ -2306,7 +2304,6 @@ async fn migrate_supersedes_in_flight_handover() {
         resume_token: b"r-b-stale".to_vec(),
         self_participant_id: 1,
         epoch: 1,
-        state_version: 0,
         ..Default::default()
     }));
     sfu_c.send_event(&SfuEvent::Attached(Attached {
@@ -2314,7 +2311,6 @@ async fn migrate_supersedes_in_flight_handover() {
         resume_token: b"r-c".to_vec(),
         self_participant_id: 1,
         epoch: 1,
-        state_version: 0,
         ..Default::default()
     }));
     wait_for("SFU-C installed", || {
@@ -2381,7 +2377,6 @@ async fn migrate_cross_sfu_resume_expired_falls_back_to_cold_join_and_sends_leav
         resume_token: b"r-a".to_vec(),
         self_participant_id: 1,
         epoch: 1,
-        state_version: 1,
         ..Default::default()
     }));
     join_task.await.unwrap().unwrap();
@@ -2420,7 +2415,6 @@ async fn migrate_cross_sfu_resume_expired_falls_back_to_cold_join_and_sends_leav
         resume_token: b"r-b".to_vec(),
         self_participant_id: 2,
         epoch: 1,
-        state_version: 1,
         ..Default::default()
     }));
     assert!(matches!(
@@ -6254,11 +6248,12 @@ async fn stress_rapid_migration_under_unreliable_event_and_rtp_traffic() {
     let push_custom = |hop: usize, name: &str| {
         if let Some(tx) = conn.hops.lock().unwrap().get(hop) {
             let mut ev_raw = Vec::new();
-            SfuEvent::CustomEvent(CustomEvent {
-                name: name.to_string(),
-                data: vec![hop as u8],
-            })
-            .encode_frame_into(&mut ev_raw)
+            media_signal::proto::encode_custom_event_payload_into(
+                name,
+                &[hop as u8],
+                false,
+                &mut ev_raw,
+            )
             .unwrap();
             let mut frame = Vec::with_capacity(1 + ev_raw.len());
             frame.push(FLOW_EPHEMERAL as u8);

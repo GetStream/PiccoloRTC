@@ -42,11 +42,49 @@ pub const MAX_ACTIVE_RIDS_PER_FRAME: usize = 16;
 pub const MAX_U32_LIST_PER_FRAME: usize = 2048;
 /// Maximum estimated decoded memory per frame (prevents small-frame expansion bombs).
 pub const MAX_DECODED_BYTES_PER_FRAME: usize = 2 * 1024 * 1024;
-/// Maximum UTF-8 byte length of `CustomEvent.name` (must be non-empty).
+// Universal 1-byte wire frame type registry shared across QUIC datagrams,
+// QUIC Stream 0, TLS/TCP, WSS, and QUIC unidirectional streams.
+pub const FRAME_RTP: u8 = 0x00;
+pub const FRAME_RTCP: u8 = 0x01;
+pub const FRAME_STATS: u8 = 0x02;
+pub const FRAME_EPHEMERAL: u8 = 0x03;
+pub const FRAME_ATTACH: u8 = 0x10;
+pub const FRAME_PUBLISH: u8 = 0x11;
+pub const FRAME_SUBSCRIBE: u8 = 0x12;
+pub const FRAME_CLIENT_CLOSE: u8 = 0x13;
+pub const FRAME_CLIENT_EVENT: u8 = 0x14;
+pub const FRAME_ATTACHED: u8 = 0x20;
+pub const FRAME_CALL_STATE: u8 = 0x21;
+pub const FRAME_SESSION_UPDATE: u8 = 0x22;
+pub const FRAME_MIGRATE: u8 = 0x23;
+pub const FRAME_SERVER_CLOSE: u8 = 0x24;
+pub const FRAME_SERVER_EVENT: u8 = 0x25;
+pub const FRAME_FRAGMENT: u8 = 0x30;
+
+/// Fixed header bytes after `FRAME_FRAGMENT` (`0x30`): `[u32 BE msg_id][u8 chunk_idx][u8 flags]`.
+pub const FRAGMENT_HEADER_BYTES: usize = 6;
+/// Flag bit marking non-final chunks in a `FRAME_FRAGMENT` sequence.
+pub const FRAGMENT_FLAG_MORE: u8 = 0x01;
+
+/// Maximum UTF-8 byte length of `CustomEvent.name` (must be non-empty, no NUL).
 pub const MAX_CUSTOM_EVENT_NAME: usize = 64;
-/// Maximum byte length of `CustomEvent.data` on the reliable channel.
-pub const MAX_CUSTOM_EVENT_DATA: usize = 4096;
-/// Maximum byte length of `CustomEvent.data` on `FLOW_EPHEMERAL`.
+/// Unified single-frame reliable `CustomEvent.data` cap on Stream 0 (4 KiB).
+pub const MAX_CUSTOM_EVENT_SINGLE_DATA: usize = 4 * 1024;
+/// Maximum slice payload per `FRAME_FRAGMENT` chunk on TCP/WSS (4 KiB).
+pub const MAX_TUNNEL_FRAGMENT_PAYLOAD: usize = 4 * 1024;
+/// Maximum complete reliable `CustomEvent.data` length (256 KiB).
+pub const MAX_CUSTOM_EVENT_DATA: usize = 256 * 1024;
+/// Maximum fragment count allowed per `msg_id` (`256 KiB + 66 B` fits in `65 * 4 KiB`).
+pub const MAX_WIRE_FRAGMENTS: usize = 65;
+/// Maximum concurrent in-flight wire fragment reassemblies per link.
+pub const MAX_INFLIGHT_FRAGMENTS: usize = 4;
+/// Maximum buffered bytes across active fragment reassemblies per link (512 KiB).
+pub const MAX_INFLIGHT_FRAGMENT_BYTES: usize = 512 * 1024;
+/// Maximum raw `[type][payload]` carried on one QUIC unidirectional stream.
+pub const MAX_UNI_STREAM_MESSAGE_BYTES: usize = MAX_CUSTOM_EVENT_DATA + 128;
+/// Maximum concurrent inbound QUIC unidirectional streams per connection.
+pub const MAX_INCOMING_UNI_STREAMS: usize = 16;
+/// Maximum byte length of `CustomEvent.data` on `FLOW_EPHEMERAL` (no chunking).
 pub const MAX_UNRELIABLE_CUSTOM_EVENT_DATA: usize = 1100;
 
 /// Validate `CustomEvent` bounds for reliable or unreliable delivery.
@@ -57,7 +95,88 @@ pub fn validate_custom_event(name: &str, data: &[u8], reliable: bool) -> bool {
     } else {
         MAX_UNRELIABLE_CUSTOM_EVENT_DATA
     };
-    !name.is_empty() && name.len() <= MAX_CUSTOM_EVENT_NAME && data.len() <= max
+    !name.is_empty()
+        && name.len() <= MAX_CUSTOM_EVENT_NAME
+        && !name.as_bytes().contains(&0)
+        && data.len() <= max
+}
+
+/// Encode `[u8 name_len][utf8 name][data]` into `dst`.
+pub fn encode_custom_event_payload_into(
+    name: &str,
+    data: &[u8],
+    reliable: bool,
+    dst: &mut Vec<u8>,
+) -> Result<(), SignalError> {
+    if !validate_custom_event(name, data, reliable) {
+        return Err(SignalError::Invalid("invalid custom event"));
+    }
+    dst.clear();
+    dst.reserve(1 + name.len() + data.len());
+    dst.push(name.len() as u8);
+    dst.extend_from_slice(name.as_bytes());
+    dst.extend_from_slice(data);
+    Ok(())
+}
+
+/// Encode `[frame_type][u8 name_len][utf8 name][data]` into `dst`.
+pub fn encode_custom_event_into(
+    frame_type: u8,
+    name: &str,
+    data: &[u8],
+    dst: &mut Vec<u8>,
+) -> Result<(), SignalError> {
+    if frame_type != FRAME_CLIENT_EVENT && frame_type != FRAME_SERVER_EVENT {
+        return Err(SignalError::Invalid("invalid custom event frame type"));
+    }
+    if !validate_custom_event(name, data, true) {
+        return Err(SignalError::Invalid("invalid custom event"));
+    }
+    dst.clear();
+    dst.reserve(2 + name.len() + data.len());
+    dst.push(frame_type);
+    dst.push(name.len() as u8);
+    dst.extend_from_slice(name.as_bytes());
+    dst.extend_from_slice(data);
+    Ok(())
+}
+
+/// Decode `[u8 name_len][utf8 name][data]` (without leading frame type byte).
+pub fn decode_custom_event(payload: &[u8], reliable: bool) -> Result<CustomEvent, SignalError> {
+    if payload.len() < 2 {
+        return Err(SignalError::Invalid("truncated custom event"));
+    }
+    let name_len = payload[0] as usize;
+    if name_len == 0 || name_len > MAX_CUSTOM_EVENT_NAME || 1 + name_len > payload.len() {
+        return Err(SignalError::Invalid("invalid custom event name len"));
+    }
+    let name = core::str::from_utf8(&payload[1..1 + name_len])
+        .map_err(|_| SignalError::Proto(ProtoError::InvalidUtf8))?;
+    let data = &payload[1 + name_len..];
+    if !validate_custom_event(name, data, reliable) {
+        return Err(SignalError::Invalid("invalid custom event"));
+    }
+    Ok(CustomEvent {
+        name: String::from(name),
+        data: data.to_vec(),
+    })
+}
+
+/// Encode one `FRAME_FRAGMENT` (`0x30`) frame into `dst`.
+pub fn encode_fragment_into(
+    msg_id: u32,
+    chunk_idx: u8,
+    more: bool,
+    slice: &[u8],
+    dst: &mut Vec<u8>,
+) {
+    dst.clear();
+    dst.reserve(1 + FRAGMENT_HEADER_BYTES + slice.len());
+    dst.push(FRAME_FRAGMENT);
+    dst.extend_from_slice(&msg_id.to_be_bytes());
+    dst.push(chunk_idx);
+    dst.push(if more { FRAGMENT_FLAG_MORE } else { 0 });
+    dst.extend_from_slice(slice);
 }
 
 /// Errors returned while decoding a proto3 Signal v2 frame.
@@ -699,15 +818,32 @@ pub enum SfuRequest {
 impl SfuRequest {
     pub fn encode_into(&self, dst: &mut Vec<u8>) {
         match self {
-            Self::Attach(m) => put_msg!(1, m, dst),
-            Self::Publish(m) => put_msg!(2, m, dst),
-            Self::Subscribe(m) => put_msg!(3, m, dst),
-            Self::Close(m) => put_msg!(4, m, dst),
-            Self::CustomEvent(m) => put_msg!(5, m, dst),
+            Self::Attach(m) => {
+                dst.push(FRAME_ATTACH);
+                m.encode_into(dst);
+            }
+            Self::Publish(m) => {
+                dst.push(FRAME_PUBLISH);
+                m.encode_into(dst);
+            }
+            Self::Subscribe(m) => {
+                dst.push(FRAME_SUBSCRIBE);
+                m.encode_into(dst);
+            }
+            Self::Close(m) => {
+                dst.push(FRAME_CLIENT_CLOSE);
+                m.encode_into(dst);
+            }
+            Self::CustomEvent(m) => {
+                dst.push(FRAME_CLIENT_EVENT);
+                dst.push(m.name.len() as u8);
+                dst.extend_from_slice(m.name.as_bytes());
+                dst.extend_from_slice(&m.data);
+            }
         }
     }
 
-    /// Clear `dst` and encode this request into it, enforcing `1..=MAX_MESSAGE_BYTES`.
+    /// Clear `dst` and encode `[type][payload]`, enforcing `1..=MAX_MESSAGE_BYTES`.
     /// On error, `dst` is left empty.
     pub fn encode_frame_into(&self, dst: &mut Vec<u8>) -> Result<(), SignalError> {
         dst.clear();
@@ -715,7 +851,7 @@ impl SfuRequest {
         finish_frame(dst)
     }
 
-    /// Encode an `Attach` request from borrowed slices without cloning tracks/codecs.
+    /// Encode an `Attach` frame `[0x10][proto3 Attach]` from borrowed slices.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_attach_frame_into(
         mode: Option<&AttachMode>,
@@ -728,7 +864,7 @@ impl SfuRequest {
         dst: &mut Vec<u8>,
     ) -> Result<(), SignalError> {
         dst.clear();
-        let p = begin_len_delimited(1, dst);
+        dst.push(FRAME_ATTACH);
         encode_attach_fields(
             mode,
             generation,
@@ -739,118 +875,63 @@ impl SfuRequest {
             subscribe,
             dst,
         );
-        finish_len_delimited(p, dst);
         finish_frame(dst)
     }
 
-    /// Encode a `Publish` request from a borrowed track slice without cloning.
+    /// Encode a `Publish` frame `[0x11][proto3 Publish]` from borrowed slices.
     pub fn encode_publish_frame_into(
         tracks: &[Track],
         dst: &mut Vec<u8>,
     ) -> Result<(), SignalError> {
         dst.clear();
-        let p = begin_len_delimited(2, dst);
+        dst.push(FRAME_PUBLISH);
         for t in tracks {
             put_msg!(1, t, dst);
         }
-        finish_len_delimited(p, dst);
         finish_frame(dst)
     }
 
-    /// Encode a `Subscribe` request from a borrowed slice without cloning.
+    /// Encode a `Subscribe` frame `[0x12][proto3 Subscribe]` from borrowed slices.
     pub fn encode_subscribe_frame_into(
         subscriptions: &[TrackSubscription],
         dst: &mut Vec<u8>,
     ) -> Result<(), SignalError> {
         dst.clear();
-        let p = begin_len_delimited(3, dst);
+        dst.push(FRAME_SUBSCRIBE);
         for s in subscriptions {
             put_msg!(1, s, dst);
         }
-        finish_len_delimited(p, dst);
         finish_frame(dst)
     }
 
-    /// Encode a `CustomEvent` request from borrowed slices without cloning.
+    /// Encode a single-frame `CustomEvent` `[0x14][u8 name_len][name][data]` (enforcing 4 KiB).
     pub fn encode_custom_event_frame_into(
         name: &str,
         data: &[u8],
         dst: &mut Vec<u8>,
     ) -> Result<(), SignalError> {
-        dst.clear();
-        let p = begin_len_delimited(5, dst);
-        put_str_field(1, name, dst);
-        put_bytes_field(2, data, dst);
-        finish_len_delimited(p, dst);
+        if data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA {
+            return Err(SignalError::Invalid("custom event exceeds single frame"));
+        }
+        encode_custom_event_into(FRAME_CLIENT_EVENT, name, data, dst)?;
         finish_frame(dst)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Option<Self>, ProtoError> {
-        let mut r = Reader::new(buf);
+        let (&ft, body) = buf.split_first().ok_or(ProtoError::Truncated)?;
         let mut budget = MAX_DECODED_BYTES_PER_FRAME;
-        let mut out: Option<Self> = None;
-        while !r.is_empty() {
-            let (f, wt) = r.read_tag()?;
-            match f {
-                1 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Attach(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Attach::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Attach(m));
-                }
-                2 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Publish(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Publish::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Publish(m));
-                }
-                3 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Subscribe(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Subscribe::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Subscribe(m));
-                }
-                4 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Close(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Close::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Close(m));
-                }
-                5 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::CustomEvent(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => CustomEvent::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::CustomEvent(m));
-                }
-                _ => r.skip(f, wt, 0)?,
+        let out = match ft {
+            FRAME_ATTACH => Self::Attach(Attach::decode_at(body, 1, &mut budget)?),
+            FRAME_PUBLISH => Self::Publish(Publish::decode_at(body, 1, &mut budget)?),
+            FRAME_SUBSCRIBE => Self::Subscribe(Subscribe::decode_at(body, 1, &mut budget)?),
+            FRAME_CLIENT_CLOSE => Self::Close(Close::decode_at(body, 1, &mut budget)?),
+            FRAME_CLIENT_EVENT => {
+                let ce = decode_custom_event(body, true).map_err(|_| ProtoError::LimitExceeded)?;
+                Self::CustomEvent(ce)
             }
-        }
-        Ok(out)
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
     }
 }
 
@@ -911,16 +992,36 @@ pub enum SfuEvent {
 impl SfuEvent {
     pub fn encode_into(&self, dst: &mut Vec<u8>) {
         match self {
-            Self::Attached(m) => put_msg!(1, m, dst),
-            Self::CallState(m) => put_msg!(2, m, dst),
-            Self::SessionUpdate(m) => put_msg!(3, m, dst),
-            Self::Migrate(m) => put_msg!(4, m, dst),
-            Self::Close(m) => put_msg!(5, m, dst),
-            Self::CustomEvent(m) => put_msg!(6, m, dst),
+            Self::Attached(m) => {
+                dst.push(FRAME_ATTACHED);
+                m.encode_into(dst);
+            }
+            Self::CallState(m) => {
+                dst.push(FRAME_CALL_STATE);
+                m.encode_into(dst);
+            }
+            Self::SessionUpdate(m) => {
+                dst.push(FRAME_SESSION_UPDATE);
+                m.encode_into(dst);
+            }
+            Self::Migrate(m) => {
+                dst.push(FRAME_MIGRATE);
+                m.encode_into(dst);
+            }
+            Self::Close(m) => {
+                dst.push(FRAME_SERVER_CLOSE);
+                m.encode_into(dst);
+            }
+            Self::CustomEvent(m) => {
+                dst.push(FRAME_SERVER_EVENT);
+                dst.push(m.name.len() as u8);
+                dst.extend_from_slice(m.name.as_bytes());
+                dst.extend_from_slice(&m.data);
+            }
         }
     }
 
-    /// Clear `dst` and encode this event into it, enforcing `1..=MAX_MESSAGE_BYTES`.
+    /// Clear `dst` and encode `[type][payload]`, enforcing `1..=MAX_MESSAGE_BYTES`.
     /// On error, `dst` is left empty.
     pub fn encode_frame_into(&self, dst: &mut Vec<u8>) -> Result<(), SignalError> {
         dst.clear();
@@ -929,82 +1030,23 @@ impl SfuEvent {
     }
 
     pub fn decode(buf: &[u8]) -> Result<Option<Self>, ProtoError> {
-        let mut r = Reader::new(buf);
+        let (&ft, body) = buf.split_first().ok_or(ProtoError::Truncated)?;
         let mut budget = MAX_DECODED_BYTES_PER_FRAME;
-        let mut out: Option<Self> = None;
-        while !r.is_empty() {
-            let (f, wt) = r.read_tag()?;
-            match f {
-                1 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Attached(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Attached::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Attached(m));
-                }
-                2 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::CallState(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => CallState::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::CallState(m));
-                }
-                3 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::SessionUpdate(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => SessionUpdate::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::SessionUpdate(m));
-                }
-                4 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Migrate(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Migrate::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Migrate(m));
-                }
-                5 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::Close(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => Close::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::Close(m));
-                }
-                6 => {
-                    let sub = r.bytes_val(wt)?;
-                    let m = match out {
-                        Some(Self::CustomEvent(mut prev)) => {
-                            prev.merge(sub, 1, &mut budget)?;
-                            prev
-                        }
-                        _ => CustomEvent::decode_at(sub, 1, &mut budget)?,
-                    };
-                    out = Some(Self::CustomEvent(m));
-                }
-                _ => r.skip(f, wt, 0)?,
+        let out = match ft {
+            FRAME_ATTACHED => Self::Attached(Attached::decode_at(body, 1, &mut budget)?),
+            FRAME_CALL_STATE => Self::CallState(CallState::decode_at(body, 1, &mut budget)?),
+            FRAME_SESSION_UPDATE => {
+                Self::SessionUpdate(SessionUpdate::decode_at(body, 1, &mut budget)?)
             }
-        }
-        Ok(out)
+            FRAME_MIGRATE => Self::Migrate(Migrate::decode_at(body, 1, &mut budget)?),
+            FRAME_SERVER_CLOSE => Self::Close(Close::decode_at(body, 1, &mut budget)?),
+            FRAME_SERVER_EVENT => {
+                let ce = decode_custom_event(body, true).map_err(|_| ProtoError::LimitExceeded)?;
+                Self::CustomEvent(ce)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(out))
     }
 }
 
@@ -1269,7 +1311,6 @@ pub struct Attached {
     pub resume_ttl_seconds: u32,
     pub self_participant_id: u32,
     pub epoch: u32,
-    pub state_version: u32,
     pub started_at_unix: u32,
     pub e2ee_enabled: bool,
     pub session_update: Option<SessionUpdate>,
@@ -1282,11 +1323,10 @@ impl Attached {
         put_u32_field(3, self.resume_ttl_seconds, dst);
         put_u32_field(4, self.self_participant_id, dst);
         put_fixed32_field(5, self.epoch, dst);
-        put_u32_field(6, self.state_version, dst);
-        put_fixed32_field(7, self.started_at_unix, dst);
-        put_bool_field(8, self.e2ee_enabled, dst);
+        put_fixed32_field(6, self.started_at_unix, dst);
+        put_bool_field(7, self.e2ee_enabled, dst);
         if let Some(d) = &self.session_update {
-            put_msg!(9, d, dst);
+            put_msg!(8, d, dst);
         }
     }
     fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
@@ -1309,10 +1349,9 @@ impl Attached {
                 3 => self.resume_ttl_seconds = r.u32_val(wt)?,
                 4 => self.self_participant_id = r.u32_val(wt)?,
                 5 => self.epoch = r.fixed32_val(wt)?,
-                6 => self.state_version = r.u32_val(wt)?,
-                7 => self.started_at_unix = r.fixed32_val(wt)?,
-                8 => self.e2ee_enabled = r.bool_val(wt)?,
-                9 => {
+                6 => self.started_at_unix = r.fixed32_val(wt)?,
+                7 => self.e2ee_enabled = r.bool_val(wt)?,
+                8 => {
                     let sub = r.bytes_val(wt)?;
                     self.session_update
                         .get_or_insert_with(Default::default)
@@ -2231,45 +2270,97 @@ pub struct CustomEvent {
     pub data: Vec<u8>,
 }
 
-impl CustomEvent {
-    pub fn encode_into(&self, dst: &mut Vec<u8>) {
-        put_str_field(1, &self.name, dst);
-        put_bytes_field(2, &self.data, dst);
-    }
-    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
-        let mut m = Self::default();
-        m.merge(buf, depth, budget)?;
-        Ok(m)
-    }
-    fn merge(&mut self, buf: &[u8], depth: usize, budget: &mut usize) -> Result<(), ProtoError> {
-        let _ = check_depth(depth)?;
-        let mut r = Reader::new(buf);
-        while !r.is_empty() {
-            let (f, wt) = r.read_tag()?;
-            match f {
-                1 => {
-                    let b = r.bytes_val(wt)?;
-                    if b.len() > MAX_CUSTOM_EVENT_NAME {
-                        return Err(ProtoError::LimitExceeded);
-                    }
-                    let s = core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)?;
-                    charge_budget(budget, s.len())?;
-                    self.name.clear();
-                    self.name.push_str(s);
-                }
-                2 => {
-                    let b = r.bytes_val(wt)?;
-                    if b.len() > MAX_CUSTOM_EVENT_DATA {
-                        return Err(ProtoError::LimitExceeded);
-                    }
-                    charge_budget(budget, b.len())?;
-                    self.data.clear();
-                    self.data.extend_from_slice(b);
-                }
-                _ => r.skip(f, wt, depth)?,
-            }
+/// Compact `Vec`-backed per-link reassembler for TCP/WSS `FRAME_FRAGMENT` (`0x30`) frames.
+pub struct WireFragmentAssembler {
+    max_total_bytes: usize,
+    allowed_type: u8,
+    inflight: Vec<(u32, Vec<u8>, u8)>,
+    inflight_bytes: usize,
+}
+
+impl WireFragmentAssembler {
+    pub fn new(max_total_bytes: usize, allowed_type: u8) -> Self {
+        let cap = if max_total_bytes == 0 || max_total_bytes > MAX_UNI_STREAM_MESSAGE_BYTES {
+            MAX_UNI_STREAM_MESSAGE_BYTES
+        } else {
+            max_total_bytes
+        };
+        Self {
+            max_total_bytes: cap,
+            allowed_type,
+            inflight: Vec::new(),
+            inflight_bytes: 0,
         }
-        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.inflight.clear();
+        self.inflight_bytes = 0;
+    }
+
+    fn drop_id(&mut self, msg_id: u32) {
+        if let Some(pos) = self.inflight.iter().position(|e| e.0 == msg_id) {
+            let (_, data, _) = self.inflight.swap_remove(pos);
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(data.len());
+        }
+    }
+
+    /// Feed one `FRAME_FRAGMENT` payload (without the leading `0x30` byte).
+    pub fn push(&mut self, body: &[u8]) -> Result<Option<Vec<u8>>, SignalError> {
+        if body.len() < FRAGMENT_HEADER_BYTES {
+            return Err(SignalError::Invalid("invalid wire fragment"));
+        }
+        let msg_id = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let idx = body[4];
+        let flags = body[5];
+        let slice = &body[FRAGMENT_HEADER_BYTES..];
+        if msg_id == 0
+            || (flags & !FRAGMENT_FLAG_MORE) != 0
+            || slice.len() > MAX_TUNNEL_FRAGMENT_PAYLOAD
+        {
+            self.drop_id(msg_id);
+            return Err(SignalError::Invalid("invalid wire fragment"));
+        }
+        let more = (flags & FRAGMENT_FLAG_MORE) != 0;
+        if idx == 0 {
+            if self.inflight.iter().any(|e| e.0 == msg_id) {
+                self.drop_id(msg_id);
+                return Err(SignalError::Invalid("invalid wire fragment"));
+            }
+            if !more
+                || slice.is_empty()
+                || slice[0] == FRAME_FRAGMENT
+                || (self.allowed_type != 0 && slice[0] != self.allowed_type)
+                || self.inflight.len() >= MAX_INFLIGHT_FRAGMENTS
+                || slice.len() > self.max_total_bytes
+                || self.inflight_bytes.saturating_add(slice.len()) > MAX_INFLIGHT_FRAGMENT_BYTES
+            {
+                return Err(SignalError::Invalid("invalid wire fragment"));
+            }
+            self.inflight_bytes += slice.len();
+            self.inflight.push((msg_id, slice.to_vec(), 1));
+            return Ok(None);
+        }
+        let Some(pos) = self.inflight.iter().position(|e| e.0 == msg_id) else {
+            return Err(SignalError::Invalid("invalid wire fragment"));
+        };
+        if idx != self.inflight[pos].2
+            || idx as usize >= MAX_WIRE_FRAGMENTS
+            || self.inflight[pos].1.len().saturating_add(slice.len()) > self.max_total_bytes
+            || self.inflight_bytes.saturating_add(slice.len()) > MAX_INFLIGHT_FRAGMENT_BYTES
+        {
+            self.drop_id(msg_id);
+            return Err(SignalError::Invalid("invalid wire fragment"));
+        }
+        self.inflight_bytes += slice.len();
+        self.inflight[pos].1.extend_from_slice(slice);
+        self.inflight[pos].2 += 1;
+        if !more {
+            let (_, data, _) = self.inflight.swap_remove(pos);
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(data.len());
+            return Ok(Some(data));
+        }
+        Ok(None)
     }
 }
 
@@ -2401,7 +2492,7 @@ mod tests {
                 active_tracks: vec![track.clone()],
                 subscribe: None,
             }),
-            "0a840118022001280132030102033a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b0a390a03aabbcc120e64656661756c743a63616c6c2d311a06757369642d31221a0a04727573741205302e312e301a03696f7322066970686f6e65",
+            "1018022001280132030102033a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b0a390a03aabbcc120e64656661756c743a63616c6c2d311a06757369642d31221a0a04727573741205302e312e301a03696f7322066970686f6e65",
         );
 
         assert_req_golden(
@@ -2414,18 +2505,18 @@ mod tests {
                 generation: 5,
                 ..Default::default()
             }),
-            "0a111805120d0a040102030415efbeadde182a",
+            "101805120d0a040102030415efbeadde182a",
         );
 
-        assert_req_golden(&SfuRequest::Publish(Publish::default()), "1200");
+        assert_req_golden(&SfuRequest::Publish(Publish::default()), "11");
         assert_req_golden(
             &SfuRequest::Publish(Publish {
                 tracks: vec![track.clone()],
             }),
-            "123e0a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b",
+            "110a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b",
         );
 
-        assert_req_golden(&SfuRequest::Subscribe(Subscribe::default()), "1a00");
+        assert_req_golden(&SfuRequest::Subscribe(Subscribe::default()), "12");
         assert_req_golden(
             &SfuRequest::Subscribe(Subscribe {
                 subscriptions: vec![TrackSubscription {
@@ -2438,14 +2529,14 @@ mod tests {
                     ..Default::default()
                 }],
             }),
-            "1a110a0f082a10071a016820800528e802300f",
+            "120a0f082a10071a016820800528e802300f",
         );
 
         assert_req_golden(
             &SfuRequest::Close(Close {
                 code: CloseCode::Leave,
             }),
-            "22020801",
+            "130801",
         );
 
         assert_ev_golden(
@@ -2455,12 +2546,11 @@ mod tests {
                 resume_ttl_seconds: 120,
                 self_participant_id: 11,
                 epoch: 0x0102_0304,
-                state_version: 9,
                 started_at_unix: 1_700_000_000,
                 e2ee_enabled: true,
                 session_update: Some(dir.clone()),
             }),
-            "0a6a0a06736573732d31120210201878200b2d0403020130093d00f1536540014a4a0a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
+            "200a06736573732d31120210201878200b2d040302013500f153653801424a0a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
         );
 
         assert_ev_golden(
@@ -2506,12 +2596,12 @@ mod tests {
                     },
                 ],
             }),
-            "12af010d0d0c0b0a100c1801280130013a05089601100c42050a0301c8014a0205065213080110011a05616c696365220273612a003200527908021a03626f62220273622a3e0a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b322c0a03426f62120f68747470733a2f2f782f622e706e671a04686f73741a036d6f6422077b226b223a317d280f",
+            "210d0d0c0b0a100c1801280130013a05089601100c42050a0301c8014a0205065213080110011a05616c696365220273612a003200527908021a03626f62220273622a3e0a3c0807100218012a11080210601861203f2890bf054203783d312a0608063001380132190d7856341215efcdab891a016620800a28d005301e38e0c65b322c0a03426f62120f68747470733a2f2f782f622e706e671a04686f73741a036d6f6422077b226b223a317d280f",
         );
 
         assert_ev_golden(
             &SfuEvent::SessionUpdate(dir),
-            "1a4a0a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
+            "220a0408011001121a0a18080210021880ea3020800a28d005301e42017142016848071a0408031003221a0801121208011009180220012d4433221135887766551a0204052a02dead303c",
         );
 
         assert_ev_golden(
@@ -2521,27 +2611,27 @@ mod tests {
                 deadline_ms: 3000,
                 reason: GoAwayReason::Rebalance,
             }),
-            "22290a1e7773733a2f2f736675322e73747265616d2e696f2f7369676e616c2f76321202cafe18b8172002",
+            "230a1e7773733a2f2f736675322e73747265616d2e696f2f7369676e616c2f76321202cafe18b8172002",
         );
 
         assert_ev_golden(
             &SfuEvent::Close(Close {
                 code: CloseCode::StaleGeneration,
             }),
-            "2a02080b",
+            "24080b",
         );
 
         let ce = SfuEvent::CustomEvent(CustomEvent {
             name: "ping".into(),
             data: b"ok".to_vec(),
         });
-        assert_ev_golden(&ce, "320a0a0470696e6712026f6b");
+        assert_ev_golden(&ce, "250470696e676f6b");
 
         let mut raw = Vec::new();
         let mut framed = Vec::new();
         ce.encode_frame_into(&mut raw).unwrap();
         write_varint_frame_into(&raw, &mut framed).unwrap();
-        assert_eq!(framed, hex::decode("0c320a0a0470696e6712026f6b").unwrap());
+        assert_eq!(framed, hex::decode("08250470696e676f6b").unwrap());
     }
 
     #[test]
@@ -2569,7 +2659,7 @@ mod tests {
     #[test]
     fn unpacked_repeated_and_unknown_fields_and_errors() {
         let mut buf = Vec::new();
-        put_str_field(1, "ev", &mut buf);
+        put_str_field(1, "sess-1", &mut buf);
         put_tag(99, WT_VARINT, &mut buf);
         put_varint(42, &mut buf);
         put_tag(100, WT_FIXED64, &mut buf);
@@ -2577,45 +2667,39 @@ mod tests {
         put_bytes_field(101, b"skip", &mut buf);
         put_fixed32_field(102, 0x1122_3344, &mut buf);
 
-        let mut env = Vec::new();
-        let p = begin_len_delimited(6, &mut env);
-        env.extend_from_slice(&buf);
-        finish_len_delimited(p, &mut env);
+        let mut frame = vec![FRAME_ATTACHED];
+        frame.extend_from_slice(&buf);
         assert_eq!(
-            SfuEvent::decode(&env).unwrap().unwrap(),
-            SfuEvent::CustomEvent(CustomEvent {
-                name: "ev".into(),
-                data: Vec::new(),
+            SfuEvent::decode(&frame).unwrap().unwrap(),
+            SfuEvent::Attached(Attached {
+                session_id: "sess-1".into(),
+                ..Default::default()
             })
         );
 
         for bad_wt in [4u8, 6, 7] {
-            let b = [(1u8 << 3) | bad_wt];
+            let b = [FRAME_ATTACHED, (1u8 << 3) | bad_wt];
             assert_eq!(
                 SfuEvent::decode(&b),
                 Err(ProtoError::InvalidWireType(bad_wt))
             );
         }
         // Unclosed group is Truncated.
-        let mut unclosed = Vec::new();
+        let mut unclosed = vec![FRAME_SERVER_CLOSE];
         put_tag(99, WT_START_GROUP, &mut unclosed);
         assert_eq!(SfuEvent::decode(&unclosed), Err(ProtoError::Truncated));
         // Valid nested unknown group is skipped cleanly.
-        let mut grp = Vec::new();
+        let mut grp = vec![FRAME_SERVER_CLOSE];
         put_tag(99, WT_START_GROUP, &mut grp);
         put_u32_field(1, 7, &mut grp);
         put_tag(100, WT_START_GROUP, &mut grp);
         put_fixed32_field(2, 42, &mut grp);
         put_tag(100, WT_END_GROUP, &mut grp);
         put_tag(99, WT_END_GROUP, &mut grp);
-        put_tag(5, WT_BYTES, &mut grp);
-        let mut close_body = Vec::new();
         Close {
             code: CloseCode::Leave,
         }
-        .encode_into(&mut close_body);
-        put_varint(close_body.len() as u64, &mut grp);
-        grp.extend_from_slice(&close_body);
+        .encode_into(&mut grp);
         assert_eq!(
             SfuEvent::decode(&grp).unwrap().unwrap(),
             SfuEvent::Close(Close {
@@ -2623,19 +2707,19 @@ mod tests {
             })
         );
         // Mismatched group end tag fails.
-        let mut bad_grp = Vec::new();
+        let mut bad_grp = vec![FRAME_SERVER_CLOSE];
         put_tag(99, WT_START_GROUP, &mut bad_grp);
         put_tag(100, WT_END_GROUP, &mut bad_grp);
         assert_eq!(SfuEvent::decode(&bad_grp), Err(ProtoError::InvalidTag));
         // Over-deep nested groups fail with DepthExceeded.
-        let mut deep_grp = Vec::new();
+        let mut deep_grp = vec![FRAME_SERVER_CLOSE];
         for i in 0..=(MAX_DEPTH as u32) {
             put_tag(99 + i, WT_START_GROUP, &mut deep_grp);
         }
         assert_eq!(SfuEvent::decode(&deep_grp), Err(ProtoError::DepthExceeded));
 
         // 29-bit field number limit enforced.
-        let mut too_big_field = Vec::new();
+        let mut too_big_field = vec![FRAME_SERVER_CLOSE];
         put_varint(((1u64 << 29) << 3) | WT_VARINT as u64, &mut too_big_field);
         too_big_field.push(0);
         assert_eq!(
@@ -2649,33 +2733,46 @@ mod tests {
         });
         let mut neg_raw = Vec::new();
         neg_close.encode_frame_into(&mut neg_raw).unwrap();
-        assert_eq!(neg_raw.len(), 13);
+        // [0x24][tag 1][10-byte negative enum] = 12 bytes.
+        assert_eq!(neg_raw.len(), 12);
         assert_eq!(SfuEvent::decode(&neg_raw).unwrap().unwrap(), neg_close);
 
         // Per-frame element cap blocks 64 KiB empty-participant expansion bomb.
-        let mut bomb_body = Vec::new();
+        let mut bomb = vec![FRAME_CALL_STATE];
         for _ in 0..=MAX_PARTICIPANTS_PER_FRAME {
-            bomb_body.push((10u8 << 3) | WT_BYTES);
-            bomb_body.push(0);
+            bomb.push((10u8 << 3) | WT_BYTES);
+            bomb.push(0);
         }
-        let mut bomb = Vec::new();
-        put_tag(2, WT_BYTES, &mut bomb);
-        put_varint(bomb_body.len() as u64, &mut bomb);
-        bomb.extend_from_slice(&bomb_body);
         assert_eq!(SfuEvent::decode(&bomb), Err(ProtoError::LimitExceeded));
 
-        let mut bad_utf8 = Vec::new();
-        let p = begin_len_delimited(4, &mut bad_utf8);
+        let mut bad_utf8 = vec![FRAME_MIGRATE];
         put_bytes_field(1, &[0xff, 0xfe], &mut bad_utf8);
-        finish_len_delimited(p, &mut bad_utf8);
         assert_eq!(SfuEvent::decode(&bad_utf8), Err(ProtoError::InvalidUtf8));
 
-        assert_eq!(SfuRequest::decode(&[0x80]), Err(ProtoError::Truncated));
         assert_eq!(
-            SfuRequest::decode(&[0x80; 10]),
+            SfuRequest::decode(&[FRAME_ATTACH, 0x80]),
+            Err(ProtoError::Truncated)
+        );
+        assert_eq!(
+            SfuRequest::decode(&[
+                FRAME_ATTACH,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80,
+                0x80
+            ]),
             Err(ProtoError::InvalidVarint)
         );
-        assert_eq!(SfuRequest::decode(&[0x00]), Err(ProtoError::InvalidTag));
+        assert_eq!(
+            SfuRequest::decode(&[FRAME_ATTACH, 0x00]),
+            Err(ProtoError::InvalidTag)
+        );
     }
 
     #[test]
@@ -2715,6 +2812,12 @@ mod tests {
     #[test]
     fn stress_adversarial_proto3_and_dos_bombs() {
         // 1. 64 KiB repeated empty-participant DoS bomb (CallState.participants = field 10).
+        let wrap_typed = |ft: u8, body: &[u8]| {
+            let mut out = Vec::with_capacity(body.len() + 1);
+            out.push(ft);
+            out.extend_from_slice(body);
+            out
+        };
         let wrap_env = |field: u32, body: &[u8]| {
             let mut out = Vec::with_capacity(body.len() + 16);
             put_tag(field, WT_BYTES, &mut out);
@@ -2731,41 +2834,41 @@ mod tests {
             body
         };
 
-        // CallState (field 2) with 32_000 empty Participant (field 10) entries (~64 KiB).
-        let cs_bomb = wrap_env(2, &repeated_empty(10, 32_000));
+        // CallState with 32_000 empty Participant (field 10) entries (~64 KiB).
+        let cs_bomb = wrap_typed(FRAME_CALL_STATE, &repeated_empty(10, 32_000));
         assert_eq!(SfuEvent::decode(&cs_bomb), Err(ProtoError::LimitExceeded));
 
-        // Publish (field 2) with > MAX_TRACKS_PER_LIST empty Track (field 1) entries.
-        let pub_bomb = wrap_env(2, &repeated_empty(1, MAX_TRACKS_PER_LIST + 1));
+        // Publish with > MAX_TRACKS_PER_LIST empty Track (field 1) entries.
+        let pub_bomb = wrap_typed(FRAME_PUBLISH, &repeated_empty(1, MAX_TRACKS_PER_LIST + 1));
         assert_eq!(
             SfuRequest::decode(&pub_bomb),
             Err(ProtoError::LimitExceeded)
         );
 
-        // Subscribe (field 3) with > MAX_SUBSCRIPTIONS empty TrackSubscription entries.
-        let sub_bomb = wrap_env(3, &repeated_empty(1, MAX_SUBSCRIPTIONS + 1));
+        // Subscribe with > MAX_SUBSCRIPTIONS empty TrackSubscription entries.
+        let sub_bomb = wrap_typed(FRAME_SUBSCRIBE, &repeated_empty(1, MAX_SUBSCRIPTIONS + 1));
         assert_eq!(
             SfuRequest::decode(&sub_bomb),
             Err(ProtoError::LimitExceeded)
         );
 
-        // SessionUpdate (field 3) with > MAX_INBOUND_TRACKS_PER_FRAME InboundTracks.
+        // SessionUpdate with > MAX_INBOUND_TRACKS_PER_FRAME InboundTracks.
         let it_body = repeated_empty(2, MAX_INBOUND_TRACKS_PER_FRAME + 1);
         let dir_body = wrap_env(4, &it_body);
         assert_eq!(
-            SfuEvent::decode(&wrap_env(3, &dir_body)),
+            SfuEvent::decode(&wrap_typed(FRAME_SESSION_UPDATE, &dir_body)),
             Err(ProtoError::LimitExceeded)
         );
 
         // 2. Track with > MAX_ENCODINGS_PER_TRACK or > MAX_LAYERS_PER_TRACK rejected.
         let enc_bomb = wrap_env(1, &repeated_empty(5, MAX_ENCODINGS_PER_TRACK + 1));
         assert_eq!(
-            SfuRequest::decode(&wrap_env(2, &enc_bomb)),
+            SfuRequest::decode(&wrap_typed(FRAME_PUBLISH, &enc_bomb)),
             Err(ProtoError::LimitExceeded)
         );
         let layer_bomb = wrap_env(1, &repeated_empty(6, MAX_LAYERS_PER_TRACK + 1));
         assert_eq!(
-            SfuRequest::decode(&wrap_env(2, &layer_bomb)),
+            SfuRequest::decode(&wrap_typed(FRAME_PUBLISH, &layer_bomb)),
             Err(ProtoError::LimitExceeded)
         );
 
@@ -2774,17 +2877,26 @@ mod tests {
             let mut raw = Vec::new();
             put_varint((bad_field << 3) | WT_VARINT as u64, &mut raw);
             raw.push(0);
-            assert_eq!(SfuEvent::decode(&raw), Err(ProtoError::InvalidTag));
-            assert_eq!(SfuRequest::decode(&raw), Err(ProtoError::InvalidTag));
+            assert_eq!(
+                SfuEvent::decode(&wrap_typed(FRAME_SERVER_CLOSE, &raw)),
+                Err(ProtoError::InvalidTag)
+            );
+            assert_eq!(
+                SfuRequest::decode(&wrap_typed(FRAME_CLIENT_CLOSE, &raw)),
+                Err(ProtoError::InvalidTag)
+            );
         }
 
         // 4. 10-byte continuation varint overflow rejected.
         assert_eq!(
-            SfuEvent::decode(&[0x80; 10]),
+            SfuEvent::decode(&wrap_typed(FRAME_SERVER_CLOSE, &[0x80; 10])),
             Err(ProtoError::InvalidVarint)
         );
         assert_eq!(
-            SfuRequest::decode(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]),
+            SfuRequest::decode(&wrap_typed(
+                FRAME_CLIENT_CLOSE,
+                &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]
+            )),
             Err(ProtoError::InvalidVarint)
         );
 
@@ -2821,8 +2933,8 @@ mod tests {
             SfuRequest::decode(&att_raw).unwrap().as_ref(),
             Some(&att_neg)
         );
-        // Packed negative CodecId takes 10 bytes inside field 6.
-        assert!(att_raw.len() >= 14);
+        // [0x10][tag 6][len 10][10-byte negative CodecId] = 13 bytes.
+        assert!(att_raw.len() >= 13);
 
         // Attach.subscribe (field 8) + TrackSubscription.session_id (7) + track_type (8) roundtrip.
         let att_sub = SfuRequest::Attach(Attach {
@@ -2865,18 +2977,21 @@ mod tests {
             SfuRequest::Attach(a) if a.subscribe == Some(Subscribe::default())
         ));
 
-        // 6. Group depth boundary: exactly MAX_DEPTH succeeds, MAX_DEPTH + 1 fails.
-        let mut ok_grp = Vec::new();
-        for i in 0..MAX_DEPTH as u32 {
+        // 6. Group depth boundary (decode_at starts at depth 1): MAX_DEPTH - 1 succeeds, MAX_DEPTH fails.
+        let mut ok_grp = vec![FRAME_SERVER_CLOSE];
+        for i in 0..(MAX_DEPTH - 1) as u32 {
             put_tag(99 + i, WT_START_GROUP, &mut ok_grp);
         }
-        for i in (0..MAX_DEPTH as u32).rev() {
+        for i in (0..(MAX_DEPTH - 1) as u32).rev() {
             put_tag(99 + i, WT_END_GROUP, &mut ok_grp);
         }
-        assert_eq!(SfuEvent::decode(&ok_grp), Ok(None));
+        assert_eq!(
+            SfuEvent::decode(&ok_grp),
+            Ok(Some(SfuEvent::Close(Close::default())))
+        );
 
-        let mut too_deep = Vec::new();
-        for i in 0..=MAX_DEPTH as u32 {
+        let mut too_deep = vec![FRAME_SERVER_CLOSE];
+        for i in 0..MAX_DEPTH as u32 {
             put_tag(99 + i, WT_START_GROUP, &mut too_deep);
         }
         assert_eq!(SfuEvent::decode(&too_deep), Err(ProtoError::DepthExceeded));
@@ -2952,7 +3067,7 @@ mod tests {
         SfuRequest::CustomEvent(ev.clone())
             .encode_frame_into(&mut buf)
             .unwrap();
-        assert_eq!(buf[0], (5 << 3) | WT_BYTES);
+        assert_eq!(buf[0], FRAME_CLIENT_EVENT);
         assert_eq!(
             SfuRequest::decode(&buf).unwrap(),
             Some(SfuRequest::CustomEvent(ev.clone()))
@@ -2964,7 +3079,7 @@ mod tests {
         SfuEvent::CustomEvent(ev.clone())
             .encode_frame_into(&mut buf)
             .unwrap();
-        assert_eq!(buf[0], (6 << 3) | WT_BYTES);
+        assert_eq!(buf[0], FRAME_SERVER_EVENT);
         assert_eq!(
             SfuEvent::decode(&buf).unwrap(),
             Some(SfuEvent::CustomEvent(ev))
@@ -2977,6 +3092,7 @@ mod tests {
         assert!(validate_custom_event(&max_name, &max_unrel, false));
         assert!(!validate_custom_event("", b"x", true));
         assert!(!validate_custom_event("", b"x", false));
+        assert!(!validate_custom_event("a\0b", b"", true));
         assert!(!validate_custom_event(
             &"a".repeat(MAX_CUSTOM_EVENT_NAME + 1),
             b"",
@@ -2993,40 +3109,32 @@ mod tests {
             true
         ));
 
-        let mut bad_name = Vec::new();
-        SfuEvent::CustomEvent(CustomEvent {
-            name: "n".repeat(MAX_CUSTOM_EVENT_NAME + 1),
-            data: Vec::new(),
-        })
-        .encode_frame_into(&mut bad_name)
-        .unwrap();
+        let mut bad_name = vec![FRAME_SERVER_EVENT, (MAX_CUSTOM_EVENT_NAME + 1) as u8];
+        bad_name.extend_from_slice(&[b'n'; MAX_CUSTOM_EVENT_NAME + 1]);
         assert_eq!(SfuEvent::decode(&bad_name), Err(ProtoError::LimitExceeded));
 
-        let mut bad_data = Vec::new();
-        SfuRequest::CustomEvent(CustomEvent {
-            name: "ok".into(),
-            data: vec![1u8; MAX_CUSTOM_EVENT_DATA + 1],
-        })
-        .encode_frame_into(&mut bad_data)
-        .unwrap();
+        let mut bad_data = vec![FRAME_CLIENT_EVENT, 2, b'o', b'k'];
+        bad_data.extend_from_slice(&vec![1u8; MAX_CUSTOM_EVENT_DATA + 1]);
         assert_eq!(
             SfuRequest::decode(&bad_data),
             Err(ProtoError::LimitExceeded)
         );
 
-        // Empty name + empty data round-trips at wire layer (rejected by validate_custom_event).
-        SfuEvent::CustomEvent(CustomEvent::default())
-            .encode_frame_into(&mut buf)
-            .unwrap();
-        assert_eq!(buf, [0x32, 0x00]);
+        // Empty name is rejected strictly on the wire too.
         assert_eq!(
-            SfuEvent::decode(&buf).unwrap(),
-            Some(SfuEvent::CustomEvent(CustomEvent::default()))
+            SfuEvent::decode(&[FRAME_SERVER_EVENT, 0x00]),
+            Err(ProtoError::LimitExceeded)
         );
     }
 
     #[test]
     fn adversarial_custom_event_session_update_and_call_state() {
+        let wrap_typed = |ft: u8, body: &[u8]| {
+            let mut out = Vec::with_capacity(body.len() + 1);
+            out.push(ft);
+            out.extend_from_slice(body);
+            out
+        };
         let wrap_env = |field: u32, body: &[u8]| {
             let mut out = Vec::with_capacity(body.len() + 16);
             put_tag(field, WT_BYTES, &mut out);
@@ -3035,27 +3143,27 @@ mod tests {
             out
         };
 
-        // 1. CustomEvent exact boundary matrix: empty, 64B, 65B, invalid UTF-8, 4096B, 4097B, 1100B, 1101B.
+        // 1. CustomEvent exact boundary matrix (raw [type][u8 name_len][name][data]).
         for (name, data_len, rel_ok, unrel_ok, wire_res) in [
-            ("", 0usize, false, false, true),
+            ("", 0usize, false, false, false),
+            ("a\0b", 0, false, false, false),
             ("n", 1100, true, true, true),
             ("n", 1101, true, false, true),
             ("n", 4096, true, false, true),
-            ("n", 4097, false, false, false),
+            ("n", MAX_CUSTOM_EVENT_DATA, true, false, true),
+            ("n", MAX_CUSTOM_EVENT_DATA + 1, false, false, false),
             (&"a".repeat(64), 0, true, true, true),
-            (&"a".repeat(64), 4096, true, false, true),
+            (&"a".repeat(64), MAX_CUSTOM_EVENT_DATA, true, false, true),
             (&"a".repeat(65), 0, false, false, false),
         ] {
             let data = vec![0x5a; data_len];
             assert_eq!(validate_custom_event(name, &data, true), rel_ok);
             assert_eq!(validate_custom_event(name, &data, false), unrel_ok);
-            let mut raw = Vec::new();
-            SfuEvent::CustomEvent(CustomEvent {
-                name: name.into(),
-                data: data.clone(),
-            })
-            .encode_frame_into(&mut raw)
-            .unwrap();
+            let mut raw = Vec::with_capacity(2 + name.len() + data.len());
+            raw.push(FRAME_SERVER_EVENT);
+            raw.push(name.len() as u8);
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(&data);
             let dec = SfuEvent::decode(&raw);
             if wire_res {
                 assert_eq!(
@@ -3071,74 +3179,81 @@ mod tests {
         }
 
         // Invalid UTF-8 in CustomEvent.name (both SfuEvent and SfuRequest).
-        let mut bad_ce_utf8 = Vec::new();
-        put_bytes_field(1, &[0xc3, 0x28], &mut bad_ce_utf8);
+        let bad_ce_utf8 = [FRAME_SERVER_EVENT, 2, 0xc3, 0x28];
         assert_eq!(
-            SfuEvent::decode(&wrap_env(6, &bad_ce_utf8)),
-            Err(ProtoError::InvalidUtf8)
+            SfuEvent::decode(&bad_ce_utf8),
+            Err(ProtoError::LimitExceeded)
         );
+        let bad_ce_req = [FRAME_CLIENT_EVENT, 2, 0xc3, 0x28];
         assert_eq!(
-            SfuRequest::decode(&wrap_env(5, &bad_ce_utf8)),
-            Err(ProtoError::InvalidUtf8)
-        );
-
-        // Split/merged repeated fields inside CustomEvent and across repeated envelopes (last-wins).
-        let mut inner_rep = Vec::new();
-        put_str_field(1, "first", &mut inner_rep);
-        put_bytes_field(2, b"aaa", &mut inner_rep);
-        put_str_field(1, "second", &mut inner_rep);
-        put_bytes_field(2, b"bb", &mut inner_rep);
-        assert_eq!(
-            SfuEvent::decode(&wrap_env(6, &inner_rep)),
-            Ok(Some(SfuEvent::CustomEvent(CustomEvent {
-                name: "second".into(),
-                data: b"bb".to_vec(),
-            })))
-        );
-
-        let mut split_env = Vec::new();
-        let mut part1 = Vec::new();
-        put_str_field(1, "part-name", &mut part1);
-        put_bytes_field(2, b"old", &mut part1);
-        let mut part2 = Vec::new();
-        put_bytes_field(2, b"new-payload", &mut part2);
-        split_env.extend_from_slice(&wrap_env(6, &part1));
-        split_env.extend_from_slice(&wrap_env(6, &part2));
-        assert_eq!(
-            SfuEvent::decode(&split_env),
-            Ok(Some(SfuEvent::CustomEvent(CustomEvent {
-                name: "part-name".into(),
-                data: b"new-payload".to_vec(),
-            })))
-        );
-
-        // Overlong name followed by valid name in repeated field must still reject.
-        let mut bad_then_good = Vec::new();
-        put_str_field(
-            1,
-            &"z".repeat(MAX_CUSTOM_EVENT_NAME + 1),
-            &mut bad_then_good,
-        );
-        put_str_field(1, "ok", &mut bad_then_good);
-        assert_eq!(
-            SfuEvent::decode(&wrap_env(6, &bad_then_good)),
+            SfuRequest::decode(&bad_ce_req),
             Err(ProtoError::LimitExceeded)
         );
 
-        // Overlong data followed by valid data across split envelopes must still reject.
-        let mut bad_data_env = Vec::new();
-        let mut d1 = Vec::new();
-        put_bytes_field(2, &vec![1u8; MAX_CUSTOM_EVENT_DATA + 1], &mut d1);
-        let mut d2 = Vec::new();
-        put_bytes_field(2, b"ok", &mut d2);
-        bad_data_env.extend_from_slice(&wrap_env(5, &d1));
-        bad_data_env.extend_from_slice(&wrap_env(5, &d2));
-        assert_eq!(
-            SfuRequest::decode(&bad_data_env),
-            Err(ProtoError::LimitExceeded)
-        );
+        // 1b. WireFragmentAssembler negative & boundary checks.
+        let mut asm = WireFragmentAssembler::new(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
+        // msg_id == 0 rejected
+        assert!(asm
+            .push(&[0, 0, 0, 0, 0, FRAGMENT_FLAG_MORE, FRAME_SERVER_EVENT])
+            .is_err());
+        // more == 0 on chunk 0 rejected
+        assert!(asm.push(&[0, 0, 0, 1, 0, 0, FRAME_SERVER_EVENT]).is_err());
+        // nested 0x30 rejected
+        assert!(asm
+            .push(&[0, 0, 0, 2, 0, FRAGMENT_FLAG_MORE, FRAME_FRAGMENT])
+            .is_err());
+        // wrong inner type rejected
+        assert!(asm
+            .push(&[0, 0, 0, 3, 0, FRAGMENT_FLAG_MORE, FRAME_CLIENT_EVENT])
+            .is_err());
+        // > 4 KiB slice rejected
+        let mut big_slice = vec![0, 0, 0, 4, 0, FRAGMENT_FLAG_MORE, FRAME_SERVER_EVENT];
+        big_slice.resize(FRAGMENT_HEADER_BYTES + MAX_TUNNEL_FRAGMENT_PAYLOAD + 1, 0);
+        assert!(asm.push(&big_slice).is_err());
+        // Max 4 concurrent inflight; 5th rejected.
+        for id in 1u32..=MAX_INFLIGHT_FRAGMENTS as u32 {
+            let mut ch = vec![0, 0, 0, id as u8, 0, FRAGMENT_FLAG_MORE, FRAME_SERVER_EVENT];
+            ch.resize(FRAGMENT_HEADER_BYTES + 8, 1);
+            assert_eq!(asm.push(&ch), Ok(None));
+        }
+        assert!(asm
+            .push(&[0, 0, 0, 99, 0, FRAGMENT_FLAG_MORE, FRAME_SERVER_EVENT, 1])
+            .is_err());
+        asm.reset();
+        // Max 65 chunks (256 KiB + 66 B) round-trip succeeds; 66th chunk rejected.
+        let max_name = "k".repeat(MAX_CUSTOM_EVENT_NAME);
+        let max_data = vec![0xab; MAX_CUSTOM_EVENT_DATA];
+        let mut max_raw = Vec::new();
+        encode_custom_event_into(FRAME_SERVER_EVENT, &max_name, &max_data, &mut max_raw).unwrap();
+        let chunks: Vec<_> = max_raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD).collect();
+        assert_eq!(chunks.len(), MAX_WIRE_FRAGMENTS);
+        let mut frag = Vec::new();
+        let mut reassembled = None;
+        for (i, ch) in chunks.iter().enumerate() {
+            encode_fragment_into(42, i as u8, i + 1 < chunks.len(), ch, &mut frag);
+            if let Some(full) = asm.push(&frag[1..]).unwrap() {
+                reassembled = Some(full);
+            }
+        }
+        assert_eq!(reassembled.as_deref(), Some(max_raw.as_slice()));
+        // > 512 KiB inflight bytes across 3 streams rejected.
+        for id in [10u32, 11, 12] {
+            let mut ch = vec![0, 0, 0, id as u8, 0, FRAGMENT_FLAG_MORE, FRAME_SERVER_EVENT];
+            ch.resize(FRAGMENT_HEADER_BYTES + MAX_TUNNEL_FRAGMENT_PAYLOAD, 0x11);
+            assert_eq!(asm.push(&ch), Ok(None));
+            for idx in 1u8..44 {
+                let mut nxt = vec![0, 0, 0, id as u8, idx, FRAGMENT_FLAG_MORE];
+                nxt.resize(FRAGMENT_HEADER_BYTES + MAX_TUNNEL_FRAGMENT_PAYLOAD, 0x11);
+                let r = asm.push(&nxt);
+                if id == 12 && r.is_err() {
+                    break;
+                }
+                assert!(id != 12 || idx < 43);
+            }
+        }
+        asm.reset();
 
-        // 2. SessionUpdate split/merged envelopes, caps, and unknown wire types.
+        // 2. SessionUpdate caps, and unknown wire types.
         let mut su1 = Vec::new();
         SessionUpdate {
             grants: Some(CallGrants {
@@ -3154,43 +3269,15 @@ mod tests {
             ..Default::default()
         }
         .encode_into(&mut su1);
-        let mut su2 = Vec::new();
-        SessionUpdate {
-            grants: Some(CallGrants {
-                can_publish_video: true,
-                ..Default::default()
-            }),
-            publish_options: Some(PublishOptionList::default()),
-            remote_mutes: vec![RemoteMute {
-                track_id: 2,
-                reason: TrackUnpublishReason::Moderation,
-            }],
-            inbound_tracks: Some(InboundTracks {
-                is_snapshot: true,
-                tracks: vec![InboundTrack {
-                    receiver_id: 7,
-                    participant_id: 3,
-                    track_id: 9,
-                    ssrc: 0x1111,
-                    ..Default::default()
-                }],
-                removed_receiver_ids: vec![4],
-            }),
-            resume_token: b"tok-2".to_vec(),
-            resume_ttl_seconds: 60,
-        }
-        .encode_into(&mut su2);
-        let mut merged_su = wrap_env(3, &su1);
-        merged_su.extend_from_slice(&wrap_env(3, &su2));
-        let Some(SfuEvent::SessionUpdate(su)) = SfuEvent::decode(&merged_su).unwrap() else {
+        let Some(SfuEvent::SessionUpdate(su)) =
+            SfuEvent::decode(&wrap_typed(FRAME_SESSION_UPDATE, &su1)).unwrap()
+        else {
             panic!("expected SessionUpdate");
         };
-        assert!(su.grants.unwrap().can_publish_audio && su.grants.unwrap().can_publish_video);
-        assert_eq!(su.publish_options, Some(PublishOptionList::default()));
-        assert_eq!(su.remote_mutes.len(), 2);
-        assert_eq!(su.inbound_tracks.unwrap().removed_receiver_ids, vec![4]);
-        assert_eq!(su.resume_token, b"tok-2");
-        assert_eq!(su.resume_ttl_seconds, 60);
+        assert!(su.grants.unwrap().can_publish_audio);
+        assert_eq!(su.remote_mutes.len(), 1);
+        assert_eq!(su.resume_token, b"tok-1");
+        assert_eq!(su.resume_ttl_seconds, 30);
 
         // SessionUpdate remote_mutes cap boundary.
         let mut mute_bomb = Vec::new();
@@ -3199,7 +3286,7 @@ mod tests {
             mute_bomb.push(0);
         }
         assert_eq!(
-            SfuEvent::decode(&wrap_env(3, &mute_bomb)),
+            SfuEvent::decode(&wrap_typed(FRAME_SESSION_UPDATE, &mute_bomb)),
             Err(ProtoError::LimitExceeded)
         );
 
@@ -3211,11 +3298,11 @@ mod tests {
         }
         let su_po = wrap_env(2, &po_list);
         assert_eq!(
-            SfuEvent::decode(&wrap_env(3, &su_po)),
+            SfuEvent::decode(&wrap_typed(FRAME_SESSION_UPDATE, &su_po)),
             Err(ProtoError::LimitExceeded)
         );
 
-        // 3. CallState split/merged envelopes and pre-budget oversized string rejection.
+        // 3. CallState pre-budget oversized string rejection.
         let mut cs1 = Vec::new();
         CallState {
             epoch: 3,
@@ -3226,29 +3313,14 @@ mod tests {
             ..Default::default()
         }
         .encode_into(&mut cs1);
-        let mut cs2 = Vec::new();
-        CallState {
-            epoch: 3,
-            version: 2,
-            removed_participant_ids: vec![6],
-            participants: vec![Participant {
-                participant_id: 1,
-                user_id: "u1".into(),
-                session_id: "s1".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }
-        .encode_into(&mut cs2);
-        let mut merged_cs = wrap_env(2, &cs1);
-        merged_cs.extend_from_slice(&wrap_env(2, &cs2));
-        let Some(SfuEvent::CallState(cs)) = SfuEvent::decode(&merged_cs).unwrap() else {
+        let Some(SfuEvent::CallState(cs)) =
+            SfuEvent::decode(&wrap_typed(FRAME_CALL_STATE, &cs1)).unwrap()
+        else {
             panic!("expected CallState");
         };
-        assert_eq!((cs.epoch, cs.version, cs.is_snapshot), (3, 2, true));
-        assert_eq!(cs.removed_participant_ids, vec![5, 6]);
+        assert_eq!((cs.epoch, cs.version, cs.is_snapshot), (3, 1, true));
+        assert_eq!(cs.removed_participant_ids, vec![5]);
         assert_eq!(cs.pins, Some(PinList::default()));
-        assert_eq!(cs.participants.len(), 1);
 
         // Oversized string exceeding MAX_DECODED_BYTES_PER_FRAME fails before String allocation.
         let mut huge_str_field = Vec::with_capacity(MAX_DECODED_BYTES_PER_FRAME + 32);
@@ -3259,7 +3331,7 @@ mod tests {
         );
         huge_str_field.resize(huge_str_field.len() + MAX_DECODED_BYTES_PER_FRAME + 1, b'x');
         assert_eq!(
-            SfuEvent::decode(&wrap_env(4, &huge_str_field)),
+            SfuEvent::decode(&wrap_typed(FRAME_MIGRATE, &huge_str_field)),
             Err(ProtoError::LimitExceeded)
         );
 

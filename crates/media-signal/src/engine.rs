@@ -25,9 +25,12 @@ use crate::policy::{
     same_host, validate_publish_tracks, validate_subscriptions, AttachedInfo, SubscriptionTracker,
 };
 use crate::proto::{
-    validate_custom_event, AttachMode, Attached, CallState, Close, CloseCode, CodecId, CustomEvent,
-    InboundTrack, Join, Resume, SessionUpdate, SfuEvent, SfuRequest, Track, TrackSubscription,
-    TrackType,
+    decode_custom_event, encode_custom_event_into, encode_custom_event_payload_into,
+    encode_fragment_into, validate_custom_event, AttachMode, Attached, CallState, Close, CloseCode,
+    CodecId, CustomEvent, InboundTrack, Join, Resume, SessionUpdate, SfuEvent, SfuRequest, Track,
+    TrackSubscription, TrackType, WireFragmentAssembler, FRAME_CLIENT_EVENT, FRAME_FRAGMENT,
+    FRAME_SERVER_EVENT, MAX_CUSTOM_EVENT_SINGLE_DATA, MAX_TUNNEL_FRAGMENT_PAYLOAD,
+    MAX_UNI_STREAM_MESSAGE_BYTES,
 };
 use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
@@ -153,6 +156,10 @@ pub enum EngineCommand {
         transport: TransportKind,
         bytes: Vec<u8>,
     },
+    SendUniStream {
+        link_id: u32,
+        bytes: Vec<u8>,
+    },
     SendDatagram {
         link_id: u32,
         bytes: Vec<u8>,
@@ -270,6 +277,8 @@ struct Link {
     on_entrypoint: bool,
     allow_fresh_on_unauth: bool,
     attach_token: Vec<u8>,
+    custom_msg_id: u32,
+    frag_assembler: WireFragmentAssembler,
 }
 
 impl Link {
@@ -316,6 +325,11 @@ impl Link {
             on_entrypoint,
             allow_fresh_on_unauth,
             attach_token,
+            custom_msg_id: 0,
+            frag_assembler: WireFragmentAssembler::new(
+                MAX_UNI_STREAM_MESSAGE_BYTES,
+                FRAME_SERVER_EVENT,
+            ),
         }
     }
 
@@ -847,7 +861,8 @@ impl SignalEngine {
         Ok(())
     }
 
-    /// Send a `CustomEvent` reliably on the ordered stream or unreliably on `FLOW_EPHEMERAL`.
+    /// Send a `CustomEvent` reliably (Stream 0 `<= 4 KiB`, QUIC uni-stream or TCP/WSS `0x30`
+    /// fragments `> 4 KiB..=256 KiB`) or unreliably on `FLOW_EPHEMERAL` (`<= 1100 B`).
     pub fn send_event(
         &mut self,
         name: &str,
@@ -868,13 +883,37 @@ impl SignalEngine {
         else {
             return Err(SignalError::Unavailable("not attached".into()));
         };
-        let mut frame = Vec::with_capacity(name.len() + data.len() + 12);
-        SfuRequest::encode_custom_event_frame_into(name, data, &mut frame)?;
-        if reliable {
-            self.send_payload_on(link_id, transport, &frame);
-        } else {
+        if !reliable {
+            let mut frame = Vec::with_capacity(2 + name.len() + data.len());
+            encode_custom_event_payload_into(name, data, false, &mut frame)?;
             frame.insert(0, FLOW_EPHEMERAL as u8);
             self.emit_media_frame(link_id, transport, frame);
+            return Ok(());
+        }
+        let mut raw = Vec::with_capacity(2 + name.len() + data.len());
+        encode_custom_event_into(FRAME_CLIENT_EVENT, name, data, &mut raw)?;
+        if data.len() <= MAX_CUSTOM_EVENT_SINGLE_DATA {
+            self.send_payload_on(link_id, transport, &raw);
+        } else if transport == TransportKind::Quic {
+            self.push_cmd(EngineCommand::SendUniStream {
+                link_id,
+                bytes: raw,
+            });
+        } else {
+            let msg_id = {
+                let Some(p) = self.primary.as_mut() else {
+                    return Err(SignalError::Unavailable("not attached".into()));
+                };
+                p.custom_msg_id = p.custom_msg_id.wrapping_add(1).max(1);
+                p.custom_msg_id
+            };
+            let chunks = raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD);
+            let total = chunks.len();
+            let mut frag = Vec::with_capacity(MAX_TUNNEL_FRAGMENT_PAYLOAD + 7);
+            for (idx, slice) in chunks.enumerate() {
+                encode_fragment_into(msg_id, idx as u8, idx + 1 < total, slice, &mut frag);
+                self.send_payload_on(link_id, transport, &frag);
+            }
         }
         Ok(())
     }
@@ -984,7 +1023,32 @@ impl SignalEngine {
         self.send_payload_on(link_id, transport, &frame);
     }
 
-    /// Feed one complete unframed protobuf `SfuEvent` message (or tunneled media
+    /// Feed one FIN-terminated raw `[type][payload]` frame received on an inbound QUIC
+    /// unidirectional stream. Only `FRAME_SERVER_EVENT` (`0x25`) on the active attached
+    /// primary link is accepted; malformed uni-frames are dropped without closing the call.
+    pub fn on_link_uni_frame(&mut self, link_id: u32, frame: &[u8], _now_ms: u64) {
+        if self.state == ClientState::Closed
+            || frame.is_empty()
+            || frame.len() > MAX_UNI_STREAM_MESSAGE_BYTES
+        {
+            return;
+        }
+        if !self
+            .primary
+            .as_ref()
+            .is_some_and(|p| p.id == link_id && p.attached)
+        {
+            return;
+        }
+        if frame[0] != FRAME_SERVER_EVENT {
+            return;
+        }
+        if let Ok(ev) = decode_custom_event(&frame[1..], true) {
+            self.push_event(EngineEvent::CustomEvent(ev));
+        }
+    }
+
+    /// Feed one complete unframed `[type][payload]` message (or tunneled media
     /// frame on TCP/WSS when `payload[0] < 0x08`) received on a message-framed
     /// transport (e.g. binary WebSocket).
     pub fn on_link_message(&mut self, link_id: u32, payload: &[u8], now_ms: u64) {
@@ -1005,7 +1069,53 @@ impl SignalEngine {
             }
             return;
         }
+        if payload[0] == FRAME_FRAGMENT {
+            let res = {
+                let Some(link) = self.link_mut(link_id) else {
+                    return;
+                };
+                if link.transport.uses_datagrams() {
+                    Err(("event_decode_failed", "fragment frame not allowed on quic"))
+                } else {
+                    match link.frag_assembler.push(&payload[1..]) {
+                        Ok(None) => Ok(None),
+                        Ok(Some(full)) => {
+                            if full.first() != Some(&FRAME_SERVER_EVENT) {
+                                Err(("event_decode_failed", "invalid fragmented frame type"))
+                            } else {
+                                match decode_custom_event(&full[1..], true) {
+                                    Ok(ev) => Ok(Some(SfuEvent::CustomEvent(ev))),
+                                    Err(_) => Err(("event_decode_failed", "invalid custom event")),
+                                }
+                            }
+                        }
+                        Err(_) => Err(("event_decode_failed", "invalid fragment frame")),
+                    }
+                }
+            };
+            match res {
+                Ok(Some(ev)) => self.handle_sfu_event(link_id, ev, now_ms),
+                Ok(None) => {}
+                Err((code, msg)) => {
+                    self.push_event(EngineEvent::Error {
+                        code,
+                        message: msg.into(),
+                    });
+                    self.push_cmd(EngineCommand::CloseLink { link_id });
+                    self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+                }
+            }
+            return;
+        }
         match SfuEvent::decode(payload) {
+            Ok(Some(SfuEvent::CustomEvent(ev))) if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA => {
+                self.push_event(EngineEvent::Error {
+                    code: "event_decode_failed",
+                    message: "single-frame custom event exceeds 4 KiB".into(),
+                });
+                self.push_cmd(EngineCommand::CloseLink { link_id });
+                self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+            }
             Ok(Some(ev)) => self.handle_sfu_event(link_id, ev, now_ms),
             Ok(None) => {}
             Err(e) => {
@@ -1072,8 +1182,48 @@ impl SignalEngine {
                                 );
                             }
                             Ok(None)
+                        } else if link.rx_buf.first() == Some(&FRAME_FRAGMENT) {
+                            if link.transport.uses_datagrams() {
+                                Err((
+                                    "event_decode_failed",
+                                    SignalError::Invalid("fragment frame not allowed on quic"),
+                                ))
+                            } else {
+                                match link.frag_assembler.push(&link.rx_buf[1..]) {
+                                    Ok(None) => Ok(None),
+                                    Ok(Some(full)) => {
+                                        if full.first() != Some(&FRAME_SERVER_EVENT) {
+                                            Err((
+                                                "event_decode_failed",
+                                                SignalError::Invalid(
+                                                    "invalid fragmented frame type",
+                                                ),
+                                            ))
+                                        } else {
+                                            match decode_custom_event(&full[1..], true) {
+                                                Ok(ev) => Ok(Some(SfuEvent::CustomEvent(ev))),
+                                                Err(e) => Err(("event_decode_failed", e)),
+                                            }
+                                        }
+                                    }
+                                    Err(_) => Err((
+                                        "event_decode_failed",
+                                        SignalError::Invalid("invalid fragment frame"),
+                                    )),
+                                }
+                            }
                         } else {
                             match SfuEvent::decode(&link.rx_buf) {
+                                Ok(Some(SfuEvent::CustomEvent(ev)))
+                                    if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA =>
+                                {
+                                    Err((
+                                        "event_decode_failed",
+                                        SignalError::Invalid(
+                                            "single-frame custom event exceeds 4 KiB",
+                                        ),
+                                    ))
+                                }
                                 Ok(Some(ev)) => Ok(Some(ev)),
                                 Ok(None) => Ok(None),
                                 Err(e) => Err(("event_decode_failed", SignalError::Proto(e))),
@@ -1167,14 +1317,12 @@ impl SignalEngine {
                     health,
                 })
             }
-            FLOW_EPHEMERAL => match SfuEvent::decode(payload) {
-                Ok(Some(SfuEvent::CustomEvent(ev)))
-                    if validate_custom_event(&ev.name, &ev.data, false) =>
-                {
+            FLOW_EPHEMERAL => match decode_custom_event(payload, false) {
+                Ok(ev) => {
                     self.push_event(EngineEvent::CustomEvent(ev.clone()));
                     Some(InboundDatagram::CustomEvent { link_id, event: ev })
                 }
-                _ => None,
+                Err(_) => None,
             },
             _ => None,
         }
@@ -1541,7 +1689,6 @@ impl SignalEngine {
             session_id: att.session_id,
             self_participant_id: att.self_participant_id,
             epoch: att.epoch,
-            state_version: att.state_version,
             started_at_unix: att.started_at_unix,
             e2ee_enabled: att.e2ee_enabled,
             generation: gen,
@@ -2482,7 +2629,9 @@ fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{GoAwayReason, InboundTracks, Migrate, Participant, TrackList};
+    use crate::proto::{
+        GoAwayReason, InboundTracks, Migrate, Participant, TrackList, MAX_CUSTOM_EVENT_DATA,
+    };
     use crate::wire::write_varint_frame_into;
 
     fn test_cfg() -> EngineConfig {
@@ -3665,11 +3814,11 @@ mod tests {
                 Err(SignalError::Invalid(_))
             ));
             assert!(matches!(
-                eng.send_event("ok", &vec![1u8; 4097], true),
+                eng.send_event("ok", &vec![1u8; MAX_CUSTOM_EVENT_DATA + 1], true),
                 Err(SignalError::Invalid(_))
             ));
 
-            // Outbound reliable + unreliable.
+            // Outbound reliable (<= 4 KiB) + unreliable (FLOW_EPHEMERAL raw).
             eng.send_event("rel", b"abc", true).unwrap();
             eng.send_event("unrel", b"xyz", false).unwrap();
             let cmds = eng.drain_commands();
@@ -3680,7 +3829,10 @@ mod tests {
                     EngineCommand::SendDatagram { bytes, .. } => {
                         let (flow, body) = decode_flow(&bytes).unwrap();
                         assert_eq!(flow, FLOW_EPHEMERAL);
-                        (false, SfuRequest::decode(body).unwrap().unwrap())
+                        (
+                            false,
+                            SfuRequest::CustomEvent(decode_custom_event(body, false).unwrap()),
+                        )
                     }
                     EngineCommand::SendStream {
                         transport: TransportKind::Ws,
@@ -3688,7 +3840,12 @@ mod tests {
                         ..
                     } => {
                         if bytes[0] == FLOW_EPHEMERAL as u8 {
-                            (false, SfuRequest::decode(&bytes[1..]).unwrap().unwrap())
+                            (
+                                false,
+                                SfuRequest::CustomEvent(
+                                    decode_custom_event(&bytes[1..], false).unwrap(),
+                                ),
+                            )
                         } else {
                             (true, SfuRequest::decode(&bytes).unwrap().unwrap())
                         }
@@ -3699,7 +3856,12 @@ mod tests {
                         r.push(&bytes);
                         assert!(r.next_frame_into(&mut out).unwrap());
                         if out[0] == FLOW_EPHEMERAL as u8 {
-                            (false, SfuRequest::decode(&out[1..]).unwrap().unwrap())
+                            (
+                                false,
+                                SfuRequest::CustomEvent(
+                                    decode_custom_event(&out[1..], false).unwrap(),
+                                ),
+                            )
                         } else {
                             (true, SfuRequest::decode(&out).unwrap().unwrap())
                         }
@@ -3728,24 +3890,19 @@ mod tests {
                 )
             );
 
-            // Inbound reliable CustomEvent + empty-name ignored.
+            // Inbound reliable CustomEvent.
             let rel_ev = CustomEvent {
                 name: "srv.rel".into(),
                 data: b"123".to_vec(),
             };
             let mut rel_raw = Vec::new();
             SfuEvent::CustomEvent(rel_ev.clone()).encode_into(&mut rel_raw);
-            let mut bad_raw = Vec::new();
-            SfuEvent::CustomEvent(CustomEvent::default()).encode_into(&mut bad_raw);
             match transport {
                 TransportKind::Ws => {
-                    eng.on_link_message(link_id, &bad_raw, 3);
                     eng.on_link_message(link_id, &rel_raw, 3);
                 }
                 _ => {
                     let mut framed = Vec::new();
-                    write_varint_frame_into(&bad_raw, &mut framed).unwrap();
-                    eng.on_link_stream_bytes(link_id, &framed, 3);
                     write_varint_frame_into(&rel_raw, &mut framed).unwrap();
                     eng.on_link_stream_bytes(link_id, &framed, 3);
                 }
@@ -3765,8 +3922,12 @@ mod tests {
                 name: "srv.eph".into(),
                 data: b"456".to_vec(),
             };
-            let mut eph_frame = vec![FLOW_EPHEMERAL as u8];
-            SfuEvent::CustomEvent(eph_ev.clone()).encode_into(&mut eph_frame);
+            let mut eph_payload = Vec::new();
+            encode_custom_event_payload_into(&eph_ev.name, &eph_ev.data, false, &mut eph_payload)
+                .unwrap();
+            let mut eph_frame = Vec::with_capacity(1 + eph_payload.len());
+            eph_frame.push(FLOW_EPHEMERAL as u8);
+            eph_frame.extend_from_slice(&eph_payload);
 
             match transport {
                 TransportKind::Quic => {
@@ -3811,13 +3972,114 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, EngineEvent::CustomEvent(ev) if ev == &eph_ev)));
 
+            // Large reliable CustomEvent (> 4 KiB): QUIC uni-stream vs TCP/WSS 0x30 fragments.
+            let big_data: Vec<u8> = (0..(48 * 1024)).map(|i| (i * 31) as u8).collect();
+            eng.send_event("big.ev", &big_data, true).unwrap();
+            let big_cmds = eng.drain_commands();
+            match transport {
+                TransportKind::Quic => {
+                    assert_eq!(big_cmds.len(), 1);
+                    match &big_cmds[0] {
+                        EngineCommand::SendUniStream { link_id: id, bytes } => {
+                            assert_eq!(*id, link_id);
+                            assert_eq!(bytes[0], FRAME_CLIENT_EVENT);
+                            let dec = decode_custom_event(&bytes[1..], true).unwrap();
+                            assert_eq!(dec.name, "big.ev");
+                            assert_eq!(dec.data, big_data);
+                        }
+                        other => panic!("expected SendUniStream, got {other:?}"),
+                    }
+                    // Inbound uni-stream echo.
+                    let mut uni_in = Vec::new();
+                    encode_custom_event_into(
+                        FRAME_SERVER_EVENT,
+                        "big.echo",
+                        &big_data,
+                        &mut uni_in,
+                    )
+                    .unwrap();
+                    eng.on_link_uni_frame(link_id, &uni_in, 5);
+                    let got: Vec<_> = eng
+                        .drain_events()
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            EngineEvent::CustomEvent(ev) => Some(ev),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(got.len(), 1);
+                    assert_eq!(got[0].name, "big.echo");
+                    assert_eq!(got[0].data, big_data);
+                }
+                TransportKind::Tcp | TransportKind::Ws => {
+                    assert!(big_cmds.len() > 1, "expected 0x30 fragments");
+                    let mut cli_asm = WireFragmentAssembler::new(
+                        MAX_UNI_STREAM_MESSAGE_BYTES,
+                        FRAME_CLIENT_EVENT,
+                    );
+                    let mut done = None;
+                    for cmd in big_cmds {
+                        let EngineCommand::SendStream { bytes, .. } = cmd else {
+                            panic!("expected SendStream fragment");
+                        };
+                        let raw_frag = if transport == TransportKind::Ws {
+                            bytes
+                        } else {
+                            let mut r = VarintFrameReader::new();
+                            let mut out = Vec::new();
+                            r.push(&bytes);
+                            assert!(r.next_frame_into(&mut out).unwrap());
+                            out
+                        };
+                        assert_eq!(raw_frag[0], FRAME_FRAGMENT);
+                        if let Some(full) = cli_asm.push(&raw_frag[1..]).unwrap() {
+                            done = Some(full);
+                        }
+                    }
+                    let full = done.expect("fragment reassembly complete");
+                    assert_eq!(full[0], FRAME_CLIENT_EVENT);
+                    let dec = decode_custom_event(&full[1..], true).unwrap();
+                    assert_eq!(dec.name, "big.ev");
+                    assert_eq!(dec.data, big_data);
+                    // Inbound 0x30 fragments echo.
+                    let mut srv_raw = Vec::new();
+                    encode_custom_event_into(
+                        FRAME_SERVER_EVENT,
+                        "big.echo",
+                        &big_data,
+                        &mut srv_raw,
+                    )
+                    .unwrap();
+                    let chunks: Vec<_> = srv_raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD).collect();
+                    let mut frag = Vec::new();
+                    for (i, ch) in chunks.iter().enumerate() {
+                        encode_fragment_into(77, i as u8, i + 1 < chunks.len(), ch, &mut frag);
+                        if transport == TransportKind::Ws {
+                            eng.on_link_message(link_id, &frag, 6);
+                        } else {
+                            let mut framed = Vec::new();
+                            write_varint_frame_into(&frag, &mut framed).unwrap();
+                            eng.on_link_stream_bytes(link_id, &framed, 6);
+                        }
+                    }
+                    let got: Vec<_> = eng
+                        .drain_events()
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            EngineEvent::CustomEvent(ev) => Some(ev),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(got.len(), 1);
+                    assert_eq!(got[0].name, "big.echo");
+                    assert_eq!(got[0].data, big_data);
+                }
+            }
+
             // Oversized unreliable CustomEvent (1101 B) rejected on FLOW_EPHEMERAL.
-            let mut big_eph = vec![FLOW_EPHEMERAL as u8];
-            SfuEvent::CustomEvent(CustomEvent {
-                name: "srv.big".into(),
-                data: vec![7u8; 1101],
-            })
-            .encode_into(&mut big_eph);
+            let mut big_eph = vec![FLOW_EPHEMERAL as u8, 7];
+            big_eph.extend_from_slice(b"srv.big");
+            big_eph.extend_from_slice(&vec![7u8; 1101]);
             assert!(eng.classify_datagram(link_id, &big_eph).is_none());
         }
     }

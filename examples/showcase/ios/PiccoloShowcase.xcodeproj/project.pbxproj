@@ -12,7 +12,7 @@
 		A10000000000000000000103 /* ShowcaseViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000203 /* ShowcaseViewModel.swift */; };
 		A10000000000000000000104 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000204 /* ContentView.swift */; };
 		A10000000000000000000105 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000205 /* Assets.xcassets */; };
-		A10000000000000000000106 /* QuicAudioSignal in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000502 /* QuicAudioSignal */; };
+		A10000000000000000000106 /* PiccoloRTC in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000502 /* PiccoloRTC */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,7 +30,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				A10000000000000000000106 /* QuicAudioSignal in Frameworks */,
+				A10000000000000000000106 /* PiccoloRTC in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -83,7 +83,7 @@
 			);
 			name = PiccoloShowcase;
 			packageProductDependencies = (
-				A10000000000000000000502 /* QuicAudioSignal */,
+				A10000000000000000000502 /* PiccoloRTC */,
 			);
 			productName = PiccoloShowcase;
 			productReference = A10000000000000000000200 /* PiccoloShowcase.app */;
@@ -363,10 +363,10 @@
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		A10000000000000000000502 /* QuicAudioSignal */ = {
+		A10000000000000000000502 /* PiccoloRTC */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000501 /* XCLocalSwiftPackageReference "../../.." */;
-			productName = QuicAudioSignal;
+			productName = PiccoloRTC;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

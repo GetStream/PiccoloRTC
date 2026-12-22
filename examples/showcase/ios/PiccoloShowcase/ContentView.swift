@@ -1,4 +1,4 @@
-import QuicAudioSignal
+import PiccoloRTC
 import SwiftUI
 
 struct ContentView: View {
@@ -445,7 +445,7 @@ struct ContentView: View {
         CardContainer(title: "Live QST1 Playout Stats", systemImage: "chart.bar.xaxis") {
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Local (QASignalAudio)")
+                    Text("Local (AudioEngine)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Text("seq: #\(vm.localQST1.seq)\(vm.localQST1.lastIsFinal ? " FINAL" : "")")
@@ -549,6 +549,15 @@ struct ContentView: View {
                     }
                     Spacer()
                 }
+
+                Button {
+                    Task { await vm.sendLargeEvent48KiB() }
+                } label: {
+                    Label("Send Large (48 KiB)", systemImage: "shippingbox.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(vm.fsmState != .attached)
 
                 Divider()
 

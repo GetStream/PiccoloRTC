@@ -1,6 +1,6 @@
 [package]
 name = "media-android"
-description = "Android library (JNI) for PiccoloRTC Signal v2: QUIC/TCP/WSS signaling, tunneled media, plain libopus, lock-free audio rings"
+description = "Android library (JNI) for PiccoloRTC Piccolo: QUIC/TCP/WSS signaling, tunneled media, plain libopus, lock-free audio rings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-# cdylib: libquicaudio.so in the AAR; rlib: desktop tests.
-name = "quicaudio"
+# cdylib: libpiccolo.so in the AAR; rlib: desktop tests.
+name = "piccolo"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

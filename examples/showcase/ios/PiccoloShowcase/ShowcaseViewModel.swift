@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
-import QuicAudioSignal
+import PiccoloRTC
 import Security
 
 @Observable
@@ -15,9 +15,9 @@ final class ShowcaseViewModel {
     var migrationTransport: TransportChoice = .quic
 
     // MARK: - Connection & Protocol State
-    var fsmState: QASignalState = .idle
+    var fsmState: ConnectionState = .idle
     var activeNode: String = "—"
-    var activeTransport: QASignalTransportKind?
+    var activeTransport: TransportKind?
     var activeURL: String = ""
     var generation: UInt32 = 0
     var epoch: UInt32 = 0
@@ -32,7 +32,7 @@ final class ShowcaseViewModel {
     var infoBanner: String?
 
     // MARK: - Call Participants & Live State
-    var participantsByID: [UInt32: SignalParticipantJSON] = [:]
+    var participantsByID: [UInt32: Participant] = [:]
     var pinnedParticipantIDs: Set<UInt32> = []
     var dominantSpeakerID: UInt32 = 0
     var liveByParticipantID: [UInt32: CallTelemetryParticipant] = [:]
@@ -47,9 +47,9 @@ final class ShowcaseViewModel {
     var isMicMuted: Bool = false
     var isAudioRunning: Bool = false
     var localAudioSSRC: UInt32 = 0
-    var bitrateBps: Int32 = QASignalAudio.defaultBitrateBps
+    var bitrateBps: Int32 = AudioEngine.defaultBitrateBps
     var dtxEnabled: Bool = true
-    var lossHintPercent: Int32 = QASignalAudio.defaultLossHintPercent
+    var lossHintPercent: Int32 = AudioEngine.defaultLossHintPercent
 
     // MARK: - Control Plane State (GET /status)
     var controlReachable: Bool = false
@@ -65,9 +65,9 @@ final class ShowcaseViewModel {
     var timeline: [TimelineEntry] = []
 
     // MARK: - Private Runtime State
-    private var client: QASignalClient?
-    private var audio: QASignalAudio?
-    private var networkWatcher: QASignalNetworkWatcher?
+    private var client: PiccoloClient?
+    private var audio: AudioEngine?
+    private var networkWatcher: NetworkWatcher?
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var statusPollTask: Task<Void, Never>?
@@ -93,7 +93,7 @@ final class ShowcaseViewModel {
         var list: [CallParticipant] = participantsByID.values.map { raw in
             let live = liveByParticipantID[raw.participantID]
             let ctrl = controlBySession[raw.sessionID]
-            let audioTrack = raw.tracks?.first(where: { $0.trackType == QASignalTrackType.audio.rawValue })
+            let audioTrack = raw.tracks.first(where: { $0.trackType == .audio })
             let isSelf = raw.participantID == selfParticipantID || (!selfSessionID.isEmpty && raw.sessionID == selfSessionID)
             let name: String = {
                 if let mdName = raw.metadata?.name, !mdName.isEmpty { return mdName }
@@ -284,26 +284,24 @@ final class ShowcaseViewModel {
         let cid = callCID.isEmpty ? "default:showcase" : callCID
         let tokenData = makeDevJWT(displayName: displayName)
 
-        // 3. Configure QASignalAudio & QASignalClient with strict TLS pinning.
-        let audioEngine = QASignalAudio()
+        // 3. Configure AudioEngine & PiccoloClient with strict TLS pinning.
+        let audioEngine = AudioEngine()
         audioEngine.setBitrate(bitrateBps)
         audioEngine.setDTX(dtxEnabled)
         audioEngine.setLossHint(lossHintPercent)
         audioEngine.setMuted(isMicMuted)
 
-        let options = QASignalOptions(
+        let options = ClientOptions(
             transportMode: selectedTransportMode.sdkMode,
             includeMetadata: true,
             e2ee: false,
             allowCrossHostMigrate: true,
-            wantsStateSnapshots: true,
-            wantsStateDeltas: true,
             codecs: [.opus],
             requireMediaCapable: false,
             pinnedAnchor: pinnedCert
         )
 
-        let callbacks = QASignalCallbacks(
+        let callbacks = ClientCallbacks(
             onInboundRTP: { pkt in
                 audioEngine.enqueueInboundRTP(pkt)
             },
@@ -314,8 +312,8 @@ final class ShowcaseViewModel {
         )
 
         do {
-            let signalClient = try QASignalClient(options: options, callbacks: callbacks)
-            let watcher = QASignalNetworkWatcher(client: signalClient, observeForeground: true)
+            let signalClient = try PiccoloClient(options: options, callbacks: callbacks)
+            let watcher = NetworkWatcher(client: signalClient, observeForeground: true)
             watcher.start()
 
             self.audio = audioEngine
@@ -421,9 +419,9 @@ final class ShowcaseViewModel {
         publishOptionsSummary = nil
     }
 
-    // MARK: - Signal v2 Event Handling
+    // MARK: - Piccolo Event Handling
 
-    private func handleSignalEvent(_ event: QASignalEvent) async {
+    private func handleSignalEvent(_ event: CallEvent) async {
         switch event {
         case let .stateChanged(from, to):
             fsmState = to
@@ -437,7 +435,6 @@ final class ShowcaseViewModel {
             selfSessionID = info.sessionID
             selfParticipantID = info.selfParticipantID
             epoch = info.epoch
-            stateVersion = info.stateVersion
             generation = info.generation
             activeURL = info.url
             activeTransport = info.transport
@@ -451,36 +448,65 @@ final class ShowcaseViewModel {
             appendTimeline(
                 .signal,
                 title: "Attached (\(info.transport.displayLabel) gen \(info.generation))",
-                detail: "node=\(activeNode) pid=\(info.selfParticipantID) e:v=\(info.epoch):\(info.stateVersion) media=\(info.mediaCapable)"
+                detail: "node=\(activeNode) pid=\(info.selfParticipantID) e=\(info.epoch) media=\(info.mediaCapable)"
             )
 
             await ensureAudioStartedAndPublished()
             await refreshStatus(silent: true)
 
-        case let .sessionUpdate(update):
-            handleSessionUpdate(update)
-
-        case let .stateSnapshot(ep, ver, rawJSON):
-            epoch = ep
-            stateVersion = ver
-            applyStateJSON(rawJSON, isSnapshotEvent: true)
+        case let .callState(state):
+            epoch = state.epoch
+            stateVersion = state.version
+            var next: [UInt32: Participant] = [:]
+            for p in state.participants {
+                next[p.participantID] = p
+            }
+            participantsByID = next
+            pinnedParticipantIDs = Set(state.pins)
+            liveByParticipantID = liveByParticipantID.filter { next[$0.key] != nil }
+            if selectedSessionID.isEmpty {
+                selectedSessionID = effectiveTargetSessionID
+            }
             appendTimeline(
                 .signal,
-                title: "State Snapshot \(ep):\(ver)",
-                detail: "participants=\(participantsByID.count) pins=\(pinnedParticipantIDs.count)"
+                title: "Call State \(state.epoch):\(state.version)",
+                detail: "participants=\(next.count) pins=\(state.pins.count)\(state.truncated ? " (truncated)" : "")"
             )
             await syncSubscriptions()
 
-        case let .stateDelta(ep, ver, rawJSON):
-            epoch = ep
-            stateVersion = ver
-            applyStateJSON(rawJSON, isSnapshotEvent: false)
+        case let .grantsChanged(grants):
+            let prevAudioGrant = canPublishAudio
+            canPublishAudio = grants.canPublishAudio
+            canPublishVideo = grants.canPublishVideo
+            canScreenshare = grants.canScreenshare
+            if !grants.canPublishAudio {
+                isMicMuted = true
+                audio?.setMuted(true)
+            } else if !prevAudioGrant && grants.canPublishAudio {
+                remoteMuteReason = nil
+                infoBanner = "Microphone permission granted."
+                Task { [weak self] in
+                    await self?.ensureAudioStartedAndPublished()
+                }
+            }
             appendTimeline(
                 .signal,
-                title: "State Delta \(ep):\(ver)",
-                detail: "participants=\(participantsByID.count) pins=\(pinnedParticipantIDs.count)"
+                title: "Grants Changed",
+                detail: "audio=\(grants.canPublishAudio) video=\(grants.canPublishVideo) screen=\(grants.canScreenshare)"
             )
-            await syncSubscriptions()
+
+        case let .remoteMuted(mute):
+            if mute.trackID == localAudioTrackID || mute.trackID == 0 {
+                remoteMuteReason = mute.reason
+                isMicMuted = true
+                audio?.setMuted(true)
+                infoBanner = "Muted by moderator (track \(mute.trackID))."
+            }
+            appendTimeline(
+                .signal,
+                title: "Remote Muted",
+                detail: "track=\(mute.trackID) reason=\(mute.reason)"
+            )
 
         case let .customEvent(name, data):
             if name == "call.telemetry",
@@ -491,6 +517,12 @@ final class ShowcaseViewModel {
                     participants: telemetry.participants,
                     source: "call.telemetry"
                 )
+                return
+            }
+            if name == "large.payload" {
+                let checksum = data.reduce(UInt32(0)) { ($0 &+ UInt32($1)) & 0xFFFF_FFFF }
+                appendTimeline(.custom, title: "Large Event Received", detail: "\(name): \(data.count) B csum=\(checksum)")
+                infoBanner = "Received \(data.count) B reliable event (\(name))."
                 return
             }
             let text = String(data: data, encoding: .utf8) ?? "<\(data.count) bytes>"
@@ -514,9 +546,6 @@ final class ShowcaseViewModel {
             let msg = "\(code): \(message)"
             errorBanner = msg
             appendTimeline(.error, title: "Error (\(code))", detail: message)
-
-        case let .raw(type, json):
-            appendTimeline(.signal, title: "Raw: \(type)", detail: String(json.prefix(160)))
         }
     }
 
@@ -535,51 +564,6 @@ final class ShowcaseViewModel {
             let detail = "seq=\(seq) dom=#\(dominant) active=\(list.count)" + (speakers.isEmpty ? "" : " speaking=\(speakers.joined(separator: ","))")
             appendTimeline(.live, title: source, detail: detail)
         }
-    }
-
-    private func handleSessionUpdate(_ update: QASignalSessionUpdateEvent) {
-        var parts: [String] = []
-        if let data = update.rawJSON.data(using: .utf8),
-           let parsed = try? JSONDecoder().decode(SignalSessionUpdateJSON.self, from: data) {
-            if let grants = parsed.grants {
-                let prevAudioGrant = canPublishAudio
-                canPublishAudio = grants.canPublishAudio
-                canPublishVideo = grants.canPublishVideo
-                canScreenshare = grants.canScreenshare
-                parts.append("audioGrant=\(grants.canPublishAudio)")
-                if !grants.canPublishAudio {
-                    isMicMuted = true
-                    audio?.setMuted(true)
-                } else if !prevAudioGrant && grants.canPublishAudio {
-                    remoteMuteReason = nil
-                    infoBanner = "Microphone permission granted."
-                    Task { [weak self] in
-                        await self?.ensureAudioStartedAndPublished()
-                    }
-                }
-            }
-            if let mutes = parsed.remoteMutes, !mutes.isEmpty {
-                if let audioMute = mutes.first(where: { $0.trackID == localAudioTrackID || $0.trackID == 0 }) {
-                    remoteMuteReason = audioMute.reason
-                    isMicMuted = true
-                    audio?.setMuted(true)
-                    infoBanner = "Muted by moderator (track \(audioMute.trackID))."
-                }
-                parts.append("remoteMutes=\(mutes.count)")
-            }
-            if let opts = parsed.publishOptions, !opts.isEmpty {
-                let desc = opts.map { "t\($0.trackID):\($0.maxBitrateBps / 1000)kbps\($0.paused ? "(paused)" : "")" }.joined(separator: ",")
-                publishOptionsSummary = desc
-                parts.append("pubOpts=[\(desc)]")
-            }
-        }
-        if !update.inboundTracks.isEmpty || !update.removedReceiverIDs.isEmpty {
-            parts.append("inTracks=\(update.inboundTracks.count) removed=\(update.removedReceiverIDs.count)")
-        }
-        if update.resumeTokenRotated {
-            parts.append("resumeTTL=\(update.resumeTTLSeconds)s")
-        }
-        appendTimeline(.signal, title: "SessionUpdate", detail: parts.joined(separator: " "))
     }
 
     private func handleCustomEventNotification(name: String, payload: String) {
@@ -601,41 +585,6 @@ final class ShowcaseViewModel {
         }
     }
 
-    private func applyStateJSON(_ rawJSON: String, isSnapshotEvent: Bool) {
-        guard let data = rawJSON.data(using: .utf8),
-              let env = try? JSONDecoder().decode(SignalStateEnvelope.self, from: data) else {
-            return
-        }
-        let fullReset = isSnapshotEvent || (env.isSnapshot == true)
-        if fullReset {
-            var next: [UInt32: SignalParticipantJSON] = [:]
-            let items = env.participants ?? env.upserted ?? []
-            for p in items {
-                next[p.participantID] = p
-            }
-            participantsByID = next
-            pinnedParticipantIDs = Set(env.pins ?? [])
-            // Prune stale live entries for removed participants
-            liveByParticipantID = liveByParticipantID.filter { next[$0.key] != nil }
-        } else {
-            var next = participantsByID
-            for p in env.upserted ?? env.participants ?? [] {
-                next[p.participantID] = p.merged(onto: next[p.participantID])
-            }
-            for removedID in env.removed ?? [] {
-                next.removeValue(forKey: removedID)
-                liveByParticipantID.removeValue(forKey: removedID)
-            }
-            participantsByID = next
-            if env.pinsChanged == true || env.pins != nil {
-                pinnedParticipantIDs = Set(env.pins ?? [])
-            }
-        }
-        if selectedSessionID.isEmpty {
-            selectedSessionID = effectiveTargetSessionID
-        }
-    }
-
     // MARK: - Audio Publishing & Subscriptions
 
     private func ensureAudioStartedAndPublished() async {
@@ -644,6 +593,8 @@ final class ShowcaseViewModel {
         if !isAudioRunning {
             #if os(iOS)
             let granted = await AVAudioApplication.requestRecordPermission()
+            // The session may have been torn down (or replaced) while the prompt was up.
+            guard self.client === client, self.audio === audio else { return }
             if !granted {
                 errorBanner = "Microphone permission denied. Audio capture disabled; signaling remains active."
                 appendTimeline(.error, title: "Mic permission denied", detail: "Enable microphone access in Settings")
@@ -668,7 +619,7 @@ final class ShowcaseViewModel {
         }
 
         if canPublishAudio && !hasPublishedAudioTrack {
-            let track = QASignalTrackSpec(
+            let track = TrackSpec(
                 trackID: localAudioTrackID,
                 trackType: .audio,
                 muted: isMicMuted,
@@ -699,7 +650,7 @@ final class ShowcaseViewModel {
         guard remoteSessions != subscribedSessionIDs else { return }
         subscribedSessionIDs = remoteSessions
         let subs = remoteSessions.map { sid in
-            QASignalSubscription(target: .session(id: sid, trackType: .audio))
+            Subscription(target: .session(id: sid, trackType: .audio))
         }
         do {
             try await client.subscribe(subscriptions: subs)
@@ -790,9 +741,6 @@ final class ShowcaseViewModel {
             activeURL = caps.url
         }
         generation = client.generation
-        let cur = client.cursor()
-        epoch = cur.epoch
-        stateVersion = cur.version
     }
 
     // MARK: - Custom Events
@@ -845,6 +793,28 @@ final class ShowcaseViewModel {
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         let res = client.sendUnreliableEvent(name: "reaction.burst", data: data)
         appendTimeline(.custom, title: "Sent reaction.burst \(emoji)", detail: "unreliable (\(describeSendResult(res)))")
+    }
+
+    func sendLargeEvent48KiB() async {
+        guard let client, fsmState == .attached else {
+            errorBanner = "Join the call before sending a large event."
+            return
+        }
+        var bytes = Data(count: 48 * 1024)
+        bytes.withUnsafeMutableBytes { raw in
+            for i in 0..<raw.count {
+                raw[i] = UInt8((i * 31 + 7) & 0xff)
+            }
+        }
+        let checksum = bytes.reduce(UInt32(0)) { ($0 &+ UInt32($1)) & 0xFFFF_FFFF }
+        do {
+            try await client.sendEvent(name: "large.payload", data: bytes)
+            infoBanner = "Sent 48 KiB reliable event (csum=\(checksum))."
+            appendTimeline(.custom, title: "Sent large.payload", detail: "\(bytes.count) B reliable csum=\(checksum)")
+        } catch {
+            errorBanner = "large.payload failed: \(error.localizedDescription)"
+            appendTimeline(.error, title: "large.payload failed", detail: error.localizedDescription)
+        }
     }
 
     // MARK: - Control Plane POST Actions
@@ -1006,7 +976,7 @@ final class ShowcaseViewModel {
             .replacingOccurrences(of: "=", with: "")
     }
 
-    private func describeSendResult(_ result: QASignalSendResult) -> String {
+    private func describeSendResult(_ result: SendResult) -> String {
         switch result {
         case .accepted: return "accepted"
         case let .dropped(err): return "dropped(\(err))"

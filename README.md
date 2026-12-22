@@ -73,22 +73,22 @@ You need an SFU that speaks Signal v2 and a join token (JWT) for the call. The e
 
 ### iOS (SwiftPM)
 
-Add the package and link the `QuicAudioSignal` product (iOS 17+). There are no tagged releases yet, so depend on `main`:
+Add the package and link the `PiccoloRTC` product (iOS 17+). There are no tagged releases yet, so depend on `main`:
 
 ```swift
 .package(url: "https://github.com/GetStream/PiccoloRTC.git", branch: "main")
 // ...
-.product(name: "QuicAudioSignal", package: "PiccoloRTC")
+.product(name: "PiccoloRTC", package: "PiccoloRTC")
 ```
 
 ```swift
-import QuicAudioSignal
+import PiccoloRTC
 
-let audio = QASignalAudio()
-let client = try QASignalClient(
-    callbacks: QASignalCallbacks(onInboundRTP: { audio.enqueueInboundRTP($0) })
+let audio = AudioEngine()
+let client = try PiccoloClient(
+    callbacks: ClientCallbacks(onInboundRTP: { audio.enqueueInboundRTP($0) })
 )
-let watcher = QASignalNetworkWatcher(client: client)
+let watcher = NetworkWatcher(client: client)
 watcher.start()
 
 Task {
@@ -112,7 +112,7 @@ try await client.join(
 
 // The published SSRC must match the one the audio pipeline sends with.
 let ssrc = UInt32.random(in: 1...UInt32.max)
-try await client.publish(tracks: [QASignalTrackSpec(trackID: 1, ssrc: ssrc)])
+try await client.publish(tracks: [TrackSpec(trackID: 1, ssrc: ssrc)])
 try audio.start(ssrc: ssrc) { packet in
     _ = client.sendRTP(packet)
 }
@@ -123,7 +123,7 @@ watcher.stop()
 await client.leave()
 ```
 
-`QASignalAudio` is optional. It captures and plays 48 kHz mono audio in 20 ms frames through the bundled Opus. To use your own media engine, skip it and work with `sendRTP`, `sendRTCP`, and the `onInboundRTP` / `onInboundRTCP` callbacks directly.
+`AudioEngine` is optional. It captures and plays 48 kHz mono audio in 20 ms frames through the bundled Opus. To use your own media engine, skip it and work with `sendRTP`, `sendRTCP`, and the `onInboundRTP` / `onInboundRTCP` callbacks directly.
 
 ### Android (Kotlin)
 
@@ -131,9 +131,9 @@ The AAR is not on Maven Central yet, so build it from source. This needs a Rust 
 
 ```sh
 cd android
-./gradlew :quicaudio:assembleRelease                              # arm64-v8a + x86_64
-./gradlew :quicaudio:assembleRelease -Pqa.abis=arm64-v8a          # one ABI, faster
-./gradlew :quicaudio:publishReleasePublicationToBuildRepository   # io.quicaudio:quicaudio:0.1.0 in quicaudio/build/repo
+./gradlew :piccolo:assembleRelease                              # arm64-v8a + x86_64
+./gradlew :piccolo:assembleRelease -Ppiccolo.abis=arm64-v8a     # one ABI, faster
+./gradlew :piccolo:publishReleasePublicationToBuildRepository     # io.getstream.piccolo:piccolo:0.1.0 in piccolo/build/repo
 ```
 
 Then point your app at that repository:
@@ -142,35 +142,35 @@ Then point your app at that repository:
 // settings.gradle.kts
 dependencyResolutionManagement {
     repositories {
-        maven { url = uri("/path/to/PiccoloRTC/android/quicaudio/build/repo") }
+        maven { url = uri("/path/to/PiccoloRTC/android/piccolo/build/repo") }
     }
 }
 
 // app/build.gradle.kts
 dependencies {
-    implementation("io.quicaudio:quicaudio:0.1.0")
+    implementation("io.getstream.piccolo:piccolo:0.1.0")
 }
 ```
 
 ```kotlin
 import android.util.Log
-import io.quicaudio.DeviceAudio
-import io.quicaudio.NetworkWatcher
-import io.quicaudio.SignalV2Client
-import io.quicaudio.SignalV2Config
-import io.quicaudio.SignalV2Event
+import io.getstream.piccolo.CallEvent
+import io.getstream.piccolo.DeviceAudio
+import io.getstream.piccolo.NetworkWatcher
+import io.getstream.piccolo.PiccoloClient
+import io.getstream.piccolo.PiccoloConfig
 
-val client = SignalV2Client(
-    SignalV2Config(
+val client = PiccoloClient(
+    PiccoloConfig(
         url = "sfu.example.com:443",
         callCid = "default:call-1",
         initialToken = jwt,
     )
 )
-client.listener = SignalV2Client.Listener { event ->
+client.listener = PiccoloClient.Listener { event ->
     when (event) {
-        is SignalV2Event.Attached -> Log.i("call", "attached over ${event.transport}")
-        is SignalV2Event.Closed -> Log.i("call", "closed: ${event.code}")
+        is CallEvent.Attached -> Log.i("call", "attached over ${event.transport}")
+        is CallEvent.Closed -> Log.i("call", "closed: ${event.code}")
         else -> Unit
     }
 }
@@ -188,7 +188,7 @@ watcher.stop()
 client.close()   // leaves if needed, then frees native resources
 ```
 
-Events arrive on the main thread. The app requests the `RECORD_AUDIO` runtime permission; without it `DeviceAudio` feeds silence and the call runs receive-only. `SignalV2Client` implements `AudioIO`, so apps with their own audio pipeline can skip `DeviceAudio` and call `pushCapture` / `pullRender` themselves.
+Events arrive on the main thread. The app requests the `RECORD_AUDIO` runtime permission; without it `DeviceAudio` feeds silence and the call runs receive-only. `PiccoloClient` implements `AudioIO`, so apps with their own audio pipeline can skip `DeviceAudio` and call `pushCapture` / `pullRender` themselves.
 
 ### Rust
 
@@ -256,8 +256,8 @@ Neither platform lets a library keep sockets alive in the background on its own.
 **iOS**
 
 - Enable `UIBackgroundModes: audio` (and `voip` if you use CallKit/PushKit).
-- Keep a `.playAndRecord` `AVAudioSession` active. `QASignalAudio` configures and activates it by default; set `managesAudioSession = false` if your app or CallKit owns the session.
-- Start a `QASignalNetworkWatcher`. It calls `networkChanged()` on path changes and, by default, when the app returns to the foreground.
+- Keep a `.playAndRecord` `AVAudioSession` active. `AudioEngine` configures and activates it by default; set `managesAudioSession = false` if your app or CallKit owns the session.
+- Start a `NetworkWatcher`. It calls `networkChanged()` on path changes and, by default, when the app returns to the foreground.
 
 **Android**
 
@@ -286,11 +286,11 @@ Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. C
 | `crates/media-rtp` | RTP and RTCP parsing. |
 | `crates/media-base` | Jitter buffer, mixer, packetizer. |
 | `crates/media-codec-opus` | Bindings to plain `libopus 1.6.1`, built from `third_party/opus-1.6.1`. |
-| `crates/media-android` | JNI library, built as `libquicaudio.so`. |
-| `android/quicaudio` | Kotlin library: `SignalV2Client`, `DeviceAudio`, `FileAudio`, `NetworkWatcher`, plus host-JVM JNI tests in `src/jniTest`. |
-| `ios/QASignalKit` | Swift sources for the `QuicAudioSignal` product: `QASignalClient`, `QASignalAudio`, `QASignalNetworkWatcher`. |
-| `ios/QASignalKitBridge` | Objective-C TLS verification bridge and lock-free audio ring. |
-| `ios/QASignalKitTests` | XCTest suite. |
+| `crates/media-android` | JNI library, built as `libpiccolo.so`. |
+| `android/piccolo` | Kotlin library: `PiccoloClient`, `DeviceAudio`, `FileAudio`, `NetworkWatcher`, plus host-JVM JNI tests in `src/jniTest`. |
+| `ios/PiccoloRTC` | Swift sources for the `PiccoloRTC` product: `PiccoloClient`, `AudioEngine`, `NetworkWatcher`. |
+| `ios/PiccoloTransportBridge` | Objective-C TLS verification bridge and lock-free audio ring. |
+| `ios/PiccoloRTCTests` | XCTest suite. |
 | `ios/QuicAudioSignalCore.xcframework` | Prebuilt signaling core (device arm64, simulator arm64). |
 | `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | C wrapper (`qa_opus.h`) over libopus and its prebuilt XCFramework. |
 | `tests/c` | Sanitizer harness for the C ABI. |
@@ -340,8 +340,8 @@ PiccoloRTC is at version 0.1.0. APIs can change, and there are no tagged release
 
 - **Audio only.** The bundled media pipeline is Opus, 48 kHz mono. Signaling models video and screen-share tracks and subscriptions, but there is no video capture, encoding, or rendering.
 - **Client to SFU only.** No peer-to-peer mode, and no ICE, STUN, TURN, or SDP. You need an SFU that speaks Signal v2.
-- **E2EE is not wired yet.** There is no SFrame media encryption. On iOS, `QASignalClient` throws `QASignalError.e2eeUnsupported` when created with `e2ee: true`. On both platforms, if the SFU reports E2EE as enabled, the client emits an `e2ee_unsupported` error and closes instead of sending unencrypted media. The Rust `Client` only surfaces `e2ee_enabled` in `AttachedInfo`; acting on it is up to the caller.
-- **Android is build-from-source.** The AAR is not published to Maven Central. Default ABIs are `arm64-v8a` and `x86_64`. No measured Android binary size is published yet; `libquicaudio.so` links QUIC, TLS, and an async runtime, so expect it to be larger than the iOS core.
+- **E2EE is not wired yet.** There is no SFrame media encryption. On iOS, `PiccoloClient` throws `PiccoloError.e2eeUnsupported` when created with `e2ee: true`. On both platforms, if the SFU reports E2EE as enabled, the client emits an `e2ee_unsupported` error and closes instead of sending unencrypted media. The Rust `Client` only surfaces `e2ee_enabled` in `AttachedInfo`; acting on it is up to the caller.
+- **Android is build-from-source.** The AAR is not published to Maven Central. Default ABIs are `arm64-v8a` and `x86_64`. No measured Android binary size is published yet; `libpiccolo.so` links QUIC, TLS, and an async runtime, so expect it to be larger than the iOS core.
 - **iOS slices are arm64 only**, for devices and Apple-silicon simulators. There is no x86_64 simulator slice.
 - **Rust crates are not on crates.io** (`publish = false`).
 - **No neural Opus features.** Deep PLC, DRED, and OSCE are behind an opt-in `neural` feature that is off in every shipped build.

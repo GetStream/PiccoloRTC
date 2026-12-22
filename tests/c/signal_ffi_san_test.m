@@ -1,6 +1,6 @@
 /*
  * Sanitizer verification suite for qa_signal.h (C ABI v1) and, on Apple
- * platforms, QASignalFloatRing (ios/QASignalKitBridge/QASignalTransportBridge.m).
+ * platforms, PiccoloFloatRing (ios/PiccoloTransportBridge/PiccoloTransportBridge.m).
  *
  * Built and executed under both ASan+UBSan and TSan by tools/test-sanitizers.sh.
  */
@@ -9,7 +9,7 @@
 
 #ifdef __APPLE__
 #import <Foundation/Foundation.h>
-#import "QASignalTransportBridge.h"
+#import "PiccoloTransportBridge.h"
 #endif
 
 #include <math.h>
@@ -141,7 +141,6 @@ static void feed_varint_event(QASignal *h, uint32_t link_id, const Buf *ev, uint
 static void build_attached_ev(Buf *out,
                               const char *session_id,
                               uint32_t epoch,
-                              uint32_t state_version,
                               uint32_t ssrc,
                               uint32_t rtx_ssrc) {
     Buf it = {0};
@@ -166,10 +165,10 @@ static void build_attached_ev(Buf *out,
     pb_u32(&att, 3, 60);
     pb_u32(&att, 4, 1);
     pb_fixed32(&att, 5, epoch);
-    pb_u32(&att, 6, state_version);
-    pb_msg(&att, 9, &su);
+    pb_msg(&att, 8, &su);
 
-    pb_msg(out, 1, &att);
+    buf_push(out, 0x20); /* FRAME_ATTACHED */
+    buf_bytes(out, att.buf, att.len);
 
     buf_free(&it);
     buf_free(&its);
@@ -217,7 +216,8 @@ static void build_snapshot_ev(Buf *out,
     pb_bool(&cs, 3, true);
     pb_msg(&cs, 10, &part);
 
-    pb_msg(out, 2, &cs);
+    buf_push(out, 0x21); /* FRAME_CALL_STATE */
+    buf_bytes(out, cs.buf, cs.len);
 
     buf_free(&enc);
     buf_free(&layer);
@@ -228,12 +228,12 @@ static void build_snapshot_ev(Buf *out,
 }
 
 /* ------------------------------------------------------------------------- */
-/* Apple-only QASignalFloatRing tests (alignment, bounds, concurrent SPSC)   */
+/* Apple-only PiccoloFloatRing tests (alignment, bounds, concurrent SPSC)   */
 /* ------------------------------------------------------------------------- */
 
 #ifdef __APPLE__
 typedef struct {
-    QASignalFloatRing *ring;
+    PiccoloFloatRing *ring;
     size_t total;
     size_t stride;
 } RingCtx;
@@ -259,7 +259,7 @@ static void *ring_producer(void *arg) {
         }
         size_t off = 0;
         while (off < chunk) {
-            size_t n = QASignalFloatRingWrite(
+            size_t n = PiccoloFloatRingWrite(
                 ctx->ring,
                 src + off * ctx->stride,
                 chunk - off,
@@ -280,7 +280,7 @@ static void *ring_consumer(void *arg) {
     float dst[113];
     size_t got = 0;
     while (got < ctx->total) {
-        size_t n = QASignalFloatRingRead(ctx->ring, dst, 113);
+        size_t n = PiccoloFloatRingRead(ctx->ring, dst, 113);
         if (n == 0) {
             sched_yield();
             continue;
@@ -294,42 +294,42 @@ static void *ring_consumer(void *arg) {
 }
 
 static void test_float_ring(void) {
-    CHECK(QASignalFloatRingCreate(0) == NULL);
-    QASignalFloatRingDestroy(NULL);
+    CHECK(PiccoloFloatRingCreate(0) == NULL);
+    PiccoloFloatRingDestroy(NULL);
 
-    QASignalFloatRing *ring = QASignalFloatRingCreate(100);
+    PiccoloFloatRing *ring = PiccoloFloatRingCreate(100);
     CHECK(ring != NULL);
     CHECK(((uintptr_t)ring % 64u) == 0u);
-    CHECK(QASignalFloatRingAvailable(ring) == 0);
-    CHECK(QASignalFloatRingTakeOverflowCount(ring) == 0);
+    CHECK(PiccoloFloatRingAvailable(ring) == 0);
+    CHECK(PiccoloFloatRingTakeOverflowCount(ring) == 0);
 
     /* Bounds & overflow: next pow2(100) == 128. */
     float samples[200];
     for (size_t i = 0; i < 200; i++) {
         samples[i] = (float)(i + 1);
     }
-    CHECK(QASignalFloatRingWrite(ring, samples, 0, 1) == 0);
-    CHECK(QASignalFloatRingWrite(ring, samples, 10, 0) == 0);
-    CHECK(QASignalFloatRingWrite(ring, samples, 200, 1) == 128);
-    CHECK(QASignalFloatRingAvailable(ring) == 128);
-    CHECK(QASignalFloatRingTakeOverflowCount(ring) == 1);
-    CHECK(QASignalFloatRingWrite(ring, samples, 1, 1) == 0);
-    CHECK(QASignalFloatRingTakeOverflowCount(ring) == 1);
+    CHECK(PiccoloFloatRingWrite(ring, samples, 0, 1) == 0);
+    CHECK(PiccoloFloatRingWrite(ring, samples, 10, 0) == 0);
+    CHECK(PiccoloFloatRingWrite(ring, samples, 200, 1) == 128);
+    CHECK(PiccoloFloatRingAvailable(ring) == 128);
+    CHECK(PiccoloFloatRingTakeOverflowCount(ring) == 1);
+    CHECK(PiccoloFloatRingWrite(ring, samples, 1, 1) == 0);
+    CHECK(PiccoloFloatRingTakeOverflowCount(ring) == 1);
 
     float out[200];
-    CHECK(QASignalFloatRingRead(ring, out, 64) == 64);
+    CHECK(PiccoloFloatRingRead(ring, out, 64) == 64);
     for (size_t i = 0; i < 64; i++) {
         CHECK(out[i] == (float)(i + 1));
     }
-    CHECK(QASignalFloatRingAvailable(ring) == 64);
+    CHECK(PiccoloFloatRingAvailable(ring) == 64);
 
-    QASignalFloatRingReset(ring);
-    CHECK(QASignalFloatRingAvailable(ring) == 0);
-    CHECK(QASignalFloatRingTakeOverflowCount(ring) == 0);
+    PiccoloFloatRingReset(ring);
+    CHECK(PiccoloFloatRingAvailable(ring) == 0);
+    CHECK(PiccoloFloatRingTakeOverflowCount(ring) == 0);
 
     /* Concurrent SPSC wraparound: 250k samples at stride 1 and stride 2. */
     for (size_t stride = 1; stride <= 2; stride++) {
-        QASignalFloatRingReset(ring);
+        PiccoloFloatRingReset(ring);
         RingCtx ctx = {
             .ring = ring,
             .total = 250000,
@@ -340,10 +340,10 @@ static void test_float_ring(void) {
         CHECK(pthread_create(&tc, NULL, ring_consumer, &ctx) == 0);
         CHECK(pthread_join(tp, NULL) == 0);
         CHECK(pthread_join(tc, NULL) == 0);
-        CHECK(QASignalFloatRingAvailable(ring) == 0);
+        CHECK(PiccoloFloatRingAvailable(ring) == 0);
     }
 
-    QASignalFloatRingDestroy(ring);
+    PiccoloFloatRingDestroy(ring);
 }
 #endif
 
@@ -483,7 +483,7 @@ static void test_signal_c_abi_and_regressions(void) {
     drain_cmds(h);
 
     Buf att = {0};
-    build_attached_ev(&att, "sess-san", 1, 1, 0x11223344u, 0x55667788u);
+    build_attached_ev(&att, "sess-san", 1, 0x11223344u, 0x55667788u);
     feed_varint_event(h, link_id, &att, 10);
     buf_free(&att);
 
@@ -538,18 +538,23 @@ static void test_signal_c_abi_and_regressions(void) {
     CHECK(!qa_signal_send_rtcp(h, rtcp_big, sizeof(rtcp_big)));
     drain_cmds(h);
 
-    /* CustomEvent bounds (reliable max 4096, unreliable max 1100, name 1..=64). */
+    /* CustomEvent bounds (reliable max 256 KiB, 0x30-fragmented above 4 KiB on TCP;
+     * unreliable max 1100; name 1..=64). */
     char name65[66];
     memset(name65, 'n', 65);
     name65[65] = '\0';
-    uint8_t big_ev[4097];
-    memset(big_ev, 0x42, sizeof(big_ev));
+    enum { BIG_EV_LEN = 256 * 1024 + 1 };
+    uint8_t *big_ev = malloc(BIG_EV_LEN);
+    CHECK(big_ev != NULL);
+    memset(big_ev, 0x42, BIG_EV_LEN);
     CHECK(qa_signal_send_event(h, "", NULL, 0, true) == -1);
     CHECK(qa_signal_send_event(h, name65, NULL, 0, true) == -1);
     CHECK(qa_signal_send_event(h, "ev.u", big_ev, 1101, false) == -1);
-    CHECK(qa_signal_send_event(h, "ev.r", big_ev, 4097, true) == -1);
+    CHECK(qa_signal_send_event(h, "ev.r", big_ev, BIG_EV_LEN, true) == -1);
     CHECK(qa_signal_send_event(h, "ev.ok", big_ev, 1100, false) == QA_SIGNAL_OK);
     CHECK(qa_signal_send_event(h, "ev.ok", big_ev, 4096, true) == QA_SIGNAL_OK);
+    CHECK(qa_signal_send_event(h, "ev.ok", big_ev, BIG_EV_LEN - 1, true) == QA_SIGNAL_OK);
+    free(big_ev);
     drain_cmds(h);
 
     /* Inbound tunneled RTP frame + poisoned qa_signal_poll_tunneled_media / qa_signal_classify_datagram. */

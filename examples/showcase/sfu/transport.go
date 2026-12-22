@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GetStream/getstream-go-webrtc/piccolo"
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
-	"github.com/GetStream/getstream-go-webrtc/signalv2"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/quic-go/quic-go"
@@ -55,9 +55,10 @@ func startNodeListener(node *SFUNode, bindAddr string, ca *devCA) (*nodeListener
 
 	quicTr := &quic.Transport{Conn: udpConn}
 	quicLn, err := quicTr.Listen(ca.QUICTLSConfig(), &quic.Config{
-		EnableDatagrams: true,
-		MaxIdleTimeout:  30 * time.Second,
-		KeepAlivePeriod: 5 * time.Second,
+		EnableDatagrams:       true,
+		MaxIncomingUniStreams: piccolo.MaxIncomingUniStreams,
+		MaxIdleTimeout:        30 * time.Second,
+		KeepAlivePeriod:       5 * time.Second,
 	})
 	if err != nil {
 		_ = quicTr.Close()
@@ -182,12 +183,12 @@ func (nl *nodeListener) serveQUIC(qc *quic.Conn) {
 	}()
 
 	ephem := mc.EphemeralSender()
-	fc := signalv2.NewQUICStreamConn(stream, ephem, func() error {
+	fc := piccolo.NewQUICStreamConn(stream, ephem, func() error {
 		mc.Stop()
 		return qc.CloseWithError(0, "closed")
 	})
 
-	nl.node.serveConn(nl.ctx, fc, mc, "quic")
+	nl.node.serveConn(nl.ctx, fc, mc, qc, "quic")
 }
 
 func (nl *nodeListener) acceptTCP() {
@@ -223,13 +224,13 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 	}
 
 	alpn := tlsConn.ConnectionState().NegotiatedProtocol
-	if alpn == signalv2.ALPN {
-		fc, mc := signalv2.WrapMediaTunnel(nl.ctx, signalv2.NewTCPConn(tlsConn))
+	if alpn == piccolo.ALPN {
+		fc, mc := piccolo.WrapMediaTunnel(nl.ctx, piccolo.NewTCPConn(tlsConn))
 		defer func() {
 			_ = fc.Close()
 			mc.Wait()
 		}()
-		nl.node.serveConn(nl.ctx, fc, mc, "tcp")
+		nl.node.serveConn(nl.ctx, fc, mc, nil, "tcp")
 		return
 	}
 
@@ -257,15 +258,15 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 	_ = tlsConn.SetDeadline(time.Time{})
 
 	wsConn := newWSServerConn(tlsConn)
-	fc, mc := signalv2.WrapMediaTunnel(nl.ctx, wsConn)
+	fc, mc := piccolo.WrapMediaTunnel(nl.ctx, wsConn)
 	defer func() {
 		_ = fc.Close()
 		mc.Wait()
 	}()
-	nl.node.serveConn(nl.ctx, fc, mc, "wss")
+	nl.node.serveConn(nl.ctx, fc, mc, nil, "wss")
 }
 
-// wsServerConn implements signalv2.ReliableConn for a server-side binary WebSocket.
+// wsServerConn implements piccolo.ReliableConn for a server-side binary WebSocket.
 type wsServerConn struct {
 	conn     net.Conn
 	br       *bufio.Reader
@@ -284,7 +285,7 @@ func (c *wsServerConn) Transport() string    { return "wss" }
 func (c *wsServerConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 func (c *wsServerConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
-	return signalv2.WithReadDeadline(
+	return piccolo.WithReadDeadline(
 		ctx,
 		c.conn.SetReadDeadline,
 		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
@@ -338,7 +339,7 @@ func (c *wsServerConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 					}
 					continue
 				}
-				if hdr.Length <= 0 || hdr.Length > signalv2.MaxMessageBytes {
+				if hdr.Length <= 0 || hdr.Length > piccolo.MaxMessageBytes {
 					return nil, fmt.Errorf("invalid ws frame length %d", hdr.Length)
 				}
 				if hdr.OpCode != ws.OpBinary {

@@ -21,10 +21,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/GetStream/getstream-go-webrtc/piccolo"
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
-	"github.com/GetStream/getstream-go-webrtc/signalv2"
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/pion/rtcp"
+	"github.com/quic-go/quic-go"
 	"github.com/thesyncim/gopus"
 	"google.golang.org/protobuf/proto"
 )
@@ -55,7 +56,7 @@ type Hub struct {
 	nextParticipantID  uint32
 	nextSessionSeq     uint64
 	nextConnID         uint64
-	liveSeq            uint32
+	telemetrySeq       uint32
 	pins               []uint32
 	qualityOverride    string
 	sessions           map[string]*Session
@@ -66,10 +67,10 @@ type Hub struct {
 	migrateHintMu sync.RWMutex
 	migrateHint   func(sessionID, transport string)
 
-	liveWake chan struct{}
-	stopCh   chan struct{}
-	wg       sync.WaitGroup
-	once     sync.Once
+	telemetryWake chan struct{}
+	stopCh        chan struct{}
+	wg            sync.WaitGroup
+	once          sync.Once
 }
 
 // SFUNode is one micro-SFU endpoint (sfu-a or sfu-b) backed by the shared Hub.
@@ -135,13 +136,14 @@ type Session struct {
 	backstage       bool
 	muted           bool
 	canPublishAudio bool
-	tracks          []*signalv2pb.Track
-	explicitSubs    []*signalv2pb.TrackSubscription
-	inbound         map[uint32]*signalv2pb.InboundTrack
+	tracks          []*piccolopb.Track
+	explicitSubs    []*piccolopb.TrackSubscription
+	inbound         map[uint32]*piccolopb.InboundTrack
 	nextReceiverID  uint32
 	lastQST1        *QST1Snapshot
 	resumeToken     []byte
 	conn            *activeConn
+	detachedAt      time.Time // last time conn became nil; drives resume-TTL reaping
 	closed          bool
 
 	// Audio energy metering updated lock-free from OnRTP via meterMu.
@@ -152,26 +154,49 @@ type Session struct {
 	lastAudioNs atomic.Int64
 }
 
-type activeConn struct {
-	id        uint64
-	node      *SFUNode
-	transport string
-	fc        signalv2.ReliableConn
-	mc        *quicmedia.Conn
-	writeCh   chan []byte
-	doneCh    chan struct{}
-	readDone  chan struct{}
-	closeOnce sync.Once
+// marshalTypedFrame encodes [frameType][proto3 bytes], enforcing the 64 KiB
+// single-frame limit every client reader applies.
+func marshalTypedFrame(frameType byte, msg proto.Message) ([]byte, error) {
+	body, err := proto.Marshal(msg)
+	if err != nil {
+		return nil, err
+	}
+	if 1+len(body) > piccolo.MaxMessageBytes {
+		return nil, fmt.Errorf("frame 0x%02x exceeds %d bytes", frameType, piccolo.MaxMessageBytes)
+	}
+	raw := make([]byte, 1+len(body))
+	raw[0] = frameType
+	copy(raw[1:], body)
+	return raw, nil
 }
 
-func newActiveConn(id uint64, node *SFUNode, transport string, fc signalv2.ReliableConn, mc *quicmedia.Conn) *activeConn {
+type activeConn struct {
+	id          uint64
+	node        *SFUNode
+	transport   string
+	fc          piccolo.ReliableConn
+	mc          *quicmedia.Conn
+	qc          *quic.Conn
+	batchMu     sync.Mutex
+	closed      bool // guarded by batchMu; set before writeCh is closed
+	writeCh     chan []byte
+	uniTxSem    chan struct{} // bounds concurrent outbound uni-stream writers
+	customMsgID atomic.Uint32
+	doneCh      chan struct{}
+	readDone    chan struct{}
+	closeOnce   sync.Once
+}
+
+func newActiveConn(id uint64, node *SFUNode, transport string, fc piccolo.ReliableConn, mc *quicmedia.Conn, qc *quic.Conn) *activeConn {
 	c := &activeConn{
 		id:        id,
 		node:      node,
 		transport: transport,
 		fc:        fc,
 		mc:        mc,
+		qc:        qc,
 		writeCh:   make(chan []byte, writeQueueCap),
+		uniTxSem:  make(chan struct{}, piccolo.MaxIncomingUniStreams),
 		doneCh:    make(chan struct{}),
 		readDone:  make(chan struct{}),
 	}
@@ -196,6 +221,11 @@ func (c *activeConn) enqueue(frame []byte) bool {
 	if len(frame) == 0 {
 		return false
 	}
+	c.batchMu.Lock()
+	defer c.batchMu.Unlock()
+	if c.closed {
+		return false
+	}
 	select {
 	case <-c.doneCh:
 		return false
@@ -206,40 +236,114 @@ func (c *activeConn) enqueue(frame []byte) bool {
 	select {
 	case c.writeCh <- cp:
 		return true
-	case <-c.doneCh:
-		return false
 	default:
+		c.failSlowPeerLocked()
 		return false
 	}
 }
 
-func (c *activeConn) sendEvent(ev *signalv2pb.SfuEvent) bool {
-	raw, err := signalv2.MarshalFrame(ev)
+// failSlowPeerLocked tears the link down when a reliable frame cannot be queued.
+// Silently dropping it would leave the peer's call state permanently diverged;
+// a closed link makes the client resume and receive a fresh snapshot.
+func (c *activeConn) failSlowPeerLocked() {
+	go c.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED)
+}
+
+// closeWriteQueue marks the conn closed and closes writeCh exactly once, under
+// batchMu so no enqueue can race a send onto the closed channel.
+func (c *activeConn) closeWriteQueue(final []byte) (sent bool) {
+	c.batchMu.Lock()
+	defer c.batchMu.Unlock()
+	if final != nil {
+		select {
+		case c.writeCh <- final:
+			sent = true
+		default:
+		}
+	}
+	c.closed = true
+	close(c.writeCh)
+	return sent
+}
+
+func (c *activeConn) enqueueBatch(frames [][]byte) bool {
+	if len(frames) == 0 || len(frames) > cap(c.writeCh) {
+		return false
+	}
+	c.batchMu.Lock()
+	defer c.batchMu.Unlock()
+	if c.closed {
+		return false
+	}
+	select {
+	case <-c.doneCh:
+		return false
+	default:
+	}
+	if cap(c.writeCh)-len(c.writeCh) < len(frames) {
+		return false
+	}
+	for _, f := range frames {
+		c.writeCh <- f
+	}
+	return true
+}
+
+func (c *activeConn) sendEvent(frameType byte, msg proto.Message) bool {
+	raw, err := marshalTypedFrame(frameType, msg)
 	if err != nil {
 		return false
 	}
 	return c.enqueue(raw)
 }
 
-func (c *activeConn) sendCloseAndShutdown(code signalv2pb.CloseCode) {
+func (c *activeConn) sendReliableCustomEvent(name string, data []byte) bool {
+	raw, err := piccolo.EncodeCustomEventInto(nil, piccolo.FrameServerEvent, name, data)
+	if err != nil {
+		return false
+	}
+	if len(data) <= piccolo.MaxCustomEventSingleData {
+		return c.enqueue(raw)
+	}
+	if c.qc != nil {
+		select {
+		case <-c.doneCh:
+			return false
+		default:
+		}
+		select {
+		case c.uniTxSem <- struct{}{}:
+		default:
+			return false
+		}
+		go func() {
+			defer func() { <-c.uniTxSem }()
+			ctx, cancel := context.WithTimeout(c.qc.Context(), piccolo.UniStreamReadTimeout)
+			defer cancel()
+			_ = piccolo.WriteUniFrame(ctx, c.qc, raw)
+		}()
+		return true
+	}
+	frags, err := piccolo.SplitWireFragments(raw, piccolo.MaxTunnelFragmentPayload, func() uint32 {
+		return c.customMsgID.Add(1)
+	})
+	if err != nil {
+		return false
+	}
+	return c.enqueueBatch(frags)
+}
+
+func (c *activeConn) sendCloseAndShutdown(code piccolopb.CloseCode) {
 	c.closeOnce.Do(func() {
 		if c.mc != nil {
 			c.mc.SetSink(nil, 0)
 			c.mc.Stop()
 		}
-		sentClose := false
-		if code != signalv2pb.CloseCode_CLOSE_CODE_UNSPECIFIED {
-			if raw, err := signalv2.MarshalFrame(&signalv2pb.SfuEvent{
-				Payload: &signalv2pb.SfuEvent_Close{Close: &signalv2pb.Close{Code: code}},
-			}); err == nil {
-				select {
-				case c.writeCh <- raw:
-					sentClose = true
-				default:
-				}
-			}
+		var final []byte
+		if code != piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED {
+			final, _ = marshalTypedFrame(piccolo.FrameServerClose, &piccolopb.Close{Code: code})
 		}
-		close(c.writeCh)
+		sentClose := c.closeWriteQueue(final)
 		timer := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-c.doneCh:
@@ -266,7 +370,7 @@ func (c *activeConn) closeNow() {
 			c.mc.SetSink(nil, 0)
 			c.mc.Stop()
 		}
-		close(c.writeCh)
+		c.closeWriteQueue(nil)
 		_ = c.fc.Close()
 		<-c.doneCh
 	})
@@ -284,7 +388,7 @@ func NewHub(callCID, addrA, addrB string, ca *devCA) (*Hub, error) {
 		nodes:              make(map[string]*SFUNode, 2),
 		sessions:           make(map[string]*Session),
 		pendingPermissions: make(map[string]*PendingPermission),
-		liveWake:           make(chan struct{}, 1),
+		telemetryWake:      make(chan struct{}, 1),
 		stopCh:             make(chan struct{}),
 	}
 	if _, err := rand.Read(h.resumeKey[:]); err != nil {
@@ -364,14 +468,14 @@ func (h *Hub) Close() {
 	})
 }
 
-func (n *SFUNode) serveConn(ctx context.Context, fc signalv2.ReliableConn, mc *quicmedia.Conn, transport string) {
+func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *quicmedia.Conn, qc *quic.Conn, transport string) {
 	h := n.hub
 	h.mu.Lock()
 	h.nextConnID++
 	connID := h.nextConnID
 	h.mu.Unlock()
 
-	ac := newActiveConn(connID, n, transport, fc, mc)
+	ac := newActiveConn(connID, n, transport, fc, mc, qc)
 	defer ac.closeNow()
 	defer close(ac.readDone)
 
@@ -383,77 +487,169 @@ func (n *SFUNode) serveConn(ctx context.Context, fc signalv2.ReliableConn, mc *q
 	if err != nil {
 		return
 	}
-	req, err := signalv2.UnmarshalRequest(raw)
-	if err != nil {
-		ac.sendCloseAndShutdown(signalv2pb.CloseCode_CLOSE_CODE_INVALID)
+	if len(raw) == 0 || raw[0] != piccolo.FrameAttach {
+		ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
 		return
 	}
-	att := req.GetAttach()
-	if att == nil {
-		ac.sendCloseAndShutdown(signalv2pb.CloseCode_CLOSE_CODE_INVALID)
+	att := &piccolopb.Attach{}
+	if err := proto.Unmarshal(raw[1:], att); err != nil {
+		ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
 		return
 	}
 
 	sess, closeCode := h.handleAttach(n, ac, att)
-	if closeCode != signalv2pb.CloseCode_CLOSE_CODE_UNSPECIFIED {
+	if closeCode != piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED {
 		ac.sendCloseAndShutdown(closeCode)
 		return
 	}
+	// Every exit path below must unbind the conn so broadcasts stop targeting it.
+	defer h.detachConn(sess, ac)
+
+	uniCtx, uniCancel := context.WithCancel(ctx)
+	var uniWG sync.WaitGroup
+	defer func() {
+		uniCancel()
+		uniWG.Wait()
+	}()
+	if qc != nil {
+		uniWG.Add(1)
+		go func() {
+			defer uniWG.Done()
+			h.acceptUniStreams(uniCtx, sess, ac, qc)
+		}()
+	}
+
+	assembler := piccolo.NewWireFragmentAssembler(piccolo.MaxUniStreamMessageBytes, piccolo.FrameClientEvent)
+	defer assembler.Reset()
 
 	for {
 		b, err := fc.ReadFrame(ctx, rxBuf[:0])
 		if err != nil {
-			h.detachConn(sess, ac, false)
 			return
 		}
 		rxBuf = b
-		req, err := signalv2.UnmarshalRequest(b)
-		if err != nil {
-			continue
+		if len(b) == 0 {
+			ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+			return
 		}
-		switch p := req.Payload.(type) {
-		case *signalv2pb.SfuRequest_Publish:
-			if p.Publish != nil {
-				h.handlePublish(sess, ac, p.Publish)
+		switch b[0] {
+		case piccolo.FramePublish:
+			pub := &piccolopb.Publish{}
+			if proto.Unmarshal(b[1:], pub) == nil {
+				h.handlePublish(sess, ac, pub)
 			}
-		case *signalv2pb.SfuRequest_Subscribe:
-			if p.Subscribe != nil {
-				h.handleSubscribe(sess, ac, p.Subscribe)
+		case piccolo.FrameSubscribe:
+			sub := &piccolopb.Subscribe{}
+			if proto.Unmarshal(b[1:], sub) == nil {
+				h.handleSubscribe(sess, ac, sub)
 			}
-		case *signalv2pb.SfuRequest_CustomEvent:
-			if p.CustomEvent != nil {
-				h.handleCustomEvent(sess, p.CustomEvent, true)
+		case piccolo.FrameClientEvent:
+			if len(b[1:]) > 1+piccolo.MaxCustomEventName+piccolo.MaxCustomEventSingleData {
+				ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+				return
 			}
-		case *signalv2pb.SfuRequest_Close:
-			code := p.Close.GetCode()
-			if code == signalv2pb.CloseCode_CLOSE_CODE_LEAVE {
+			ce, cErr := piccolo.DecodeCustomEvent(b[1:], true)
+			if cErr != nil || len(ce.Data) > piccolo.MaxCustomEventSingleData {
+				ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+				return
+			}
+			if h.isCurrentConn(sess, ac) {
+				h.handleCustomEvent(sess, ce, true)
+			}
+		case piccolo.FrameFragment:
+			if qc != nil {
+				// 0x30 is TCP/WSS only; QUIC carries large events on uni-streams.
+				ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+				return
+			}
+			full, fErr := assembler.Push(b[1:])
+			if fErr != nil {
+				ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+				return
+			}
+			if len(full) == 0 {
+				continue
+			}
+			if full[0] != piccolo.FrameClientEvent {
+				ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+				return
+			}
+			ce, cErr := piccolo.DecodeCustomEvent(full[1:], true)
+			if cErr != nil {
+				ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+				return
+			}
+			if h.isCurrentConn(sess, ac) {
+				h.handleCustomEvent(sess, ce, true)
+			}
+		case piccolo.FrameClientClose:
+			cl := &piccolopb.Close{}
+			_ = proto.Unmarshal(b[1:], cl)
+			if cl.GetCode() == piccolopb.CloseCode_CLOSE_CODE_LEAVE {
 				h.handleLeave(sess, ac)
-			} else {
-				h.detachConn(sess, ac, false)
 			}
+			return
+		default:
+			ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
 			return
 		}
 	}
 }
 
-func (h *Hub) handleAttach(node *SFUNode, ac *activeConn, att *signalv2pb.Attach) (*Session, signalv2pb.CloseCode) {
-	if att.Generation == 0 {
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_INVALID
-	}
-
-	switch mode := att.Mode.(type) {
-	case *signalv2pb.Attach_Join:
-		return h.handleJoin(node, ac, att, mode.Join)
-	case *signalv2pb.Attach_Resume:
-		return h.handleResume(node, ac, att, mode.Resume)
-	default:
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_INVALID
+func (h *Hub) acceptUniStreams(ctx context.Context, sess *Session, ac *activeConn, qc *quic.Conn) {
+	sem := make(chan struct{}, piccolo.MaxIncomingUniStreams)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		st, err := qc.AcceptUniStream(ctx)
+		if err != nil {
+			return
+		}
+		// The peer regains stream credit at FIN, before the handler below returns, so a
+		// compliant burst can briefly exceed the limit; wait for a slot instead of dropping.
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			st.CancelRead(0)
+			return
+		}
+		wg.Add(1)
+		go func(rs *quic.ReceiveStream) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			raw, rErr := piccolo.ReadUniFrame(ctx, rs, piccolo.MaxUniStreamMessageBytes)
+			if rErr != nil || len(raw) == 0 || raw[0] != piccolo.FrameClientEvent {
+				return
+			}
+			ce, cErr := piccolo.DecodeCustomEvent(raw[1:], true)
+			if cErr != nil {
+				return
+			}
+			if h.isCurrentConn(sess, ac) {
+				h.handleCustomEvent(sess, ce, true)
+			}
+		}(st)
 	}
 }
 
-func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *signalv2pb.Attach, join *signalv2pb.Join) (*Session, signalv2pb.CloseCode) {
+func (h *Hub) handleAttach(node *SFUNode, ac *activeConn, att *piccolopb.Attach) (*Session, piccolopb.CloseCode) {
+	if att.Generation == 0 {
+		return nil, piccolopb.CloseCode_CLOSE_CODE_INVALID
+	}
+
+	switch mode := att.Mode.(type) {
+	case *piccolopb.Attach_Join:
+		return h.handleJoin(node, ac, att, mode.Join)
+	case *piccolopb.Attach_Resume:
+		return h.handleResume(node, ac, att, mode.Resume)
+	default:
+		return nil, piccolopb.CloseCode_CLOSE_CODE_INVALID
+	}
+}
+
+func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, join *piccolopb.Join) (*Session, piccolopb.CloseCode) {
 	if join == nil {
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_INVALID
+		return nil, piccolopb.CloseCode_CLOSE_CODE_INVALID
 	}
 	userID, displayName, roles, custom := parseJoinIdentity(join.Token)
 
@@ -501,7 +697,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *signalv2pb.Attach, 
 		transport:       ac.transport,
 		generation:      att.Generation,
 		canPublishAudio: userID == "aria",
-		inbound:         make(map[uint32]*signalv2pb.InboundTrack),
+		inbound:         make(map[uint32]*piccolopb.InboundTrack),
 		conn:            ac,
 	}
 	sess.resumeToken = h.issueResumeToken(sid)
@@ -522,8 +718,8 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *signalv2pb.Attach, 
 		ac.mc.SetSink(&sessionMediaSink{hub: h, sess: sess, connID: ac.id}, att.Generation)
 	}
 
-	attUpdate := &signalv2pb.SessionUpdate{
-		Grants: &signalv2pb.CallGrants{
+	attUpdate := &piccolopb.SessionUpdate{
+		Grants: &piccolopb.CallGrants{
 			CanPublishAudio: sess.canPublishAudio,
 		},
 		RemoteMutes:      remoteMutes,
@@ -531,25 +727,20 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *signalv2pb.Attach, 
 		ResumeToken:      append([]byte(nil), sess.resumeToken...),
 		ResumeTtlSeconds: resumeTTLSeconds,
 	}
-	attEv := &signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{
-				SessionId:         sess.sessionID,
-				ResumeToken:       append([]byte(nil), sess.resumeToken...),
-				ResumeTtlSeconds:  resumeTTLSeconds,
-				SelfParticipantId: sess.participantID,
-				Epoch:             node.epoch,
-				StateVersion:      ver,
-				StartedAtUnix:     h.startedAtUnix,
-				SessionUpdate:     attUpdate,
-			},
-		},
+	attEv := &piccolopb.Attached{
+		SessionId:         sess.sessionID,
+		ResumeToken:       append([]byte(nil), sess.resumeToken...),
+		ResumeTtlSeconds:  resumeTTLSeconds,
+		SelfParticipantId: sess.participantID,
+		Epoch:             node.epoch,
+		StartedAtUnix:     h.startedAtUnix,
+		SessionUpdate:     attUpdate,
 	}
 	snapEv := h.buildCallStateSnapshotLocked(node.epoch, ver)
 
 	// Enqueue Attached then CallState snapshot before releasing h.mu so FIFO order is guaranteed.
-	ac.sendEvent(attEv)
-	ac.sendEvent(snapEv)
+	ac.sendEvent(piccolo.FrameAttached, attEv)
+	ac.sendEvent(piccolo.FrameCallState, snapEv)
 
 	// Notify existing peers of the new participant and any newly published audio tracks.
 	h.broadcastDeltaLocked(ver, []*Session{sess}, nil, false, sess.sessionID)
@@ -560,27 +751,27 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *signalv2pb.Attach, 
 
 	h.wakeTelemetry()
 	slog.Info("join", "node", node.id, "transport", ac.transport, "session", sess.sessionID, "user", sess.userID, "pid", sess.participantID, "gen", att.Generation)
-	return sess, signalv2pb.CloseCode_CLOSE_CODE_UNSPECIFIED
+	return sess, piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED
 }
 
-func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *signalv2pb.Attach, res *signalv2pb.Resume) (*Session, signalv2pb.CloseCode) {
+func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach, res *piccolopb.Resume) (*Session, piccolopb.CloseCode) {
 	if res == nil || len(res.Token) == 0 {
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED
+		return nil, piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED
 	}
 	sid, ok := h.verifyResumeToken(res.Token)
 	if !ok {
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED
+		return nil, piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED
 	}
 
 	h.mu.Lock()
 	sess := h.sessions[sid]
 	if sess == nil || sess.closed {
 		h.mu.Unlock()
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_RESUME_EXPIRED
+		return nil, piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED
 	}
 	if att.Generation <= sess.generation {
 		h.mu.Unlock()
-		return nil, signalv2pb.CloseCode_CLOSE_CODE_STALE_GENERATION
+		return nil, piccolopb.CloseCode_CLOSE_CODE_STALE_GENERATION
 	}
 
 	oldConn := sess.conn
@@ -591,7 +782,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *signalv2pb.Attach
 	sess.resumeToken = h.issueResumeToken(sid)
 
 	tracksChanged := false
-	var remoteMutes []*signalv2pb.RemoteMute
+	var remoteMutes []*piccolopb.RemoteMute
 	if att.ActiveTracks != nil {
 		accepted, rm := h.filterTracksLocked(sess, att.ActiveTracks)
 		remoteMutes = rm
@@ -614,18 +805,18 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *signalv2pb.Attach
 		ac.mc.SetSink(&sessionMediaSink{hub: h, sess: sess, connID: ac.id}, att.Generation)
 	}
 
-	var pubOpts *signalv2pb.PublishOptionList
+	var pubOpts *piccolopb.PublishOptionList
 	if sess.muted {
-		pubOpts = &signalv2pb.PublishOptionList{
-			PublishOptions: []*signalv2pb.PublishOption{{
-				TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
+		pubOpts = &piccolopb.PublishOptionList{
+			PublishOptions: []*piccolopb.PublishOption{{
+				TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
 				Paused:    true,
 			}},
 		}
 	}
 
-	attUpdate := &signalv2pb.SessionUpdate{
-		Grants: &signalv2pb.CallGrants{
+	attUpdate := &piccolopb.SessionUpdate{
+		Grants: &piccolopb.CallGrants{
 			CanPublishAudio: sess.canPublishAudio,
 		},
 		PublishOptions:   pubOpts,
@@ -634,25 +825,20 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *signalv2pb.Attach
 		ResumeToken:      append([]byte(nil), sess.resumeToken...),
 		ResumeTtlSeconds: resumeTTLSeconds,
 	}
-	attEv := &signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_Attached{
-			Attached: &signalv2pb.Attached{
-				SessionId:         sess.sessionID,
-				ResumeToken:       append([]byte(nil), sess.resumeToken...),
-				ResumeTtlSeconds:  resumeTTLSeconds,
-				SelfParticipantId: sess.participantID,
-				Epoch:             node.epoch,
-				StateVersion:      ver,
-				StartedAtUnix:     h.startedAtUnix,
-				SessionUpdate:     attUpdate,
-			},
-		},
+	attEv := &piccolopb.Attached{
+		SessionId:         sess.sessionID,
+		ResumeToken:       append([]byte(nil), sess.resumeToken...),
+		ResumeTtlSeconds:  resumeTTLSeconds,
+		SelfParticipantId: sess.participantID,
+		Epoch:             node.epoch,
+		StartedAtUnix:     h.startedAtUnix,
+		SessionUpdate:     attUpdate,
 	}
-	ac.sendEvent(attEv)
+	ac.sendEvent(piccolo.FrameAttached, attEv)
 
 	// Send full CallState snapshot whenever epoch changed, cursor is (0,0), or version differs.
 	if res.Epoch == 0 || res.Epoch != node.epoch || res.StateVersion != ver {
-		ac.sendEvent(h.buildCallStateSnapshotLocked(node.epoch, ver))
+		ac.sendEvent(piccolo.FrameCallState, h.buildCallStateSnapshotLocked(node.epoch, ver))
 	}
 
 	if tracksChanged {
@@ -662,14 +848,14 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *signalv2pb.Attach
 	h.mu.Unlock()
 
 	if oldConn != nil && oldConn != ac {
-		go oldConn.sendCloseAndShutdown(signalv2pb.CloseCode_CLOSE_CODE_REPLACED)
+		go oldConn.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
 	}
 	h.wakeTelemetry()
 	slog.Info("resume", "node", node.id, "transport", ac.transport, "session", sess.sessionID, "user", sess.userID, "gen", att.Generation)
-	return sess, signalv2pb.CloseCode_CLOSE_CODE_UNSPECIFIED
+	return sess, piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED
 }
 
-func (h *Hub) handlePublish(sess *Session, ac *activeConn, pub *signalv2pb.Publish) {
+func (h *Hub) handlePublish(sess *Session, ac *activeConn, pub *piccolopb.Publish) {
 	h.mu.Lock()
 	if sess.closed || sess.conn != ac {
 		h.mu.Unlock()
@@ -680,22 +866,18 @@ func (h *Hub) handlePublish(sess *Session, ac *activeConn, pub *signalv2pb.Publi
 	sess.tracks = accepted
 
 	if len(remoteMutes) > 0 || changed {
-		var pubOpts *signalv2pb.PublishOptionList
+		var pubOpts *piccolopb.PublishOptionList
 		if sess.muted {
-			pubOpts = &signalv2pb.PublishOptionList{
-				PublishOptions: []*signalv2pb.PublishOption{{
-					TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
+			pubOpts = &piccolopb.PublishOptionList{
+				PublishOptions: []*piccolopb.PublishOption{{
+					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
 					Paused:    true,
 				}},
 			}
 		}
-		ac.sendEvent(&signalv2pb.SfuEvent{
-			Payload: &signalv2pb.SfuEvent_SessionUpdate{
-				SessionUpdate: &signalv2pb.SessionUpdate{
-					PublishOptions: pubOpts,
-					RemoteMutes:    remoteMutes,
-				},
-			},
+		ac.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
+			PublishOptions: pubOpts,
+			RemoteMutes:    remoteMutes,
 		})
 	}
 	if changed {
@@ -707,7 +889,7 @@ func (h *Hub) handlePublish(sess *Session, ac *activeConn, pub *signalv2pb.Publi
 	h.mu.Unlock()
 }
 
-func (h *Hub) handleSubscribe(sess *Session, ac *activeConn, sub *signalv2pb.Subscribe) {
+func (h *Hub) handleSubscribe(sess *Session, ac *activeConn, sub *piccolopb.Subscribe) {
 	h.mu.Lock()
 	if sess.closed || sess.conn != ac {
 		h.mu.Unlock()
@@ -715,18 +897,14 @@ func (h *Hub) handleSubscribe(sess *Session, ac *activeConn, sub *signalv2pb.Sub
 	}
 	sess.explicitSubs = cloneTrackSubscriptions(sub.Subscriptions)
 	snap, _ := h.reconcileInboundLocked(sess)
-	ac.sendEvent(&signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_SessionUpdate{
-			SessionUpdate: &signalv2pb.SessionUpdate{
-				InboundTracks: snap,
-			},
-		},
+	ac.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
+		InboundTracks: snap,
 	})
 	h.mu.Unlock()
 }
 
-func (h *Hub) handleCustomEvent(sender *Session, ev *signalv2pb.CustomEvent, reliable bool) {
-	if ev == nil || signalv2.ValidateCustomEvent(ev.Name, ev.Data, reliable) != nil {
+func (h *Hub) handleCustomEvent(sender *Session, ev piccolo.CustomEvent, reliable bool) {
+	if piccolo.ValidateCustomEvent(ev.Name, ev.Data, reliable) != nil {
 		return
 	}
 
@@ -754,36 +932,19 @@ func (h *Hub) handleCustomEvent(sender *Session, ev *signalv2pb.CustomEvent, rel
 		}
 		h.pendingPermissions[sender.sessionID] = req
 		outData, _ := json.Marshal(req)
-		broadcastEv := &signalv2pb.SfuEvent{
-			Payload: &signalv2pb.SfuEvent_CustomEvent{
-				CustomEvent: &signalv2pb.CustomEvent{
-					Name: "permission.requested",
-					Data: outData,
-				},
-			},
-		}
-		h.broadcastReliableEventLocked(broadcastEv, "")
+		h.broadcastReliableEventLocked("permission.requested", outData, "")
 		h.mu.Unlock()
 		return
-	}
-
-	outEv := &signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_CustomEvent{
-			CustomEvent: &signalv2pb.CustomEvent{
-				Name: ev.Name,
-				Data: append([]byte(nil), ev.Data...),
-			},
-		},
 	}
 
 	if reliable {
 		h.mu.Lock()
-		h.broadcastReliableEventLocked(outEv, sender.sessionID)
+		h.broadcastReliableEventLocked(ev.Name, ev.Data, sender.sessionID)
 		h.mu.Unlock()
 		return
 	}
 
-	raw, err := signalv2.MarshalFrame(outEv)
+	raw, err := piccolo.EncodeCustomEventPayloadInto(nil, ev.Name, ev.Data, false)
 	if err != nil {
 		return
 	}
@@ -800,8 +961,6 @@ func (h *Hub) handleCustomEvent(sender *Session, ev *signalv2pb.CustomEvent, rel
 	for _, c := range targets {
 		if c.mc != nil {
 			_ = c.mc.SendEphemeral(raw)
-		} else {
-			c.enqueue(raw)
 		}
 	}
 }
@@ -817,12 +976,20 @@ func (h *Hub) handleLeave(sess *Session, ac *activeConn) {
 	slog.Info("leave", "session", sess.sessionID, "user", sess.userID)
 }
 
-func (h *Hub) detachConn(sess *Session, ac *activeConn, _ bool) {
+func (h *Hub) detachConn(sess *Session, ac *activeConn) {
 	h.mu.Lock()
 	if sess != nil && sess.conn == ac {
 		sess.conn = nil
+		sess.detachedAt = time.Now()
 	}
 	h.mu.Unlock()
+}
+
+// isCurrentConn reports whether ac is still the live link of an open session.
+func (h *Hub) isCurrentConn(sess *Session, ac *activeConn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !sess.closed && sess.conn == ac
 }
 
 func (h *Hub) removeSessionLocked(sess *Session) {
@@ -843,20 +1010,20 @@ func (h *Hub) removeSessionLocked(sess *Session) {
 	h.reconcileOtherInboundLocked(sess.sessionID)
 }
 
-func (h *Hub) filterTracksLocked(sess *Session, tracks []*signalv2pb.Track) (accepted []*signalv2pb.Track, remoteMutes []*signalv2pb.RemoteMute) {
+func (h *Hub) filterTracksLocked(sess *Session, tracks []*piccolopb.Track) (accepted []*piccolopb.Track, remoteMutes []*piccolopb.RemoteMute) {
 	for _, tr := range tracks {
 		if tr == nil || tr.TrackId == 0 {
 			continue
 		}
-		isAudio := tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO || tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_SCREEN_SHARE_AUDIO
+		isAudio := tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO || tr.TrackType == piccolopb.TrackType_TRACK_TYPE_SCREEN_SHARE_AUDIO
 		if isAudio && !sess.canPublishAudio {
-			remoteMutes = append(remoteMutes, &signalv2pb.RemoteMute{
+			remoteMutes = append(remoteMutes, &piccolopb.RemoteMute{
 				TrackId: tr.TrackId,
-				Reason:  signalv2pb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED,
+				Reason:  piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED,
 			})
 			continue
 		}
-		cp := proto.Clone(tr).(*signalv2pb.Track)
+		cp := proto.Clone(tr).(*piccolopb.Track)
 		if isAudio && sess.muted {
 			cp.Muted = true
 		}
@@ -865,7 +1032,7 @@ func (h *Hub) filterTracksLocked(sess *Session, tracks []*signalv2pb.Track) (acc
 	return accepted, remoteMutes
 }
 
-func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.InboundTracks, delta *signalv2pb.InboundTracks) {
+func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *piccolopb.InboundTracks, delta *piccolopb.InboundTracks) {
 	type trackKey struct {
 		pid uint32
 		tid uint32
@@ -886,7 +1053,7 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 			if tr == nil || tr.TrackId == 0 {
 				continue
 			}
-			if tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO || tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_SCREEN_SHARE_AUDIO {
+			if tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO || tr.TrackType == piccolopb.TrackType_TRACK_TYPE_SCREEN_SHARE_AUDIO {
 				var ssrc, rtx uint32
 				if len(tr.Layers) > 0 && tr.Layers[0] != nil {
 					ssrc = tr.Layers[0].Ssrc
@@ -923,7 +1090,7 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 		if pub == nil || pub.closed || pub.sessionID == sub.sessionID {
 			continue
 		}
-		var matched *signalv2pb.Track
+		var matched *piccolopb.Track
 		if req.TrackId != 0 {
 			for _, tr := range pub.tracks {
 				if tr != nil && tr.TrackId == req.TrackId {
@@ -932,7 +1099,7 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 				}
 			}
 		}
-		if matched == nil && req.TrackType != signalv2pb.TrackType_TRACK_TYPE_UNSPECIFIED {
+		if matched == nil && req.TrackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 			for _, tr := range pub.tracks {
 				if tr != nil && tr.TrackType == req.TrackType {
 					matched = tr
@@ -958,7 +1125,7 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 		}
 	}
 
-	existingByKey := make(map[trackKey]*signalv2pb.InboundTrack, len(sub.inbound))
+	existingByKey := make(map[trackKey]*piccolopb.InboundTrack, len(sub.inbound))
 	var removedIDs []uint32
 	for rid, it := range sub.inbound {
 		key := trackKey{pid: it.ParticipantId, tid: it.TrackId}
@@ -970,19 +1137,19 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 		existingByKey[key] = it
 	}
 
-	var upserted []*signalv2pb.InboundTrack
+	var upserted []*piccolopb.InboundTrack
 	for key, bind := range desired {
 		if existing, ok := existingByKey[key]; ok {
 			if existing.Ssrc != bind.ssrc || existing.RtxSsrc != bind.rtxSSRC || existing.Paused != bind.paused {
 				existing.Ssrc = bind.ssrc
 				existing.RtxSsrc = bind.rtxSSRC
 				existing.Paused = bind.paused
-				upserted = append(upserted, proto.Clone(existing).(*signalv2pb.InboundTrack))
+				upserted = append(upserted, proto.Clone(existing).(*piccolopb.InboundTrack))
 			}
 			continue
 		}
 		sub.nextReceiverID++
-		it := &signalv2pb.InboundTrack{
+		it := &piccolopb.InboundTrack{
 			ReceiverId:    sub.nextReceiverID,
 			ParticipantId: key.pid,
 			TrackId:       key.tid,
@@ -991,14 +1158,14 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 			RtxSsrc:       bind.rtxSSRC,
 		}
 		sub.inbound[it.ReceiverId] = it
-		upserted = append(upserted, proto.Clone(it).(*signalv2pb.InboundTrack))
+		upserted = append(upserted, proto.Clone(it).(*piccolopb.InboundTrack))
 	}
 
-	allTracks := make([]*signalv2pb.InboundTrack, 0, len(sub.inbound))
+	allTracks := make([]*piccolopb.InboundTrack, 0, len(sub.inbound))
 	for _, it := range sub.inbound {
-		allTracks = append(allTracks, proto.Clone(it).(*signalv2pb.InboundTrack))
+		allTracks = append(allTracks, proto.Clone(it).(*piccolopb.InboundTrack))
 	}
-	slices.SortFunc(allTracks, func(a, b *signalv2pb.InboundTrack) int {
+	slices.SortFunc(allTracks, func(a, b *piccolopb.InboundTrack) int {
 		if a.ReceiverId < b.ReceiverId {
 			return -1
 		}
@@ -1007,14 +1174,14 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot *signalv2pb.Inbound
 		}
 		return 0
 	})
-	snapshot = &signalv2pb.InboundTracks{
+	snapshot = &piccolopb.InboundTracks{
 		IsSnapshot: true,
 		Tracks:     allTracks,
 	}
 
 	if len(upserted) > 0 || len(removedIDs) > 0 {
 		slices.Sort(removedIDs)
-		delta = &signalv2pb.InboundTracks{
+		delta = &piccolopb.InboundTracks{
 			IsSnapshot:         false,
 			Tracks:             upserted,
 			RemovedReceiverIds: removedIDs,
@@ -1030,29 +1197,25 @@ func (h *Hub) reconcileOtherInboundLocked(excludeSessionID string) {
 		}
 		_, delta := h.reconcileInboundLocked(s)
 		if delta != nil {
-			s.conn.sendEvent(&signalv2pb.SfuEvent{
-				Payload: &signalv2pb.SfuEvent_SessionUpdate{
-					SessionUpdate: &signalv2pb.SessionUpdate{
-						InboundTracks: delta,
-					},
-				},
+			s.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
+				InboundTracks: delta,
 			})
 		}
 	}
 }
 
-func (h *Hub) buildParticipantProtoLocked(s *Session) *signalv2pb.Participant {
-	tracks := make([]*signalv2pb.Track, 0, len(s.tracks))
+func (h *Hub) buildParticipantProtoLocked(s *Session) *piccolopb.Participant {
+	tracks := make([]*piccolopb.Track, 0, len(s.tracks))
 	for _, tr := range s.tracks {
-		tracks = append(tracks, proto.Clone(tr).(*signalv2pb.Track))
+		tracks = append(tracks, proto.Clone(tr).(*piccolopb.Track))
 	}
-	return &signalv2pb.Participant{
+	return &piccolopb.Participant{
 		ParticipantId: s.participantID,
 		Backstage:     s.backstage,
 		UserId:        s.userID,
 		SessionId:     s.sessionID,
-		Tracks:        &signalv2pb.TrackList{Tracks: tracks},
-		Metadata: &signalv2pb.ParticipantMetadata{
+		Tracks:        &piccolopb.TrackList{Tracks: tracks},
+		Metadata: &piccolopb.ParticipantMetadata{
 			Name:                  s.name,
 			Roles:                 append([]string(nil), s.roles...),
 			Custom:                append([]byte(nil), s.custom...),
@@ -1061,15 +1224,15 @@ func (h *Hub) buildParticipantProtoLocked(s *Session) *signalv2pb.Participant {
 	}
 }
 
-func (h *Hub) buildCallStateSnapshotLocked(epoch, version uint32) *signalv2pb.SfuEvent {
-	participants := make([]*signalv2pb.Participant, 0, len(h.sessions))
+func (h *Hub) buildCallStateSnapshotLocked(epoch, version uint32) *piccolopb.CallState {
+	participants := make([]*piccolopb.Participant, 0, len(h.sessions))
 	for _, s := range h.sessions {
 		if s.closed {
 			continue
 		}
 		participants = append(participants, h.buildParticipantProtoLocked(s))
 	}
-	slices.SortFunc(participants, func(a, b *signalv2pb.Participant) int {
+	slices.SortFunc(participants, func(a, b *piccolopb.Participant) int {
 		if a.ParticipantId < b.ParticipantId {
 			return -1
 		}
@@ -1078,21 +1241,17 @@ func (h *Hub) buildCallStateSnapshotLocked(epoch, version uint32) *signalv2pb.Sf
 		}
 		return 0
 	})
-	return &signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_CallState{
-			CallState: &signalv2pb.CallState{
-				Epoch:      epoch,
-				Version:    version,
-				IsSnapshot: true,
-				ChunkIndex: 0,
-				MoreChunks: false,
-				ParticipantCount: &signalv2pb.ParticipantCount{
-					Total: uint32(len(participants)),
-				},
-				Pins:         &signalv2pb.PinList{ParticipantIds: append([]uint32(nil), h.pins...)},
-				Participants: participants,
-			},
+	return &piccolopb.CallState{
+		Epoch:      epoch,
+		Version:    version,
+		IsSnapshot: true,
+		ChunkIndex: 0,
+		MoreChunks: false,
+		ParticipantCount: &piccolopb.ParticipantCount{
+			Total: uint32(len(participants)),
 		},
+		Pins:         &piccolopb.PinList{ParticipantIds: append([]uint32(nil), h.pins...)},
+		Participants: participants,
 	}
 }
 
@@ -1103,49 +1262,41 @@ func (h *Hub) broadcastDeltaLocked(version uint32, updated []*Session, removedID
 			total++
 		}
 	}
-	parts := make([]*signalv2pb.Participant, 0, len(updated))
+	parts := make([]*piccolopb.Participant, 0, len(updated))
 	for _, s := range updated {
 		parts = append(parts, h.buildParticipantProtoLocked(s))
 	}
-	var pinList *signalv2pb.PinList
+	var pinList *piccolopb.PinList
 	if includePins {
-		pinList = &signalv2pb.PinList{ParticipantIds: append([]uint32(nil), h.pins...)}
+		pinList = &piccolopb.PinList{ParticipantIds: append([]uint32(nil), h.pins...)}
 	}
 
 	for _, s := range h.sessions {
 		if s.closed || s.conn == nil || s.sessionID == excludeSessionID {
 			continue
 		}
-		s.conn.sendEvent(&signalv2pb.SfuEvent{
-			Payload: &signalv2pb.SfuEvent_CallState{
-				CallState: &signalv2pb.CallState{
-					Epoch:      s.conn.node.epoch,
-					Version:    version,
-					IsSnapshot: false,
-					ChunkIndex: 0,
-					MoreChunks: false,
-					ParticipantCount: &signalv2pb.ParticipantCount{
-						Total: total,
-					},
-					Pins:                  pinList,
-					RemovedParticipantIds: append([]uint32(nil), removedIDs...),
-					Participants:          parts,
-				},
+		s.conn.sendEvent(piccolo.FrameCallState, &piccolopb.CallState{
+			Epoch:      s.conn.node.epoch,
+			Version:    version,
+			IsSnapshot: false,
+			ChunkIndex: 0,
+			MoreChunks: false,
+			ParticipantCount: &piccolopb.ParticipantCount{
+				Total: total,
 			},
+			Pins:                  pinList,
+			RemovedParticipantIds: append([]uint32(nil), removedIDs...),
+			Participants:          parts,
 		})
 	}
 }
 
-func (h *Hub) broadcastReliableEventLocked(ev *signalv2pb.SfuEvent, excludeSessionID string) {
-	raw, err := signalv2.MarshalFrame(ev)
-	if err != nil {
-		return
-	}
+func (h *Hub) broadcastReliableEventLocked(name string, data []byte, excludeSessionID string) {
 	for _, s := range h.sessions {
 		if s.closed || s.conn == nil || s.sessionID == excludeSessionID {
 			continue
 		}
-		s.conn.enqueue(raw)
+		s.conn.sendReliableCustomEvent(name, data)
 	}
 }
 
@@ -1191,7 +1342,7 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 			if l != nil && l.Ssrc == srcSSRC {
 				trackID = tr.TrackId
 				for _, enc := range tr.Encodings {
-					if enc != nil && enc.Codec == signalv2pb.CodecId_CODEC_ID_OPUS && uint8(enc.PayloadType) == pt {
+					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS && uint8(enc.PayloadType) == pt {
 						isOpus = true
 					}
 				}
@@ -1204,7 +1355,7 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 	}
 	if trackID == 0 {
 		for _, tr := range s.sess.tracks {
-			if tr != nil && tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO {
+			if tr != nil && tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
 				trackID = tr.TrackId
 				break
 			}
@@ -1276,20 +1427,24 @@ func (s *sessionMediaSink) OnStats(snap quicmedia.StatsSnapshot) {
 	}
 	h := s.hub
 	h.mu.Lock()
-	if !s.sess.closed {
+	if !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID {
 		s.sess.lastQST1 = qst
 	}
 	h.mu.Unlock()
 }
 
 func (s *sessionMediaSink) OnEphemeral(frame []byte) {
-	req, err := signalv2.UnmarshalRequest(frame)
+	ce, err := piccolo.DecodeCustomEvent(frame, false)
 	if err != nil {
 		return
 	}
-	if ce := req.GetCustomEvent(); ce != nil {
-		s.hub.handleCustomEvent(s.sess, ce, false)
+	s.hub.mu.Lock()
+	active := !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID
+	s.hub.mu.Unlock()
+	if !active {
+		return
 	}
+	s.hub.handleCustomEvent(s.sess, ce, false)
 }
 
 func (s *Session) updateOpusLevel(opusPayload []byte) {
@@ -1342,7 +1497,7 @@ func rmsToLevel5Bit(rms float64) uint8 {
 
 func (h *Hub) wakeTelemetry() {
 	select {
-	case h.liveWake <- struct{}{}:
+	case h.telemetryWake <- struct{}{}:
 	default:
 	}
 }
@@ -1357,7 +1512,7 @@ func (h *Hub) telemetryLoop() {
 			return
 		case <-ticker.C:
 			h.emitTelemetryTick()
-		case <-h.liveWake:
+		case <-h.telemetryWake:
 			h.emitTelemetryTick()
 		}
 	}
@@ -1381,15 +1536,21 @@ func qualityTo2Bit(override string) uint8 {
 func (h *Hub) emitTelemetryTick() {
 	now := time.Now()
 	h.mu.Lock()
+	// A resume token is only valid for resumeTTLSeconds; past that the session can never return.
+	for _, s := range h.sessions {
+		if s.conn == nil && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > resumeTTLSeconds*time.Second {
+			h.removeSessionLocked(s)
+		}
+	}
 	if len(h.sessions) == 0 {
 		h.mu.Unlock()
 		return
 	}
-	h.liveSeq++
-	if h.liveSeq == 0 {
-		h.liveSeq = 1
+	h.telemetrySeq++
+	if h.telemetrySeq == 0 {
+		h.telemetrySeq = 1
 	}
-	seq := h.liveSeq
+	seq := h.telemetrySeq
 	connQ := qualityTo2Bit(h.qualityOverride)
 
 	type telemetryParticipant struct {
@@ -1432,17 +1593,10 @@ func (h *Hub) emitTelemetryTick() {
 		"dominant_speaker_id": domID,
 		"participants":        telemetryParts,
 	})
-	if err != nil || len(teleJSON) > signalv2.MaxUnreliableCustomEventData {
+	if err != nil || len(teleJSON) > piccolo.MaxUnreliableCustomEventData {
 		return
 	}
-	telemetryRaw, err := signalv2.MarshalFrame(&signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_CustomEvent{
-			CustomEvent: &signalv2pb.CustomEvent{
-				Name: "call.telemetry",
-				Data: teleJSON,
-			},
-		},
-	})
+	telemetryRaw, err := piccolo.EncodeCustomEventPayloadInto(nil, "call.telemetry", teleJSON, false)
 	if err != nil {
 		return
 	}
@@ -1450,8 +1604,6 @@ func (h *Hub) emitTelemetryTick() {
 	for _, conn := range deliveries {
 		if conn.mc != nil {
 			_ = conn.mc.SendEphemeral(telemetryRaw)
-		} else {
-			conn.enqueue(telemetryRaw)
 		}
 	}
 }
@@ -1507,15 +1659,11 @@ func (h *Hub) MigrateSession(sessionID, targetNodeID, transport string) (string,
 		hint(sessionID, transport)
 	}
 
-	ok := conn.sendEvent(&signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_Migrate{
-			Migrate: &signalv2pb.Migrate{
-				Url:         targetURL,
-				ResumeToken: freshTok,
-				DeadlineMs:  10000,
-				Reason:      signalv2pb.GoAwayReason_GO_AWAY_REASON_REBALANCE,
-			},
-		},
+	ok := conn.sendEvent(piccolo.FrameMigrate, &piccolopb.Migrate{
+		Url:         targetURL,
+		ResumeToken: freshTok,
+		DeadlineMs:  10000,
+		Reason:      piccolopb.GoAwayReason_GO_AWAY_REASON_REBALANCE,
 	})
 	if !ok {
 		return "", errors.New("failed to enqueue migrate event")
@@ -1538,14 +1686,14 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		if muted {
 			sess.audioLevel.Store(0)
 		}
-		var remoteMutes []*signalv2pb.RemoteMute
+		var remoteMutes []*piccolopb.RemoteMute
 		for _, tr := range sess.tracks {
-			if tr != nil && (tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO || tr.TrackType == signalv2pb.TrackType_TRACK_TYPE_SCREEN_SHARE_AUDIO) {
+			if tr != nil && (tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO || tr.TrackType == piccolopb.TrackType_TRACK_TYPE_SCREEN_SHARE_AUDIO) {
 				tr.Muted = muted
 				if muted {
-					remoteMutes = append(remoteMutes, &signalv2pb.RemoteMute{
+					remoteMutes = append(remoteMutes, &piccolopb.RemoteMute{
 						TrackId: tr.TrackId,
-						Reason:  signalv2pb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_MODERATION,
+						Reason:  piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_MODERATION,
 					})
 				}
 			}
@@ -1553,18 +1701,14 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		h.version++
 		ver := h.version
 		if sess.conn != nil {
-			sess.conn.sendEvent(&signalv2pb.SfuEvent{
-				Payload: &signalv2pb.SfuEvent_SessionUpdate{
-					SessionUpdate: &signalv2pb.SessionUpdate{
-						PublishOptions: &signalv2pb.PublishOptionList{
-							PublishOptions: []*signalv2pb.PublishOption{{
-								TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-								Paused:    muted,
-							}},
-						},
-						RemoteMutes: remoteMutes,
-					},
+			sess.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
+				PublishOptions: &piccolopb.PublishOptionList{
+					PublishOptions: []*piccolopb.PublishOption{{
+						TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+						Paused:    muted,
+					}},
 				},
+				RemoteMutes: remoteMutes,
 			})
 		}
 		h.broadcastDeltaLocked(ver, []*Session{sess}, nil, false, "")
@@ -1604,7 +1748,7 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		h.removeSessionLocked(sess)
 		h.mu.Unlock()
 		if conn != nil {
-			conn.sendCloseAndShutdown(signalv2pb.CloseCode_CLOSE_CODE_KICKED)
+			conn.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_KICKED)
 		}
 		return nil
 
@@ -1632,13 +1776,9 @@ func (h *Hub) HandlePermission(sessionID, action string) error {
 		sess.canPublishAudio = true
 		evName = "permission.granted"
 		if sess.conn != nil {
-			sess.conn.sendEvent(&signalv2pb.SfuEvent{
-				Payload: &signalv2pb.SfuEvent_SessionUpdate{
-					SessionUpdate: &signalv2pb.SessionUpdate{
-						Grants: &signalv2pb.CallGrants{
-							CanPublishAudio: true,
-						},
-					},
+			sess.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
+				Grants: &piccolopb.CallGrants{
+					CanPublishAudio: true,
 				},
 			})
 		}
@@ -1651,14 +1791,7 @@ func (h *Hub) HandlePermission(sessionID, action string) error {
 		"name":              sess.name,
 		"can_publish_audio": sess.canPublishAudio,
 	})
-	h.broadcastReliableEventLocked(&signalv2pb.SfuEvent{
-		Payload: &signalv2pb.SfuEvent_CustomEvent{
-			CustomEvent: &signalv2pb.CustomEvent{
-				Name: evName,
-				Data: payload,
-			},
-		},
-	}, "")
+	h.broadcastReliableEventLocked(evName, payload, "")
 	h.mu.Unlock()
 	return nil
 }
@@ -1785,20 +1918,20 @@ func sanitizeID(s string) string {
 	return b.String()
 }
 
-func cloneTrackSubscriptions(subs []*signalv2pb.TrackSubscription) []*signalv2pb.TrackSubscription {
+func cloneTrackSubscriptions(subs []*piccolopb.TrackSubscription) []*piccolopb.TrackSubscription {
 	if len(subs) == 0 {
 		return nil
 	}
-	out := make([]*signalv2pb.TrackSubscription, 0, len(subs))
+	out := make([]*piccolopb.TrackSubscription, 0, len(subs))
 	for _, s := range subs {
 		if s != nil {
-			out = append(out, proto.Clone(s).(*signalv2pb.TrackSubscription))
+			out = append(out, proto.Clone(s).(*piccolopb.TrackSubscription))
 		}
 	}
 	return out
 }
 
-func tracksEqual(a, b []*signalv2pb.Track) bool {
+func tracksEqual(a, b []*piccolopb.Track) bool {
 	if len(a) != len(b) {
 		return false
 	}

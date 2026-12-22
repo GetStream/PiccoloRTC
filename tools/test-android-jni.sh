@@ -42,24 +42,24 @@ JNI_TARGET="$ROOT/target/android-jni-test"
 echo "==> Building media-android cdylib..."
 cargo build --target-dir "$JNI_TARGET" -p media-android
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quicaudio-jni-test.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/piccolo-jni-test.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 OUT_JAR="$TMP_DIR/jni-test.jar"
 
 SOURCES=(
-  android/quicaudio/src/main/kotlin/io/quicaudio/AudioIO.kt
-  android/quicaudio/src/main/kotlin/io/quicaudio/AudioTap.kt
-  android/quicaudio/src/main/kotlin/io/quicaudio/SignalV2Bridge.kt
-  android/quicaudio/src/main/kotlin/io/quicaudio/SignalV2Client.kt
-  android/quicaudio/src/main/kotlin/io/quicaudio/FileAudio.kt
-  android/quicaudio/src/main/kotlin/io/quicaudio/DeviceAudio.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/AudioIO.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/AudioTap.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/NativeBridge.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/PiccoloClient.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/FileAudio.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/DeviceAudio.kt
 )
 while IFS= read -r f; do
   SOURCES+=("$f")
-done < <(find android/quicaudio/src/jniTest/kotlin -name '*.kt' | sort)
+done < <(find android/piccolo/src/jniTest/kotlin -name '*.kt' | sort)
 
 echo "==> Compiling Kotlin sources and jniTest suite..."
 "${KOTLINC_CMD[@]}" "${COMPILE_FLAGS[@]}" "$OUT_JAR" "${SOURCES[@]}"
 
-echo "==> Running SignalV2JniTest with -Xcheck:jni..."
-"$JAVA_BIN" -Xcheck:jni -Djava.library.path="$JNI_TARGET/debug" -cp "$OUT_JAR" io.quicaudio.SignalV2JniTest
+echo "==> Running PiccoloJniTest with -Xcheck:jni..."
+"$JAVA_BIN" -Xcheck:jni -Djava.library.path="$JNI_TARGET/debug" -cp "$OUT_JAR" io.getstream.piccolo.PiccoloJniTest

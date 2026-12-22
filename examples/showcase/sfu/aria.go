@@ -15,9 +15,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GetStream/getstream-go-webrtc/piccolo"
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
-	"github.com/GetStream/getstream-go-webrtc/signalv2"
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )
@@ -33,8 +33,8 @@ const (
 type transportConnector struct {
 	tlsCfg *tls.Config
 
-	mu      sync.Mutex
-	prefer  string // "", "quic", "tcp", "wss"
+	mu     sync.Mutex
+	prefer string // "", "quic", "tcp", "wss"
 }
 
 func (c *transportConnector) SetPreferred(transport string) {
@@ -49,7 +49,7 @@ func (c *transportConnector) preferred() string {
 	return c.prefer
 }
 
-func (c *transportConnector) Connect(ctx context.Context, target string) (signalv2.ReliableConn, *quicmedia.Conn, error) {
+func (c *transportConnector) Connect(ctx context.Context, target string) (piccolo.ReliableConn, *quicmedia.Conn, error) {
 	pref := c.preferred()
 	if strings.HasPrefix(strings.ToLower(target), "wss://") {
 		return c.dialWSS(ctx, target)
@@ -58,7 +58,7 @@ func (c *transportConnector) Connect(ctx context.Context, target string) (signal
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid target %q: %w", target, err)
 	}
-	tlsCfg := signalv2.CloneTLS(c.tlsCfg)
+	tlsCfg := piccolo.CloneTLS(c.tlsCfg)
 	if tlsCfg.ServerName == "" {
 		tlsCfg.ServerName = host
 	}
@@ -67,43 +67,43 @@ func (c *transportConnector) Connect(ctx context.Context, target string) (signal
 	case "wss":
 		return c.dialWSS(ctx, "wss://"+target+wsSignalPath)
 	case "tcp":
-		cc, err := signalv2.DialTCP(ctx, target, tlsCfg)
+		cc, err := piccolo.DialTCP(ctx, target, tlsCfg)
 		if err != nil {
 			return nil, nil, err
 		}
-		fc, mc := signalv2.WrapMediaTunnel(context.Background(), cc.ReliableConn())
+		fc, mc := piccolo.WrapMediaTunnel(context.Background(), cc.ReliableConn())
 		return fc, mc, nil
 	default:
-		cc, qc, err := signalv2.DialQUIC(ctx, target, tlsCfg)
+		cc, qc, err := piccolo.DialQUIC(ctx, target, tlsCfg)
 		if err == nil {
 			return cc.ReliableConn(), quicmedia.NewConn(qc), nil
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		tcc, tErr := signalv2.DialTCP(ctx, target, tlsCfg)
+		tcc, tErr := piccolo.DialTCP(ctx, target, tlsCfg)
 		if tErr == nil {
-			fc, mc := signalv2.WrapMediaTunnel(context.Background(), tcc.ReliableConn())
+			fc, mc := piccolo.WrapMediaTunnel(context.Background(), tcc.ReliableConn())
 			return fc, mc, nil
 		}
 		return c.dialWSS(ctx, "wss://"+target+wsSignalPath)
 	}
 }
 
-func (c *transportConnector) dialWSS(ctx context.Context, wssURL string) (signalv2.ReliableConn, *quicmedia.Conn, error) {
+func (c *transportConnector) dialWSS(ctx context.Context, wssURL string) (piccolo.ReliableConn, *quicmedia.Conn, error) {
 	u, err := url.Parse(wssURL)
 	if err != nil {
 		return nil, nil, err
 	}
-	tlsCfg := signalv2.CloneTLS(c.tlsCfg)
+	tlsCfg := piccolo.CloneTLS(c.tlsCfg)
 	if tlsCfg.ServerName == "" {
 		tlsCfg.ServerName = u.Hostname()
 	}
-	cc, err := signalv2.DialWS(ctx, wssURL, tlsCfg)
+	cc, err := piccolo.DialWS(ctx, wssURL, tlsCfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	fc, mc := signalv2.WrapMediaTunnel(context.Background(), cc.ReliableConn())
+	fc, mc := piccolo.WrapMediaTunnel(context.Background(), cc.ReliableConn())
 	return fc, mc, nil
 }
 
@@ -118,7 +118,7 @@ func (p staticTokenProvider) Token(context.Context) ([]byte, error) {
 // sends periodic QST1 stats, replies to chat.message & reaction.burst custom
 // events, and follows Migrate handovers across nodes and transports.
 type AriaPeer struct {
-	client    *signalv2.Client
+	client    *piccolo.Client
 	connector *transportConnector
 
 	sessionID atomic.Value // string
@@ -148,17 +148,17 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 		cancel:    cancel,
 	}
 
-	cli := signalv2.NewClient(signalv2.ClientConfig{
+	cli := piccolo.NewClient(piccolo.ClientConfig{
 		URL:              entryURL,
 		CallCID:          callCID,
 		UnifiedSessionID: "aria-go-sdk",
-		ClientDetails: &signalv2pb.ClientDetails{
+		ClientDetails: &piccolopb.ClientDetails{
 			Sdk:        "getstream-go-webrtc",
 			SdkVersion: "showcase",
 			Os:         "go",
 			Device:     "aria-peer",
 		},
-		Codecs:          []signalv2pb.CodecId{signalv2pb.CodecId_CODEC_ID_OPUS},
+		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
 		IncludeMetadata: true,
 		Connector:       conn,
 		Tokens:          staticTokenProvider(tokenJSON),
@@ -173,20 +173,20 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 		return nil, fmt.Errorf("aria join: %w", err)
 	}
 
-	audioTrack := &signalv2pb.Track{
+	audioTrack := &piccolopb.Track{
 		TrackId:   ariaAudioTrackID,
-		TrackType: signalv2pb.TrackType_TRACK_TYPE_AUDIO,
-		Encodings: []*signalv2pb.Encoding{{
-			Codec:       signalv2pb.CodecId_CODEC_ID_OPUS,
+		TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+		Encodings: []*piccolopb.Encoding{{
+			Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
 			PayloadType: quicmedia.DefaultPayloadType,
 			ClockRate:   audioSampleRate,
 			Channels:    audioChannels,
 		}},
-		Layers: []*signalv2pb.Layer{{
+		Layers: []*piccolopb.Layer{{
 			Ssrc: ariaAudioSSRC,
 		}},
 	}
-	if err := cli.Publish(ctx, []*signalv2pb.Track{audioTrack}); err != nil {
+	if err := cli.Publish(ctx, []*piccolopb.Track{audioTrack}); err != nil {
 		_ = cli.Leave(context.Background(), nil)
 		cancel()
 		return nil, fmt.Errorf("aria publish: %w", err)
@@ -347,22 +347,22 @@ func (a *AriaPeer) statsLoop() {
 }
 
 type ariaListener struct {
-	signalv2.NopListener
+	piccolo.NopListener
 	peer *AriaPeer
 }
 
-func (l *ariaListener) OnAttached(info signalv2.AttachedInfo) {
+func (l *ariaListener) OnAttached(info piccolo.AttachedInfo) {
 	l.peer.sessionID.Store(info.SessionID)
 	slog.Info("aria attached", "session", info.SessionID, "url", info.URL, "gen", info.Generation, "epoch", info.Epoch)
 }
 
-func (l *ariaListener) OnSessionUpdate(upd *signalv2pb.SessionUpdate) {
+func (l *ariaListener) OnSessionUpdate(upd *piccolopb.SessionUpdate) {
 	if upd == nil {
 		return
 	}
 	if opts := upd.GetPublishOptions(); opts != nil {
 		for _, opt := range opts.PublishOptions {
-			if opt != nil && opt.TrackType == signalv2pb.TrackType_TRACK_TYPE_AUDIO {
+			if opt != nil && opt.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
 				l.peer.muted.Store(opt.Paused)
 			}
 		}
@@ -375,10 +375,7 @@ func (l *ariaListener) OnSessionUpdate(upd *signalv2pb.SessionUpdate) {
 	}
 }
 
-func (l *ariaListener) OnCustomEvent(ev *signalv2pb.CustomEvent) {
-	if ev == nil {
-		return
-	}
+func (l *ariaListener) OnCustomEvent(ev piccolo.CustomEvent) {
 	switch ev.Name {
 	case "chat.message":
 		var msg struct {
@@ -428,5 +425,5 @@ func (s *ariaMediaSink) OnRTP(_ []byte) {
 	s.peer.rxPackets.Add(1)
 }
 
-func (s *ariaMediaSink) OnRTCP(_ []rtcp.Packet)          {}
+func (s *ariaMediaSink) OnRTCP(_ []rtcp.Packet)            {}
 func (s *ariaMediaSink) OnStats(_ quicmedia.StatsSnapshot) {}

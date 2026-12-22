@@ -9,7 +9,7 @@
 | `--no-default-features` (`#![no_std]` + `alloc`) | `proto.rs` (single-pass hand-coded proto3 codec), `wire.rs` (LEB128 stream framing + QUIC flow 0–3 helpers), `state.rs` (`CallStateStore`), `fsm.rs` (`ClientState`, migrate URL guard, target parser) |
 | `transport` (default) | `transport.rs` (`ReliableReader`/`ReliableWriter`, `EphemeralSender`/`EphemeralReceiver`, `QuicMediaConn`, `dial_quic`/`dial_tcp`/`dial_ws`, `DefaultConnector`), `client.rs` (`Client`, `Listener`, `TokenProvider`) |
 
-`media-signal` is standalone and has zero dependency on Opus or any platform audio stack. On iOS, `QuicAudioSignal` links `QuicAudioSignalCore` (codec-free) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). On Android, `media-android` links `media-codec-opus` with `default-features = false` (plain `libopus 1.6.1`).
+`media-signal` is standalone and has zero dependency on Opus or any platform audio stack. On iOS, `PiccoloRTC` links `QuicAudioSignalCore` (codec-free) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). On Android, `media-android` links `media-codec-opus` with `default-features = false` (plain `libopus 1.6.1`).
 
 ## Wire and channel contract
 
@@ -62,6 +62,6 @@ Production crash debuggability is kept intact: no `-Zlocation-detail=none`, `-Zf
 
 - `cargo test -p media-signal --no-default-features --lib` (`#![no_std]` + `alloc` core, proto3 codec, framing, state store, FSM, policy).
 - `cargo test --workspace` and `cargo test -p media-base --features tsm` (loopback QUIC, TLS/TCP, WSS, media tunneling, `CustomEvent`, backpressure & future-drop storms, migration).
-- `./tools/test-sanitizers.sh` (strict C11 pedantic header checks, ASan + UBSan with `halt_on_error=1`, and TSan covering `qa_signal.h`, `QASignalFloatRing`, and `qa_opus.h` including LBRR FEC negative control).
-- `xcodebuild test -scheme PiccoloRTC` (real `Network.framework` loopback, `PiccoloOpusCore` encode/decode/PLC/LBRR/DTX, jitter buffer, QST1, `QASignalNetworkWatcher`).
-- `./tools/test-android-jni.sh` (real Kotlin SDK + `libquicaudio` under `java -Xcheck:jni`).
+- `./tools/test-sanitizers.sh` (strict C11 pedantic header checks, ASan + UBSan with `halt_on_error=1`, and TSan covering `qa_signal.h`, `PiccoloFloatRing`, and `qa_opus.h` including LBRR FEC negative control).
+- `xcodebuild test -scheme PiccoloRTC` (real `Network.framework` loopback, `PiccoloOpusCore` encode/decode/PLC/LBRR/DTX, jitter buffer, QST1, `NetworkWatcher`).
+- `./tools/test-android-jni.sh` (real Kotlin SDK + `libpiccolo` under `java -Xcheck:jni`).

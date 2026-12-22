@@ -28,7 +28,8 @@ use media_signal::engine::{
 };
 use media_signal::policy::{validate_publish_tracks, validate_subscriptions};
 use media_signal::proto::{
-    CloseCode, CodecId, Encoding, Layer, Track, TrackSubscription, TrackType,
+    encode_custom_event_payload_into, CloseCode, CodecId, Encoding, Layer, Track,
+    TrackSubscription, TrackType,
 };
 use media_signal::SignalError;
 
@@ -75,6 +76,8 @@ pub const QA_SIGNAL_CMD_CLOSE_LINK: i32 = 4;
 pub const QA_SIGNAL_CMD_REQUEST_TOKEN: i32 = 5;
 pub const QA_SIGNAL_CMD_INBOUND_RTP: i32 = 6;
 pub const QA_SIGNAL_CMD_INBOUND_RTCP: i32 = 7;
+pub const QA_SIGNAL_CMD_SEND_UNI_STREAM: i32 = 8;
+pub const QA_SIGNAL_CMD_CUSTOM_EVENT: i32 = 9;
 
 pub const QA_SIGNAL_DG_NONE: i32 = 0;
 pub const QA_SIGNAL_DG_RTP: i32 = 1;
@@ -209,12 +212,17 @@ pub struct QASignalDatagramResult {
 
 const MAX_PENDING_EVENTS: usize = 1024;
 
+enum FfiCmd {
+    Engine(EngineCommand),
+    CustomEvent(Vec<u8>),
+}
+
 pub struct QASignal {
     cfg_template: EngineConfig,
     eng: Option<SignalEngine>,
     last_tracks: Vec<Track>,
     pending_subs: Option<Vec<TrackSubscription>>,
-    cmd_queue: VecDeque<EngineCommand>,
+    cmd_queue: VecDeque<FfiCmd>,
     event_queue: VecDeque<String>,
     last_cmd_buf: Vec<u8>,
     cached_snapshot: Option<(u64, String)>,
@@ -250,10 +258,11 @@ impl QASignal {
         };
         for cmd in eng.drain_commands_iter() {
             if !matches!(cmd, EngineCommand::InboundStats { .. }) {
-                self.cmd_queue.push_back(cmd);
+                self.cmd_queue.push_back(FfiCmd::Engine(cmd));
             }
         }
         let mut pending_events = Vec::new();
+        let mut pending_custom = Vec::new();
         for ev in eng.drain_events_iter() {
             match ev {
                 EngineEvent::Attached(info) => pending_events.push(json::format_attached(&info)),
@@ -272,7 +281,13 @@ impl QASignal {
                 EngineEvent::SessionUpdate(dir) => {
                     pending_events.push(json::format_session_update(&dir))
                 }
-                EngineEvent::CustomEvent(ev) => pending_events.push(json::format_custom_event(&ev)),
+                EngineEvent::CustomEvent(ev) => {
+                    let mut raw = Vec::with_capacity(1 + ev.name.len() + ev.data.len());
+                    if encode_custom_event_payload_into(&ev.name, &ev.data, true, &mut raw).is_ok()
+                    {
+                        pending_custom.push(raw);
+                    }
+                }
                 EngineEvent::ConnectionState { from, to } => {
                     pending_events.push(json::format_state_changed(from.as_str(), to.as_str()));
                 }
@@ -281,6 +296,9 @@ impl QASignal {
                     pending_events.push(json::format_error(code, &message));
                 }
             }
+        }
+        for raw in pending_custom {
+            self.cmd_queue.push_back(FfiCmd::CustomEvent(raw));
         }
         for formatted in pending_events {
             self.push_event(formatted);
@@ -941,6 +959,23 @@ pub unsafe extern "C" fn qa_signal_on_ws_message(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qa_signal_on_uni_frame(
+    h: *mut QASignal,
+    link_id: u32,
+    data: *const u8,
+    len: usize,
+    now_ms: u64,
+) {
+    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
+        return;
+    };
+    if let Some(eng) = h.eng.as_mut() {
+        eng.on_link_uni_frame(link_id, slice, now_ms);
+        h.sync_queues();
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qa_signal_on_datagram(
     h: *mut QASignal,
     link_id: u32,
@@ -1204,11 +1239,17 @@ pub unsafe extern "C" fn qa_signal_poll_command(
         return QA_SIGNAL_CMD_NONE;
     };
     match cmd {
-        EngineCommand::Dial {
+        FfiCmd::CustomEvent(bytes) => {
+            h.last_cmd_buf = bytes;
+            res.kind = QA_SIGNAL_CMD_CUSTOM_EVENT;
+            res.data = h.last_cmd_buf.as_ptr();
+            res.len = h.last_cmd_buf.len();
+        }
+        FfiCmd::Engine(EngineCommand::Dial {
             link_id,
             transport,
             url,
-        } => {
+        }) => {
             h.last_cmd_buf = url.into_bytes();
             res.kind = QA_SIGNAL_CMD_DIAL;
             res.link_id = link_id;
@@ -1216,11 +1257,11 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        EngineCommand::SendStream {
+        FfiCmd::Engine(EngineCommand::SendStream {
             link_id,
             transport,
             bytes,
-        } => {
+        }) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_SEND_STREAM;
             res.link_id = link_id;
@@ -1228,23 +1269,30 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        EngineCommand::SendDatagram { link_id, bytes } => {
+        FfiCmd::Engine(EngineCommand::SendUniStream { link_id, bytes }) => {
+            h.last_cmd_buf = bytes;
+            res.kind = QA_SIGNAL_CMD_SEND_UNI_STREAM;
+            res.link_id = link_id;
+            res.data = h.last_cmd_buf.as_ptr();
+            res.len = h.last_cmd_buf.len();
+        }
+        FfiCmd::Engine(EngineCommand::SendDatagram { link_id, bytes }) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_SEND_DATAGRAM;
             res.link_id = link_id;
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        EngineCommand::CloseLink { link_id } => {
+        FfiCmd::Engine(EngineCommand::CloseLink { link_id }) => {
             h.last_cmd_buf.clear();
             res.kind = QA_SIGNAL_CMD_CLOSE_LINK;
             res.link_id = link_id;
         }
-        EngineCommand::RequestToken {
+        FfiCmd::Engine(EngineCommand::RequestToken {
             req_id,
             link_id,
             reason,
-        } => {
+        }) => {
             h.last_cmd_buf = reason.as_bytes().to_vec();
             res.kind = QA_SIGNAL_CMD_REQUEST_TOKEN;
             res.link_id = link_id;
@@ -1252,7 +1300,7 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        EngineCommand::InboundRtp {
+        FfiCmd::Engine(EngineCommand::InboundRtp {
             link_id,
             generation,
             ssrc,
@@ -1266,7 +1314,7 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             track_type,
             codec,
             bytes,
-        } => {
+        }) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_INBOUND_RTP;
             res.link_id = link_id;
@@ -1284,11 +1332,11 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        EngineCommand::InboundRtcp {
+        FfiCmd::Engine(EngineCommand::InboundRtcp {
             link_id,
             generation,
             bytes,
-        } => {
+        }) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_INBOUND_RTCP;
             res.link_id = link_id;
@@ -1296,7 +1344,7 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        EngineCommand::InboundStats { .. } => {
+        FfiCmd::Engine(EngineCommand::InboundStats { .. }) => {
             unsafe { core::ptr::write(out, res) };
             return QA_SIGNAL_CMD_NONE;
         }

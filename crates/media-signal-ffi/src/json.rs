@@ -6,7 +6,7 @@ use core::fmt::Write;
 
 use media_signal::policy::AttachedInfo;
 use media_signal::proto::{
-    CloseCode, CodecId, CustomEvent, SessionUpdate, Track, TrackType, TrackUnpublishReason,
+    CloseCode, CodecId, SessionUpdate, Track, TrackType, TrackUnpublishReason,
 };
 use media_signal::state::{CallSnapshot, ParticipantView, StateDelta};
 
@@ -215,7 +215,6 @@ pub fn format_attached(att: &AttachedInfo) -> String {
     w.kv_str("session_id", &att.session_id);
     w.kv_u32("self_participant_id", att.self_participant_id);
     w.kv_u32("epoch", att.epoch);
-    w.kv_u32("state_version", att.state_version);
     w.kv_u32("started_at_unix", att.started_at_unix);
     w.kv_bool("e2ee_enabled", att.e2ee_enabled);
     w.kv_u32("generation", att.generation);
@@ -243,16 +242,6 @@ pub fn format_error(code: &str, message: &str) -> String {
     w.kv_str("type", "error");
     w.kv_str("code", code);
     w.kv_str("message", message);
-    w.end_obj();
-    w.finish()
-}
-
-pub fn format_custom_event(ev: &CustomEvent) -> String {
-    let mut w = JsonWriter::with_capacity(64 + ev.name.len() + ev.data.len().div_ceil(3) * 4);
-    w.begin_obj();
-    w.kv_str("type", "custom_event");
-    w.kv_str("name", &ev.name);
-    w.kv_base64("data_b64", &ev.data);
     w.end_obj();
     w.finish()
 }

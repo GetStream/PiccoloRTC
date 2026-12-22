@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "piccolo-rtc-android"
-include(":quicaudio")
+include(":piccolo")

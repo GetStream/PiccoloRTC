@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GetStream/getstream-go-webrtc/piccolo"
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
-	"github.com/GetStream/getstream-go-webrtc/signalv2"
-	signalv2pb "github.com/GetStream/protocol/protobuf/video/sfu/signalv2"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )
@@ -127,17 +127,17 @@ type telemetryEvent struct {
 }
 
 type testPeer struct {
-	client    *signalv2.Client
+	client    *piccolo.Client
 	connector *transportConnector
 
 	mu          sync.Mutex
-	attached    signalv2.AttachedInfo
+	attached    piccolo.AttachedInfo
 	attachCount int
-	lastSnap    signalv2.CallSnapshot
-	lastGrants  *signalv2pb.CallGrants
-	closedCode  signalv2pb.CloseCode
+	lastSnap    piccolo.CallSnapshot
+	lastGrants  *piccolopb.CallGrants
+	closedCode  piccolopb.CloseCode
 	closed      bool
-	customs     []*signalv2pb.CustomEvent
+	customs     []piccolo.CustomEvent
 	telemetry   []telemetryEvent
 
 	rtpCount  atomic.Uint64
@@ -145,7 +145,7 @@ type testPeer struct {
 	lastRTP   []byte
 }
 
-func (p *testPeer) OnAttached(info signalv2.AttachedInfo) {
+func (p *testPeer) OnAttached(info piccolo.AttachedInfo) {
 	p.mu.Lock()
 	p.attached = info
 	p.attachCount++
@@ -155,13 +155,13 @@ func (p *testPeer) OnAttached(info signalv2.AttachedInfo) {
 	p.mu.Unlock()
 }
 
-func (p *testPeer) OnStateChanged(snap signalv2.CallSnapshot) {
+func (p *testPeer) OnStateChanged(snap piccolo.CallSnapshot) {
 	p.mu.Lock()
 	p.lastSnap = snap
 	p.mu.Unlock()
 }
 
-func (p *testPeer) OnSessionUpdate(upd *signalv2pb.SessionUpdate) {
+func (p *testPeer) OnSessionUpdate(upd *piccolopb.SessionUpdate) {
 	if upd == nil {
 		return
 	}
@@ -172,17 +172,14 @@ func (p *testPeer) OnSessionUpdate(upd *signalv2pb.SessionUpdate) {
 	p.mu.Unlock()
 }
 
-func (p *testPeer) OnClosed(code signalv2pb.CloseCode) {
+func (p *testPeer) OnClosed(code piccolopb.CloseCode) {
 	p.mu.Lock()
 	p.closed = true
 	p.closedCode = code
 	p.mu.Unlock()
 }
 
-func (p *testPeer) OnCustomEvent(ev *signalv2pb.CustomEvent) {
-	if ev == nil {
-		return
-	}
+func (p *testPeer) OnCustomEvent(ev piccolo.CustomEvent) {
 	p.mu.Lock()
 	if ev.Name == "call.telemetry" {
 		var tele telemetryEvent
@@ -190,7 +187,7 @@ func (p *testPeer) OnCustomEvent(ev *signalv2pb.CustomEvent) {
 			p.telemetry = append(p.telemetry, tele)
 		}
 	} else {
-		p.customs = append(p.customs, &signalv2pb.CustomEvent{
+		p.customs = append(p.customs, piccolo.CustomEvent{
 			Name: ev.Name,
 			Data: append([]byte(nil), ev.Data...),
 		})
@@ -205,7 +202,7 @@ func (p *testPeer) OnRTP(pkt []byte) {
 	p.lastRTPMu.Unlock()
 }
 
-func (p *testPeer) OnRTCP([]rtcp.Packet)          {}
+func (p *testPeer) OnRTCP([]rtcp.Packet)            {}
 func (p *testPeer) OnStats(quicmedia.StatsSnapshot) {}
 
 func (p *testPeer) sessionID() string {
@@ -223,7 +220,7 @@ func (p *testPeer) latestTelemetry() (telemetryEvent, bool) {
 	return p.telemetry[len(p.telemetry)-1], true
 }
 
-func (p *testPeer) findCustom(name string) (*signalv2pb.CustomEvent, bool) {
+func (p *testPeer) findCustom(name string) (piccolo.CustomEvent, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := len(p.customs) - 1; i >= 0; i-- {
@@ -231,7 +228,7 @@ func (p *testPeer) findCustom(name string) (*signalv2pb.CustomEvent, bool) {
 			return p.customs[i], true
 		}
 	}
-	return nil, false
+	return piccolo.CustomEvent{}, false
 }
 
 func (p *testPeer) lastRTPPacket() []byte {
@@ -252,10 +249,10 @@ func joinTestPeer(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTr
 		prefer: preferTransport,
 	}
 	peer := &testPeer{connector: conn}
-	cli := signalv2.NewClient(signalv2.ClientConfig{
+	cli := piccolo.NewClient(piccolo.ClientConfig{
 		URL:             env.hub.Node(nodeID).Addr(),
 		CallCID:         "default:test-showcase",
-		Codecs:          []signalv2pb.CodecId{signalv2pb.CodecId_CODEC_ID_OPUS},
+		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
 		IncludeMetadata: true,
 		Connector:       conn,
 		Tokens:          staticTokenProvider(tok),
@@ -316,13 +313,15 @@ func TestShowcaseCAAndStatusAndAriaAudio(t *testing.T) {
 	if len(st.Nodes) != 2 || st.Nodes[0].ID != "sfu-a" || st.Nodes[1].ID != "sfu-b" {
 		t.Fatalf("unexpected nodes: %+v", st.Nodes)
 	}
-	ariaSess, ok := findSession(st, env.aria.SessionID())
-	if !ok {
-		t.Fatalf("aria session %q missing from /status", env.aria.SessionID())
-	}
-	if ariaSess.UserID != "aria" || ariaSess.Node != "sfu-a" || !ariaSess.CanPublishAudio || len(ariaSess.PublishedTracks) != 1 {
-		t.Fatalf("unexpected aria status: %+v", ariaSess)
-	}
+	ariaSess, _ := findSession(st, env.aria.SessionID())
+	waitUntil(t, 2*time.Second, "aria published audio track in /status", func() bool {
+		as, ok := findSession(env.getStatus(t), env.aria.SessionID())
+		if !ok {
+			return false
+		}
+		ariaSess = as
+		return as.UserID == "aria" && as.Node == "sfu-a" && as.CanPublishAudio && len(as.PublishedTracks) == 1
+	})
 
 	// 3. Second Go SDK peer joins and receives Aria's live Opus RTP + call.telemetry.
 	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
@@ -516,7 +515,7 @@ func TestShowcaseModeration(t *testing.T) {
 	waitUntil(t, 3*time.Second, "alice receives KICKED", func() bool {
 		alice.mu.Lock()
 		defer alice.mu.Unlock()
-		return alice.closed && alice.closedCode == signalv2pb.CloseCode_CLOSE_CODE_KICKED
+		return alice.closed && alice.closedCode == piccolopb.CloseCode_CLOSE_CODE_KICKED
 	})
 	waitUntil(t, 3*time.Second, "alice removed from status", func() bool {
 		_, ok := findSession(env.getStatus(t), alice.sessionID())
@@ -659,4 +658,49 @@ func TestShowcasePermissionsQualityEventsAndQST1(t *testing.T) {
 		return ok && as.LastQST1 != nil && as.LastQST1.Seq == 1 && as.LastQST1.MaxGlitchMs == 12 &&
 			len(as.LastQST1.Tracks) == 1 && as.LastQST1.Tracks[0].PlayedMs == 1200
 	})
+}
+
+func TestLargeReliableCustomEvent48KiBRoundTrip(t *testing.T) {
+	env := startShowcaseEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+	bob := joinTestPeer(t, env, "bob", "Bob", "sfu-a", "tcp")
+	carol := joinTestPeer(t, env, "carol", "Carol", "sfu-a", "wss")
+
+	payload := make([]byte, 48*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+
+	// QUIC uni-stream sender -> TCP & WSS 0x30 fragment receivers.
+	if err := alice.client.SendEvent(ctx, "large.from-quic", payload); err != nil {
+		t.Fatalf("alice SendEvent 48KiB: %v", err)
+	}
+	// TCP 0x30 fragment sender -> QUIC uni-stream & WSS 0x30 fragment receivers.
+	if err := bob.client.SendEvent(ctx, "large.from-tcp", payload); err != nil {
+		t.Fatalf("bob SendEvent 48KiB: %v", err)
+	}
+	// WSS 0x30 fragment sender -> QUIC uni-stream & TCP 0x30 fragment receivers.
+	if err := carol.client.SendEvent(ctx, "large.from-wss", payload); err != nil {
+		t.Fatalf("carol SendEvent 48KiB: %v", err)
+	}
+
+	for _, check := range []struct {
+		peer *testPeer
+		name string
+	}{
+		{bob, "large.from-quic"},
+		{carol, "large.from-quic"},
+		{alice, "large.from-tcp"},
+		{carol, "large.from-tcp"},
+		{alice, "large.from-wss"},
+		{bob, "large.from-wss"},
+	} {
+		waitUntil(t, 5*time.Second, check.name+" delivered intact", func() bool {
+			ev, ok := check.peer.findCustom(check.name)
+			return ok && bytes.Equal(ev.Data, payload)
+		})
+	}
 }

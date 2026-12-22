@@ -1,15 +1,15 @@
 # PiccoloRTC Showcase
 
-An end-to-end local call demo pairing a two-node Go micro-SFU (`sfu-a` and `sfu-b`) and an automated Go SDK peer (`aria`) with an iOS SwiftUI app built on `QuicAudioSignal`.
+An end-to-end local call demo pairing a two-node Go micro-SFU (`sfu-a` and `sfu-b`) and an automated Go SDK peer (`aria`) with an iOS SwiftUI app built on `PiccoloRTC`.
 
 ## What it demonstrates
 
-- **Strict TLS 1.3 with CA pinning.** The iOS app fetches the micro-SFU's local root CA from `GET /ca.der` and pins it via `QASignalOptions.pinnedAnchor` without disabling certificate verification.
-- **Multi-transport audio & signaling.** Join over `auto`, `quic`, `tcp`, or `wss` (`QASignalTransportMode`), carrying Opus audio and control messages on a single connection.
+- **Strict TLS 1.3 with CA pinning.** The iOS app fetches the micro-SFU's local root CA from `GET /ca.der` and pins it via `ClientOptions.pinnedAnchor` without disabling certificate verification.
+- **Multi-transport audio & signaling.** Join over `auto`, `quic`, `tcp`, or `wss` (`TransportMode`), carrying Opus audio and control messages on a single connection.
 - **Live make-before-break migration.** Move a session between `sfu-a` and `sfu-b` or switch transports (`quic`, `tcp`, `wss`) mid-call without dropping audio, plus manual `networkChanged()` testing.
 - **Call state & live quality.** Materializes `state_snapshot` + `state_delta` updates alongside 5-bit audio levels, dominant speaker detection, speaking indicators, and 2-bit connection quality (unreliable `call.telemetry` custom event over `FLOW_EPHEMERAL`), with simulated quality overrides (`excellent`, `good`, `fair`, `poor`).
 - **Moderation & ask-for-permission.** Mute/unmute, pin/unpin, backstage toggle, kick, and an ask-for-permission flow where a participant sends a reliable `permission.request` event and a built-in moderator panel approves or denies it via `POST /permission`.
-- **Bundled Opus controls & QST1 playout stats.** Live microphone mute/unmute, Opus bitrate (`16k`/`24k`/`32k`), DTX toggle, and in-band FEC packet-loss hints (`0%`/`10%`/`25%`) via `QASignalAudio`, with periodic `1s` QST1 reports and a `FINAL` report on leave compared side-by-side with SFU-reported `last_qst1`.
+- **Bundled Opus controls & QST1 playout stats.** Live microphone mute/unmute, Opus bitrate (`16k`/`24k`/`32k`), DTX toggle, and in-band FEC packet-loss hints (`0%`/`10%`/`25%`) via `AudioEngine`, with periodic `1s` QST1 reports and a `FINAL` report on leave compared side-by-side with SFU-reported `last_qst1`.
 - **Reliable & unreliable CustomEvents.** Send reliable `chat.message` events (answered by `aria` with `aria.reply`) and unreliable `reaction.burst` events (answered with `aria.reaction`).
 
 ## 1. Start the local micro-SFU
@@ -44,13 +44,13 @@ xcodebuild \
   build
 ```
 
-The Xcode project links the local `QuicAudioSignal` SwiftPM product at `../../..` and needs no signing team for Simulator builds. Its `Info.plist` limits the ATS HTTP exception strictly to `127.0.0.1` for fetching `/ca.der` and talking to the local control API.
+The Xcode project links the local `PiccoloRTC` SwiftPM product at `../../..` and needs no signing team for Simulator builds. Its `Info.plist` limits the ATS HTTP exception strictly to `127.0.0.1` for fetching `/ca.der` and talking to the local control API.
 
 ## Control HTTP API (`http://127.0.0.1:14545`)
 
 | Method & Path | Request / Response | Purpose |
 | --- | --- | --- |
-| `GET /ca.der` | Response: raw DER-encoded CA certificate | Pinned via `QASignalOptions.pinnedAnchor` |
+| `GET /ca.der` | Response: raw DER-encoded CA certificate | Pinned via `ClientOptions.pinnedAnchor` |
 | `GET /status` | Response: `call_cid`, `nodes[]`, `quality_override`, `sessions[]`, `pending_permissions[]` | Inspect active call state, QST1 reports, and pending permission requests |
 | `POST /migrate` | `{"session_id","target":"sfu-a"\|"sfu-b","transport":"quic"\|"tcp"\|"wss"}` | Trigger live SFU/transport migration |
 | `POST /moderate` | `{"session_id","action":"mute"\|"unmute"\|"pin"\|"unpin"\|"kick"\|"backstage_on"\|"backstage_off"}` | Run moderation actions on a participant |

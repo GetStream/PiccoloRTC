@@ -6,7 +6,7 @@ use media_codec_opus::{Decoder, DecoderFeatures, Encoder, EncoderConfig, OsceMod
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 
-/// Audio codec contract used by [`crate::signal_v2::AudioPipeline`].
+/// Audio codec contract used by [`crate::host::AudioPipeline`].
 pub trait Codec {
     /// Encode one 20 ms frame (960 samples at 48 kHz mono); `None` skips the frame.
     fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Option<usize>;
