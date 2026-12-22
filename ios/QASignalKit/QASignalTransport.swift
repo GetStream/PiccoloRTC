@@ -44,9 +44,9 @@ final class QASignalTransportManager: @unchecked Sendable {
         var pendingMediaWrites: Int = 0
         var waitingTimer: DispatchWorkItem?
         var unviableTimer: DispatchWorkItem?
-        var shutdownTimer: DispatchWorkItem?
         var streamReady = false
         var datagramResolved = false
+        var datagramReceiving = false
         var connected = false
         var closed = false
 
@@ -136,6 +136,9 @@ final class QASignalTransportManager: @unchecked Sendable {
     }
 
     func dial(linkID: UInt32, urlString: String, transport: QASignalTransportKind) {
+        if let prev = links.removeValue(forKey: linkID) {
+            shutdown(prev)
+        }
         let link = LinkHandle(id: linkID, transport: transport)
         links[linkID] = link
 
@@ -163,7 +166,12 @@ final class QASignalTransportManager: @unchecked Sendable {
 
     @discardableResult
     func sendStream(linkID: UInt32, data: Data) -> QASignalSendResult {
-        guard let link = links[linkID], let conn = link.connection, !link.closed else { return .accepted }
+        guard let link = links[linkID], let conn = link.connection, !link.closed else {
+            if let link = links[linkID], Self.isTunneledMediaFrame(data, transport: link.transport) {
+                return .dropped(.mediaUnavailable(transport: link.transport))
+            }
+            return .accepted
+        }
         if Self.isTunneledMediaFrame(data, transport: link.transport) {
             return sendTunneledMedia(link: link, conn: conn, data: data)
         }
@@ -221,6 +229,9 @@ final class QASignalTransportManager: @unchecked Sendable {
         case .tcp:
             guard let conn = link.connection, link.connected else {
                 return .dropped(.mediaUnavailable(transport: .tcp))
+            }
+            guard link.pendingMediaWrites < Self.maxPendingMediaWrites else {
+                return .dropped(.transportFailed("media queue full"))
             }
             return sendTunneledMedia(link: link, conn: conn, data: Self.encodeVarintPrefixed(data))
         case .ws:
@@ -386,7 +397,10 @@ final class QASignalTransportManager: @unchecked Sendable {
                             } else {
                                 link.usableDatagramSize = 0
                             }
-                            self.receiveDatagram(link, conn: dgramConn)
+                            if !link.datagramReceiving {
+                                link.datagramReceiving = true
+                                self.receiveDatagram(link, conn: dgramConn)
+                            }
                             link.datagramResolved = true
                             maybeNotifyConnected()
                         case .failed, .cancelled:
@@ -396,6 +410,9 @@ final class QASignalTransportManager: @unchecked Sendable {
                             }
                             link.usableDatagramSize = 0
                             link.datagramResolved = true
+                            if case .failed = dState {
+                                dgramConn.cancel()
+                            }
                             maybeNotifyConnected()
                         default:
                             break
@@ -595,7 +612,7 @@ final class QASignalTransportManager: @unchecked Sendable {
     private func receiveDatagram(_ link: LinkHandle, conn: NWConnection) {
         conn.receiveMessage { [weak self, weak link, weak conn] content, _, _, error in
             guard let self, let link, let conn else { return }
-            guard self.links[link.id] === link, !link.closed else { return }
+            guard self.links[link.id] === link, !link.closed, link.datagramConnection === conn else { return }
             if let data = content, !data.isEmpty {
                 self.onDatagram?(link.id, data)
             }
@@ -626,8 +643,6 @@ final class QASignalTransportManager: @unchecked Sendable {
         link.waitingTimer = nil
         link.unviableTimer?.cancel()
         link.unviableTimer = nil
-        link.shutdownTimer?.cancel()
-        link.shutdownTimer = nil
 
         let conn = link.connection
         let dgram = link.datagramConnection
@@ -652,19 +667,28 @@ final class QASignalTransportManager: @unchecked Sendable {
             return
         }
 
+        if !link.connected {
+            conn.cancel()
+            group?.cancel()
+            return
+        }
+
         let deadlineItem = DispatchWorkItem { [weak conn, weak group] in
             conn?.forceCancel()
             group?.cancel()
         }
-        link.shutdownTimer = deadlineItem
         queue.asyncAfter(deadline: .now() + Self.shutdownTimeout, execute: deadlineItem)
 
-        let q = queue
-        let finish: @Sendable (NWError?) -> Void = { [weak link] _ in
-            q.async { [weak link] in
-                link?.shutdownTimer?.cancel()
-                link?.shutdownTimer = nil
-            }
+        // DispatchWorkItem.cancel() is thread-safe; wrap to satisfy Swift 6 strict Sendable checks.
+        final class WorkCancelBox: @unchecked Sendable {
+            private let item: DispatchWorkItem
+            init(_ item: DispatchWorkItem) { self.item = item }
+            func cancel() { item.cancel() }
+        }
+        let cancelBox = WorkCancelBox(deadlineItem)
+
+        let finish: @Sendable (NWError?) -> Void = { _ in
+            cancelBox.cancel()
             conn.cancel()
             group?.cancel()
         }
@@ -684,7 +708,7 @@ final class QASignalTransportManager: @unchecked Sendable {
             guard let close = s.firstIndex(of: "]") else { return nil }
             let host = String(s[s.index(after: s.startIndex)..<close])
             let rest = s[s.index(after: close)...]
-            guard rest.hasPrefix(":"), let p = UInt16(rest.dropFirst()), let port = NWEndpoint.Port(rawValue: p) else {
+            guard !host.isEmpty, rest.hasPrefix(":"), let p = UInt16(rest.dropFirst()), let port = NWEndpoint.Port(rawValue: p) else {
                 return nil
             }
             return (host, port)

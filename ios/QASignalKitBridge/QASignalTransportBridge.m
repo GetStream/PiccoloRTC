@@ -149,10 +149,11 @@ QASignalFloatRing * _Nullable QASignalFloatRingCreate(size_t minCapacity) {
         return NULL;
     }
     size_t cap = qa_next_pow2(minCapacity);
-    QASignalFloatRing *ring = (QASignalFloatRing *)calloc(1, sizeof(QASignalFloatRing));
-    if (ring == NULL) {
+    QASignalFloatRing *ring = NULL;
+    if (posix_memalign((void **)&ring, _Alignof(QASignalFloatRing), sizeof(QASignalFloatRing)) != 0 || ring == NULL) {
         return NULL;
     }
+    memset(ring, 0, sizeof(QASignalFloatRing));
     float *storage = (float *)calloc(cap, sizeof(float));
     if (storage == NULL) {
         free(ring);

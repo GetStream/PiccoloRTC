@@ -548,9 +548,10 @@ public final class QASignalAudio: @unchecked Sendable {
         ssrc: UInt32,
         payloadType: UInt8,
         preserveClock: Bool = false,
+        reconfigureSession: Bool = true,
         onRTP: @escaping @Sendable (Data) -> Void
     ) throws {
-        if managesAudioSession {
+        if managesAudioSession && reconfigureSession {
             try configureAudioSession()
         }
 
@@ -745,7 +746,13 @@ public final class QASignalAudio: @unchecked Sendable {
                     return
                 }
                 do {
-                    try self.startLocked(ssrc: ssrc, payloadType: pt, preserveClock: true, onRTP: cb)
+                    try self.startLocked(
+                        ssrc: ssrc,
+                        payloadType: pt,
+                        preserveClock: true,
+                        reconfigureSession: false,
+                        onRTP: cb
+                    )
                 } catch {
                     self.stopLocked()
                 }
@@ -762,6 +769,11 @@ public final class QASignalAudio: @unchecked Sendable {
             if type == .ended {
                 self.workQueue.async {
                     guard self.started, !self.engine.isRunning else { return }
+                    if self.managesAudioSession {
+                        if (try? AVAudioSession.sharedInstance().setActive(true)) != nil {
+                            self.sessionActivated = true
+                        }
+                    }
                     try? self.engine.start()
                 }
             }
@@ -996,6 +1008,7 @@ public final class QASignalAudio: @unchecked Sendable {
             rx.maxExtSeq = extSeq
         }
 
+        let baseIdx = pkt.data.startIndex
         if pkt.isRED {
             var ppt: UInt8 = 0
             var primOff = 0
@@ -1010,16 +1023,16 @@ public final class QASignalAudio: @unchecked Sendable {
                     base, raw.count, &ppt, &primOff, &primLen, &rpt, &rtsOff, &redOff, &redLen
                 )
             }
-            guard count > 0, primOff + primLen <= pkt.data.count else { return }
+            guard count > 0, primLen > 0, primOff + primLen <= pkt.data.count else { return }
             if count == 2, redLen > 0, redOff + redLen <= pkt.data.count {
                 let redTS = ts &- UInt32(rtsOff)
-                let redBytes = Array(pkt.data[redOff..<(redOff + redLen)])
+                let redBytes = Array(pkt.data[(baseIdx + redOff)..<(baseIdx + redOff + redLen)])
                 rx.insert(extSeq: extSeq - 1, ts: redTS, payload: redBytes, isRecovered: true, nowMs: nowMs)
             }
-            let primBytes = Array(pkt.data[primOff..<(primOff + primLen)])
+            let primBytes = Array(pkt.data[(baseIdx + primOff)..<(baseIdx + primOff + primLen)])
             rx.insert(extSeq: extSeq, ts: ts, payload: primBytes, isRecovered: false, nowMs: nowMs)
         } else {
-            let opusBytes = Array(pkt.data[pOff..<(pOff + pLen)])
+            let opusBytes = Array(pkt.data[(baseIdx + pOff)..<(baseIdx + pOff + pLen)])
             rx.insert(extSeq: extSeq, ts: ts, payload: opusBytes, isRecovered: false, nowMs: nowMs)
         }
     }

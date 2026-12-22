@@ -728,8 +728,8 @@ public final class QASignalClient: @unchecked Sendable {
 
     public func sendEvent(name: String, data: Data) async throws {
         let nameLen = name.utf8.count
-        guard nameLen >= 1 && nameLen <= 64 else {
-            throw QASignalError.invalidArgument("event name must be 1..64 UTF-8 bytes")
+        guard nameLen >= 1 && nameLen <= 64, !name.utf8.contains(0) else {
+            throw QASignalError.invalidArgument("event name must be 1..64 UTF-8 bytes without NUL")
         }
         guard data.count <= 4096 else {
             throw QASignalError.invalidArgument("reliable event data exceeds 4096 bytes")
@@ -759,8 +759,8 @@ public final class QASignalClient: @unchecked Sendable {
     @discardableResult
     public func sendUnreliableEvent(name: String, data: Data) -> QASignalSendResult {
         let nameLen = name.utf8.count
-        guard nameLen >= 1 && nameLen <= 64 else {
-            return .dropped(.invalidArgument("event name must be 1..64 UTF-8 bytes"))
+        guard nameLen >= 1 && nameLen <= 64, !name.utf8.contains(0) else {
+            return .dropped(.invalidArgument("event name must be 1..64 UTF-8 bytes without NUL"))
         }
         guard data.count <= 1100 else {
             return .dropped(.invalidArgument("unreliable event data exceeds 1100 bytes"))
