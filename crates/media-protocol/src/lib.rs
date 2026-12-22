@@ -1,6 +1,5 @@
-//! quic-audio application control, transport framing, and SFrame metadata binding
-//! (docs/PROTOCOL.md §5–7, docs/WIRE.md). Media packets themselves are standard
-//! RTP/RTCP (see the `media-rtp` crate).
+//! PiccoloRTC transport framing, QST1 stats, and SFrame metadata binding.
+//! Media packets themselves are standard RTP/RTCP (see the `media-rtp` crate).
 
 #![no_std]
 extern crate alloc;
@@ -13,25 +12,22 @@ pub mod binding;
 pub mod control;
 pub mod framing;
 
-pub const ALPN: &[u8] = b"quic-audio/1";
 pub const MEDIA_PROFILE: &str = "qa-rtp-sframe-opus/1";
 pub const QUIC_MAPPING: &str = "qa-rtp-datagram/1";
 pub const TCP_MAPPING: &str = "rfc4571";
 pub const E2EE_PROFILE: &str = "qa-sframe-mls/1";
-/// DEV ONLY plaintext profile (no E2EE): server `-dev-plain-rooms`, rooms named
-/// `plain-*` (WIRE.md §7). Never accepted by an engine with E2EE enabled.
+/// DEV ONLY plaintext profile (no E2EE). Never accepted by an engine with E2EE enabled.
 pub const PLAIN_DEV_PROFILE: &str = "qa-plain-dev/0";
 /// Maximum RTP audio packet (incl. extensions and SFrame) before transport overhead.
 pub const MAX_AUDIO_RTP: usize = 1100;
 /// Default negotiated dynamic payload type for the encrypted Opus profile.
 pub const DEFAULT_PAYLOAD_TYPE: u8 = 96;
-/// RFC 2198 redundancy of a track's Opus (WIRE.md §8.4): from a publisher told
-/// `red_uplink`, and to receivers that offered codec `red`.
+/// RFC 2198 redundancy of a track's Opus.
 pub const RED_PAYLOAD_TYPE: u8 = 63;
 pub const OPUS_CLOCK_HZ: u32 = 48_000;
 pub const SAMPLES_PER_20MS: u32 = 960;
 
-/// Negotiable QUIC RTP transport modes (`docs/design/voice-agent-transport.md`).
+/// Negotiable QUIC RTP transport modes.
 pub const RTP_MODE_DATAGRAM: &str = "datagram-v1";
 pub const RTP_MODE_STREAM: &str = "stream-v1";
 /// Unidirectional QUIC media stream 16-byte preface magic (`QAS1`).

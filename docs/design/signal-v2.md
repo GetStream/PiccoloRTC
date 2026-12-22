@@ -1,6 +1,6 @@
 # Signal v2 (`crates/media-signal`)
 
-`media-signal` implements the `stream.video.sfu.signal.v2` client signaling protocol in Rust, matching `GetStream/getstream-go-webrtc/signalv2` and `GetStream/protocol/protobuf/video/sfu/signalv2/signal.proto` byte-for-byte.
+`media-signal` implements the `stream.video.sfu.signal.v2` client signaling wire protocol in Rust.
 
 ## Layout
 
@@ -51,10 +51,10 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 
 ## Measured ARM64 iOS size
 
-| Artifact | `.a` on disk (`ios-arm64`) | ARM64 `__TEXT,__text` | Exported symbols |
-|---|---:|---:|---|
-| `ios/QuicAudioSignalCore.xcframework` | ~224 KB | ~108 KiB | 46 (`_qa_signal_*` only) |
-| `ios/PiccoloOpusCore.xcframework` | ~345 KB (~188 KiB gzipped) | ~193 KiB | 11 (`_qa_opus_*` only) |
+| Artifact | `.a` on disk (`ios-arm64`) | gzipped | ARM64 `__TEXT,__text` | Exported symbols |
+|---|---:|---:|---:|---|
+| `ios/QuicAudioSignalCore.xcframework` | 229,112 B (223.7 KiB) | 101,264 B (98.9 KiB) | 115,840 B (113.1 KiB) | 46 (`_qa_signal_*` only) |
+| `ios/PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11 (`_qa_opus_*` only) |
 
 Production crash debuggability is kept intact: no `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code duplication and keep stack traces readable; ship stripped binaries with archived dSYMs for full symbolication at 0 shipped bytes.
 

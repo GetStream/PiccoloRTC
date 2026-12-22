@@ -26,13 +26,14 @@ abstract class CargoNdk : DefaultTask() {
     fun build() {
         val root = repoRoot.get().asFile
         val home = System.getenv("HOME")
-        val tc = File(home, ".quic-audio-toolchain")
-        val cargoHome = System.getenv("CARGO_HOME") ?: File(tc, "cargo").path
-        val rustupHome = System.getenv("RUSTUP_HOME") ?: File(tc, "rustup").path
-        val sdk = System.getenv("ANDROID_HOME") ?: File(tc, "android/sdk").path
+        val cargoHome = System.getenv("CARGO_HOME") ?: File(home, ".cargo").path
+        val rustupHome = System.getenv("RUSTUP_HOME") ?: File(home, ".rustup").path
+        val sdk = System.getenv("ANDROID_HOME")
+            ?: System.getenv("ANDROID_SDK_ROOT")
+            ?: throw GradleException("no Android SDK: set ANDROID_HOME (see README.md)")
         val ndk = System.getenv("ANDROID_NDK_HOME")
             ?: File(sdk, "ndk").listFiles()?.filter { it.isDirectory }?.maxByOrNull { it.name }?.path
-            ?: throw GradleException("no NDK: set ANDROID_NDK_HOME (see android/README.md)")
+            ?: throw GradleException("no NDK: set ANDROID_NDK_HOME (see README.md)")
         val out = outDir.get().asFile
         out.deleteRecursively()
         val args = mutableListOf("$cargoHome/bin/cargo", "ndk", "--platform", minSdk.get().toString(), "-o", out.path)

@@ -5,9 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 # Load local Rust toolchain if present.
-if [ -f "$HOME/GolandProjects/quic-audio/env.sh" ]; then
+if [ -f "$ROOT/env.sh" ]; then
   # shellcheck disable=SC1090
-  . "$HOME/GolandProjects/quic-audio/env.sh" >/dev/null 2>&1 || true
+  . "$ROOT/env.sh"
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
 
