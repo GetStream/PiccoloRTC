@@ -7,6 +7,8 @@ export PATH="$HOME/.cargo/bin:$PATH"
 TMPDIR_SAN="$(mktemp -d "${TMPDIR:-/tmp}/piccolortc-san.XXXXXX")"
 trap 'rm -rf "$TMPDIR_SAN"' EXIT
 
+SAN_TARGET="$ROOT/target/sanitizers"
+
 echo "[1/4] Checking qa_signal.h and qa_opus.h as strict C11..."
 clang -std=c11 -fsyntax-only -Wall -Wextra -Werror -Wpedantic \
     "$ROOT/crates/media-signal-ffi/include/qa_signal.h"
@@ -14,17 +16,17 @@ clang -std=c11 -fsyntax-only -Wall -Wextra -Werror -Wpedantic \
     "$ROOT/ios/PiccoloOpus/include/qa_opus.h"
 
 echo "[2/4] Building host media-signal-ffi staticlib and plain libopus..."
-cargo build --manifest-path "$ROOT/Cargo.toml" -p media-signal-ffi --release
-cargo build --manifest-path "$ROOT/Cargo.toml" -p media-codec-opus --release
+cargo build --manifest-path "$ROOT/Cargo.toml" --target-dir "$SAN_TARGET" -p media-signal-ffi --release
+cargo build --manifest-path "$ROOT/Cargo.toml" --target-dir "$SAN_TARGET" -p media-codec-opus --release
 
-STATICLIB="$ROOT/target/release/libmedia_signal_ffi.a"
+STATICLIB="$SAN_TARGET/release/libmedia_signal_ffi.a"
 if [[ ! -f "$STATICLIB" ]]; then
     echo "error: expected staticlib at $STATICLIB" >&2
     exit 1
 fi
-OPUSLIB="$(find "$ROOT/target/release/build" -path '*/media-codec-opus-*/out/libopus.a' -type f -print0 | xargs -0 ls -t | head -n 1)"
+OPUSLIB="$(find "$SAN_TARGET/release/build" -path '*/media-codec-opus-*/out/libopus.a' -type f -print0 | xargs -0 ls -t | head -n 1)"
 if [[ -z "$OPUSLIB" || ! -f "$OPUSLIB" ]]; then
-    echo "error: expected plain libopus.a under target/release/build/media-codec-opus-*" >&2
+    echo "error: expected plain libopus.a under $SAN_TARGET/release/build/media-codec-opus-*" >&2
     exit 1
 fi
 
@@ -63,12 +65,15 @@ run_san() {
             "$TEST_SRC" "$BRIDGE_SRC" "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
     else
         clang "${COMMON_FLAGS[@]}" "$san_flag" \
-            -x c -std=c11 "$TEST_SRC" "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
+            -x c -std=c11 "$TEST_SRC" -x none "$wrap_o" "$STATICLIB" "$OPUSLIB" "${LIBS[@]}" -o "$out_bin"
     fi
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+    UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+    TSAN_OPTIONS=halt_on_error=1 \
     "$out_bin"
 }
 
-run_san "asan" "[3/4] Running ASan + UBSan..." "-fsanitize=address,undefined"
+run_san "asan" "[3/4] Running ASan + UBSan..." "-fsanitize=address,undefined -fno-sanitize-recover=undefined"
 run_san "tsan" "[4/4] Running TSan..." "-fsanitize=thread"
 
 echo "All sanitizer checks passed."

@@ -141,6 +141,9 @@ int32_t qa_opus_decode_float(
     if (packet_len == 0) {
         return OPUS_BAD_ARG;
     }
+    if (decode_fec && opus_packet_has_lbrr(packet, packet_len) <= 0) {
+        return OPUS_INVALID_PACKET;
+    }
     return (int32_t)opus_decode_float(
         dec->inner,
         packet,

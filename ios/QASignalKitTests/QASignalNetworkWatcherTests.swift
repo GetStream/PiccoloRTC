@@ -3,7 +3,7 @@ import XCTest
 
 final class QASignalNetworkWatcherTests: XCTestCase {
     func testPathTransitionsIgnoreInitialAndDeduplicateSteadyState() {
-        let watcher = QASignalNetworkWatcher(observeForeground: false) {}
+        let watcher = QASignalNetworkWatcher(observeForeground: false, useSystemMonitor: false) {}
         XCTAssertFalse(watcher.evaluatePathTransition(satisfied: true, fingerprint: "wifi:en0"),
                        "must ignore snapshots while stopped")
 
@@ -28,12 +28,31 @@ final class QASignalNetworkWatcherTests: XCTestCase {
     }
 
     func testInitialUnsatisfiedThenSatisfiedFiresOnce() {
-        let watcher = QASignalNetworkWatcher(observeForeground: false) {}
+        let watcher = QASignalNetworkWatcher(observeForeground: false, useSystemMonitor: false) {}
         watcher.start()
         defer { watcher.stop() }
 
         XCTAssertFalse(watcher.evaluatePathTransition(satisfied: false, fingerprint: ""))
         XCTAssertTrue(watcher.evaluatePathTransition(satisfied: true, fingerprint: "wifi:en0"))
         XCTAssertFalse(watcher.evaluatePathTransition(satisfied: true, fingerprint: "wifi:en0"))
+    }
+
+    func testStaleGenerationCallbackIgnoredAfterRestart() {
+        let watcher = QASignalNetworkWatcher(observeForeground: false, useSystemMonitor: false) {}
+        watcher.start()
+        let oldGen = watcher.currentGeneration
+        XCTAssertFalse(watcher.evaluatePathTransition(satisfied: true, fingerprint: "wifi:en0", expectedGen: oldGen))
+
+        watcher.stop()
+        watcher.start()
+        defer { watcher.stop() }
+        let newGen = watcher.currentGeneration
+        XCTAssertNotEqual(oldGen, newGen)
+
+        // Late callback from old session must NOT seed or trigger the restarted session.
+        XCTAssertFalse(watcher.evaluatePathTransition(satisfied: true, fingerprint: "cellular:pdp_ip0", expectedGen: oldGen))
+        // First snapshot for the restarted session is still treated as initial (no spurious fire).
+        XCTAssertFalse(watcher.evaluatePathTransition(satisfied: true, fingerprint: "wifi:en0", expectedGen: newGen))
+        XCTAssertTrue(watcher.evaluatePathTransition(satisfied: true, fingerprint: "cellular:pdp_ip0", expectedGen: newGen))
     }
 }

@@ -1,6 +1,6 @@
-//! Media building blocks shared by the full engine (`media-core`) and the
-//! size-constrained iOS core (`media-lite`): per-source adaptive jitter buffer,
-//! mixer, and RTP packetizer. `no_std` + `alloc`, no I/O, no clocks (time is passed in).
+//! Shared audio media primitives for PiccoloRTC: per-source adaptive jitter
+//! buffer, mixer, and RTP packetizer. `no_std` + `alloc`, no I/O, no clocks
+//! (time is passed in).
 #![no_std]
 extern crate alloc;
 #[cfg(test)]

@@ -93,6 +93,7 @@ public final class QASignalAudio: @unchecked Sendable {
 
         // Sequence extension, duplicate suppression & drift/starvation recovery
         var maxExtSeq: Int64?
+        var lastPlayedExtSeq: Int64?
         var nextPlayTS: UInt32?
         var jitter: [UInt32: JitterEntry] = [:] // keyed by RTP timestamp
         var lastActiveMs: UInt64 = 0
@@ -146,9 +147,13 @@ public final class QASignalAudio: @unchecked Sendable {
         func resetForRebuffer() {
             jitter.removeAll(keepingCapacity: true)
             nextPlayTS = nil
+            lastPlayedExtSeq = nil
             consecutiveMisses = 0
             singlePacketWaitTicks = 0
             currentGlitchMs = 0
+            if let d = decoder {
+                _ = qa_opus_decoder_reset(d)
+            }
         }
 
         func insert(extSeq: Int64, ts: UInt32, payload: [UInt8], isRecovered: Bool, nowMs: UInt64) {
@@ -159,15 +164,24 @@ public final class QASignalAudio: @unchecked Sendable {
                     // Sender clock reset, restart, or large DTX jump: resync cleanly instead of silencing forever.
                     jitter.removeAll(keepingCapacity: true)
                     nextPlayTS = nil
+                    lastPlayedExtSeq = nil
                     consecutiveMisses = 0
                     singlePacketWaitTicks = 0
                     maxExtSeq = extSeq
+                    if let d = decoder {
+                        _ = qa_opus_decoder_reset(d)
+                    }
                 } else if tsDelta < 0 {
                     return
                 }
             }
-            // Duplicate suppression by timestamp.
-            if jitter[ts] != nil { return }
+            // Duplicate suppression by timestamp, while letting an original packet replace a RED copy.
+            if let existing = jitter[ts] {
+                if existing.isRecovered && !isRecovered {
+                    jitter[ts] = JitterEntry(extSeq: extSeq, timestamp: ts, payload: payload, isRecovered: false)
+                }
+                return
+            }
             var evictedExpected = false
             if jitter.count >= Self.maxJitterFrames {
                 if let oldest = jitter.keys.min(by: { Int32(bitPattern: $0 &- $1) < 0 }) {
@@ -216,6 +230,9 @@ public final class QASignalAudio: @unchecked Sendable {
 
             if let entry = jitter.removeValue(forKey: playTS) {
                 consecutiveMisses = 0
+                if !entry.isRecovered {
+                    lastPlayedExtSeq = entry.extSeq
+                }
                 if decode(entry.payload, into: dst) {
                     playedMs &+= 20
                     currentGlitchMs = 0
@@ -227,6 +244,18 @@ public final class QASignalAudio: @unchecked Sendable {
                 playedMs &+= 20
                 concealedMs &+= 20
                 currentGlitchMs &+= 20
+                return false
+            }
+
+            // Intentional mute/DTX gap: sender advanced RTP timestamp without advancing sequence number.
+            if let lastSeq = lastPlayedExtSeq,
+               let earliest = jitter.values.min(by: { Int32(bitPattern: $0.timestamp &- $1.timestamp) < 0 }),
+               earliest.extSeq == lastSeq + 1
+            {
+                dst.initialize(repeating: 0, count: QASignalAudio.frameSamples)
+                playedMs &+= 20
+                consecutiveMisses = 0
+                currentGlitchMs = 0
                 return false
             }
 
@@ -250,8 +279,12 @@ public final class QASignalAudio: @unchecked Sendable {
             if consecutiveMisses >= Self.maxConsecutiveMisses {
                 // Stop chasing an empty timeline so subsequent packets rebuffer cleanly.
                 nextPlayTS = nil
+                lastPlayedExtSeq = nil
                 consecutiveMisses = 0
                 singlePacketWaitTicks = 0
+                if let d = decoder {
+                    _ = qa_opus_decoder_reset(d)
+                }
             }
             return decodePLC(into: dst)
         }
@@ -332,6 +365,7 @@ public final class QASignalAudio: @unchecked Sendable {
     var sessionGen: UInt64 = 0
     var started = false
     var interrupted = false
+    var pendingConfigChange = false
     private var muted = false
     var sessionActivated = false
     #if os(iOS)
@@ -610,6 +644,7 @@ public final class QASignalAudio: @unchecked Sendable {
         let wasStarted = started
         started = false
         interrupted = false
+        pendingConfigChange = false
 
         removeSessionObservers()
         engine.inputNode.removeTap(onBus: 0)
@@ -700,6 +735,10 @@ public final class QASignalAudio: @unchecked Sendable {
     #if os(iOS)
     func handleConfigurationChange(expectedGen: UInt64) {
         guard started, sessionGen == expectedGen else { return }
+        if interrupted {
+            pendingConfigChange = true
+            return
+        }
         let ssrc = sendSSRC
         let pt = sendPT
         let cb = onRTP
@@ -725,6 +764,9 @@ public final class QASignalAudio: @unchecked Sendable {
         guard started, sessionGen == expectedGen else { return }
         if began {
             interrupted = true
+            if engine.isRunning {
+                engine.stop()
+            }
             playoutRing.reset()
             for rx in receivers.values {
                 rx.resetForRebuffer()
@@ -732,9 +774,35 @@ public final class QASignalAudio: @unchecked Sendable {
             publishStatsSnapshot()
             return
         }
+        if engine.isRunning {
+            engine.stop()
+        }
         playoutRing.reset()
         for rx in receivers.values {
             rx.resetForRebuffer()
+        }
+        if pendingConfigChange {
+            pendingConfigChange = false
+            let ssrc = sendSSRC
+            let pt = sendPT
+            let cb = onRTP
+            stopLocked(deactivateSession: false, preserveReceivers: true)
+            guard let cb else {
+                stopLocked()
+                return
+            }
+            do {
+                try startLocked(
+                    ssrc: ssrc,
+                    payloadType: pt,
+                    preserveClock: true,
+                    reconfigureSession: managesAudioSession,
+                    onRTP: cb
+                )
+            } catch {
+                stopLocked()
+            }
+            return
         }
         do {
             if !engine.isRunning {
@@ -1016,7 +1084,7 @@ public final class QASignalAudio: @unchecked Sendable {
     private func publishStatsSnapshot() {
         let trackStats = receivers.values.map { rx in
             QASignalRxStats(
-                trackID: rx.trackID,
+                trackID: rx.receiverID,
                 sourceEpoch: rx.sourceEpoch,
                 playedMs: rx.playedMs,
                 concealedMs: rx.concealedMs,

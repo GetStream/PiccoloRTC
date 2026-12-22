@@ -12,17 +12,24 @@ public final class QASignalNetworkWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.getstream.qasignal.netwatch")
     private let onNetworkChanged: @Sendable () -> Void
     private let observeForeground: Bool
+    private let useSystemMonitor: Bool
 
     private var lock = os_unfair_lock()
     private var monitor: NWPathMonitor?
     private var foregroundObserver: NSObjectProtocol?
     private var running = false
+    private var sessionGen: UInt64 = 0
     private var hasInitialPath = false
     private var lastSatisfied = false
     private var lastFingerprint = ""
 
-    public init(observeForeground: Bool = true, onNetworkChanged: @escaping @Sendable () -> Void) {
+    public convenience init(observeForeground: Bool = true, onNetworkChanged: @escaping @Sendable () -> Void) {
+        self.init(observeForeground: observeForeground, useSystemMonitor: true, onNetworkChanged: onNetworkChanged)
+    }
+
+    init(observeForeground: Bool = true, useSystemMonitor: Bool, onNetworkChanged: @escaping @Sendable () -> Void) {
         self.observeForeground = observeForeground
+        self.useSystemMonitor = useSystemMonitor
         self.onNetworkChanged = onNetworkChanged
     }
 
@@ -45,20 +52,26 @@ public final class QASignalNetworkWatcher: @unchecked Sendable {
             return
         }
         running = true
+        sessionGen &+= 1
+        let gen = sessionGen
         hasInitialPath = false
         lastSatisfied = false
         lastFingerprint = ""
 
-        let m = NWPathMonitor()
-        m.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let satisfied = path.status == .satisfied
-            let fp = Self.fingerprint(for: path)
-            if self.evaluatePathTransition(satisfied: satisfied, fingerprint: fp) {
-                self.onNetworkChanged()
+        var createdMonitor: NWPathMonitor?
+        if useSystemMonitor {
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { [weak self] path in
+                guard let self else { return }
+                let satisfied = path.status == .satisfied
+                let fp = Self.fingerprint(for: path)
+                if self.evaluatePathTransition(satisfied: satisfied, fingerprint: fp, expectedGen: gen) {
+                    self.onNetworkChanged()
+                }
             }
+            self.monitor = m
+            createdMonitor = m
         }
-        self.monitor = m
 
         #if os(iOS) && canImport(UIKit)
         var obs: NSObjectProtocol?
@@ -70,9 +83,9 @@ public final class QASignalNetworkWatcher: @unchecked Sendable {
             ) { [weak self] _ in
                 guard let self else { return }
                 os_unfair_lock_lock(&self.lock)
-                let isRunning = self.running
+                let shouldFire = self.running && self.sessionGen == gen
                 os_unfair_lock_unlock(&self.lock)
-                if isRunning {
+                if shouldFire {
                     self.onNetworkChanged()
                 }
             }
@@ -81,13 +94,14 @@ public final class QASignalNetworkWatcher: @unchecked Sendable {
         #endif
 
         os_unfair_lock_unlock(&lock)
-        m.start(queue: queue)
+        createdMonitor?.start(queue: queue)
     }
 
     /// Stop monitoring path changes and remove notification observers (idempotent).
     public func stop() {
         os_unfair_lock_lock(&lock)
         running = false
+        sessionGen &+= 1
         let m = monitor
         monitor = nil
         let obs = foregroundObserver
@@ -100,14 +114,23 @@ public final class QASignalNetworkWatcher: @unchecked Sendable {
         }
     }
 
+    var currentGeneration: UInt64 {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return sessionGen
+    }
+
     /// Evaluate a path snapshot and return `true` iff `onNetworkChanged` should fire.
-    /// - Ignores snapshots when stopped.
+    /// - Ignores snapshots when stopped or from a previous `start()` generation.
     /// - Records the initial snapshot without firing.
     /// - Fires on offline -> online or when a satisfied path's interface fingerprint changes.
-    func evaluatePathTransition(satisfied: Bool, fingerprint: String) -> Bool {
+    func evaluatePathTransition(satisfied: Bool, fingerprint: String, expectedGen: UInt64? = nil) -> Bool {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard running else { return false }
+        if let expectedGen, sessionGen != expectedGen {
+            return false
+        }
         if !hasInitialPath {
             hasInitialPath = true
             lastSatisfied = satisfied

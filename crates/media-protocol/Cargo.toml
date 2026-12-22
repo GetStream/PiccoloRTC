@@ -8,8 +8,8 @@ publish.workspace = true
 
 [features]
 default = ["json", "binding"]
-# Typed control messages via serde/serde_json (std). The size-constrained iOS core
-# (media-lite) uses only framing and its own minimal JSON.
+# Typed control messages via serde/serde_json (std). The `no_std` signaling
+# core (`media-signal`) uses only framing and its own proto3 codec.
 json = ["dep:serde", "dep:serde_json"]
 # SFrame metadata binding (SHA-256).
 binding = ["dep:sha2"]

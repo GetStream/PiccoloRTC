@@ -396,6 +396,7 @@ final class QASignalTransportManager: @unchecked Sendable {
                         switch dState {
                         case .ready:
                             if let qMeta = dgramConn.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
+                                nw_quic_set_keepalive_interval(qMeta, 5)
                                 link.usableDatagramSize = max(0, qMeta.usableDatagramFrameSize)
                             } else {
                                 link.usableDatagramSize = 0

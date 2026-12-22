@@ -9,7 +9,7 @@
 | `--no-default-features` (`#![no_std]` + `alloc`) | `proto.rs` (single-pass hand-coded proto3 codec), `wire.rs` (LEB128 stream framing + QUIC flow 0–3 helpers), `state.rs` (`CallStateStore`), `fsm.rs` (`ClientState`, migrate URL guard, target parser) |
 | `transport` (default) | `transport.rs` (`ReliableReader`/`ReliableWriter`, `EphemeralSender`/`EphemeralReceiver`, `QuicMediaConn`, `dial_quic`/`dial_tcp`/`dial_ws`, `DefaultConnector`), `client.rs` (`Client`, `Listener`, `TokenProvider`) |
 
-Zero external crates were added to `Cargo.lock`, and `crates/media-lite*`, `media-protocol`, `media-base`, `media-rtp`, and `ios/QALiteKit` are untouched.
+`media-signal` is standalone and has zero dependency on Opus or any platform audio stack. On iOS, `QuicAudioSignal` links `QuicAudioSignalCore` (codec-free) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). On Android, `media-android` links `media-codec-opus` with `default-features = false` (plain `libopus 1.6.1`).
 
 ## Wire and channel contract
 
@@ -17,13 +17,13 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 
 | Channel | Transport | Framing | Delivery | Messages |
 |---|---|---|---|---|
-| Control stream | QUIC stream 0 (ALPN `stream-sfu-v2`) | `[uvarint len][proto3]` (1..=64 KiB) | Reliable, ordered | `Attach`, `Attached`, `CallState`, `Publish`, `Subscribe`, `SessionUpdate`, `Migrate`, `Close` |
-| Control stream | TLS/TCP fallback (ALPN `stream-sfu-v2`) | `[uvarint len][proto3]` (1..=64 KiB) | Reliable, ordered | All signaling, including `LiveState` |
-| Control stream | WSS fallback (ALPN `http/1.1`, `/signal/v2`) | 1 binary WS message = raw proto3 (64 KiB cap) | Reliable, ordered | All signaling, including `LiveState` |
-| `FLOW_RTP = 0` | QUIC datagram | `[quicvarint 0][RTP / RFC 2198 RED]` | Unreliable | Inbound/outbound media |
-| `FLOW_RTCP = 1` | QUIC datagram | `[quicvarint 1][compound RTCP]` | Unreliable | Feedback / control |
-| `FLOW_STATS = 2` | QUIC datagram | `[quicvarint 2][QST1]` | Unreliable | Audio playout stats (`FINAL` bypass on leave) |
-| `FLOW_EPHEMERAL = 3` | QUIC datagram | `[quicvarint 3][proto3 SfuEvent]` | Unreliable, drop-oldest | `LiveState` ticks (monotonic `seq`) |
+| Control stream | QUIC stream 0 (ALPN `stream-sfu-v2`) | `[uvarint len][proto3]` (1..=64 KiB) | Reliable, ordered | `Attach`, `Attached`, `CallState`, `Publish`, `Subscribe`, `SessionUpdate`, `CustomEvent`, `Migrate`, `Close` |
+| Control stream | TLS/TCP fallback (ALPN `stream-sfu-v2`) | `[uvarint len][proto3]` (1..=64 KiB) | Reliable, ordered | All signaling (`frame[0] >= 0x08`), plus tunneled media (`frame[0] < 0x08`) |
+| Control stream | WSS fallback (ALPN `http/1.1`, `/signal/v2`) | 1 binary WS message = raw proto3 (64 KiB cap) | Reliable, ordered | All signaling (`frame[0] >= 0x08`), plus tunneled media (`frame[0] < 0x08`) |
+| `FLOW_RTP = 0` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 0][RTP / RFC 2198 RED]` (1,400 B payload cap on tunnels) | Unreliable (QUIC) / best-effort bounded queue (TCP/WSS) | Inbound/outbound media |
+| `FLOW_RTCP = 1` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 1][compound RTCP]` (1,400 B payload cap on tunnels) | Unreliable (QUIC) / best-effort bounded queue (TCP/WSS) | Feedback / control |
+| `FLOW_STATS = 2` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 2][QST1]` | Unreliable (QUIC) / `FINAL` flushed before `Close(LEAVE)` | Audio playout stats |
+| `FLOW_EPHEMERAL = 3` | QUIC datagram or TCP/WSS tunnel | `[quicvarint 3][proto3 SfuEvent]` | Unreliable, drop-oldest | `LiveState` ticks (monotonic `seq`) and unreliable `CustomEvent` (<= 1,100 B) |
 
 `dial_quic`, `dial_tcp`, and `dial_ws` enforce TLS 1.3 (`ring`), disable 0-RTT early data, and require an explicit `Arc<rustls::RootCertStore>` (no insecure verifier). `DefaultConnector` tries QUIC (2 s) → TLS/TCP (2 s) → WSS (5 s).
 
@@ -51,24 +51,17 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 
 ## Measured ARM64 iOS size
 
-**Current `media-lite` iOS SDK bump: `+0 B`** (not yet linked into `media-lite-ffi`).
-
-Standalone linked delta measured on `aarch64-apple-ios` (iOS 26.0, stable Rust 1.92.0, `[profile.size]`: `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `-Wl,-dead_strip`, `xcrun strip -x`):
-
-| Component | `code_bytes` | `gzip_bytes` | `store_bytes` |
-|---|---:|---:|---:|
-| Codec + varint framing + FSM + target/migrate validation | 23,229 B | 14,551 B | 23,788 B |
-| `CallStateStore` marginal | 3,916 B | 2,676 B | 3,938 B |
-| **Total `#![no_std]` core** | **27,145 B** | **17,227 B** | **27,726 B** |
+| Artifact | `.a` on disk (`ios-arm64`) | ARM64 `__TEXT,__text` | Exported symbols |
+|---|---:|---:|---|
+| `ios/QuicAudioSignalCore.xcframework` | ~224 KB | ~108 KiB | 46 (`_qa_signal_*` only) |
+| `ios/PiccoloOpusCore.xcframework` | ~345 KB (~188 KiB gzipped) | ~193 KiB | 11 (`_qa_opus_*` only) |
 
 Production crash debuggability is kept intact: no `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code duplication and keep stack traces readable; ship stripped binaries with archived dSYMs for full symbolication at 0 shipped bytes.
 
-## Status
+## Verification
 
-- **Implemented & tested:**
-  - `cargo test -p media-signal --no-default-features` (19/19): 14 byte-for-byte Go/vtproto golden vectors + framed `LiveState`, large nested length backpatch, unpacked repeated decode, unknown-field skipping, invalid wire types / UTF-8 / truncated varints, 5,000-case deterministic decode fuzz, `VarintFrameReader` reuse & limits, `CallStateStore` atomic chunking & empty-wrapper clear, FSM & migrate downgrade guard.
-  - `cargo test -p media-signal` (19 unit + 7 integration): mock lifecycle ordering, `RESUME_EXPIRED` JWT refresh, terminal `KICKED`, `Migrate` downgrade block / rollback / handover, drop-cancelled `join()`, loopback TLS/TCP ALPN `stream-sfu-v2`, and loopback QUIC Flows 0–3 (`RTP`, `RTCP`, `QST1 FINAL`, `FLOW_EPHEMERAL` `LiveState` with monotonic `seq`).
-- **Not tested:**
-  - Loopback WSS dialer (`dial_ws`) test.
-  - Live interop test against `video-sfu` (`configs.SignalV2`).
-  - Linking `media-signal` into `media-lite-ffi` (and replacing its JSON control codec).
+- `cargo test -p media-signal --no-default-features --lib` (`#![no_std]` + `alloc` core, proto3 codec, framing, state store, FSM, policy).
+- `cargo test --workspace` and `cargo test -p media-base --features tsm` (loopback QUIC, TLS/TCP, WSS, media tunneling, `CustomEvent`, backpressure & future-drop storms, migration).
+- `./tools/test-sanitizers.sh` (strict C11 pedantic header checks, ASan + UBSan with `halt_on_error=1`, and TSan covering `qa_signal.h`, `QASignalFloatRing`, and `qa_opus.h` including LBRR FEC negative control).
+- `xcodebuild test -scheme PiccoloRTC` (real `Network.framework` loopback, `PiccoloOpusCore` encode/decode/PLC/LBRR/DTX, jitter buffer, QST1, `QASignalNetworkWatcher`).
+- `./tools/test-android-jni.sh` (real Kotlin SDK + `libquicaudio` under `java -Xcheck:jni`).

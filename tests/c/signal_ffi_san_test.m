@@ -652,6 +652,20 @@ static void test_opus_c_abi(void) {
     CHECK(qa_opus_decode_float(dec, pkts[11], lens[11], out, 960, 1) == 960);
     CHECK(pcm_rms(out, 960) > 0.05f);
 
+    /* Negative control: with in-band FEC disabled, decode_fec=1 must fail instead of running PLC. */
+    QAOpusEncoder *enc_no_fec = qa_opus_encoder_create(48000, 1, 32000);
+    CHECK(enc_no_fec != NULL);
+    CHECK(qa_opus_encoder_set_inband_fec(enc_no_fec, 0) == 0);
+    CHECK(qa_opus_encoder_set_dtx(enc_no_fec, 0) == 0);
+    uint8_t pkt_no_fec[1275];
+    int32_t len_no_fec = 0;
+    for (int f = 0; f < 6; f++) {
+        len_no_fec = qa_opus_encode_float(enc_no_fec, pcm, 960, pkt_no_fec, 1275);
+        CHECK(len_no_fec > 0);
+    }
+    CHECK(qa_opus_decode_float(dec, pkt_no_fec, len_no_fec, out, 960, 1) < 0);
+    qa_opus_encoder_destroy(enc_no_fec);
+
     CHECK(qa_opus_decode_float(dec, pkts[11], lens[11], out, 960, 0) == 960);
 
     /* Native Opus PLC after tone produces finite non-zero concealed PCM. */

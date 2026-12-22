@@ -281,6 +281,149 @@ final class QASignalAudioTests: XCTestCase {
         XCTAssertGreaterThan(dtxOnSmall, 10, "DTX on must emit <=2-byte DTX comfort frames on silence")
     }
 
+    func testFECDisabledNegativeControlDoesNotCountRecovery() throws {
+        guard let enc = QASignalAudio.makeOpusEncoder(bitrateBps: 32_000) else {
+            XCTFail("qa_opus_encoder_create returned nil")
+            return
+        }
+        defer { qa_opus_encoder_destroy(enc) }
+        XCTAssertEqual(qa_opus_encoder_set_inband_fec(enc, 0), 0)
+        XCTAssertEqual(qa_opus_encoder_set_dtx(enc, 0), 0)
+
+        var pcmIn = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+        var outBuf = [UInt8](repeating: 0, count: QASignalAudio.maxOpusFrameBytes)
+        var frames: [[UInt8]] = []
+        for f in 0..<8 {
+            for i in 0..<QASignalAudio.frameSamples {
+                let t = Double(f * QASignalAudio.frameSamples + i) / QASignalAudio.sampleRate
+                pcmIn[i] = 0.6 * Float(sin(2.0 * .pi * 440.0 * t))
+            }
+            let len = Int(pcmIn.withUnsafeBufferPointer { s in
+                outBuf.withUnsafeMutableBufferPointer { o in
+                    qa_opus_encode_float(enc, s.baseAddress, Int32(QASignalAudio.frameSamples), o.baseAddress, Int32(o.count))
+                }
+            })
+            XCTAssertGreaterThan(len, 0)
+            frames.append(Array(outBuf.prefix(len)))
+        }
+
+        let rx = try makeReceiver()
+        let frameTS = UInt32(QASignalAudio.frameSamples)
+        var pcmOut = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+        for i in 0..<8 where i != 4 {
+            rx.insert(extSeq: Int64(i), ts: UInt32(i) * frameTS, payload: frames[i], isRecovered: false, nowMs: UInt64(i * 20))
+            if i >= 2 {
+                _ = pcmOut.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+            }
+        }
+        _ = pcmOut.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+        XCTAssertEqual(rx.packetsRecovered, 0, "Packet without LBRR must NEVER be counted as recovered")
+        XCTAssertEqual(rx.concealedMs, 20, "Missing frame without LBRR must run PLC and count concealment")
+        XCTAssertEqual(rx.underruns, 1)
+    }
+
+    func testDecoderResetOnRebufferSilencesSubsequentDTXPacket() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 6, freqHz: 440.0, amplitude: 0.6, dtx: false)
+        let rx = try makeReceiver()
+        let frameTS = UInt32(QASignalAudio.frameSamples)
+        var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+
+        for i in 0..<4 {
+            rx.insert(extSeq: Int64(i), ts: UInt32(i) * frameTS, payload: opusFrames[i], isRecovered: false, nowMs: UInt64(i * 20))
+        }
+        for _ in 0..<4 {
+            XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        }
+        rx.resetForRebuffer()
+        // 1-byte Opus DTX comfort/silence frame (TOC 0xB8 = SILK-only 20ms mono NB/WB).
+        let dtxFrame: [UInt8] = [0xF8]
+        rx.insert(extSeq: 10, ts: 20 * frameTS, payload: dtxFrame, isRecovered: false, nowMs: 2_000)
+        rx.insert(extSeq: 11, ts: 21 * frameTS, payload: dtxFrame, isRecovered: false, nowMs: 2_020)
+        _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+        XCTAssertLessThan(rms(pcm), 0.01, "Reset decoder must not replay stale speech history on DTX packet")
+    }
+
+    func testIntentionalMuteGapDoesNotTriggerLossOrFEC() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 6, freqHz: 440.0, amplitude: 0.6, bitrateBps: 32_000, dtx: false)
+        let rx = try makeReceiver()
+        let frameTS = UInt32(QASignalAudio.frameSamples)
+        var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+
+        // Seq 0 at ts=0, seq 1 at ts=2*960 (sender muted 1 frame: ts advanced, seq contiguous).
+        rx.insert(extSeq: 0, ts: 0, payload: opusFrames[0], isRecovered: false, nowMs: 0)
+        rx.insert(extSeq: 1, ts: 2 * frameTS, payload: opusFrames[1], isRecovered: false, nowMs: 40)
+
+        XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        // Intentional mute frame at ts=960 -> silence, zero loss/underrun/concealment/recovery.
+        XCTAssertFalse(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        XCTAssertEqual(rms(pcm), 0.0)
+        XCTAssertEqual(rx.packetsLost, 0)
+        XCTAssertEqual(rx.underruns, 0)
+        XCTAssertEqual(rx.concealedMs, 0)
+        XCTAssertEqual(rx.packetsRecovered, 0)
+        // Next frame at ts=2*960 plays cleanly.
+        XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+    }
+
+    func testOriginalPacketReplacesBufferedREDCopyWithoutFalseRecovery() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 4, freqHz: 440.0, amplitude: 0.5, dtx: false)
+        let rx = try makeReceiver()
+        let frameTS = UInt32(QASignalAudio.frameSamples)
+        var pcm = [Float](repeating: 0, count: QASignalAudio.frameSamples)
+
+        // RED copy for ts=0 arrives before original ts=0.
+        rx.insert(extSeq: 0, ts: 0, payload: opusFrames[0], isRecovered: true, nowMs: 0)
+        rx.insert(extSeq: 0, ts: 0, payload: opusFrames[0], isRecovered: false, nowMs: 2)
+        rx.insert(extSeq: 1, ts: frameTS, payload: opusFrames[1], isRecovered: false, nowMs: 4)
+
+        XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        XCTAssertEqual(rx.packetsRecovered, 0, "Original packet replacing RED copy must not count as recovery")
+        XCTAssertEqual(rx.concealedMs, 0)
+    }
+
+    func testMultiPublisherSameTrackIDUsesUniqueReceiverIDsInQST1() throws {
+        let audio = QASignalAudio()
+        let rx1 = try XCTUnwrap(QASignalAudio.ReceiverState(receiverID: 10, participantID: 1, ssrc: 100, trackID: 1, sourceEpoch: 1))
+        let rx2 = try XCTUnwrap(QASignalAudio.ReceiverState(receiverID: 20, participantID: 2, ssrc: 200, trackID: 1, sourceEpoch: 1))
+        rx1.playedMs = 100
+        rx2.playedMs = 120
+
+        audio.workQueue.sync {
+            audio.receivers[10] = rx1
+            audio.receivers[20] = rx2
+            audio.mixAndQueuePlayoutFrame()
+        }
+        let (tracks, health) = audio.qst1Snapshot()
+        XCTAssertEqual(Set(tracks.map(\.trackID)), Set([10, 20]))
+
+        let cTracks = tracks.map { $0.toC() }
+        var cHealth = health.toC()
+        var out = [UInt8](repeating: 0, count: 256)
+        let n = cTracks.withUnsafeBufferPointer { tp in
+            out.withUnsafeMutableBufferPointer { op in
+                qa_signal_encode_qst1(7, false, tp.baseAddress, tp.count, &cHealth, op.baseAddress, op.count)
+            }
+        }
+        XCTAssertGreaterThan(n, 0, "QST1 report with distinct receiverIDs sharing trackID=1 must encode cleanly")
+    }
+
+    func testDeferredConfigChangeDuringInterruptionAppliesOnEnded() throws {
+        #if os(iOS)
+        let audio = QASignalAudio()
+        audio.managesAudioSession = false
+        audio.workQueue.sync {
+            audio.started = true
+            audio.interrupted = true
+            audio.sessionGen = 2
+            audio.handleConfigurationChange(expectedGen: 2)
+            XCTAssertTrue(audio.started, "Config change during interruption must defer instead of tearing down")
+            XCTAssertTrue(audio.pendingConfigChange)
+        }
+        #else
+        throw XCTSkip("iOS-only interruption/config-change test")
+        #endif
+    }
+
     // MARK: - Non-zero Data.startIndex slice handling in RTP and RED
 
     func testNonZeroStartIndexDataSliceInRTPAndRED() throws {
