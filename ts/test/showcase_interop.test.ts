@@ -183,6 +183,26 @@ describe("Node PiccoloPeer live Go micro-SFU interop", () => {
       const rtpBefore = rtpCount;
       await waitFor(4_000, "RTP continues after migration to sfu-b WSS", () => rtpCount >= rtpBefore + 5);
 
+      // Migrate back to sfu-a (TCP): verifies opaque epoch rollover 1 -> 2 -> 1!
+      const migBackResp = await fetch(`${sfu.controlUrl}/migrate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: peer.sessionId,
+          target: "sfu-a",
+          transport: "tcp",
+        }),
+      });
+      assert.equal(migBackResp.status, 200);
+      await waitFor(5_000, "peer migrated back to sfu-a over tcp (epoch 2 -> 1)", async () => {
+        const st = (await (await fetch(`${sfu.controlUrl}/status`)).json()) as StatusResp;
+        const me = st.sessions.find((s) => s.session_id === peer.sessionId);
+        return me?.node === "sfu-a" && me.transport === "tcp" && me.generation >= 3;
+      });
+      const rtpBeforeBack = rtpCount;
+      await waitFor(4_000, "RTP continues after migration back to sfu-a TCP", () => rtpCount >= rtpBeforeBack + 5);
+      assert.equal(peer.client.cursor().epoch, 1);
+
       await peer.leave();
       await wssObserver.leave();
     } finally {

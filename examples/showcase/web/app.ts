@@ -83,7 +83,9 @@ let nextPlayTime = 0;
 let speakerEnabled = false;
 let micStream: MediaStream | undefined;
 let micEncoder: AudioEncoder | undefined;
-let micNode: ScriptProcessorNode | undefined;
+let micNode: AudioNode | undefined;
+let micWorkletUrl: string | undefined;
+const telemetryByPid = new Map<number, { conn_quality: number; is_speaking: boolean; audio_level: number }>();
 
 const hasWebCodecs = typeof AudioDecoder !== "undefined" && typeof AudioEncoder !== "undefined";
 codecHint.textContent = hasWebCodecs
@@ -216,15 +218,19 @@ function renderStatus(st: StatusResp): void {
 
   participantsList.innerHTML = "";
   for (const s of st.sessions) {
+    const live = telemetryByPid.get(s.participant_id);
+    const isSpeaking = live?.is_speaking ?? s.is_speaking;
+    const level = live?.audio_level ?? s.audio_level;
+    const q = qualityLabels[live?.conn_quality ?? s.conn_quality] ?? "?";
     const el = document.createElement("div");
-    el.className = `participant ${s.is_speaking ? "speaking" : ""}`;
-    const q = qualityLabels[s.conn_quality] ?? "?";
+    el.className = `participant ${isSpeaking ? "speaking" : ""}`;
     const qst = s.last_qst1 ? `QST1 #${s.last_qst1.seq} · ${s.last_qst1.rtt_ms}ms` : "no QST1";
     const badges = [
       s.node,
       s.transport.toUpperCase(),
       `g${s.generation}`,
       q,
+      `lvl:${level}`,
       s.muted ? "muted" : "",
       s.pinned ? "pinned" : "",
       s.backstage ? "backstage" : "",
@@ -317,8 +323,30 @@ async function joinCall(): Promise<void> {
     logEvent("attached", `${ev.info.sessionId} via ${ev.info.transport} (media=${ev.info.mediaCapable})`);
     void refreshStatus();
   });
+  peer.onGrantsChanged((g) => {
+    reqMicBtn.disabled = g.canPublishAudio;
+    logEvent("grants", `canPublishAudio=${g.canPublishAudio}`);
+  });
+  peer.onRemoteMute((rm) => {
+    muteBtn.textContent = "Unmute";
+    logEvent("remote_mute", `track=${rm.trackId} reason=${rm.reason}`);
+  });
+  peer.on("session_update", (ev) => {
+    if (ev.update.publishOptions?.some((o) => o.paused)) muteBtn.textContent = "Unmute";
+  });
   peer.on("custom_event", (ev: Extract<CallEvent, { type: "custom_event" }>) => {
-    if (ev.event.name === "call.telemetry") return;
+    if (ev.event.name === "call.telemetry") {
+      try {
+        const tele = JSON.parse(dec.decode(ev.event.data)) as {
+          participants: Array<{ participant_id: number; conn_quality: number; is_speaking: boolean; audio_level: number }>;
+        };
+        for (const p of tele.participants) telemetryByPid.set(p.participant_id, p);
+        if (statusData) renderStatus(statusData);
+      } catch {
+        // ignore malformed telemetry
+      }
+      return;
+    }
     const preview = ev.event.data.length > 160
       ? `${ev.event.data.length} bytes`
       : dec.decode(ev.event.data);
@@ -338,6 +366,10 @@ async function joinCall(): Promise<void> {
 async function stopMic(): Promise<void> {
   micNode?.disconnect();
   micNode = undefined;
+  if (micWorkletUrl) {
+    URL.revokeObjectURL(micWorkletUrl);
+    micWorkletUrl = undefined;
+  }
   micEncoder?.close();
   micEncoder = undefined;
   micStream?.getTracks().forEach((t) => t.stop());
@@ -381,25 +413,36 @@ micBtn.onclick = () => {
     });
     micEncoder.configure({ codec: "opus", sampleRate: 48_000, numberOfChannels: 1, bitrate: 32_000 });
     const src = audioCtx.createMediaStreamSource(micStream);
-    micNode = audioCtx.createScriptProcessor(1024, 1, 1);
     let ts = 0;
-    micNode.onaudioprocess = (ev) => {
+    const encodeSamples = (samples: Float32Array, sampleRate: number): void => {
       if (!micEncoder || micEncoder.state !== "configured" || peer?.isMuted) return;
-      const samples = ev.inputBuffer.getChannelData(0);
       micEncoder.encode(
         new AudioData({
           format: "f32",
-          sampleRate: ev.inputBuffer.sampleRate,
+          sampleRate,
           numberOfFrames: samples.length,
           numberOfChannels: 1,
           timestamp: ts,
           data: samples,
         }),
       );
-      ts += Math.round((samples.length / ev.inputBuffer.sampleRate) * 1_000_000);
+      ts += Math.round((samples.length / sampleRate) * 1_000_000);
     };
-    src.connect(micNode);
-    micNode.connect(audioCtx.destination);
+    if (audioCtx.audioWorklet) {
+      const procCode = `class PcmTap extends AudioWorkletProcessor { process(inputs) { const ch = inputs[0]?.[0]; if (ch) this.port.postMessage(ch.slice()); return true; } } registerProcessor("pcm-tap", PcmTap);`;
+      micWorkletUrl = URL.createObjectURL(new Blob([procCode], { type: "text/javascript" }));
+      await audioCtx.audioWorklet.addModule(micWorkletUrl);
+      const worklet = new AudioWorkletNode(audioCtx, "pcm-tap");
+      worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => encodeSamples(ev.data, audioCtx!.sampleRate);
+      src.connect(worklet);
+      micNode = worklet;
+    } else {
+      const script = audioCtx.createScriptProcessor(1024, 1, 1);
+      script.onaudioprocess = (ev) => encodeSamples(ev.inputBuffer.getChannelData(0), ev.inputBuffer.sampleRate);
+      src.connect(script);
+      script.connect(audioCtx.destination);
+      micNode = script;
+    }
     micBtn.textContent = "Unpublish Mic";
   })().catch((e) => logEvent("mic", String(e), true));
 };

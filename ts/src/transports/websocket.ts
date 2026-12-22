@@ -6,6 +6,7 @@ import { TransportKind, WS_PATH, type Connector, type TransportLink } from "../t
 export interface WebSocketLike {
   binaryType: string;
   readyState: number;
+  bufferedAmount?: number;
   onopen: ((ev: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
   onerror: ((ev: unknown) => void) | null;
@@ -23,6 +24,7 @@ export interface WebSocketConnectorOptions {
 }
 
 const WS_OPEN = 1;
+const MAX_WS_MEDIA_BUFFERED_BYTES = 64 * 1024;
 
 /** Universal binary WebSocket connector for browsers and Node.js 22+. */
 export class WebSocketConnector implements Connector {
@@ -50,6 +52,9 @@ export class WebSocketConnector implements Connector {
       transport: TransportKind.Ws,
       onMessage: undefined,
       onClose: undefined,
+      canSendMedia(): boolean {
+        return ws.readyState === WS_OPEN && (ws.bufferedAmount ?? 0) <= MAX_WS_MEDIA_BUFFERED_BYTES;
+      },
       send(frame: Uint8Array): Promise<void> {
         if (ws.readyState !== WS_OPEN) {
           return Promise.reject(new PiccoloError("closed", "websocket not open"));

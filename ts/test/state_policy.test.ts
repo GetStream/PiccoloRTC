@@ -161,4 +161,112 @@ describe("CallStateStore & policy", () => {
     assert.equal(isValidMigrateUrl("wss://sfu-a.example.com/signal/v2", "wss://sfu-b.example.com/signal/v2"), true);
     assert.equal(isValidMigrateUrl("ws://127.0.0.1:8080/signal/v2", "ws://127.0.0.1:8081/signal/v2"), true);
   });
+
+  it("treats epoch as opaque unordered ID and wipes inbound tracks on same-epoch cold rejoin", () => {
+    const store = new CallStateStore();
+    assert.equal(
+      store.apply({
+        epoch: 0xdead_beef,
+        version: 5,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 1, backstage: false, userId: "a", sessionId: "sa" }],
+      }).outcome,
+      "committed",
+    );
+    store.applyAttachedSession(0xdead_beef, "self-1", 9, {
+      isSnapshot: true,
+      tracks: [{ receiverId: 1, participantId: 1, trackId: 1, paused: false, ssrc: 0x1010, rtxSsrc: 0 }],
+      removedReceiverIds: [],
+    });
+    assert.equal(store.inboundTracks().length, 1);
+
+    // Same-epoch cold rejoin (sessionId changed) clears subscriber-scoped inbound tracks.
+    store.applyAttachedSession(0xdead_beef, "self-2", 10);
+    assert.equal(store.inboundTracks().length, 0);
+
+    // Non-snapshot for a different (numerically smaller!) epoch triggers resync_needed.
+    const badDelta = store.apply({
+      epoch: 0x0102_0304,
+      version: 1,
+      isSnapshot: false,
+      chunkIndex: 0,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [],
+    });
+    assert.deepEqual(badDelta, { outcome: "resync_needed", epochChanged: true });
+    assert.deepEqual(store.cursor(), { epoch: 0, version: 0 });
+
+    // Snapshot for numerically smaller opaque epoch (2 -> 1 / 0xdeadbeef -> 0x01020304) commits cleanly.
+    const snap = store.apply({
+      epoch: 0x0102_0304,
+      version: 1,
+      isSnapshot: true,
+      chunkIndex: 0,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [{ participantId: 2, backstage: false, userId: "b", sessionId: "sb" }],
+    });
+    assert.equal(snap.outcome, "committed");
+    assert.equal(store.epoch, 0x0102_0304);
+    assert.deepEqual(store.cursor(), { epoch: 0x0102_0304, version: 1 });
+    assert.equal(store.participantBySession("sa"), undefined);
+    assert.equal(store.participantBySession("sb")?.participantId, 2);
+  });
+
+  it("reconcileAfterCommit auto-rebinds same-epoch track replacements", () => {
+    const store = new CallStateStore();
+    const tracker = new SubscriptionTracker();
+    store.apply({
+      epoch: 1,
+      version: 1,
+      isSnapshot: true,
+      chunkIndex: 0,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [
+        {
+          participantId: 7,
+          backstage: false,
+          userId: "alice",
+          sessionId: "sess-a",
+          tracks: [{ trackId: 1, trackType: TrackType.Video, encodings: [], layers: [] }],
+        },
+      ],
+    });
+    tracker.set([{ participantId: 7, trackId: 1 }]);
+    tracker.captureSessionIds(store);
+    const initial = tracker.resolveForAttach(store)!;
+    tracker.markSent(initial);
+
+    // Same epoch, same participant, republished video with trackId = 2.
+    store.apply({
+      epoch: 1,
+      version: 2,
+      isSnapshot: false,
+      chunkIndex: 0,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [
+        {
+          participantId: 7,
+          backstage: false,
+          userId: "alice",
+          sessionId: "sess-a",
+          tracks: [{ trackId: 2, trackType: TrackType.Video, encodings: [], layers: [] }],
+        },
+      ],
+    });
+    const rebound = tracker.reconcileAfterCommit(store, false);
+    assert.ok(rebound);
+    assert.equal(rebound[0]?.trackId, 2);
+  });
 });

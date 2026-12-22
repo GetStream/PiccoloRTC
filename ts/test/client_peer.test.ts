@@ -200,7 +200,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(links.length, 2);
     assert.equal(cli.url, "sfu-b.test:443");
-    assert.equal(cli.currentGeneration, 2);
+    assert.equal(cli.generation, 2);
 
     const resumeReq = decodeReq(links[1]!.sentFrames[0]!);
     assert.equal(resumeReq.type, "attach");
@@ -419,5 +419,293 @@ describe("PiccoloClient & PiccoloPeer", () => {
     }
     assert.ok(seen.length <= 256);
     assert.deepEqual(seen.at(-1), { type: "closed", code: CloseCode.Kicked });
+  });
+
+  it("delivers same-chunk Attached + CallState + CustomEvent in exact order", async () => {
+    const order: string[] = [];
+    const { connector } = makeConnector((_target, link) => {
+      link.onSend = (f) => {
+        if (f[0] === 0x10) {
+          // Simulate all 3 frames arriving back-to-back in the same TCP/WS chunk.
+          link.pushServerEvent({
+            type: "attached",
+            attached: {
+              sessionId: "sess-burst",
+              resumeToken: new Uint8Array([1]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 1,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+            },
+          });
+          link.pushServerEvent({
+            type: "call_state",
+            callState: {
+              epoch: 1,
+              version: 1,
+              isSnapshot: true,
+              chunkIndex: 0,
+              moreChunks: false,
+              truncated: false,
+              removedParticipantIds: [],
+              participants: [{ participantId: 1, backstage: false, userId: "me", sessionId: "sess-burst" }],
+            },
+          });
+          link.onFrame?.(encodeCustomEventFrame(FRAME_SERVER_EVENT, "welcome", new Uint8Array([1])));
+        }
+      };
+    });
+    const cli = new PiccoloClient({ url: "sfu.test:443", callCid: "c", connector, tokens: () => "t" });
+    cli.on("attached", () => order.push("attached"));
+    cli.on("state_updated", () => order.push("state"));
+    cli.on("custom_event", (ev) => order.push(`custom:${ev.event.name}`));
+    await cli.join();
+    assert.deepEqual(order, ["attached", "state", "custom:welcome"]);
+    await cli.leave();
+  });
+
+  it("fails initial join immediately on Close(CALL_FULL)", async () => {
+    const { connector } = makeConnector((_target, link) => {
+      link.onSend = (f) => {
+        if (f[0] === 0x10) {
+          link.pushServerEvent({ type: "close", code: CloseCode.CallFull });
+        }
+      };
+    });
+    const cli = new PiccoloClient({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      attachTimeoutMs: 5_000,
+    });
+    await assert.rejects(
+      () => cli.join(),
+      (e: unknown) => e instanceof PiccoloError && e.closeCode === CloseCode.CallFull,
+    );
+    assert.equal(cli.state, ClientState.Closed);
+  });
+
+  it("falls back to cold Join on Migrate RESUME_EXPIRED and retires old link with LEAVE", async () => {
+    let tokens = 0;
+    const { connector, links } = makeConnector((_target, link, idx) => {
+      link.onSend = (f) => {
+        if (f[0] !== 0x10) return;
+        const req = decodeReq(f);
+        if (idx === 1 && req.type === "attach" && req.attach.resume) {
+          link.pushServerEvent({ type: "close", code: CloseCode.ResumeExpired });
+          return;
+        }
+        link.pushServerEvent({
+          type: "attached",
+          attached: {
+            sessionId: idx === 0 ? "s-old" : "s-new",
+            resumeToken: new Uint8Array([idx + 10]),
+            resumeTtlSeconds: 60,
+            selfParticipantId: 1,
+            epoch: idx + 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+          },
+        });
+      };
+    });
+    const cli = new PiccoloClient({
+      url: "sfu-a.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => `tok-${++tokens}`,
+    });
+    await cli.join();
+    links[0]!.pushServerEvent({
+      type: "migrate",
+      migrate: { url: "sfu-b.test:443", resumeToken: new Uint8Array([99]), deadlineMs: 2_000, reason: 2 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(tokens, 2);
+    assert.equal(cli.sessionId, "s-new");
+    assert.deepEqual(decodeReq(links[0]!.sentFrames.at(-1)!), { type: "close", code: CloseCode.Leave });
+    await cli.leave();
+  });
+
+  it("retries transient Migrate failure and rolls back to incumbent link after deadline", async () => {
+    let dialIdx = 0;
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const myIdx = dialIdx++;
+        if (myIdx > 0) {
+          throw new PiccoloError("unavailable", "target busy");
+        }
+        const link = new MockLink(TransportKind.Ws);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-keep",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 1,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const cli = new PiccoloClient({ url: "sfu-a.test:443", callCid: "c", connector, tokens: () => "t" });
+    await cli.join();
+    links[0]!.pushServerEvent({
+      type: "migrate",
+      migrate: { url: "sfu-b.test:443", resumeToken: new Uint8Array([2]), deadlineMs: 280, reason: 2 },
+    });
+    await new Promise((r) => setTimeout(r, 450));
+    assert.ok(dialIdx >= 2);
+    assert.equal(cli.state, ClientState.Attached);
+    assert.equal(cli.url, "sfu-a.test:443");
+    assert.equal(links[0]!.closed, false);
+    await cli.leave();
+  });
+
+  it("triggers resync Resume with cursor (0,0) on state gap", async () => {
+    const { connector, links } = makeConnector((_target, link, idx) => {
+      link.onSend = (f) => {
+        if (f[0] === 0x10) {
+          link.pushServerEvent({
+            type: "attached",
+            attached: {
+              sessionId: "s-gap",
+              resumeToken: new Uint8Array([idx + 1]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 1,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+            },
+          });
+        }
+      };
+    });
+    const cli = new PiccoloClient({ url: "sfu.test:443", callCid: "c", connector, tokens: () => "t" });
+    await cli.join();
+    // Gap delta before any snapshot triggers resync handover with cursor (0,0).
+    links[0]!.pushServerEvent({
+      type: "call_state",
+      callState: {
+        epoch: 1,
+        version: 5,
+        isSnapshot: false,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(links.length, 2);
+    const resReq = decodeReq(links[1]!.sentFrames[0]!);
+    assert.equal(resReq.type, "attach");
+    assert.equal(resReq.attach.resume?.epoch, 0);
+    assert.equal(resReq.attach.resume?.stateVersion, 0);
+    await cli.leave();
+  });
+
+  it("rejects Stream-0 0x25 CustomEvent larger than 4 KiB and closes link", async () => {
+    const { connector, links } = makeConnector((_target, link) => {
+      link.onSend = (f) => {
+        if (f[0] === 0x10) {
+          link.pushServerEvent({
+            type: "attached",
+            attached: {
+              sessionId: "s-big",
+              resumeToken: new Uint8Array([1]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 1,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+            },
+          });
+        }
+      };
+    });
+    const cli = new PiccoloClient({ url: "sfu.test:443", callCid: "c", connector, tokens: () => "t", maxRetries: 1 });
+    let sawErr = false;
+    cli.on("error", () => {
+      sawErr = true;
+    });
+    await cli.join();
+    links[0]!.onFrame?.(encodeCustomEventFrame(FRAME_SERVER_EVENT, "oversized", new Uint8Array(4097)));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sawErr, true);
+    assert.deepEqual(decodeReq(links[0]!.sentFrames.at(-1)!), { type: "close", code: CloseCode.Invalid });
+    cli.close();
+  });
+
+  it("enforces SessionUpdate grants/remote mute and supports asyncDispose on PiccoloPeer", async () => {
+    const { connector, links } = makeConnector((_target, link) => {
+      link.onSend = (f) => {
+        if (f[0] === 0x10) {
+          link.pushServerEvent({
+            type: "attached",
+            attached: {
+              sessionId: "s-disp",
+              resumeToken: new Uint8Array([1]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 1,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+              sessionUpdate: {
+                grants: { canPublishAudio: false, canPublishVideo: false, canScreenshare: false },
+                remoteMutes: [],
+              },
+            },
+          });
+        }
+      };
+    });
+    let closed = false;
+    {
+      await using peer = new PiccoloPeer({
+        url: "sfu.test:443",
+        callCid: "c",
+        connector,
+        tokens: () => "t",
+        statsIntervalMs: 0,
+        audioSsrc: 0x5566,
+      });
+      peer.on("closed", () => {
+        closed = true;
+      });
+      await peer.join();
+      assert.equal(peer.grants?.canPublishAudio, false);
+      await peer.publishAudio();
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 1])), true);
+
+      let mutedTrack = 0;
+      peer.onRemoteMute((m) => {
+        mutedTrack = m.trackId;
+      });
+      links[0]!.pushServerEvent({
+        type: "session_update",
+        sessionUpdate: {
+          grants: { canPublishAudio: true, canPublishVideo: false, canScreenshare: false },
+          remoteMutes: [{ trackId: 1, reason: 3 }],
+        },
+      });
+      assert.equal(peer.grants?.canPublishAudio, true);
+      assert.equal(mutedTrack, 1);
+      assert.equal(peer.isMuted, true);
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 2])), false);
+    }
+    assert.equal(closed, true);
   });
 });

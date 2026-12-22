@@ -177,6 +177,9 @@ class WsFrameDecoder {
     if (len > MAX_MESSAGE_BYTES) {
       throw new PiccoloError("protocol", `ws frame length ${len} exceeds limit`);
     }
+    if (opcode >= 0x8 && len > 125) {
+      throw new PiccoloError("protocol", `ws control frame length ${len} exceeds 125`);
+    }
     const maskLen = masked ? 4 : 0;
     const total = off + maskLen + len;
     if (this.buf.length < total) return undefined;
@@ -195,7 +198,7 @@ class WsFrameDecoder {
     } else {
       payload = new Uint8Array(this.buf.subarray(off, off + len));
     }
-    this.buf = this.buf.subarray(total);
+    this.buf = total === this.buf.length ? Buffer.alloc(0) : this.buf.subarray(total);
     return { fin, opcode, payload };
   }
 }
@@ -357,8 +360,11 @@ export class NodeConnector implements Connector {
             headers.set(line.slice(0, c).trim().toLowerCase(), line.slice(c + 1).trim());
           }
         }
-        if (headers.get("sec-websocket-accept") !== expectedAccept) {
-          fail(new PiccoloError("protocol", "invalid Sec-WebSocket-Accept"));
+        if (
+          headers.get("upgrade")?.toLowerCase() !== "websocket" ||
+          headers.get("sec-websocket-accept") !== expectedAccept
+        ) {
+          fail(new PiccoloError("protocol", "invalid WebSocket upgrade response headers"));
           return;
         }
         settled = true;

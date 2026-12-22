@@ -16,6 +16,7 @@ export interface ReliableFrameChannel {
   readonly transport: TransportKind;
   onMessage: ((frame: Uint8Array) => void) | undefined;
   onClose: ((error?: Error) => void) | undefined;
+  canSendMedia?(): boolean;
   send(frame: Uint8Array): Promise<void>;
   close(): void;
 }
@@ -108,6 +109,9 @@ export class MediaTunnelLink implements TransportLink {
 
   private enqueueMedia(flowId: number, payload: Uint8Array): boolean {
     if (this.closed || payload.length === 0 || payload.length > this.maxDatagramSize) {
+      return false;
+    }
+    if (this.channel.canSendMedia && !this.channel.canSendMedia()) {
       return false;
     }
     if (this.mediaQueue.length >= MAX_PENDING_MEDIA_WRITES) {

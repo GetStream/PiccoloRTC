@@ -9,10 +9,13 @@ import {
   type AttachedInfo,
   type AudioHealthStats,
   type CallEvent,
+  type CallGrants,
   type CallSnapshot,
   type InboundAudioFrame,
   type InboundTrack,
   type ParticipantView,
+  type RemoteMute,
+  type SessionUpdate,
   type StatsReport,
   type Track,
   type TrackRxStats,
@@ -50,7 +53,8 @@ function randomNonZeroU32(): number {
 /**
  * High-level media-capable Piccolo peer built on `PiccoloClient`.
  * Manages local audio publication, RTP packetization, inbound SSRC/codec
- * demuxing, and periodic/final `QST1` stats reporting.
+ * demuxing, automatic `SessionUpdate` grants/mute enforcement, and periodic/final
+ * `QST1` stats reporting.
  */
 export class PiccoloPeer {
   readonly client: PiccoloClient;
@@ -64,11 +68,14 @@ export class PiccoloPeer {
   private packetizer: RtpAudioPacketizer;
   private publishedTrack: Track | undefined;
   private muted = false;
+  private _grants: CallGrants | undefined;
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   private statsSeq = 0;
   private readonly rxStats = new Map<number, TrackRxStats>();
   private health: AudioHealthStats = { maxGlitchMs: 0, uplinkDrops: 0 };
   private readonly audioListeners = new Set<(frame: InboundAudioFrame) => void>();
+  private readonly grantsListeners = new Set<(grants: CallGrants) => void>();
+  private readonly muteListeners = new Set<(mute: RemoteMute) => void>();
 
   constructor(config: PiccoloPeerConfig) {
     this.client = new PiccoloClient(config);
@@ -85,11 +92,23 @@ export class PiccoloPeer {
     this.client.setMediaSink({
       onRTP: (raw) => this.handleInboundRtp(raw),
     });
+    this.client.on("attached", (ev) => {
+      if (ev.info.sessionUpdate) this.applySessionUpdate(ev.info.sessionUpdate);
+    });
+    this.client.on("session_update", (ev) => this.applySessionUpdate(ev.update));
     this.client.on("closed", () => this.stopStatsLoop());
   }
 
   get state() {
     return this.client.state;
+  }
+
+  get generation(): number {
+    return this.client.generation;
+  }
+
+  get grants(): CallGrants | undefined {
+    return this._grants;
   }
 
   get sessionId(): string {
@@ -111,6 +130,16 @@ export class PiccoloPeer {
   onAudioFrame(handler: (frame: InboundAudioFrame) => void): () => void {
     this.audioListeners.add(handler);
     return () => this.audioListeners.delete(handler);
+  }
+
+  onGrantsChanged(handler: (grants: CallGrants) => void): () => void {
+    this.grantsListeners.add(handler);
+    return () => this.grantsListeners.delete(handler);
+  }
+
+  onRemoteMute(handler: (mute: RemoteMute) => void): () => void {
+    this.muteListeners.add(handler);
+    return () => this.muteListeners.delete(handler);
   }
 
   on<K extends CallEvent["type"]>(
@@ -246,6 +275,35 @@ export class PiccoloPeer {
       };
     }
     await this.client.leave(finalReport);
+  }
+
+  close(): void {
+    this.stopStatsLoop();
+    this.client.close();
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.leave();
+  }
+
+  private applySessionUpdate(upd: SessionUpdate): void {
+    if (upd.grants) {
+      this._grants = { ...upd.grants };
+      for (const fn of this.grantsListeners) fn(this._grants);
+    }
+    if (upd.publishOptions) {
+      for (const opt of upd.publishOptions) {
+        if (opt.trackType === TrackType.Audio || opt.trackId === this.audioTrackId) {
+          this.muted = opt.paused;
+        }
+      }
+    }
+    for (const rm of upd.remoteMutes) {
+      if (rm.trackId === this.audioTrackId) {
+        this.muted = true;
+      }
+      for (const fn of this.muteListeners) fn(rm);
+    }
   }
 
   private handleInboundRtp(raw: Uint8Array): void {

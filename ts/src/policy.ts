@@ -117,9 +117,30 @@ export function validateSubscriptions(subs: readonly TrackSubscription[]): void 
   }
 }
 
-/** Tracks desired subscriptions with `sessionId` intent preservation across epoch changes. */
+function wireKey(subs: readonly TrackSubscription[]): string {
+  return subs
+    .map(
+      (s) =>
+        `${s.participantId ?? 0}:${s.trackId ?? 0}:${s.rid ?? ""}:${s.width ?? 0}x${s.height ?? 0}@${s.maxFps ?? 0}:${s.sessionId ?? ""}:${s.trackType ?? 0}`,
+    )
+    .sort()
+    .join("|");
+}
+
+function allInboundBound(store: CallStateStore, subs: readonly TrackSubscription[]): boolean {
+  if (subs.length === 0) return true;
+  const inbound = store.inboundTracks();
+  return subs.every((s) => {
+    if (!s.participantId || !s.trackId) return false;
+    return inbound.some((it) => it.participantId === s.participantId && it.trackId === s.trackId);
+  });
+}
+
+/** Tracks desired subscriptions with `sessionId` intent preservation and same-epoch track auto-rebind. */
 export class SubscriptionTracker {
   private intents: TrackSubscription[] = [];
+  private lastWireKey = "";
+  private hasSent = false;
 
   set(subs: readonly TrackSubscription[]): void {
     validateSubscriptions(subs);
@@ -130,9 +151,57 @@ export class SubscriptionTracker {
     return this.intents;
   }
 
+  get isSet(): boolean {
+    return this.hasSent || this.intents.length > 0;
+  }
+
+  markSent(wire: readonly TrackSubscription[]): void {
+    this.lastWireKey = wireKey(wire);
+    this.hasSent = true;
+  }
+
   /** Resolve intents for the current `CallStateStore`, preserving unresolved `sessionId` entries. */
   resolveForAttach(store: CallStateStore): TrackSubscription[] | undefined {
+    if (!this.hasSent && this.intents.length === 0) return undefined;
+    return this.resolveList(store);
+  }
+
+  /** Re-sync `sessionId` and `trackType` onto intents from the current snapshot before epoch rollover. */
+  captureSessionIds(store: CallStateStore): void {
+    for (const s of this.intents) {
+      if (!s.sessionId && s.participantId) {
+        const p = store.participantById(s.participantId);
+        if (p?.sessionId) s.sessionId = p.sessionId;
+        if (!s.trackType && s.trackId && p?.tracks) {
+          const matched = p.tracks.find((tr) => tr.trackId === s.trackId);
+          if (matched) s.trackType = matched.trackType;
+        }
+      }
+    }
+  }
+
+  /**
+   * Reconcile desired subscriptions after a `CallState` commit.
+   * Returns a resolved wire list when either epoch rolled over (and inbound bindings
+   * are not already satisfied) or same-epoch track replacement changed the resolved target.
+   */
+  reconcileAfterCommit(
+    store: CallStateStore,
+    epochChanged: boolean,
+  ): TrackSubscription[] | undefined {
     if (this.intents.length === 0) return undefined;
+    const resolved = this.resolveList(store);
+    const key = wireKey(resolved);
+    if (key !== this.lastWireKey) {
+      return resolved;
+    }
+    if (epochChanged && !allInboundBound(store, resolved)) {
+      return resolved;
+    }
+    return undefined;
+  }
+
+  private resolveList(store: CallStateStore): TrackSubscription[] {
     const out: TrackSubscription[] = [];
     for (const s of this.intents) {
       const next: TrackSubscription = { ...s };
@@ -147,25 +216,14 @@ export class SubscriptionTracker {
         }
       } else if (s.participantId && s.trackType && s.trackType !== TrackType.Unspecified) {
         const p = store.participantById(s.participantId);
-        const matched = p?.tracks?.find((tr) => tr.trackType === s.trackType);
-        if (matched) next.trackId = matched.trackId;
+        if (p?.tracks) {
+          const exact = s.trackId ? p.tracks.find((tr) => tr.trackId === s.trackId) : undefined;
+          const matched = exact ?? p.tracks.find((tr) => tr.trackType === s.trackType);
+          if (matched) next.trackId = matched.trackId;
+        }
       }
       out.push(next);
     }
     return out;
-  }
-
-  /** Re-sync `sessionId` onto intents learned from the current snapshot before epoch rollover. */
-  captureSessionIds(store: CallStateStore): void {
-    for (const s of this.intents) {
-      if (!s.sessionId && s.participantId) {
-        const p = store.participantById(s.participantId);
-        if (p?.sessionId) s.sessionId = p.sessionId;
-        if (!s.trackType && s.trackId && p?.tracks) {
-          const matched = p.tracks.find((tr) => tr.trackId === s.trackId);
-          if (matched) s.trackType = matched.trackType;
-        }
-      }
-    }
   }
 }

@@ -66,6 +66,11 @@ export interface PiccoloClientConfig {
 type EventType = CallEvent["type"];
 type EventHandler<K extends EventType> = (event: Extract<CallEvent, { type: K }>) => void;
 
+const DEFAULT_MIGRATE_DEADLINE_MS = 10_000;
+const MAX_MIGRATE_DEADLINE_MS = 30_000;
+const MIGRATE_RETRY_BASE_MS = 150;
+const MIGRATE_RETRY_MAX_MS = 1_200;
+
 const textEncoder = new TextEncoder();
 
 function toBytes(v: Uint8Array | string): Uint8Array {
@@ -77,7 +82,7 @@ function isDroppable(ev: CallEvent): boolean {
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
+  if (signal.aborted || ms <= 0) return Promise.resolve();
   return new Promise((resolve) => {
     const onAbort = (): void => {
       clearTimeout(timer);
@@ -93,10 +98,14 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 interface PendingAttach {
   link: TransportLink;
+  assembler: WireFragmentAssembler;
   generation: number;
   url: string;
   isResume: boolean;
-  resolve: (att: Attached) => void;
+  sentTracksRev: number;
+  sentSubsRev: number;
+  sentSubs: TrackSubscription[] | undefined;
+  resolve: (info: AttachedInfo) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -141,12 +150,13 @@ export class PiccoloClient {
   private activeLink: TransportLink | undefined;
   private activeAssembler = new WireFragmentAssembler(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
   private sink: MediaSink | undefined;
-  private generation = 0;
+  private _generation = 0;
   private nextAttemptGen = 0;
   private resumeToken: Uint8Array | undefined;
-  private cachedToken: Uint8Array | undefined;
   private localTracks: Track[] | undefined;
   private tracksSet = false;
+  private tracksRev = 0;
+  private subsRev = 0;
   private customMsgSeq = 0;
   private pendingAttach: PendingAttach | undefined;
   private handoverPromise: Promise<void> | undefined;
@@ -183,8 +193,8 @@ export class PiccoloClient {
     return this._state;
   }
 
-  get currentGeneration(): number {
-    return this.generation;
+  get generation(): number {
+    return this._generation;
   }
 
   get sessionId(): string {
@@ -205,6 +215,10 @@ export class PiccoloClient {
 
   get url(): string {
     return this.activeUrl;
+  }
+
+  cursor(): { epoch: number; version: number } {
+    return this.store.cursor();
   }
 
   setMediaSink(sink: MediaSink | undefined): void {
@@ -248,39 +262,47 @@ export class PiccoloClient {
     this.transition(ClientState.Connecting);
     try {
       const token = toBytes(await this.cfg.tokens(this.lifeAbort.signal));
-      this.cachedToken = token;
-      const info = await this.dialAndAttach({
+      return await this.dialAndAttach({
         targetUrl: this.activeUrl,
         isResume: false,
         token,
         isHandover: false,
       });
-      return info;
     } catch (err) {
       if (this._state !== ClientState.Closed) {
-        this.finishClosed(CloseCode.Unavailable);
+        const code = err instanceof PiccoloError && err.closeCode !== undefined
+          ? err.closeCode
+          : CloseCode.Unavailable;
+        this.finishClosed(code);
       }
       throw err;
     }
   }
 
   async publish(tracks: Track[] | undefined): Promise<void> {
-    this.ensureAttachedOrHandover();
+    this.ensureMutableState();
     const list = tracks ?? [];
     validatePublishTracks(list);
     this.localTracks = list.map((t) => ({ ...t }));
     this.tracksSet = true;
+    this.tracksRev++;
     const link = this.activeLink;
-    if (!link) return;
+    if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
+      return;
+    }
     await link.sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks }));
   }
 
   async subscribe(subscriptions: TrackSubscription[]): Promise<void> {
-    this.ensureAttachedOrHandover();
+    this.ensureMutableState();
     this.subs.set(subscriptions);
+    this.subsRev++;
     const link = this.activeLink;
-    if (!link) return;
+    if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
+      return;
+    }
     const resolved = this.subs.resolveForAttach(this.store) ?? [];
+    this.subs.markSent(resolved);
     await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
   }
 
@@ -354,7 +376,7 @@ export class PiccoloClient {
     if (now - this.lastNetworkChangedAt < 200) return;
     this.lastNetworkChangedAt = now;
     if (this._state === ClientState.Attached && this.resumeToken) {
-      await this.performHandover(this.activeUrl, this.resumeToken, true);
+      await this.performHandover(this.activeUrl, this.resumeToken, DEFAULT_MIGRATE_DEADLINE_MS, true);
     }
   }
 
@@ -376,6 +398,14 @@ export class PiccoloClient {
       }
     }
     this.finishClosed(CloseCode.Leave);
+  }
+
+  close(): void {
+    this.finishClosed(CloseCode.Leave);
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.leave();
   }
 
   snapshot(): CallSnapshot {
@@ -406,10 +436,17 @@ export class PiccoloClient {
     return this.store.resolveSSRCMedia(ssrc, payloadType);
   }
 
-  private ensureAttachedOrHandover(): void {
+  private ensureMutableState(): void {
     if (this._state === ClientState.Closed) {
       throw new PiccoloError("closed", "client is closed");
     }
+    if (this._state === ClientState.Idle) {
+      throw new PiccoloError("invalid_state", "client has not joined");
+    }
+  }
+
+  private ensureAttachedOrHandover(): void {
+    this.ensureMutableState();
     if (
       this._state !== ClientState.Attached &&
       this._state !== ClientState.Handover &&
@@ -425,14 +462,31 @@ export class PiccoloClient {
     token: Uint8Array;
     isHandover: boolean;
   }): Promise<AttachedInfo> {
+    // Guard against u32 generation wrap by starting a fresh cold Join session.
+    let isResume = opts.isResume;
+    let token = opts.token;
+    if (Math.max(this._generation, this.nextAttemptGen) >= 0xffff_ffff) {
+      if (isResume) {
+        token = toBytes(await this.cfg.tokens(this.lifeAbort.signal));
+        isResume = false;
+      }
+      this._generation = 0;
+      this.nextAttemptGen = 0;
+    }
+
     const link = await this.cfg.connector.connect(opts.targetUrl, this.lifeAbort.signal);
-    const attemptGen = Math.max(this.generation, this.nextAttemptGen) + 1;
+    const attemptGen = Math.max(this._generation, this.nextAttemptGen) + 1;
     this.nextAttemptGen = attemptGen;
 
     const assembler = new WireFragmentAssembler(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
     this.wireLinkCallbacks(link, assembler, attemptGen);
 
-    const attachedPromise = new Promise<Attached>((resolve, reject) => {
+    const sentTracksRev = this.tracksRev;
+    const sentSubsRev = this.subsRev;
+    const sentSubs = this.subs.resolveForAttach(this.store);
+    const cur = isResume ? this.store.cursor() : { epoch: 0, version: 0 };
+
+    const attachedPromise = new Promise<AttachedInfo>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingAttach?.link === link) {
           this.pendingAttach = undefined;
@@ -442,9 +496,13 @@ export class PiccoloClient {
       }, this.cfg.attachTimeoutMs);
       this.pendingAttach = {
         link,
+        assembler,
         generation: attemptGen,
         url: opts.targetUrl,
-        isResume: opts.isResume,
+        isResume,
+        sentTracksRev,
+        sentSubsRev,
+        sentSubs,
         resolve,
         reject,
         timer,
@@ -454,17 +512,17 @@ export class PiccoloClient {
     const attachFrame = encodeRequest({
       type: "attach",
       attach: {
-        ...(opts.isResume
+        ...(isResume
           ? {
               resume: {
-                token: opts.token,
-                epoch: this.store.epoch,
-                stateVersion: this.store.version,
+                token,
+                epoch: cur.epoch,
+                stateVersion: cur.version,
               },
             }
           : {
               join: {
-                token: opts.token,
+                token,
                 callCid: this.cfg.callCid,
                 ...(this.cfg.unifiedSessionId ? { unifiedSessionId: this.cfg.unifiedSessionId } : {}),
                 ...(this.cfg.clientDetails ? { clientDetails: this.cfg.clientDetails } : {}),
@@ -475,73 +533,108 @@ export class PiccoloClient {
         e2ee: false,
         codecs: this.cfg.codecs,
         ...(this.tracksSet ? { activeTracks: this.localTracks ?? [] } : {}),
-        ...(this.subs.resolveForAttach(this.store)
-          ? { subscribe: this.subs.resolveForAttach(this.store)! }
-          : {}),
+        ...(sentSubs !== undefined ? { subscribe: sentSubs } : {}),
       },
     });
 
     try {
       await link.sendFrame(attachFrame);
-      const att = await attachedPromise;
-      validateAttached(att);
-
-      if (att.e2eeEnabled) {
-        const err = new PiccoloError("e2ee_unsupported", "SFU requires E2EE which is not supported");
-        this.emit({ type: "error", error: err });
-        link.close();
-        this.finishClosed(CloseCode.E2eeRequired);
-        throw err;
-      }
-
-      const oldLink = this.activeLink;
-      const oldGen = this.generation;
-      this.activeLink = link;
-      this.activeAssembler = assembler;
-      this.activeUrl = opts.targetUrl;
-      this.generation = attemptGen;
-      if (att.resumeToken.length > 0) this.resumeToken = att.resumeToken;
-
-      this.store.resetForEpoch(att.epoch, att.sessionId, att.selfParticipantId);
-      if (att.sessionUpdate?.inboundTracks) {
-        this.store.applyInboundTracks(att.sessionUpdate.inboundTracks);
-      }
-
-      const info: AttachedInfo = {
-        sessionId: att.sessionId,
-        selfParticipantId: att.selfParticipantId,
-        epoch: att.epoch,
-        startedAtUnix: att.startedAtUnix,
-        e2eeEnabled: att.e2eeEnabled,
-        generation: attemptGen,
-        url: opts.targetUrl,
-        transport: link.transport,
-        mediaCapable: link.mediaCapable,
-        sessionUpdate: att.sessionUpdate,
-      };
-      this.transition(ClientState.Attached);
-      this.emit({ type: "attached", info });
-
-      if (oldLink && oldLink !== link && oldGen < attemptGen) {
-        const closeCode = opts.isResume ? CloseCode.Replaced : CloseCode.Leave;
-        void oldLink
-          .sendFrame(encodeRequest({ type: "close", code: closeCode }))
-          .catch(() => {})
-          .finally(() => oldLink.close());
-      }
-      return info;
+      return await attachedPromise;
     } catch (err) {
       if (this.pendingAttach?.link === link) {
         clearTimeout(this.pendingAttach.timer);
         this.pendingAttach = undefined;
       }
-      if (!opts.isHandover || this.activeLink === link) {
-        link.close();
-      } else {
+      if (this.activeLink !== link) {
         link.close();
       }
       throw err;
     }
+  }
+
+  /**
+   * Synchronously commits `Attached` inside `handleFrame` so any `CallState` or
+   * `CustomEvent` coalesced in the exact same TCP/WS chunk is dispatched on the
+   * newly committed link instead of dropped.
+   */
+  private commitAttachedLink(pending: PendingAttach, att: Attached): void {
+    clearTimeout(pending.timer);
+    this.pendingAttach = undefined;
+    try {
+      validateAttached(att);
+    } catch (err) {
+      const e = err instanceof Error ? err : new PiccoloError("protocol", String(err));
+      pending.link.close();
+      pending.reject(e);
+      return;
+    }
+
+    if (att.e2eeEnabled) {
+      const err = new PiccoloError("e2ee_unsupported", "SFU requires E2EE which is not supported");
+      this.emit({ type: "error", error: err });
+      pending.link.close();
+      this.finishClosed(CloseCode.E2eeRequired);
+      pending.reject(err);
+      return;
+    }
+
+    const oldLink = this.activeLink;
+    const oldGen = this._generation;
+    this.activeLink = pending.link;
+    this.activeAssembler = pending.assembler;
+    this.activeUrl = pending.url;
+    this._generation = pending.generation;
+    if (att.resumeToken.length > 0) this.resumeToken = att.resumeToken;
+
+    this.store.applyAttachedSession(
+      att.epoch,
+      att.sessionId,
+      att.selfParticipantId,
+      att.sessionUpdate?.inboundTracks,
+    );
+    if (pending.sentSubs !== undefined) {
+      this.subs.markSent(pending.sentSubs);
+    }
+
+    const info: AttachedInfo = {
+      sessionId: att.sessionId,
+      selfParticipantId: att.selfParticipantId,
+      epoch: att.epoch,
+      startedAtUnix: att.startedAtUnix,
+      e2eeEnabled: att.e2eeEnabled,
+      generation: pending.generation,
+      url: pending.url,
+      transport: pending.link.transport,
+      mediaCapable: pending.link.mediaCapable,
+      sessionUpdate: att.sessionUpdate,
+    };
+    this.transition(ClientState.Attached);
+    this.emit({ type: "attached", info });
+
+    // Retire superseded incumbent link outside the commit transition.
+    if (oldLink && oldLink !== pending.link && oldGen < pending.generation) {
+      const closeCode = pending.isResume ? CloseCode.Replaced : CloseCode.Leave;
+      void oldLink
+        .sendFrame(encodeRequest({ type: "close", code: closeCode }))
+        .catch(() => {})
+        .finally(() => oldLink.close());
+    }
+
+    // Reconcile any publish() / subscribe() mutations made while Attach was in flight.
+    if (this.tracksRev > pending.sentTracksRev && this.tracksSet) {
+      void pending.link
+        .sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }))
+        .catch(() => {});
+    }
+    if (this.subsRev > pending.sentSubsRev) {
+      const resolved = this.subs.resolveForAttach(this.store) ?? [];
+      this.subs.markSent(resolved);
+      void pending.link
+        .sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }))
+        .catch(() => {});
+    }
+
+    pending.resolve(info);
   }
 
   private wireLinkCallbacks(
@@ -582,8 +675,16 @@ export class PiccoloClient {
     link.onClose = (err) => this.handleLinkClose(link, err);
   }
 
+  private rejectProtocolAndClose(link: TransportLink, message: string): void {
+    this.emit({ type: "error", error: new PiccoloError("protocol", message) });
+    void link
+      .sendFrame(encodeRequest({ type: "close", code: CloseCode.Invalid }))
+      .catch(() => {})
+      .finally(() => link.close());
+  }
+
   private handleUniFrame(link: TransportLink, linkGen: number, frame: Uint8Array): void {
-    if (this.activeLink !== link || linkGen !== this.generation || frame.length === 0) return;
+    if (this.activeLink !== link || linkGen !== this._generation || frame.length === 0) return;
     if (frame[0] !== FRAME_SERVER_EVENT) return;
     try {
       const ev = decodeCustomEvent(frame.subarray(1), true);
@@ -602,17 +703,25 @@ export class PiccoloClient {
     if (this._state === ClientState.Closed || frame.length === 0) return;
     const tag = frame[0]!;
     if (tag === FRAME_SERVER_EVENT) {
-      if (this.activeLink !== link || linkGen !== this.generation) return;
+      if (this.activeLink !== link || linkGen !== this._generation) return;
+      if (frame.length - 1 > 1 + 64 + MAX_CUSTOM_EVENT_SINGLE_DATA) {
+        this.rejectProtocolAndClose(link, "Stream 0 CustomEvent exceeds 4 KiB single-frame cap");
+        return;
+      }
       try {
         const ev = decodeCustomEvent(frame.subarray(1), true);
+        if (ev.data.length > MAX_CUSTOM_EVENT_SINGLE_DATA) {
+          this.rejectProtocolAndClose(link, "Stream 0 CustomEvent exceeds 4 KiB single-frame cap");
+          return;
+        }
         this.emit({ type: "custom_event", event: ev, reliable: true });
       } catch (err) {
-        this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("protocol", String(err)) });
+        this.rejectProtocolAndClose(link, err instanceof Error ? err.message : String(err));
       }
       return;
     }
     if (tag === FRAME_FRAGMENT) {
-      if (this.activeLink !== link || linkGen !== this.generation || link.usesDatagrams) return;
+      if (this.activeLink !== link || linkGen !== this._generation || link.usesDatagrams) return;
       try {
         const full = assembler.push(frame.subarray(1));
         if (full && full[0] === FRAME_SERVER_EVENT) {
@@ -620,8 +729,7 @@ export class PiccoloClient {
           this.emit({ type: "custom_event", event: ev, reliable: true });
         }
       } catch (err) {
-        this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("protocol", String(err)) });
-        link.close();
+        this.rejectProtocolAndClose(link, err instanceof Error ? err.message : String(err));
       }
       return;
     }
@@ -630,21 +738,33 @@ export class PiccoloClient {
     try {
       ev = decodeEvent(frame);
     } catch (err) {
-      this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("protocol", String(err)) });
+      this.rejectProtocolAndClose(link, err instanceof Error ? err.message : String(err));
       return;
     }
 
     if (ev.type === "attached") {
       const pending = this.pendingAttach;
       if (pending && pending.link === link) {
-        clearTimeout(pending.timer);
-        this.pendingAttach = undefined;
-        pending.resolve(ev.attached);
+        this.commitAttachedLink(pending, ev.attached);
       }
       return;
     }
 
-    if (this.activeLink !== link || linkGen !== this.generation) return;
+    // Handle Close arriving while Attach is still in flight immediately instead of timing out.
+    if (ev.type === "close" && this.pendingAttach?.link === link) {
+      const pending = this.pendingAttach;
+      this.pendingAttach = undefined;
+      clearTimeout(pending.timer);
+      link.close();
+      pending.reject(
+        new PiccoloError("closed", `attach rejected with close code ${ev.code}`, {
+          closeCode: ev.code,
+        }),
+      );
+      return;
+    }
+
+    if (this.activeLink !== link || linkGen !== this._generation) return;
 
     switch (ev.type) {
       case "call_state": {
@@ -652,13 +772,30 @@ export class PiccoloClient {
         if (res.outcome === "committed") {
           this.subs.captureSessionIds(this.store);
           this.emit({ type: "state_updated", delta: res.delta, snapshot: res.snapshot });
+          const rebind = this.subs.reconcileAfterCommit(this.store, res.epochChanged);
+          if (rebind) {
+            this.subs.markSent(rebind);
+            void link
+              .sendFrame(encodeRequest({ type: "subscribe", subscriptions: rebind }))
+              .catch(() => {});
+          }
+        } else if (res.outcome === "resync_needed") {
+          this.store.markNeedsResync();
+          if (this.resumeToken && !this.handoverPromise) {
+            void this.performHandover(this.activeUrl, this.resumeToken, DEFAULT_MIGRATE_DEADLINE_MS, true);
+          } else if (!this.handoverPromise) {
+            const old = this.activeLink;
+            this.activeLink = undefined;
+            old?.close();
+            void this.reconnectLoop(true);
+          }
         }
         break;
       }
       case "session_update": {
         const u: SessionUpdate = ev.sessionUpdate;
         if (u.resumeToken && u.resumeToken.length > 0) this.resumeToken = u.resumeToken;
-        if (u.inboundTracks) this.store.applyInboundTracks(u.inboundTracks);
+        if (u.inboundTracks) this.store.applyInboundTracks(this.store.epoch, u.inboundTracks);
         this.emit({ type: "session_update", update: u });
         break;
       }
@@ -675,7 +812,11 @@ export class PiccoloClient {
         if (this.cfg.allowMigrate && !this.cfg.allowMigrate(target)) return;
         const tok = ev.migrate.resumeToken.length > 0 ? ev.migrate.resumeToken : this.resumeToken;
         if (!tok) return;
-        void this.performHandover(target, tok, false);
+        const deadlineMs = Math.min(
+          ev.migrate.deadlineMs || DEFAULT_MIGRATE_DEADLINE_MS,
+          MAX_MIGRATE_DEADLINE_MS,
+        );
+        void this.performHandover(target, tok, deadlineMs, false);
         break;
       }
       case "close": {
@@ -712,30 +853,57 @@ export class PiccoloClient {
   private async performHandover(
     targetUrl: string,
     resumeToken: Uint8Array,
+    deadlineMs: number,
     fallbackJoin: boolean,
   ): Promise<void> {
     if (this.handoverPromise || this._state !== ClientState.Attached) return;
     this.transition(ClientState.Handover);
+    const deadline = Date.now() + Math.min(Math.max(deadlineMs, 250), MAX_MIGRATE_DEADLINE_MS);
+    let backoff = MIGRATE_RETRY_BASE_MS;
+    let isResume = true;
+    let token = resumeToken;
+
     const p = (async () => {
       try {
-        await this.dialAndAttach({
-          targetUrl,
-          isResume: true,
-          token: resumeToken,
-          isHandover: true,
-        });
-      } catch (err) {
-        if (this._state === ClientState.Closed) return;
-        if (fallbackJoin && !this.activeLink) {
-          void this.reconnectLoop(true);
-          return;
+        while (this._state !== ClientState.Closed && !this.lifeAbort.signal.aborted) {
+          try {
+            await this.dialAndAttach({
+              targetUrl,
+              isResume,
+              token,
+              isHandover: true,
+            });
+            return;
+          } catch (err) {
+            if (this._state === ClientState.Closed || this.lifeAbort.signal.aborted) return;
+            const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
+            if (
+              isResume &&
+              (closeCode === CloseCode.ResumeExpired || closeCode === CloseCode.Unauthorized)
+            ) {
+              // Candidate rejected resume token -> refresh and fall back to cold Join.
+              token = toBytes(await this.cfg.tokens(this.lifeAbort.signal));
+              isResume = false;
+              continue;
+            }
+            if (closeCode !== undefined && actionForCloseCode(closeCode) === CloseAction.Terminal) {
+              this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
+              break;
+            }
+            this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
+            const rem = deadline - Date.now();
+            if (rem <= 0) break;
+            await sleep(Math.min(backoff, rem), this.lifeAbort.signal);
+            backoff = Math.min(MIGRATE_RETRY_MAX_MS, backoff * 2);
+          }
         }
+        if (this._state === ClientState.Closed) return;
         if (this.activeLink) {
+          // Incumbent survived candidate failure -> roll back cleanly.
           this.transition(ClientState.Attached);
         } else {
-          void this.reconnectLoop(true);
+          void this.reconnectLoop(fallbackJoin || !isResume);
         }
-        this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
       } finally {
         this.handoverPromise = undefined;
       }
@@ -763,7 +931,6 @@ export class PiccoloClient {
           const token = useFresh
             ? toBytes(await this.cfg.tokens(this.lifeAbort.signal))
             : this.resumeToken!;
-          if (useFresh) this.cachedToken = token;
           await this.dialAndAttach({
             targetUrl: this.activeUrl,
             isResume: !useFresh,
@@ -781,7 +948,6 @@ export class PiccoloClient {
     } finally {
       this.reconnecting = false;
     }
-    void this.cachedToken;
   }
 
   private transition(to: ClientState): void {
@@ -804,7 +970,6 @@ export class PiccoloClient {
     this.activeLink = undefined;
     this.activeAssembler.reset();
     link?.close();
-    this.emit({ type: "state_changed", from: ClientState.Closed, to: ClientState.Closed });
     this.emit({ type: "closed", code });
     this.terminalClosed = true;
     while (this.eventWaiters.length > 0) {
@@ -813,7 +978,6 @@ export class PiccoloClient {
   }
 
   private emit(ev: CallEvent): void {
-    if (ev.type === "state_changed" && ev.from === ev.to) return;
     const set = this.listeners.get(ev.type);
     if (set) {
       for (const fn of set) fn(ev);

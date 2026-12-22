@@ -59,7 +59,10 @@ interface PendingSeq {
   chunks: CallState[];
 }
 
-/** Materialized `CallStateStore` with atomic multi-chunk commit semantics and O(1) lookup. */
+/**
+ * Materialized `CallStateStore` with atomic multi-chunk commit semantics,
+ * opaque (unordered) SFU epoch handling, inbound epoch scoping, and O(1) lookup.
+ */
 export class CallStateStore {
   sessionId = "";
   selfParticipantId = 0;
@@ -68,6 +71,9 @@ export class CallStateStore {
   truncated = false;
   total = 0;
   anonymous = 0;
+  needsResync = false;
+
+  private inboundEpoch = 0;
   private pins: number[] = [];
   private readonly byId = new Map<number, ParticipantView>();
   private readonly bySession = new Map<string, number>();
@@ -76,39 +82,95 @@ export class CallStateStore {
   private pending: PendingSeq | undefined;
   private hasSnapshot = false;
 
-  resetForEpoch(epoch: number, sessionId?: string, selfParticipantId?: number): void {
-    if (sessionId !== undefined) this.sessionId = sessionId;
-    if (selfParticipantId !== undefined) this.selfParticipantId = selfParticipantId;
-    if (this.epoch !== epoch) {
-      this.epoch = epoch;
-      this.version = 0;
-      this.truncated = false;
-      this.total = 0;
-      this.anonymous = 0;
-      this.pins = [];
-      this.byId.clear();
-      this.bySession.clear();
-      this.inboundById.clear();
-      this.ssrcIndex.clear();
-      this.pending = undefined;
-      this.hasSnapshot = false;
+  /** Returns the committed `(epoch, version)` resume cursor, or `(0, 0)` when resync is needed. */
+  cursor(): { epoch: number; version: number } {
+    if (this.needsResync || !this.hasSnapshot || this.epoch === 0) {
+      return { epoch: 0, version: 0 };
     }
+    return { epoch: this.epoch, version: this.version };
+  }
+
+  markNeedsResync(): void {
+    this.needsResync = true;
+    this.pending = undefined;
+  }
+
+  private clearCallState(): void {
+    this.version = 0;
+    this.truncated = false;
+    this.total = 0;
+    this.anonymous = 0;
+    this.pins = [];
+    this.byId.clear();
+    this.bySession.clear();
+    this.pending = undefined;
+    this.hasSnapshot = false;
+    this.needsResync = false;
+  }
+
+  /**
+   * Atomically transition store state on a committed `Attached`.
+   * - Clears pending chunks unconditionally.
+   * - When `epoch` differs from committed non-zero `epoch`, wipes call state and inbound bindings.
+   * - When `sessionId` changes within the same epoch (cold rejoin), wipes subscriber-scoped inbound bindings.
+   * - Applies `upd` (if present) and rebuilds the SSRC index.
+   */
+  applyAttachedSession(
+    epoch: number,
+    sessionId: string,
+    selfParticipantId: number,
+    upd?: InboundTracks,
+  ): boolean {
+    const prevSession = this.sessionId;
+    const epochChanged = epoch !== 0 && this.epoch !== 0 && epoch !== this.epoch;
+    this.pending = undefined;
+
+    if (epochChanged) {
+      this.clearCallState();
+      this.inboundById.clear();
+      this.epoch = epoch;
+      this.inboundEpoch = epoch;
+    } else {
+      if (epoch !== 0 && this.inboundEpoch !== 0 && epoch !== this.inboundEpoch) {
+        this.inboundById.clear();
+      }
+      if (prevSession && sessionId && prevSession !== sessionId) {
+        // Cold rejoin in the same epoch replaces the subscriber session.
+        this.inboundById.clear();
+      }
+      if (epoch !== 0) {
+        if (this.epoch === 0) this.epoch = epoch;
+        this.inboundEpoch = epoch;
+      }
+    }
+
+    if (sessionId) this.sessionId = sessionId;
+    if (selfParticipantId !== 0) this.selfParticipantId = selfParticipantId;
+
+    if (upd) {
+      this.applyInboundTracksLocked(upd);
+    }
+    this.rebuildSsrcIndex();
+    return epochChanged;
   }
 
   apply(cs: CallState): ApplyResult {
-    if (cs.epoch === 0) return { outcome: "resync_needed", epochChanged: false };
-    let epochChanged = false;
-    if (this.epoch !== 0 && cs.epoch < this.epoch) {
-      return { outcome: "incomplete", epochChanged: false };
+    if (cs.epoch === 0) {
+      this.markNeedsResync();
+      return { outcome: "resync_needed", epochChanged: false };
     }
-    if (cs.epoch > this.epoch) {
+    // `epoch` is an opaque non-zero SFU instance ID, never ordered with `<` or `>`.
+    const epochChanged = this.epoch !== 0 && cs.epoch !== this.epoch;
+    if (epochChanged) {
       if (!cs.isSnapshot) {
+        this.markNeedsResync();
         return { outcome: "resync_needed", epochChanged: true };
       }
-      this.resetForEpoch(cs.epoch);
-      epochChanged = true;
+      this.clearCallState();
+      this.epoch = cs.epoch;
     }
-    if (!cs.isSnapshot && !this.hasSnapshot) {
+    if (!cs.isSnapshot && (!this.hasSnapshot || this.needsResync)) {
+      this.markNeedsResync();
       return { outcome: "resync_needed", epochChanged };
     }
     if (this.hasSnapshot && !cs.isSnapshot && cs.version <= this.version) {
@@ -119,6 +181,7 @@ export class CallStateStore {
     }
     if (!this.pending) {
       if (cs.chunkIndex !== 0) {
+        this.markNeedsResync();
         return { outcome: "resync_needed", epochChanged };
       }
       this.pending = {
@@ -147,7 +210,7 @@ export class CallStateStore {
           chunks: [],
         };
       } else {
-        this.pending = undefined;
+        this.markNeedsResync();
         return { outcome: "resync_needed", epochChanged };
       }
     }
@@ -157,7 +220,7 @@ export class CallStateStore {
       this.pending.chunks.length >= MAX_PENDING_CHUNKS ||
       this.pending.bytes + est > MAX_PENDING_BYTES
     ) {
-      this.pending = undefined;
+      this.markNeedsResync();
       return { outcome: "resync_needed", epochChanged };
     }
     this.pending.chunks.push(cs);
@@ -186,6 +249,7 @@ export class CallStateStore {
       this.anonymous = 0;
       this.truncated = seq.truncated;
       this.hasSnapshot = true;
+      this.needsResync = false;
     }
 
     for (const chunk of seq.chunks) {
@@ -208,12 +272,12 @@ export class CallStateStore {
         }
       }
       for (const p of chunk.participants) {
-        const view = this.mergeParticipant(p);
-        upserted.push(view);
+        upserted.push(this.mergeParticipant(p));
       }
     }
 
     if (this.byId.size > MAX_TRACKED_PARTICIPANTS) {
+      this.markNeedsResync();
       return { outcome: "resync_needed", epochChanged };
     }
 
@@ -259,20 +323,30 @@ export class CallStateStore {
     return view;
   }
 
-  applyInboundTracks(it: InboundTracks): void {
-    if (it.isSnapshot) {
+  applyInboundTracks(epoch: number, upd: InboundTracks): void {
+    if (epoch !== 0 && this.inboundEpoch !== 0 && epoch !== this.inboundEpoch) {
       this.inboundById.clear();
     }
-    for (const rid of it.removedReceiverIds) {
+    if (epoch !== 0) {
+      this.inboundEpoch = epoch;
+    }
+    this.applyInboundTracksLocked(upd);
+    this.rebuildSsrcIndex();
+  }
+
+  private applyInboundTracksLocked(upd: InboundTracks): void {
+    if (upd.isSnapshot) {
+      this.inboundById.clear();
+    }
+    for (const rid of upd.removedReceiverIds) {
       this.inboundById.delete(rid);
     }
-    for (const tr of it.tracks) {
+    for (const tr of upd.tracks) {
       if (this.inboundById.size >= MAX_TRACKED_RECEIVERS && !this.inboundById.has(tr.receiverId)) {
         continue;
       }
       this.inboundById.set(tr.receiverId, tr);
     }
-    this.rebuildSsrcIndex();
   }
 
   private rebuildSsrcIndex(): void {

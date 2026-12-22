@@ -75,6 +75,7 @@ class WsParser {
       off = 10;
     }
     if (len > MAX_WS_FRAME) throw new Error("ws frame too large");
+    if (opcode >= 0x8 && len > 125) throw new Error("ws control frame too large");
     const maskLen = masked ? 4 : 0;
     if (this.buf.length < off + maskLen + len) return undefined;
 
@@ -88,7 +89,8 @@ class WsParser {
     } else {
       payload = Buffer.from(this.buf.subarray(off, off + len));
     }
-    this.buf = this.buf.subarray(off + maskLen + len);
+    const total = off + maskLen + len;
+    this.buf = total === this.buf.length ? Buffer.alloc(0) : this.buf.subarray(total);
     return { opcode, payload };
   }
 }
