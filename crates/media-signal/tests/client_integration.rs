@@ -5603,7 +5603,10 @@ async fn leave_flushes_final_qst1_before_close_on_tcp_tunnel() {
         ) -> BoxFuture<'a, Result<(), SignalError>> {
             let v = frame.to_vec();
             let tx = self.0.clone();
-            Box::pin(async move { tx.send(v).map_err(|_| SignalError::Closed(CloseCode::Unavailable)) })
+            Box::pin(async move {
+                tx.send(v)
+                    .map_err(|_| SignalError::Closed(CloseCode::Unavailable))
+            })
         }
         fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
             Box::pin(async {})
@@ -5707,4 +5710,629 @@ async fn leave_flushes_final_qst1_before_close_on_tcp_tunnel() {
         .unwrap()
         .unwrap();
     assert_eq!(events, vec!["final_stats", "close_leave"]);
+}
+
+#[tokio::test]
+async fn stress_tunnel_media_backpressure_never_starves_signaling() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    struct GateWriter {
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+        hold_media: Arc<AtomicBool>,
+        entered_hold: Arc<Notify>,
+        release_hold: Arc<Notify>,
+        holding: bool,
+    }
+    impl ReliableWriter for GateWriter {
+        fn write_frame<'a>(
+            &'a mut self,
+            frame: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            let v = frame.to_vec();
+            let tx = self.tx.clone();
+            let should_hold = !self.holding
+                && !v.is_empty()
+                && v[0] < 0x08
+                && self.hold_media.swap(false, Ordering::AcqRel);
+            if should_hold {
+                self.holding = true;
+            }
+            let entered = Arc::clone(&self.entered_hold);
+            let release = Arc::clone(&self.release_hold);
+            Box::pin(async move {
+                if should_hold {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                tx.send(v)
+                    .map_err(|_| SignalError::Closed(CloseCode::Unavailable))
+            })
+        }
+        fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct GateConnector {
+        reader: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+        writer: mpsc::UnboundedSender<Vec<u8>>,
+        hold_media: Arc<AtomicBool>,
+        entered_hold: Arc<Notify>,
+        release_hold: Arc<Notify>,
+    }
+    impl Connector for GateConnector {
+        fn connect<'a>(
+            &'a self,
+            _target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            let rx = self.reader.lock().unwrap().take().unwrap();
+            let w = GateWriter {
+                tx: self.writer.clone(),
+                hold_media: Arc::clone(&self.hold_media),
+                entered_hold: Arc::clone(&self.entered_hold),
+                release_hold: Arc::clone(&self.release_hold),
+                holding: false,
+            };
+            Box::pin(async move {
+                Ok((
+                    ReliableLink {
+                        transport: "tcp",
+                        reader: Box::new(MockReader {
+                            rx: {
+                                let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+                                tokio::spawn(async move {
+                                    let mut rx = rx;
+                                    while let Some(b) = rx.recv().await {
+                                        if ev_tx.send(Ok(b)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                ev_rx
+                            },
+                        }),
+                        writer: Box::new(w),
+                    },
+                    None,
+                ))
+            })
+        }
+    }
+
+    let (cli_tx, mut cli_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (srv_tx, srv_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let hold_media = Arc::new(AtomicBool::new(true));
+    let entered_hold = Arc::new(Notify::new());
+    let release_hold = Arc::new(Notify::new());
+
+    let srv = tokio::spawn(async move {
+        let mut out = Vec::new();
+        let mut order = Vec::<&'static str>::new();
+        let mut media_after_gate = 0usize;
+        let mut saw_sig_after_first_media = false;
+        let mut first_media_seen = false;
+        while let Some(frame) = cli_rx.recv().await {
+            if frame[0] < 0x08 {
+                if !first_media_seen {
+                    first_media_seen = true;
+                } else if !saw_sig_after_first_media {
+                    media_after_gate += 1;
+                }
+                continue;
+            }
+            match SfuRequest::decode(&frame).unwrap().unwrap() {
+                SfuRequest::Attach(_) => {
+                    attached_ev(1, 1, b"bp-tok")
+                        .encode_frame_into(&mut out)
+                        .unwrap();
+                    srv_tx.send(out.clone()).unwrap();
+                }
+                SfuRequest::Publish(_) => {
+                    saw_sig_after_first_media = true;
+                    order.push("publish");
+                }
+                SfuRequest::CustomEvent(ev) => {
+                    saw_sig_after_first_media = true;
+                    assert_eq!(ev.name, "chat.ping");
+                    assert_eq!(ev.data, b"hi");
+                    order.push("custom_event");
+                }
+                SfuRequest::Close(Close {
+                    code: CloseCode::Leave,
+                }) => {
+                    order.push("leave");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (order, media_after_gate)
+    });
+
+    let mut cfg = ClientConfig::new(
+        "127.0.0.1:4433",
+        "default:tcp-backpressure",
+        Arc::new(GateConnector {
+            reader: Mutex::new(Some(srv_rx)),
+            writer: cli_tx,
+            hold_media,
+            entered_hold: Arc::clone(&entered_hold),
+            release_hold: Arc::clone(&release_hold),
+        }),
+    );
+    cfg.tokens = Some(Arc::new(FixedTokens::new("bp")));
+    let client = Client::new(cfg);
+    client.join().await.unwrap();
+
+    // Send first RTP packet and wait until the writer task holds on it.
+    let pkt = [0x80u8, 111, 0, 1, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55];
+    assert!(client.send_rtp(&pkt));
+    tokio::time::timeout(Duration::from_secs(2), entered_hold.notified())
+        .await
+        .unwrap();
+
+    // Saturate the bounded cap-64 media queue and prove non-blocking drop on full.
+    let mut dropped = 0usize;
+    for _ in 0..100 {
+        if !client.send_rtp(&pkt) {
+            dropped += 1;
+        }
+    }
+    assert!(
+        dropped > 0,
+        "expected bounded media queue to drop when full"
+    );
+
+    // Also try unreliable custom events under full queue (must never block or panic).
+    let _ = client.send_unreliable_event("meter", b"1");
+
+    // Queue reliable signaling while all 64 media slots remain full.
+    let c_pub = client.clone();
+    let pub_task = tokio::spawn(async move {
+        c_pub
+            .publish(vec![Track {
+                track_id: 1,
+                track_type: TrackType::Audio,
+                ..Default::default()
+            }])
+            .await
+    });
+    let c_ev = client.clone();
+    let ev_task = tokio::spawn(async move { c_ev.send_event("chat.ping", b"hi").await });
+    // Yield so both signaling commands enter sig_rx before releasing the writer gate.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Release the single held media frame; biased select must drain signaling immediately.
+    release_hold.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), pub_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), ev_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    client.leave(None).await.unwrap();
+    let (order, media_after_gate) = tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        media_after_gate, 0,
+        "queued media bypassed biased signaling"
+    );
+    assert_eq!(order.len(), 3);
+    assert!(order.contains(&"publish"));
+    assert!(order.contains(&"custom_event"));
+    assert_eq!(order.last(), Some(&"leave"));
+}
+
+#[tokio::test]
+async fn stress_tunnel_concurrent_ops_and_future_drop_storm() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct TcpStormConnector {
+        created: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+    struct TcpStormWriter {
+        tx: mpsc::UnboundedSender<SfuRequest>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for TcpStormWriter {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl ReliableWriter for TcpStormWriter {
+        fn write_frame<'a>(
+            &'a mut self,
+            frame: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            let v = frame.to_vec();
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                if v.is_empty() || v[0] < 0x08 {
+                    return Ok(());
+                }
+                if let Some(req) = SfuRequest::decode(&v)? {
+                    let _ = tx.send(req);
+                }
+                Ok(())
+            })
+        }
+        fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+    impl Connector for TcpStormConnector {
+        fn connect<'a>(
+            &'a self,
+            _target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            let created = Arc::clone(&self.created);
+            let dropped = Arc::clone(&self.dropped);
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(req) = req_rx.recv().await {
+                    if matches!(req, SfuRequest::Attach(_)) {
+                        let mut buf = Vec::new();
+                        attached_ev(1, 1, b"tcp-storm")
+                            .encode_frame_into(&mut buf)
+                            .unwrap();
+                        if ev_tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            Box::pin(async move {
+                created.fetch_add(1, Ordering::AcqRel);
+                Ok((
+                    ReliableLink {
+                        transport: "tcp",
+                        reader: Box::new(MockReader { rx: ev_rx }),
+                        writer: Box::new(TcpStormWriter {
+                            tx: req_tx,
+                            dropped,
+                        }),
+                    },
+                    None,
+                ))
+            })
+        }
+    }
+
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let listener = Arc::new(RecordingListener::default());
+    let mut cfg = ClientConfig::new(
+        "sfu1:443",
+        "default:tcp-storm",
+        Arc::new(TcpStormConnector {
+            created: Arc::clone(&created),
+            dropped: Arc::clone(&dropped),
+        }),
+    );
+    cfg.tokens = Some(Arc::new(FixedTokens::new("ts")));
+    cfg.listener = Some(listener.clone());
+    let client = Client::new(cfg);
+    client.join().await.unwrap();
+
+    let mut set = tokio::task::JoinSet::new();
+    for worker in 0..12u32 {
+        let c = client.clone();
+        set.spawn(async move {
+            let rtp = [0x80u8, 111, 0, 1, 0, 0, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd];
+            for iter in 0..35u32 {
+                match (worker + iter) % 7 {
+                    0 => {
+                        let f = c.publish(vec![Track {
+                            track_id: (iter % 4) + 1,
+                            track_type: TrackType::Audio,
+                            ..Default::default()
+                        }]);
+                        if iter % 2 == 0 {
+                            let _ = tokio::time::timeout(Duration::from_micros(50), f).await;
+                        } else {
+                            let _ = f.await;
+                        }
+                    }
+                    1 => {
+                        let f = c.subscribe(vec![TrackSubscription {
+                            participant_id: (iter % 6) + 1,
+                            track_id: 1,
+                            ..Default::default()
+                        }]);
+                        if iter % 2 == 0 {
+                            let _ = tokio::time::timeout(Duration::from_micros(50), f).await;
+                        } else {
+                            let _ = f.await;
+                        }
+                    }
+                    2 => {
+                        let f = c.send_event("ev.reliable", b"payload");
+                        if iter % 2 == 0 {
+                            let _ = tokio::time::timeout(Duration::from_micros(50), f).await;
+                        } else {
+                            let _ = f.await;
+                        }
+                    }
+                    3 => {
+                        let _ = c.send_unreliable_event("ev.fast", b"u");
+                    }
+                    4 => {
+                        let _ = c.send_rtp(&rtp);
+                    }
+                    5 => {
+                        c.network_changed();
+                    }
+                    _ => {
+                        let _ = c.snapshot();
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+
+    tokio::task::yield_now().await;
+    client.leave(None).await.unwrap();
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(5), set.join_next())
+        .await
+        .unwrap()
+    {
+        res.unwrap();
+    }
+    assert_eq!(client.state(), ClientState::Closed);
+    assert_eq!(listener.close_count.load(Ordering::Acquire), 1);
+    drop(client);
+    let total_created = created.load(Ordering::Acquire);
+    assert!(total_created >= 1);
+    wait_for("all tcp storm writers dropped", || {
+        dropped.load(Ordering::Acquire) == total_created
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stress_rapid_migration_under_unreliable_event_and_rtp_traffic() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct HopConnector {
+        created: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+        hops: Mutex<Vec<mpsc::UnboundedSender<Result<Vec<u8>, SignalError>>>>,
+    }
+    struct HopWriter {
+        tx: mpsc::UnboundedSender<SfuRequest>,
+        dropped: Arc<AtomicUsize>,
+    }
+    impl Drop for HopWriter {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl ReliableWriter for HopWriter {
+        fn write_frame<'a>(
+            &'a mut self,
+            frame: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            let v = frame.to_vec();
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                if v.is_empty() || v[0] < 0x08 {
+                    return Ok(());
+                }
+                if let Some(req) = SfuRequest::decode(&v)? {
+                    let _ = tx.send(req);
+                }
+                Ok(())
+            })
+        }
+        fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+    impl Connector for HopConnector {
+        fn connect<'a>(
+            &'a self,
+            target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            let created = Arc::clone(&self.created);
+            let dropped = Arc::clone(&self.dropped);
+            let hop_idx = self.hops.lock().unwrap().len() as u32;
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (req_tx, mut req_rx) = mpsc::unbounded_channel();
+            self.hops.lock().unwrap().push(ev_tx.clone());
+            let target_s = target.to_string();
+            tokio::spawn(async move {
+                while let Some(req) = req_rx.recv().await {
+                    if matches!(req, SfuRequest::Attach(_)) {
+                        let mut buf = Vec::new();
+                        attached_ev(
+                            hop_idx + 1,
+                            1,
+                            format!("hop-{hop_idx}-{target_s}").as_bytes(),
+                        )
+                        .encode_frame_into(&mut buf)
+                        .unwrap();
+                        if ev_tx.send(Ok(buf)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            Box::pin(async move {
+                created.fetch_add(1, Ordering::AcqRel);
+                Ok((
+                    ReliableLink {
+                        transport: "tcp",
+                        reader: Box::new(MockReader { rx: ev_rx }),
+                        writer: Box::new(HopWriter {
+                            tx: req_tx,
+                            dropped,
+                        }),
+                    },
+                    None,
+                ))
+            })
+        }
+    }
+
+    let created = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let conn = Arc::new(HopConnector {
+        created: Arc::clone(&created),
+        dropped: Arc::clone(&dropped),
+        hops: Mutex::new(Vec::new()),
+    });
+    struct HopListener {
+        attached_gens: Mutex<Vec<u32>>,
+        custom_events: Mutex<Vec<CustomEvent>>,
+    }
+    impl Listener for HopListener {
+        fn on_attached(&self, info: AttachedInfo) {
+            self.attached_gens.lock().unwrap().push(info.generation);
+        }
+        fn on_custom_event(&self, ev: CustomEvent) {
+            self.custom_events.lock().unwrap().push(ev);
+        }
+    }
+
+    let sink = GenMediaSink::new();
+    let listener = Arc::new(HopListener {
+        attached_gens: Mutex::new(Vec::new()),
+        custom_events: Mutex::new(Vec::new()),
+    });
+    let mut cfg = ClientConfig::new("sfu0:443", "default:rapid-mig", conn.clone());
+    cfg.tokens = Some(Arc::new(FixedTokens::new("rm")));
+    cfg.listener = Some(listener.clone());
+    let client = Client::new(cfg);
+    client.set_media_sink(Some(sink.clone()));
+    client.join().await.unwrap();
+
+    let push_rtp = |hop: usize, marker: u8| {
+        if let Some(tx) = conn.hops.lock().unwrap().get(hop) {
+            let mut frame = vec![
+                FLOW_RTP as u8,
+                0x80,
+                111,
+                0,
+                marker,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                1,
+                marker,
+            ];
+            frame.extend_from_slice(b"pcm");
+            let _ = tx.send(Ok(frame));
+        }
+    };
+    let push_custom = |hop: usize, name: &str| {
+        if let Some(tx) = conn.hops.lock().unwrap().get(hop) {
+            let mut ev_raw = Vec::new();
+            SfuEvent::CustomEvent(CustomEvent {
+                name: name.to_string(),
+                data: vec![hop as u8],
+            })
+            .encode_frame_into(&mut ev_raw)
+            .unwrap();
+            let mut frame = Vec::with_capacity(1 + ev_raw.len());
+            frame.push(FLOW_EPHEMERAL as u8);
+            frame.extend_from_slice(&ev_raw);
+            let _ = tx.send(Ok(frame));
+        }
+    };
+
+    for hop in 1..=4usize {
+        // Send outbound traffic right across the migration boundary.
+        let _ = client.send_unreliable_event("tick", &[hop as u8]);
+        let _ = client.send_rtp(&[0x80, 111, 0, hop as u8, 0, 0, 0, 1, 1, 2, 3, 4]);
+        push_rtp(hop - 1, hop as u8);
+        push_custom(hop - 1, "old_hop");
+
+        // Trigger SFU migration to the next host.
+        if let Some(tx) = conn.hops.lock().unwrap().get(hop - 1) {
+            let mut raw = Vec::new();
+            SfuEvent::Migrate(Migrate {
+                url: format!("wss://sfu{hop}.example/signal/v2"),
+                resume_token: format!("tok-{hop}").into_bytes(),
+                deadline_ms: 5_000,
+                reason: GoAwayReason::Rebalance,
+            })
+            .encode_frame_into(&mut raw)
+            .unwrap();
+            let _ = tx.send(Ok(raw));
+        }
+        wait_for("hop migration attached", || {
+            conn.hops.lock().unwrap().len() > hop
+                && listener.attached_gens.lock().unwrap().len() > hop
+        })
+        .await;
+
+        // Inject a late RTP packet on the previous hop; its generation must stay older.
+        push_rtp(hop - 1, 0xf0 + hop as u8);
+        push_rtp(hop, 0x80 + hop as u8);
+        push_custom(hop, "new_hop");
+    }
+
+    wait_for("new_hop custom events received", || {
+        listener
+            .custom_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.name == "new_hop")
+            .count()
+            == 4
+    })
+    .await;
+
+    let attached_gens = listener.attached_gens.lock().unwrap().clone();
+    assert_eq!(attached_gens.len(), 5);
+    assert!(
+        attached_gens.windows(2).all(|w| w[0] < w[1]),
+        "attached generations must be strictly monotonic: {attached_gens:?}"
+    );
+    let sink_gens = sink.gens.lock().unwrap().clone();
+    assert!(
+        sink_gens.windows(2).all(|w| w[0] <= w[1]),
+        "sink generations must be monotonic: {sink_gens:?}"
+    );
+    let latest_gen = *attached_gens.last().unwrap();
+    for (g, pkt) in sink.rtp.lock().unwrap().iter() {
+        if let Some(&marker) = pkt.get(3) {
+            if (0xf1..=0xf4).contains(&marker) {
+                assert!(
+                    *g < latest_gen,
+                    "stale hop packet marker={marker:#x} leaked onto latest gen {latest_gen}"
+                );
+            }
+        }
+    }
+
+    client.leave(None).await.unwrap();
+    drop(client);
+    let total_created = created.load(Ordering::Acquire);
+    assert_eq!(total_created, 5);
+    wait_for("all hop writers dropped", || {
+        dropped.load(Ordering::Acquire) == total_created
+    })
+    .await;
 }
