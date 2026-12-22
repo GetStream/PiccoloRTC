@@ -98,8 +98,8 @@ publishing {
             version = project.version.toString()
             afterEvaluate { from(components["release"]) }
             pom {
-                name.set("quic-audio")
-                description.set("quic-audio lite client for Android: QUIC / TLS-TCP audio with libopus")
+                name.set("PiccoloRTC")
+                description.set("PiccoloRTC Signal v2 client for Android: QUIC / TLS-TCP / WSS signaling and media with plain libopus")
             }
         }
     }

@@ -74,8 +74,10 @@ class FileAudio(private val io: AudioIO, private val samples: FloatArray) {
             while (off + 8 <= bytes.size) {
                 val id = String(bytes, off, 4)
                 val len = b.getInt(off + 4)
+                require(len >= 0) { "invalid WAV chunk length: $len" }
                 val body = off + 8
                 if (id == "fmt ") {
+                    require(len >= 16 && body + 16 <= bytes.size) { "truncated WAV fmt chunk" }
                     fmt = b.getShort(body).toInt() and 0xffff
                     channels = b.getShort(body + 2).toInt()
                     rate = b.getInt(body + 4)
@@ -89,7 +91,9 @@ class FileAudio(private val io: AudioIO, private val samples: FloatArray) {
                         else -> throw IllegalArgumentException("unsupported WAV format $fmt/$bits")
                     }
                 }
-                off = body + len + (len and 1)
+                val next = body.toLong() + len.toLong() + (len and 1)
+                if (next > bytes.size.toLong()) break
+                off = next.toInt()
             }
             throw IllegalArgumentException("no data chunk")
         }

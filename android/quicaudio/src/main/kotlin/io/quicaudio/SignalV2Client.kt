@@ -414,7 +414,11 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
             )
             "custom_event" -> {
                 val b64 = obj.optString("data_b64")
-                val data = if (b64.isEmpty()) ByteArray(0) else Base64.decode(b64, Base64.DEFAULT)
+                val data = if (b64.isEmpty()) {
+                    ByteArray(0)
+                } else {
+                    runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
+                }
                 SignalV2Event.CustomEvent(
                     name = obj.optString("name"),
                     data = data,
@@ -460,7 +464,18 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
             } ?: break
             val (gen, event) = next
             if (lifecycleGen.get() != gen) continue
-            listener?.onEvent(event)
+            try {
+                listener?.onEvent(event)
+            } catch (t: Throwable) {
+                synchronized(pendingEvents) {
+                    if (pendingEvents.isEmpty()) {
+                        drainScheduled.set(false)
+                    } else {
+                        main.post(::drainPendingEvents)
+                    }
+                }
+                throw t
+            }
         }
     }
 
@@ -530,14 +545,20 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
     }
 
     override fun pushCapture(pcm: FloatArray, n: Int): Int {
+        if (n < 0 || n > pcm.size) {
+            throw IndexOutOfBoundsException("n=$n out of bounds for pcm.size=${pcm.size}")
+        }
         val h = handle
         return if (h != 0L) SignalV2Bridge.nativePushCapture(h, pcm, n) else 0
     }
 
     override fun pullRender(out: FloatArray, n: Int): Int {
+        if (n < 0 || n > out.size) {
+            throw IndexOutOfBoundsException("n=$n out of bounds for out.size=${out.size}")
+        }
         val h = handle
         if (h == 0L) {
-            out.fill(0f, 0, n.coerceIn(0, out.size))
+            out.fill(0f, 0, n)
             return 0
         }
         return SignalV2Bridge.nativePullRender(h, out, n)
@@ -558,7 +579,7 @@ class SignalV2Client(private val config: SignalV2Config) : AudioIO, AutoCloseabl
     /** Resolve an inbound RTP/RTX SSRC and payload type to a typed [TrackRoute], or null. */
     fun resolveSsrc(ssrc: Int, payloadType: Int = 111): TrackRoute? {
         val h = handle
-        if (h == 0L) return null
+        if (h == 0L || payloadType !in 0..127) return null
         val raw = SignalV2Bridge.nativeResolveSsrcMediaJson(h, ssrc, payloadType) ?: return null
         if (raw == "null") return null
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null

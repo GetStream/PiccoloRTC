@@ -100,3 +100,144 @@ pub fn roots_from_pem(pem: &[u8]) -> anyhow::Result<Arc<rustls::RootCertStore>> 
     anyhow::ensure!(!roots.is_empty(), "no CA certificate in PEM");
     Ok(Arc::new(roots))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_frame(frame_idx: usize) -> Vec<f32> {
+        let base = frame_idx * 960;
+        (0..960)
+            .map(|i| {
+                let t = (base + i) as f32 / 48_000.0;
+                // Voiced-like multi-harmonic signal so libopus selects SILK/hybrid with LBRR.
+                0.28 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                    + 0.14 * (2.0 * std::f32::consts::PI * 360.0 * t).sin()
+                    + 0.07 * (2.0 * std::f32::consts::PI * 540.0 * t).sin()
+            })
+            .collect()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        (sum_sq / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn opus_codec_encode_decode_roundtrip_and_close() {
+        let mut c = OpusCodec::new(24_000).unwrap();
+        let mut pkt = vec![0u8; 1276];
+        let mut out = vec![0f32; 960];
+
+        // Track not yet opened: decode/conceal/fec must return false.
+        assert!(!c.decode(7, None, &mut out));
+        let pcm = test_frame(0);
+        let n = c.encode(&pcm, &mut pkt).unwrap();
+        assert!(n > 2);
+        assert!(!c.decode(7, Some(&pkt[..n]), &mut out));
+
+        // Open, decode, verify non-zero finite audio.
+        c.open(7);
+        assert!(c.decode(7, Some(&pkt[..n]), &mut out));
+        assert!(out.iter().all(|s| s.is_finite()));
+
+        // Warm up decoder across a few frames so energy is present.
+        let mut max_rms = rms(&out);
+        for idx in 1..6 {
+            let n = c.encode(&test_frame(idx), &mut pkt).unwrap();
+            assert!(c.decode(7, Some(&pkt[..n]), &mut out));
+            max_rms = max_rms.max(rms(&out));
+        }
+        assert!(
+            max_rms > 0.05,
+            "expected audible decoded signal, got rms={max_rms}"
+        );
+
+        // Invalid output buffer length rejected gracefully.
+        assert!(!c.decode(7, Some(&pkt[..n]), &mut []));
+
+        // Close removes decoder state.
+        c.close(7);
+        assert!(!c.decode(7, Some(&pkt[..n]), &mut out));
+        assert!(!c.decode(7, None, &mut out));
+        assert!(!c.decode_fec(7, &pkt[..n], &mut out));
+    }
+
+    #[test]
+    fn opus_codec_plc_concealment() {
+        let mut c = OpusCodec::new(24_000).unwrap();
+        c.open(1);
+        let mut pkt = vec![0u8; 1276];
+        let mut out = vec![0f32; 960];
+
+        for idx in 0..5 {
+            let n = c.encode(&test_frame(idx), &mut pkt).unwrap();
+            assert!(c.decode(1, Some(&pkt[..n]), &mut out));
+        }
+        out.fill(0.0);
+        assert!(c.decode(1, None, &mut out));
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(rms(&out) > 0.001, "expected non-silent PLC output");
+    }
+
+    #[test]
+    fn opus_codec_inband_fec_and_decode_gap() {
+        let mut c = OpusCodec::new(24_000).unwrap();
+        c.set_loss_hint(25);
+        // Values above 50 clamp safely without error.
+        c.set_loss_hint(100);
+        c.open(42);
+
+        let mut packets = Vec::new();
+        for idx in 0..24 {
+            let mut pkt = vec![0u8; 1276];
+            let n = c.encode(&test_frame(idx), &mut pkt).unwrap();
+            pkt.truncate(n);
+            packets.push(pkt);
+        }
+
+        // Prime decoder on the first packet, then probe decode_gap on subsequent packets.
+        let mut out = vec![0f32; 960];
+        assert!(c.decode(42, Some(&packets[0]), &mut out));
+        let mut recovered_fec = false;
+        for pkt in &packets[1..] {
+            // Non-960 distances never trigger 1-frame in-band FEC.
+            assert!(!c.decode_gap(42, pkt, 480, &mut out));
+            assert!(!c.decode_gap(42, pkt, 1920, &mut out));
+            if c.decode_gap(42, pkt, 960, &mut out) {
+                assert!(out.iter().all(|s| s.is_finite()));
+                recovered_fec = true;
+                break;
+            }
+            assert!(c.decode(42, Some(pkt), &mut out));
+        }
+        assert!(
+            recovered_fec,
+            "expected at least one packet with in-band FEC (LBRR)"
+        );
+    }
+
+    #[test]
+    fn roots_from_pem_valid_empty_and_invalid() {
+        assert!(roots_from_pem(b"").is_err());
+        assert!(roots_from_pem(b"   \n\t  ").is_err());
+        assert!(roots_from_pem(b"not a pem certificate").is_err());
+        assert!(roots_from_pem(
+            b"-----BEGIN CERTIFICATE-----\n!!!corrupt!!!\n-----END CERTIFICATE-----\n"
+        )
+        .is_err());
+
+        let ca_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/certs/ca.pem");
+        if let Ok(ca) = std::fs::read(ca_path) {
+            let store = roots_from_pem(&ca).unwrap();
+            assert!(!store.is_empty());
+
+            // Valid cert followed by corrupt PEM block must fail closed.
+            let mut mixed = ca;
+            mixed.extend_from_slice(
+                b"\n-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
+            );
+            assert!(roots_from_pem(&mixed).is_err());
+        }
+    }
+}

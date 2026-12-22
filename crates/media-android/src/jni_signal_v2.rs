@@ -1,5 +1,5 @@
 //! Poll-only JNI entry points for `io.quicaudio.SignalV2Bridge` (Kotlin, in the AAR).
-//! Matches `crates/media-android/src/jni.rs`: no callbacks into Java and no thread attaching.
+//! Poll-only: no callbacks into Java and no thread attaching.
 //! Handles live in a registry so calls racing `nativeDestroy` safely become no-ops; panics
 //! are caught at the boundary and turned into Java exceptions or safe fallbacks.
 use std::collections::HashMap;
@@ -89,6 +89,9 @@ pub extern "system" fn Java_io_quicaudio_SignalV2Bridge_nativeCreate<'l>(
         let unified_session_id =
             string_checked(&mut env, &unified_session_id, "unifiedSessionId")?.unwrap_or_default();
         let initial_token = string_checked(&mut env, &initial_token, "initialToken")?;
+        if env.exception_check().unwrap_or(false) {
+            anyhow::bail!("pending Java exception before reading 'caPem'");
+        }
         let ca_pem = if ca_pem.is_null() {
             Vec::new()
         } else {
@@ -260,6 +263,12 @@ pub extern "system" fn Java_io_quicaudio_SignalV2Bridge_nativeSendEvent<'l>(
         if env.exception_check().unwrap_or(false) || data.is_null() {
             return Err(SignalV2Error::InvalidArgument("data is required".into()).into());
         }
+        let data_len = env
+            .get_array_length(&data)
+            .map_err(|e| SignalV2Error::InvalidArgument(format!("invalid data: {e}")))?;
+        if data_len < 0 || data_len as usize > media_signal::MAX_CUSTOM_EVENT_DATA {
+            return Err(SignalV2Error::InvalidArgument("invalid custom event".into()).into());
+        }
         let bytes = env
             .convert_byte_array(&data)
             .map_err(|e| SignalV2Error::InvalidArgument(format!("invalid data: {e}")))?;
@@ -297,6 +306,12 @@ pub extern "system" fn Java_io_quicaudio_SignalV2Bridge_nativeSendUnreliableEven
             .ok_or_else(|| SignalV2Error::InvalidArgument("name is required".into()))?;
         if env.exception_check().unwrap_or(false) || data.is_null() {
             return Err(SignalV2Error::InvalidArgument("data is required".into()).into());
+        }
+        let data_len = env
+            .get_array_length(&data)
+            .map_err(|e| SignalV2Error::InvalidArgument(format!("invalid data: {e}")))?;
+        if data_len < 0 || data_len as usize > media_signal::MAX_UNRELIABLE_CUSTOM_EVENT_DATA {
+            return Err(SignalV2Error::InvalidArgument("invalid custom event".into()).into());
         }
         let bytes = env
             .convert_byte_array(&data)
@@ -577,7 +592,10 @@ pub extern "system" fn Java_io_quicaudio_SignalV2Bridge_nativeResolveSsrcMediaJs
     payload_type: jint,
 ) -> jstring {
     guard(std::ptr::null_mut(), || {
-        let pt = payload_type.clamp(0, 127) as u8;
+        if !(0..=127).contains(&payload_type) {
+            return new_jstring(&mut env, "null");
+        }
+        let pt = payload_type as u8;
         let s = get(h)
             .map(|c| c.resolve_ssrc_media_json(ssrc as u32, pt))
             .unwrap_or_else(|| "null".into());

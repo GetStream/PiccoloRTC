@@ -21,11 +21,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::codec::{roots_from_pem, Codec, OpusCodec};
 use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::mixer::Mixer;
 use media_base::packetizer::Packetizer;
 use media_base::{FRAME_SAMPLES, SAMPLE_RATE};
-use crate::codec::{roots_from_pem, Codec, OpusCodec};
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
 use media_signal::{
     parse_connector_target, validate_custom_event, validate_publish_tracks, validate_subscriptions,
@@ -3693,7 +3693,7 @@ mod tests {
         c.e2ee = false;
         c.call_cid = "".into();
         assert!(SignalV2Host::new(c.clone()).is_err());
-        c.call_cid = "default:room".into();
+        c.call_cid = "default:call".into();
         c.ca_pem = b"not-a-valid-pem".to_vec();
         assert!(SignalV2Host::new(c.clone()).is_err());
         if let Ok(ca) = std::fs::read(concat!(
@@ -5548,5 +5548,88 @@ mod tests {
         assert_eq!(eph_ev["data_b64"], "Zm8=");
 
         host.close();
+    }
+
+    #[test]
+    fn concurrent_events_network_changed_and_leave() {
+        let conn = Arc::new(TunnelMockConnector::new("tcp"));
+        let mut srv = conn.push("wss://sfu.example:4433");
+        let host = Arc::new(
+            SignalV2Host::new_with_connector(test_cfg("wss://sfu.example:4433", Some("jwt")), conn)
+                .unwrap(),
+        );
+        host.join();
+        let SfuRequest::Attach(_) = wait_req(&mut srv.req_rx) else {
+            panic!("expected Attach");
+        };
+        attach_ok_tunnel(&srv, 0x1122_3344);
+        wait_event(&host, Duration::from_secs(2), |v| v["type"] == "attached");
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let h = Arc::clone(&host);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    let payload = format!("rel-{i}-{j}");
+                    match h.send_event("ev.rel", payload.as_bytes()) {
+                        Ok(()) | Err(SignalV2Error::State(_)) => {}
+                        Err(e) => panic!("unexpected reliable event error: {e}"),
+                    }
+                }
+            }));
+        }
+        for i in 0..4 {
+            let h = Arc::clone(&host);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    let payload = format!("unrel-{i}-{j}");
+                    match h.send_unreliable_event("ev.unrel", payload.as_bytes()) {
+                        Ok(_) | Err(SignalV2Error::State(_)) => {}
+                        Err(e) => panic!("unexpected unreliable event error: {e}"),
+                    }
+                }
+            }));
+        }
+        {
+            let h = Arc::clone(&host);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    h.network_changed();
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        {
+            let h = Arc::clone(&host);
+            handles.push(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                h.leave();
+            }));
+        }
+
+        for t in handles {
+            t.join().expect("concurrent worker thread panicked");
+        }
+
+        // Host worker must terminate cleanly after concurrent leave.
+        let start = Instant::now();
+        while !*host.done.done.lock().unwrap() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "worker thread did not exit after concurrent leave"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain reliable events emitted during handover/leave; queue must terminate cleanly.
+        let mut saw_closed = false;
+        while let Some(raw) = host.poll_event(Duration::from_millis(50)) {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["type"] == "closed" {
+                saw_closed = true;
+            }
+        }
+        assert!(saw_closed, "expected terminal closed event after leave");
+        assert!(host.poll_event(Duration::from_millis(50)).is_none());
+        host.leave(); // idempotent
     }
 }
