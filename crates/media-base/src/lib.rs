@@ -6,6 +6,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod delay;
 pub mod jitter;
 pub mod mixer;
 pub mod packetizer;

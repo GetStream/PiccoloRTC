@@ -40,27 +40,43 @@ fn pkt(seq: u64, ts_idx: u64) -> Packet {
     }
 }
 
+fn measure_allocs<F: FnOnce()>(f: F) -> usize {
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|c| c.set(true));
+    TRACKING.store(true, Ordering::SeqCst);
+    f();
+    TRACKING.store(false, Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|c| c.set(false));
+    ALLOC_COUNT.load(Ordering::SeqCst)
+}
+
 #[test]
-fn steady_state_pop_does_not_allocate() {
+fn steady_state_push_and_pop_do_not_allocate() {
     let mut jb = JitterBuffer::new(JitterConfig {
         max_packets: 64,
         ..JitterConfig::default()
     });
-    // Pre-fill transit_window past 15 entries so jitter_p95_ms() runs on every pop().
+    // Warm up delay histograms, reorder optimizer, and internal Vec buffer.
     let mut now = 0u64;
-    for i in 0..30u64 {
-        jb.push(pkt(i, i), now + (i % 3) * 5);
+    for i in 0..40u64 {
+        let jitter = if i % 7 == 0 { 25 } else { (i % 3) * 5 };
+        jb.push(pkt(i, i), now + jitter);
         let _ = jb.pop(now);
         now += 20;
     }
-    // Warm up buffer with a pre-built packet so pop() returns Frame without allocating.
-    let next = pkt(30, 30);
-    jb.push(next, now);
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACK_THIS_THREAD.with(|c| c.set(true));
-    TRACKING.store(true, Ordering::SeqCst);
-    let _ = jb.pop(now);
-    TRACKING.store(false, Ordering::SeqCst);
-    TRACK_THIS_THREAD.with(|c| c.set(false));
-    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 0);
+    // Pre-allocate packets outside the measured region (including a reordered pair).
+    let p1 = pkt(41, 41);
+    let p0 = pkt(40, 40);
+    let p2 = pkt(42, 42);
+    let p3 = pkt(43, 43);
+
+    let allocs = measure_allocs(|| {
+        jb.push(p1, now + 20);
+        jb.push(p0, now + 25);
+        jb.push(p2, now + 40);
+        let _ = jb.pop(now);
+        jb.push(p3, now + 60);
+        let _ = jb.pop(now + 20);
+    });
+    assert_eq!(allocs, 0, "steady-state push/pop allocated {allocs} times");
 }

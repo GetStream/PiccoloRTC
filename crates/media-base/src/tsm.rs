@@ -18,6 +18,10 @@ pub const MIN_PERIOD: usize = 120;
 pub const MAX_PERIOD: usize = 480;
 const DECIM: usize = 4;
 const MAX_FRAME: usize = 2 * MAX_PERIOD * 2; // 40 ms, the most `period` looks at
+/// Default cross-fade length for [`merge`]: 5 ms at 48 kHz.
+pub const MERGE_OVERLAP: usize = 240;
+/// Minimum signed squared correlation to phase-align a recovered frame with concealed audio.
+const MERGE_CORR_SQ: f32 = 0.5 * 0.5;
 /// Normalized correlation two adjacent periods need to be merged (compress) or
 /// repeated (expand). Squared, because the search compares squares.
 const VOICED_SQ: f32 = 0.85 * 0.85;
@@ -132,6 +136,81 @@ pub fn expand(x: &[f32], min_insert: usize, out: &mut Vec<f32>) -> usize {
     }
     out.extend_from_slice(&x[p..]);
     k * p
+}
+
+/// Phase-aligns the first real `decoded` frame after concealment/expand (`expanded` tail)
+/// using a decimated correlation search and cross-fades across [`MERGE_OVERLAP`] samples.
+/// Appends the merged frame to `out` and returns the samples skipped from `decoded` to
+/// align phase (0 if no strong periodic match was found).
+pub fn merge(expanded: &[f32], decoded: &[f32], out: &mut Vec<f32>) -> usize {
+    if decoded.is_empty() {
+        return 0;
+    }
+    if expanded.len() < 2 || decoded.len() < 2 {
+        out.extend_from_slice(decoded);
+        return 0;
+    }
+    let ov = MERGE_OVERLAP.min(expanded.len()).min(decoded.len());
+    let max_lag = MAX_PERIOD.min(decoded.len() - ov);
+    let mut best_lag = 0usize;
+
+    if ov >= DECIM * 4
+        && max_lag >= DECIM
+        && mean_sq(&expanded[..ov]) >= QUIET
+        && mean_sq(decoded) >= QUIET
+    {
+        let ov_d = ov / DECIM;
+        let dd_len = (ov + max_lag) / DECIM;
+        let mut de = [0f32; MERGE_OVERLAP / DECIM];
+        let mut dd = [0f32; (MERGE_OVERLAP + MAX_PERIOD) / DECIM];
+        for (i, v) in de[..ov_d].iter_mut().enumerate() {
+            *v = expanded[i * DECIM..(i + 1) * DECIM].iter().sum();
+        }
+        for (i, v) in dd[..dd_len].iter_mut().enumerate() {
+            *v = decoded[i * DECIM..(i + 1) * DECIM].iter().sum();
+        }
+        const MAX_Q: usize = MAX_PERIOD / DECIM + 1;
+        let max_q = (max_lag / DECIM).min(dd_len.saturating_sub(ov_d));
+        let mut c = [0f32; MAX_Q];
+        let mut best_c = f32::MIN;
+        for (q, slot) in c[..=max_q].iter_mut().enumerate() {
+            let v = corr_sq(&de[..ov_d], &dd[q..q + ov_d]);
+            *slot = v;
+            if v > best_c {
+                best_c = v;
+            }
+        }
+        if best_c >= MERGE_CORR_SQ {
+            let mut k = c[..=max_q]
+                .iter()
+                .position(|&v| v >= best_c * 0.9)
+                .unwrap_or(0);
+            while k < max_q && c[k + 1] > c[k] {
+                k += 1;
+            }
+            let lo = (k * DECIM).saturating_sub(DECIM - 1);
+            let hi = (k * DECIM + DECIM - 1).min(max_lag);
+            let mut refined_best = f32::MIN;
+            let mut refined_lag = 0usize;
+            for q in lo..=hi {
+                let v = corr_sq(&expanded[..ov], &decoded[q..q + ov]);
+                if v > refined_best {
+                    refined_best = v;
+                    refined_lag = q;
+                }
+            }
+            if refined_best >= MERGE_CORR_SQ {
+                best_lag = refined_lag;
+            }
+        }
+    }
+
+    for i in 0..ov {
+        let w = (i as f32 + 0.5) / ov as f32;
+        out.push(expanded[i] * (1.0 - w) + decoded[best_lag + i] * w);
+    }
+    out.extend_from_slice(&decoded[best_lag + ov..]);
+    best_lag
 }
 
 #[cfg(test)]
@@ -296,5 +375,59 @@ mod tests {
         let x = voiced(180.0, 960, 0);
         assert!(max_step(&out) <= max_step(&x) * 1.1);
         assert!(out.len() < 9600 && out.len() > 9600 - 5 * 480);
+    }
+
+    fn rms_sq(x: &[f32]) -> f32 {
+        mean_sq(x)
+    }
+
+    #[test]
+    fn merge_aligns_phase_across_pitches_and_offsets() {
+        for f0 in [110.0f32, 180.0, 260.0, 370.0] {
+            let p = (48_000.0 / f0) as usize;
+            let natural = voiced(f0, 960, 0);
+            let nat_step = max_step(&natural);
+            let nat_rms_sq = rms_sq(&natural[..MERGE_OVERLAP]);
+            for off in [0, p / 4, p / 2, (3 * p) / 4] {
+                let expanded = voiced(f0, MERGE_OVERLAP, 0);
+                let decoded = voiced(f0, 960, off);
+                let mut out = Vec::new();
+                let _lag = merge(&expanded, &decoded, &mut out);
+                assert!(max_step(&out) <= nat_step * 1.15, "f0={f0} off={off}");
+                assert!(
+                    rms_sq(&out[..MERGE_OVERLAP]) >= nat_rms_sq * 0.5625,
+                    "f0={f0} off={off} destructive phase dip"
+                );
+                assert_eq!(out[out.len() - 1], decoded[decoded.len() - 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn merge_handles_noise_silence_and_short_inputs() {
+        let mut out = Vec::new();
+        assert_eq!(merge(&[0.0; MERGE_OVERLAP], &[], &mut out), 0);
+        assert!(out.is_empty());
+
+        assert_eq!(merge(&[0.1], &[0.2, 0.3, 0.4], &mut out), 0);
+        assert_eq!(out, [0.2, 0.3, 0.4]);
+
+        out.clear();
+        let n1 = noise(MERGE_OVERLAP, 0.25, 11);
+        let n2 = noise(960, 0.25, 29);
+        let _ = merge(&n1, &n2, &mut out);
+        assert!(!out.is_empty());
+        assert_eq!(out[out.len() - 1], n2[n2.len() - 1]);
+
+        out.clear();
+        let q = [0.0; MERGE_OVERLAP];
+        let v = voiced(200.0, 960, 0);
+        assert_eq!(merge(&q, &v, &mut out), 0);
+        assert_eq!(out.len(), v.len());
+
+        out.clear();
+        let v_tail = voiced(200.0, MERGE_OVERLAP, 0);
+        assert_eq!(merge(&v_tail, &[0.0; 960], &mut out), 0);
+        assert_eq!(out.len(), 960);
     }
 }

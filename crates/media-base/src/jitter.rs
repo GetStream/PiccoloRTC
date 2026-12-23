@@ -9,14 +9,15 @@
 //!   numbers, or the stream paused after a DTX packet); no unbounded PLC;
 //! * `NotStarted` — nothing buffered yet.
 //!
-//! Delay adapts within [min, max]: the target follows the observed jitter (P95 of the
-//! per-packet arrival-vs-timestamp deviation over a sliding window). Playout re-anchors
-//! to the target at the start of each talkspurt; while talking, excess buffering beyond
-//! the target is trimmed one frame at a time. This also bounds sender/receiver clock drift.
+//! Delay adapts within [min, max]: the target tracks the observed jitter via a
+//! NetEq-style relative arrival delay histogram (97th percentile, exponential forgetting)
+//! paired with a reorder cost optimizer. Playout re-anchors to the target at the start
+//! of each talkspurt; while talking, excess buffering beyond the target is trimmed one
+//! frame at a time. This also bounds sender/receiver clock drift.
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::delay::DelayEstimator;
 use crate::FRAME_TS;
 
 #[derive(Debug, Clone)]
@@ -180,20 +181,20 @@ pub struct JitterBuffer {
     /// left none) would turn every slightly late packet into a loss for the rest of
     /// the call; the jitter estimate alone never adds margin back.
     grow: bool,
-    // jitter estimation: (arrival_ms, transit = arrival - ts) bounded by count and wall time.
-    transit_window: VecDeque<(u64, i64)>,
+    /// Bitmask of the last 64 played frames relative to `last_played_ts` (bit 0 = `last_played_ts`).
+    played_mask: u64,
+    /// Relative arrival delay histogram and reorder cost optimizer.
+    delay: DelayEstimator,
     pub stats: JitterStats,
 }
-
-const WINDOW: usize = 100; // cap by count (2 s at 50 pps)
-const WINDOW_MS: u64 = 2_000; // and by wall time so 3x bundled streams (16.7 pps) decay in 2 s instead of 6 s
 
 impl JitterBuffer {
     pub fn new(cfg: JitterConfig) -> Self {
         let target_ms = cfg.start_delay_ms;
+        let max_packets = cfg.max_packets;
         JitterBuffer {
             cfg,
-            buf: Frames::default(),
+            buf: Frames(Vec::with_capacity(max_packets)),
             next_ts: None,
             last_seq: None,
             last_played_ts: None,
@@ -205,18 +206,27 @@ impl JitterBuffer {
             floor_ms: 0,
             last_stretch_ms: None,
             grow: false,
-            transit_window: VecDeque::with_capacity(WINDOW),
+            played_mask: 0,
+            delay: DelayEstimator::new(),
             stats: JitterStats::default(),
         }
     }
 
     /// Forget everything (new source epoch, crypto reset, route change).
     pub fn reset(&mut self) {
-        let cfg = self.cfg.clone();
-        let (stats, floor) = (self.stats, self.floor_ms);
-        *self = JitterBuffer::new(cfg);
-        self.stats = stats;
-        self.floor_ms = floor;
+        self.buf.0.clear();
+        self.next_ts = None;
+        self.last_seq = None;
+        self.last_played_ts = None;
+        self.in_silence = true;
+        self.plc_run = 0;
+        self.held = 0;
+        self.started_at_ms = None;
+        self.target_ms = self.cfg.start_delay_ms;
+        self.last_stretch_ms = None;
+        self.grow = false;
+        self.played_mask = 0;
+        self.delay.reset();
     }
 
     /// Keep at least `ms` of playout delay, above `max_delay_ms` if need be (0 = none).
@@ -267,24 +277,37 @@ impl JitterBuffer {
         }
     }
 
+    fn was_played(&self, ts: u64) -> bool {
+        let Some(last) = self.last_played_ts else {
+            return false;
+        };
+        if ts > last {
+            return false;
+        }
+        let diff = last - ts;
+        if diff % FRAME_TS != 0 {
+            return false;
+        }
+        let bit = diff / FRAME_TS;
+        bit < 64 && (self.played_mask >> bit) & 1 != 0
+    }
+
     /// Insert a decrypted packet. `arrival_ms` is a local monotonic clock.
     pub fn push(&mut self, p: Packet, arrival_ms: u64) {
-        // Jitter: transit = arrival - media time (ms); P95 of transit - min(transit).
-        let transit = arrival_ms as i64 - (p.timestamp / 48) as i64;
-        while self.transit_window.len() == WINDOW
-            || self
-                .transit_window
-                .front()
-                .is_some_and(|&(t, _)| arrival_ms.saturating_sub(t) > WINDOW_MS)
-        {
-            self.transit_window.pop_front();
+        let is_dup = self.buf.contains_key(&p.timestamp) || self.was_played(p.timestamp);
+        let is_ancient = self
+            .last_played_ts
+            .is_some_and(|l| l.saturating_sub(p.timestamp) >= 64 * FRAME_TS);
+        if !is_dup && !is_ancient {
+            self.delay.observe(p.timestamp, arrival_ms);
         }
-        self.transit_window.push_back((arrival_ms, transit));
         // Only for a slot concealed after the last played frame: a copy of a frame that
         // already played (network duplicate, or a NACK resend after the original) says
         // nothing about the margin. Resends never get here: the NACK floor handles them.
         if self.next_ts.is_some()
             && !self.accepts(p.timestamp)
+            && !is_dup
+            && !is_ancient
             && self.last_played_ts.is_none_or(|l| p.timestamp > l)
         {
             self.grow = true;
@@ -357,36 +380,13 @@ impl JitterBuffer {
         }
     }
 
-    fn jitter_p95_ms(&self) -> u32 {
-        let n = self.transit_window.len();
-        if n < 5 {
-            return 0;
-        }
-        let min = self.transit_window.iter().map(|&(_, t)| t).min().unwrap();
-        let mut scratch = [0i64; WINDOW];
-        let count = n.min(WINDOW);
-        for (slot, &(_, t)) in scratch[..count].iter_mut().zip(self.transit_window.iter()) {
-            *slot = t - min;
-        }
-        let d = &mut scratch[..count];
-        // Insertion sort: WINDOW is 100 (≤ ~5k swaps), and the generic slice sort costs
-        // ~2 KB of code in the size-constrained build.
-        for i in 1..d.len() {
-            let mut j = i;
-            while j > 0 && d[j - 1] > d[j] {
-                d.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-        d[(d.len() * 95 / 100).min(d.len() - 1)] as u32
-    }
-
     fn update_target(&mut self) {
-        let t = if self.transit_window.len() < 15 {
-            self.cfg.start_delay_ms // not enough evidence yet
-        } else {
-            (self.jitter_p95_ms() + 20).clamp(self.cfg.min_delay_ms, self.cfg.max_delay_ms)
-        };
+        let t = self
+            .delay
+            .estimate_ms()
+            .map_or(self.cfg.start_delay_ms, |est| {
+                (est + 20).clamp(self.cfg.min_delay_ms, self.cfg.max_delay_ms)
+            });
         self.target_ms = t.max(self.floor_ms);
     }
 
@@ -566,6 +566,18 @@ impl JitterBuffer {
         let p = self.buf.remove(&ts).unwrap();
         self.next_ts = Some(ts + FRAME_TS);
         self.last_seq = Some(p.ext_seq);
+        if let Some(prev) = self.last_played_ts {
+            if ts > prev {
+                let shift = (ts - prev) / FRAME_TS;
+                self.played_mask = if shift >= 64 {
+                    1
+                } else {
+                    (self.played_mask << shift) | 1
+                };
+            }
+        } else {
+            self.played_mask = 1;
+        }
         self.last_played_ts = Some(ts);
         self.plc_run = 0;
         self.unhold();
