@@ -197,8 +197,27 @@ func PackREDMultiInto(
 	prev []REDBlock,
 	currPayload []byte,
 ) ([]byte, bool) {
+	return PackREDMultiIntoCap(dst, redPT, primaryPT, marker, seq, ts, ssrc, prev, currPayload, MaxRTPDatagram)
+}
+
+// PackREDMultiIntoCap is like PackREDMultiInto but caps the encoded packet length
+// to maxBytes (clamped to MaxRTPDatagram when <= 0 or > MaxRTPDatagram), shedding
+// oldest redundant blocks until the packet fits or returning (nil, false).
+func PackREDMultiIntoCap(
+	dst []byte,
+	redPT, primaryPT uint8,
+	marker bool,
+	seq uint16,
+	ts, ssrc uint32,
+	prev []REDBlock,
+	currPayload []byte,
+	maxBytes int,
+) ([]byte, bool) {
 	if redPT > 0x7f || primaryPT > 0x7f || len(currPayload) == 0 {
 		return nil, false
+	}
+	if maxBytes <= 0 || maxBytes > MaxRTPDatagram {
+		maxBytes = MaxRTPDatagram
 	}
 	const maxRedundant = 3
 	start := 0
@@ -218,13 +237,16 @@ func PackREDMultiInto(
 			dataLen += len(b.Payload)
 		}
 		total = MinRTP + 4*len(chosen) + 1 + dataLen + len(currPayload)
-		if total <= MaxRTPDatagram {
+		if total <= maxBytes {
 			break
 		}
 		if len(chosen) == 0 {
 			return nil, false
 		}
 		chosen = chosen[1:]
+		if len(chosen) == 0 {
+			return nil, false
+		}
 	}
 	if cap(dst) < total {
 		dst = make([]byte, total)
@@ -373,14 +395,17 @@ const (
 	DefaultNackMaxPerBurst = 16
 	// DefaultNackMinInterval rate-limits consecutive Generic NACK bursts.
 	DefaultNackMinInterval = 20 * time.Millisecond
+	// defaultNackSeqRetryInterval rate-limits retransmissions requested per sequence number.
+	defaultNackSeqRetryInterval = 40 * time.Millisecond
 	// DefaultNackMaxRetries caps retransmissions requested per sequence number.
 	DefaultNackMaxRetries = 3
 )
 
 type nackSlot struct {
-	active  bool
-	seq     uint16
-	retries uint8
+	active   bool
+	seq      uint16
+	retries  uint8
+	lastSent time.Time
 }
 
 // NackTracker detects bounded RTP sequence gaps and emits rate-limited lists of
@@ -403,6 +428,13 @@ func (t *NackTracker) interval() time.Duration {
 	return DefaultNackMinInterval
 }
 
+func (t *NackTracker) seqRetryInterval() time.Duration {
+	if t.minInterval > 0 {
+		return t.minInterval
+	}
+	return defaultNackSeqRetryInterval
+}
+
 func (t *NackTracker) retriesLimit() uint8 {
 	if t.maxRetries > 0 {
 		return t.maxRetries
@@ -413,11 +445,18 @@ func (t *NackTracker) retriesLimit() uint8 {
 // RecordInto records a received primary sequence number and appends any missing
 // sequence numbers due for a Generic NACK burst to dst.
 func (t *NackTracker) RecordInto(dst []uint16, seq uint16, now time.Time) []uint16 {
+	t.Record(seq)
+	return t.CollectInto(dst, now)
+}
+
+// Record updates gap-tracking state for a received primary sequence number
+// without emitting NACKs.
+func (t *NackTracker) Record(seq uint16) {
 	if !t.initialized {
 		t.initialized = true
 		t.maxSeq = seq
 		t.bitmap = 1
-		return dst
+		return
 	}
 	diff := int16(seq - t.maxSeq)
 	if diff > 0 {
@@ -426,7 +465,7 @@ func (t *NackTracker) RecordInto(dst []uint16, seq uint16, now time.Time) []uint
 			t.initialized = true
 			t.maxSeq = seq
 			t.bitmap = 1
-			return dst
+			return
 		}
 		if diff > 1 {
 			missing := min(uint16(diff-1), DefaultNackWindow)
@@ -458,36 +497,67 @@ func (t *NackTracker) RecordInto(dst []uint16, seq uint16, now time.Time) []uint
 			t.initialized = true
 			t.maxSeq = seq
 			t.bitmap = 1
-			return dst
+			return
 		}
 		if ago < 64 {
 			t.bitmap |= uint64(1) << ago
 		}
 		t.MarkReceived(seq)
 	}
+}
 
+// CollectInto appends missing sequence numbers due for a Generic NACK burst
+// to dst, ordered oldest-first by RTP sequence number, honoring both the burst
+// minimum interval and per-sequence retry interval.
+func (t *NackTracker) CollectInto(dst []uint16, now time.Time) []uint16 {
+	if !t.initialized {
+		return dst
+	}
 	if !t.lastSent.IsZero() && now.Sub(t.lastSent) < t.interval() {
 		return dst
 	}
-	maxR := t.retriesLimit()
-	startLen := len(dst)
+	perSeq := t.seqRetryInterval()
+	var idxs [DefaultNackWindow]int
+	n := 0
 	for i := range t.slots {
-		if len(dst)-startLen >= DefaultNackMaxPerBurst {
-			break
-		}
 		slot := &t.slots[i]
 		if !slot.active {
 			continue
 		}
+		if !slot.lastSent.IsZero() && now.Sub(slot.lastSent) < perSeq {
+			continue
+		}
+		idxs[n] = i
+		n++
+	}
+	if n == 0 {
+		return dst
+	}
+	// Sort eligible slots oldest-first using wrap-safe signed 16-bit sequence delta.
+	for i := 1; i < n; i++ {
+		cur := idxs[i]
+		curSeq := t.slots[cur].seq
+		j := i - 1
+		for j >= 0 && int16(curSeq-t.slots[idxs[j]].seq) < 0 {
+			idxs[j+1] = idxs[j]
+			j--
+		}
+		idxs[j+1] = cur
+	}
+	if n > DefaultNackMaxPerBurst {
+		n = DefaultNackMaxPerBurst
+	}
+	maxR := t.retriesLimit()
+	for i := range n {
+		slot := &t.slots[idxs[i]]
 		dst = append(dst, slot.seq)
+		slot.lastSent = now
 		slot.retries++
 		if slot.retries >= maxR {
 			slot.active = false
 		}
 	}
-	if len(dst) > startLen {
-		t.lastSent = now
-	}
+	t.lastSent = now
 	return dst
 }
 

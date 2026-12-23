@@ -521,6 +521,7 @@ object PiccoloJniTest {
                 ),
             )
             checkTrue(call.audio.driver === mockDriver, "driver escape hatch")
+            checkTrue(mockDriver.inputMuted, "input starts muted until grants enable publishing")
             checkTrue(!call.audio.isOutputMuted && !mockDriver.outputMuted, "output starts unmuted")
             call.audio.setOutputMuted(true)
             checkTrue(call.audio.isOutputMuted && mockDriver.outputMuted, "output mute forwarded")
@@ -886,6 +887,7 @@ object PiccoloJniTest {
                     participants = listOf(pSelf, pVip2, pOther, pVip1),
                 )
                 call.handleEvent(CallEvent.StateUpdated(state))
+                call.awaitSubscriptionsForTest()
                 checkEq(
                     listOf("sess-vip1", "sess-vip2"),
                     call.lastSubscribedTargetsForTest?.map { it.sessionId },
@@ -895,10 +897,12 @@ object PiccoloJniTest {
 
                 // Unchanged state must not re-invoke subscribe.
                 call.handleEvent(CallEvent.StateUpdated(state))
+                call.awaitSubscriptionsForTest()
                 checkEq(1, call.subscribeCountForTest, "dedup skips unchanged subscription list")
 
                 // Mute one VIP locally.
                 call.audio.setParticipantMuted("sess-vip1", true)
+                call.awaitSubscriptionsForTest()
                 checkTrue(call.audio.isParticipantMuted("sess-vip1"), "participant marked muted")
                 checkEq(
                     listOf("sess-vip2"),
@@ -909,10 +913,12 @@ object PiccoloJniTest {
 
                 // Re-muting same participant is a no-op.
                 call.audio.setParticipantMuted("sess-vip1", true)
+                call.awaitSubscriptionsForTest()
                 checkEq(2, call.subscribeCountForTest, "duplicate mute does not re-subscribe")
 
                 // Unmute restores subscription.
                 call.audio.setParticipantMuted("sess-vip1", false)
+                call.awaitSubscriptionsForTest()
                 checkTrue(!call.audio.isParticipantMuted("sess-vip1"), "participant marked unmuted")
                 checkEq(
                     listOf("sess-vip1", "sess-vip2"),
@@ -924,7 +930,7 @@ object PiccoloJniTest {
                 call.close()
             }
 
-            // AutoSubscribePolicy.None never subscribes.
+            // AutoSubscribePolicy.None skips auto-subscribe, but still enforces setParticipantMuted.
             val noneCall = PiccoloCall(
                 PiccoloCallConfig(
                     url = "wss://sfu.example:4433",
@@ -937,11 +943,43 @@ object PiccoloJniTest {
             )
             try {
                 noneCall.handleEvent(
-                    CallEvent.StateUpdated(
-                        CallState(1, 1, false, 1, 0, emptyList(), listOf(makeParticipant(2, "s2", "vip-a"))),
+                    CallEvent.Attached(
+                        sessionId = "sess-self",
+                        selfParticipantId = 1,
+                        epoch = 1,
+                        startedAtUnix = 0,
+                        e2eeEnabled = false,
+                        generation = 1,
+                        url = "wss://sfu.example:4433",
+                        transport = "quic",
+                        mediaCapable = true,
+                        rawJson = "{}",
                     ),
                 )
+                noneCall.handleEvent(
+                    CallEvent.StateUpdated(
+                        CallState(
+                            1,
+                            1,
+                            false,
+                            2,
+                            0,
+                            emptyList(),
+                            listOf(makeParticipant(2, "s2", "vip-a"), makeParticipant(3, "s3", "vip-b")),
+                        ),
+                    ),
+                )
+                noneCall.awaitSubscriptionsForTest()
                 checkEq(0, noneCall.subscribeCountForTest, "AutoSubscribePolicy.None skips subscribe")
+
+                noneCall.audio.setParticipantMuted("s2", true)
+                noneCall.awaitSubscriptionsForTest()
+                checkEq(1, noneCall.subscribeCountForTest, "AutoSubscribePolicy.None updates subscribe on mute")
+                checkEq(
+                    listOf("s3"),
+                    noneCall.lastSubscribedTargetsForTest?.map { it.sessionId },
+                    "AutoSubscribePolicy.None excludes muted participant",
+                )
             } finally {
                 noneCall.close()
             }

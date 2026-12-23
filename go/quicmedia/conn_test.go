@@ -467,4 +467,25 @@ func TestMaxDatagramSize(t *testing.T) {
 	require.LessOrEqual(t, cliConn.MaxDatagramSize(), MaxRTPDatagram)
 	cliConn.recordDatagramErr(&quic.DatagramTooLargeError{MaxDatagramPayloadSize: 1024})
 	require.Equal(t, 1024, cliConn.MaxDatagramSize())
+	require.Equal(t, 1023, cliConn.MaxRTPSize())
+
+	// SendRTP rejects packets exceeding MaxRTPSize() synchronously and accepts exact fit.
+	tooBig := make([]byte, 1024)
+	tooBig[0] = 0x80
+	tooBig[1] = DefaultPayloadType
+	require.False(t, cliConn.SendRTP(tooBig))
+
+	exact := make([]byte, 1023)
+	exact[0] = 0x80
+	exact[1] = DefaultPayloadType
+	require.True(t, cliConn.SendRTP(exact))
+
+	// Tunnel mode keeps full MaxRTPDatagram.
+	tc := NewTunnelConn(context.Background(), func([]byte) bool { return true })
+	t.Cleanup(tc.Close)
+	require.Equal(t, MaxRTPDatagram, tc.MaxRTPSize())
+	maxPkt := make([]byte, MaxRTPDatagram)
+	maxPkt[0] = 0x80
+	maxPkt[1] = DefaultPayloadType
+	require.True(t, tc.SendRTP(maxPkt))
 }

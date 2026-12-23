@@ -268,13 +268,32 @@ impl JitterBuffer {
         }
     }
 
-    /// Buffered audio ahead of the playout point, in ms.
+    /// Buffered audio ahead of the playout point, in ms, stopping at the first
+    /// contiguous-sequence timestamp jump (DTX/mute boundary).
     pub fn level_ms(&self) -> u32 {
-        match (self.next_ts, self.buf.first_ts(), self.buf.last_ts()) {
-            (Some(n), _, Some(last)) if last + FRAME_TS > n => ((last + FRAME_TS - n) / 48) as u32,
-            (None, Some(first), Some(last)) => ((last + FRAME_TS - first) / 48) as u32,
-            _ => 0,
+        let (start, mut prev_seq, mut prev_ts) = match (self.next_ts, self.buf.first_ts()) {
+            (Some(n), _) => (n, self.last_seq, self.last_played_ts),
+            (None, Some(first)) => (first, None, None),
+            _ => return 0,
+        };
+        let mut end = start;
+        for p in &self.buf.0 {
+            if p.timestamp < start {
+                continue;
+            }
+            if let (Some(ps), Some(pts)) = (prev_seq, prev_ts) {
+                if p.ext_seq == ps + 1 && p.timestamp > pts + FRAME_TS {
+                    break;
+                }
+            }
+            end = p.timestamp + FRAME_TS;
+            prev_seq = Some(p.ext_seq);
+            prev_ts = Some(p.timestamp);
+            if p.dtx {
+                break;
+            }
         }
+        (end.saturating_sub(start) / 48) as u32
     }
 
     fn was_played(&self, ts: u64) -> bool {
@@ -480,14 +499,18 @@ impl JitterBuffer {
             }
             // Trim excess delay while talking: drop one frame if far above target (in
             // catch-up mode the caller compresses time instead).
-            if !self.catchup() && self.level_ms() > self.target_ms + 60 && self.buf.0.len() > 2 {
-                self.buf.remove(&next_ts);
+            if !self.catchup()
+                && self.level_ms() > self.target_ms + 60
+                && self.buf.0.len() > 2
+                && self.buf.contains_key(&(next_ts + FRAME_TS))
+            {
+                if let Some(removed) = self.buf.remove(&next_ts) {
+                    self.last_seq = Some(removed.ext_seq);
+                }
                 self.stats.trimmed += 1;
                 let n = next_ts + FRAME_TS;
                 self.next_ts = Some(n);
-                if self.buf.contains_key(&n) {
-                    return self.take(n);
-                }
+                return self.take(n);
             } else {
                 return self.take(next_ts);
             }
@@ -1188,5 +1211,104 @@ mod tests {
             "expected spike decay after 2s wall time, got target_ms={}",
             jb.target_ms()
         );
+    }
+
+    #[test]
+    fn burst_talkspurt_after_dtx_pause_does_not_resync_tail() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            min_delay_ms: 20,
+            max_delay_ms: 100,
+            start_delay_ms: 40,
+            ..JitterConfig::default()
+        });
+        // Prime and play frame 0 so next_ts = 1, last_seq = Some(0).
+        jb.push(pkt(0, 0), 0);
+        assert_eq!(jb.pop(0), Playout::NotStarted);
+        jb.push(pkt(1, 1), 20);
+        assert_eq!(jb.pop(20), Playout::NotStarted);
+        jb.push(pkt(2, 2), 40);
+        assert!(matches!(jb.pop(40), Playout::Frame(p) if p.ext_seq == 0));
+
+        // Burst-deliver talkspurt 1 tail (seq 3..5) plus talkspurt 2 (seq 6..9) after a
+        // 250+ ms contiguous-sequence DTX pause (14 frames = 280 ms jump).
+        for seq in 3..6u64 {
+            jb.push(pkt(seq, seq), 60);
+        }
+        for k in 0..4u64 {
+            jb.push(pkt(6 + k, 20 + k), 60);
+        }
+
+        // Talkspurt 1 tail must play in full without hard resync draining it.
+        assert!(jb.level_ms() <= 100, "level_ms={}", jb.level_ms());
+        let mut played_tail = Vec::new();
+        for t in 0..5u64 {
+            if let Playout::Frame(p) = jb.pop(60 + t * 20) {
+                played_tail.push(p.ext_seq);
+            }
+        }
+        assert_eq!(played_tail, vec![1, 2, 3, 4, 5]);
+        assert_eq!(jb.stats.resyncs, 0);
+        assert_eq!(jb.stats.lost, 0);
+        // After talkspurt 1 ends, the contiguous DTX jump re-anchors with Silence.
+        assert_eq!(jb.pop(160), Playout::Silence);
+        assert!(jb.next_ts.is_none());
+    }
+
+    #[test]
+    fn trim_requires_following_frame_and_keeps_last_seq_contiguous() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            min_delay_ms: 20,
+            max_delay_ms: 100,
+            start_delay_ms: 40,
+            ..JitterConfig::default()
+        });
+        // Prime and play frame 0 so next_ts = 1, last_seq = Some(0).
+        for i in 0..3u64 {
+            jb.push(pkt(i, i), i * 20);
+        }
+        assert!(matches!(jb.pop(40), Playout::Frame(p) if p.ext_seq == 0));
+
+        // Now place a loss gap right after frame 1 (frame 2 absent, frames 3..10 present)
+        // so level_ms() far exceeds target_ms + 60.
+        let mut jb2 = JitterBuffer::new(JitterConfig {
+            min_delay_ms: 20,
+            max_delay_ms: 100,
+            start_delay_ms: 40,
+            ..JitterConfig::default()
+        });
+        jb2.push(pkt(0, 0), 0);
+        jb2.push(pkt(1, 1), 20);
+        assert!(matches!(jb2.pop(40), Playout::Frame(p) if p.ext_seq == 0));
+        // Frame 2 is missing; frames 3..10 push level_ms well over target_ms + 60 (100 ms).
+        for seq in 3..10u64 {
+            jb2.push(pkt(seq, seq), 40);
+        }
+        assert!(jb2.level_ms() > jb2.target_ms() + 60);
+        assert_eq!(jb2.stats.trimmed, 0);
+        // Must play frame 1, NOT discard it and return Playout::Lost.
+        let out = jb2.pop(60);
+        assert!(
+            matches!(out, Playout::Frame(ref p) if p.ext_seq == 1),
+            "expected playable frame 1, got {out:?}"
+        );
+        assert_eq!(jb2.stats.trimmed, 0);
+        assert_eq!(jb2.last_seq, Some(1));
+
+        // Also verify when frame 2 IS present and trim fires, next playable frame plays
+        // and last_seq advances contiguously to the played frame.
+        jb.push(pkt(3, 3), 60);
+        jb.push(pkt(4, 4), 60);
+        jb.push(pkt(5, 5), 60);
+        jb.push(pkt(6, 6), 60);
+        jb.push(pkt(7, 7), 60);
+        jb.push(pkt(8, 8), 60);
+        assert!(jb.level_ms() > jb.target_ms() + 60);
+        let out = jb.pop(60);
+        assert!(
+            matches!(out, Playout::Frame(ref p) if p.ext_seq == 2),
+            "expected frame 2 after trimming frame 1, got {out:?}"
+        );
+        assert_eq!(jb.stats.trimmed, 1);
+        assert_eq!(jb.last_seq, Some(2));
     }
 }

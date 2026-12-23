@@ -1819,7 +1819,7 @@ impl AudioPipeline {
             }
         }
         let mut to_remove = Vec::new();
-        let mut to_rebind = Vec::new();
+        let mut to_rebind: Vec<(u32, u32, u32, Option<u32>)> = Vec::new();
         let mut to_reset = Vec::new();
         let snap_for_reconcile = client.snapshot();
         let session_of = |pid: u32| -> &str {
@@ -1844,7 +1844,7 @@ impl AudioPipeline {
                         .flatten();
                     if let Some((new_ssrc, rid, pid)) = rebound {
                         self.ssrc_alias.insert(new_ssrc, ssrc);
-                        to_rebind.push((ssrc, rid, pid));
+                        to_rebind.push((ssrc, rid, pid, Some(new_ssrc)));
                     } else if !(client.is_draining()
                         || self.draining_gen != 0 && snap_for_reconcile.participants.is_empty())
                     {
@@ -1859,7 +1859,7 @@ impl AudioPipeline {
                             && tr.session_key == new_sid
                             && tr.track_id == tid
                         {
-                            to_rebind.push((ssrc, rid, pid));
+                            to_rebind.push((ssrc, rid, pid, None));
                         } else {
                             to_reset.push((ssrc, rid, pid, tid));
                         }
@@ -1872,10 +1872,13 @@ impl AudioPipeline {
             self.rx_tracks.remove(&ssrc);
             self.ssrc_alias.retain(|_, v| *v != ssrc);
         }
-        for (ssrc, rid, pid) in to_rebind {
+        for (ssrc, rid, pid, new_ssrc) in to_rebind {
             if let Some(tr) = self.rx_tracks.get_mut(&ssrc) {
                 tr.receiver_id = rid;
                 tr.participant_id = pid;
+                if let Some(new_ssrc) = new_ssrc {
+                    tr.primary_ssrc = new_ssrc;
+                }
             }
         }
         for (ssrc, rid, pid, tid) in to_reset {
@@ -2166,14 +2169,14 @@ impl AudioPipeline {
         packet_samples: usize,
         arrival_ms: u64,
         kind: RxFrameKind,
-    ) -> bool {
+    ) -> (bool, u64) {
         let ext_seq = tr.seq_unwrap.unwrap(seq);
         let ext_ts = tr.ts_unwrap.unwrap(ts);
         let dtx = opus_silence(payload);
         if packet_samples != FRAME_SAMPLES && tr.var_jitter.is_none() {
             tr.promote_to_var_jitter(packet_samples);
         }
-        if let Some(vj) = tr.var_jitter.as_mut() {
+        let kept = if let Some(vj) = tr.var_jitter.as_mut() {
             let is_new = vj.next_ts.is_none_or(|n| ext_ts >= n) && !vj.buf.contains_key(&ext_ts);
             vj.push(
                 VarPacket {
@@ -2231,7 +2234,8 @@ impl AudioPipeline {
                 }
             }
             kept
-        }
+        };
+        (kept, ext_ts)
     }
 
     fn valid_opus_samples(payload: &[u8]) -> Option<usize> {
@@ -2250,11 +2254,11 @@ impl AudioPipeline {
         local_ssrc: u32,
         tr: &mut RxTrackState,
         fallback_ssrc: u32,
-        ref_pkt: (u16, u32),
+        ref_pkt: (u16, u64),
         now_ms: u64,
         client: &SigClient,
     ) {
-        let (ref_seq, ref_ts) = ref_pkt;
+        let (ref_seq, ref_ext_ts) = ref_pkt;
         let mut raw_seqs = [0u16; NACK_MAX_BATCH];
         let raw_n = tr.nack.collect_nacks(now_ms, &mut raw_seqs);
         if raw_n == 0 {
@@ -2266,9 +2270,9 @@ impl AudioPipeline {
             if tr.var_jitter.is_none() {
                 let back = ref_seq.wrapping_sub(miss_seq) as i16;
                 if back > 0 {
-                    let est_ts =
-                        ref_ts.wrapping_sub((back as u32).wrapping_mul(FRAME_SAMPLES as u32));
-                    if !tr.jitter.wants(est_ts as u64) {
+                    let est_ext_ts = ref_ext_ts
+                        .saturating_sub((back as u64).saturating_mul(FRAME_SAMPLES as u64));
+                    if !tr.jitter.wants(est_ext_ts) {
                         tr.nack.mark_received(miss_seq);
                         continue;
                     }
@@ -2401,7 +2405,7 @@ impl AudioPipeline {
             };
             tr.last_used_ms = now_ms;
             tr.nack.mark_received(osn);
-            let recovered = Self::push_rx_frame(
+            let (recovered, _) = Self::push_rx_frame(
                 tr,
                 osn,
                 hdr.timestamp,
@@ -2469,6 +2473,7 @@ impl AudioPipeline {
                     if pkt.generation == 0 || pkt.generation >= self.generation {
                         tr.receiver_id = route.receiver_id;
                         tr.participant_id = route.participant_id;
+                        tr.primary_ssrc = pkt.ssrc;
                     }
                     false
                 } else {
@@ -2528,7 +2533,7 @@ impl AudioPipeline {
                     let red_seq = pkt.seq.wrapping_sub(back);
                     let red_ts = pkt.ts.wrapping_sub(ts_offset as u32);
                     tr.nack.mark_received(red_seq);
-                    let recovered = Self::push_rx_frame(
+                    let (recovered, _) = Self::push_rx_frame(
                         tr,
                         red_seq,
                         red_ts,
@@ -2547,7 +2552,7 @@ impl AudioPipeline {
                 }
             }
         }
-        Self::push_rx_frame(
+        let (_, ref_ext_ts) = Self::push_rx_frame(
             tr,
             pkt.seq,
             pkt.ts,
@@ -2561,8 +2566,8 @@ impl AudioPipeline {
                 &mut self.nack_buf,
                 local_ssrc,
                 tr,
-                decoder_key,
-                (pkt.seq, pkt.ts),
+                pkt.ssrc,
+                (pkt.seq, ref_ext_ts),
                 now_ms,
                 client,
             );
@@ -3449,8 +3454,23 @@ async fn host_loop(
     let mut frame = vec![0f32; FRAME_SAMPLES];
     let mut joined = false;
     let mut explicit_publish = false;
+    let mut published_tracks: Option<Vec<Track>> = None;
     let mut next_pub_seq = 1u64;
-    let mut latest_pub_seq = 0u64;
+    let latest_pub_seq = Arc::new(AtomicU64::new(0));
+    let (mute_pub_tx, mut mute_pub_rx) =
+        tokio::sync::watch::channel::<Option<(u64, Vec<Track>)>>(None);
+    let mute_pub_client = client.clone();
+    let mute_pub_seq = Arc::clone(&latest_pub_seq);
+    let mute_pub_task = tokio::spawn(async move {
+        while mute_pub_rx.changed().await.is_ok() {
+            let pending = mute_pub_rx.borrow_and_update().clone();
+            if let Some((seq, tracks)) = pending {
+                if mute_pub_seq.load(Ordering::Acquire) == seq {
+                    let _ = mute_pub_client.publish(tracks).await;
+                }
+            }
+        }
+    });
     let mut join_task: Option<tokio::task::JoinHandle<Result<(), SignalError>>> = None;
     let mut leaving = false;
     let mut e2ee_fatal = false;
@@ -3471,9 +3491,11 @@ async fn host_loop(
                                 local_rtx_ssrc,
                                 pub_red,
                                 pub_rtx,
+                                audio.muted,
                             )];
                             if client.publish(default_tracks.clone()).await.is_ok() {
                                 audio.apply_publication(&default_tracks);
+                                published_tracks = Some(default_tracks);
                             }
                         }
                         let c2 = client.clone();
@@ -3498,8 +3520,9 @@ async fn host_loop(
                         let res = client.publish(tracks.clone()).await;
                         match res {
                             Ok(()) => {
-                                latest_pub_seq = seq;
+                                latest_pub_seq.store(seq, Ordering::Release);
                                 explicit_publish = true;
+                                published_tracks = Some(tracks.clone());
                                 audio.apply_publication(&tracks);
                                 let _ = reply.try_send(Ok(()));
                             }
@@ -3509,8 +3532,9 @@ async fn host_loop(
                             Err(e) => {
                                 if !matches!(e, SignalError::ClientClosed) {
                                     // SigClient::publish commits desired tracks before writing.
-                                    latest_pub_seq = seq;
+                                    latest_pub_seq.store(seq, Ordering::Release);
                                     explicit_publish = true;
+                                    published_tracks = Some(tracks.clone());
                                     audio.apply_publication(&tracks);
                                 }
                                 let _ = reply.try_send(Err(HostError::State(e.to_string())));
@@ -3574,9 +3598,10 @@ async fn host_loop(
                     }
                 }
                 Some(Ctl::PublishCommitted { seq, tracks }) => {
-                    if seq >= latest_pub_seq {
-                        latest_pub_seq = seq;
+                    if seq >= latest_pub_seq.load(Ordering::Acquire) {
+                        latest_pub_seq.store(seq, Ordering::Release);
                         explicit_publish = true;
+                        published_tracks = Some(tracks.clone());
                         audio.apply_publication(&tracks);
                     }
                 }
@@ -3665,6 +3690,27 @@ async fn host_loop(
                 }
                 Some(Ctl::Mute(m)) => {
                     audio.muted = m;
+                    if let Some(ref mut tracks) = published_tracks {
+                        let mut changed = false;
+                        for t in tracks.iter_mut() {
+                            if t.track_type == TrackType::Audio && t.muted != m {
+                                t.muted = m;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            audio.track_muted = m;
+                            let seq = next_pub_seq;
+                            next_pub_seq = next_pub_seq.saturating_add(1);
+                            latest_pub_seq.store(seq, Ordering::Release);
+                            let updated = tracks.clone();
+                            if !joined {
+                                let _ = client.publish(updated).await;
+                            } else {
+                                let _ = mute_pub_tx.send(Some((seq, updated)));
+                            }
+                        }
+                    }
                 }
                 Some(Ctl::SetCaptureProcessor(processor)) => {
                     audio.set_capture_processor(processor);
@@ -3782,6 +3828,8 @@ async fn host_loop(
         }
     }
 
+    drop(mute_pub_tx);
+    mute_pub_task.abort();
     if let Some(t) = join_task.take() {
         t.abort();
     }
@@ -3797,12 +3845,12 @@ async fn host_loop(
     audio.close_decoders();
 }
 
-fn default_audio_track(ssrc: u32, rtx_ssrc: u32, red: bool, rtx: bool) -> Track {
+fn default_audio_track(ssrc: u32, rtx_ssrc: u32, red: bool, rtx: bool, muted: bool) -> Track {
     let use_rtx = rtx && rtx_ssrc != 0 && rtx_ssrc != ssrc;
     Track {
         track_id: 1,
         track_type: TrackType::Audio,
-        muted: false,
+        muted,
         paused: false,
         encodings: vec![Encoding {
             codec: CodecId::Opus,
@@ -8376,7 +8424,7 @@ mod tests {
                 0xdead_beef,
                 &mut tr,
                 0x1234_5678,
-                (3, 3 * (FRAME_SAMPLES as u32)),
+                (3, 3 * (FRAME_SAMPLES as u64)),
                 60,
                 &client,
             );
@@ -8387,5 +8435,317 @@ mod tests {
             let mut remaining = [0u16; NACK_MAX_BATCH];
             assert_eq!(tr.nack.collect_nacks(200, &mut remaining), 0);
         });
+    }
+
+    #[test]
+    fn maybe_emit_nack_emits_after_push_rx_frame_and_render_with_64bit_ext_ts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let conn = Arc::new(TunnelMockConnector::new("ws"));
+            let mut srv = conn.push("wss://sfu.example:4433");
+            let mut cfg =
+                SigClientConfig::new("wss://sfu.example:4433", "default:nack-64", conn.clone());
+            cfg.tokens = Some(Arc::new(StaticToken("jwt")));
+            let client = SigClient::new(cfg);
+            let c2 = client.clone();
+            let join = tokio::spawn(async move { c2.join().await });
+            let req = tokio::time::timeout(Duration::from_secs(2), srv.req_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let SfuRequest::Attach(_) = req else {
+                panic!("expected Attach");
+            };
+            attach_ok_tunnel(&srv, 9101);
+            join.await.unwrap().unwrap();
+
+            let dec = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let mut enc = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let opus_pkt = make_opus_packet(&mut enc);
+            let mut audio = AudioPipeline::new(
+                dec,
+                0x1111,
+                false,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            let media_ssrc = 0x2222_3333u32;
+            audio.codec.open(media_ssrc);
+            let mut tr = RxTrackState::new(1, 2, 1, 1, 0);
+            tr.primary_ssrc = media_ssrc;
+            audio.rx_tracks.insert(media_ssrc, tr);
+
+            // Push frames 0..3 incrementally and render so jitter.next_ts advances past
+            // (1u64 << 32) while frame 3 remains ahead of playout.
+            for seq in 0u16..3 {
+                let tr = audio.rx_tracks.get_mut(&media_ssrc).unwrap();
+                tr.nack.record(seq, (seq as u64) * 20);
+                let _ = AudioPipeline::push_rx_frame(
+                    tr,
+                    seq,
+                    (seq as u32) * (FRAME_SAMPLES as u32),
+                    &opus_pkt,
+                    FRAME_SAMPLES,
+                    (seq as u64) * 20,
+                    RxFrameKind::Primary,
+                );
+                audio.render_frame((seq as u64) * 20);
+            }
+            let tr = audio.rx_tracks.get_mut(&media_ssrc).unwrap();
+            assert!(
+                tr.jitter.wants((1u64 << 32) + 3 * (FRAME_SAMPLES as u64)),
+                "frame 3 must still be ahead of playout"
+            );
+            // Skip seq 3 and receive seq 4 -> gap must NOT be pruned against >= 2^32 next_ts.
+            tr.nack.record(4, 60);
+            let (_, ref_ext_ts) = AudioPipeline::push_rx_frame(
+                tr,
+                4,
+                4 * (FRAME_SAMPLES as u32),
+                &opus_pkt,
+                FRAME_SAMPLES,
+                60,
+                RxFrameKind::Primary,
+            );
+            let mut nack_buf = Vec::new();
+            AudioPipeline::maybe_emit_nack(
+                &mut nack_buf,
+                0x1111,
+                tr,
+                media_ssrc,
+                (4, ref_ext_ts),
+                60,
+                &client,
+            );
+            assert!(!nack_buf.is_empty(), "expected NACK compound packet");
+            let mut nacked = Vec::new();
+            for_each_nack(&nack_buf, |media, seq| nacked.push((media, seq)));
+            assert_eq!(nacked, vec![(media_ssrc, 3)]);
+            let _ = client.leave(None).await;
+        });
+    }
+
+    #[test]
+    fn nack_targets_new_ssrc_after_handover_rebind() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let conn = Arc::new(TunnelMockConnector::new("ws"));
+            let mut srv = conn.push("wss://sfu.example:4433");
+            let mut cfg =
+                SigClientConfig::new("wss://sfu.example:4433", "default:rebind", conn.clone());
+            cfg.tokens = Some(Arc::new(StaticToken("jwt")));
+            let client = SigClient::new(cfg);
+            let c2 = client.clone();
+            let join = tokio::spawn(async move { c2.join().await });
+            let req = tokio::time::timeout(Duration::from_secs(2), srv.req_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let SfuRequest::Attach(_) = req else {
+                panic!("expected Attach");
+            };
+            attach_ok_tunnel(&srv, 9102);
+            join.await.unwrap().unwrap();
+
+            let old_ssrc = 0xaaaa_1111u32;
+            let new_ssrc = 0xbbbb_2222u32;
+            srv.send_event(&SfuEvent::CallState(CallState {
+                epoch: 1,
+                version: 1,
+                is_snapshot: true,
+                participants: vec![Participant {
+                    participant_id: 2,
+                    user_id: "user-remote".into(),
+                    session_id: "sess-remote".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 1,
+                            track_type: TrackType::Audio,
+                            encodings: vec![Encoding {
+                                codec: CodecId::Opus,
+                                payload_type: OPUS_PT as u32,
+                                clock_rate: SAMPLE_RATE,
+                                channels: 1,
+                                ..Default::default()
+                            }],
+                            layers: vec![Layer {
+                                ssrc: old_ssrc,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            srv.send_event(&SfuEvent::SessionUpdate(SessionUpdate {
+                inbound_tracks: Some(InboundTracks {
+                    is_snapshot: true,
+                    tracks: vec![InboundTrack {
+                        receiver_id: 10,
+                        participant_id: 2,
+                        track_id: 1,
+                        paused: false,
+                        ssrc: old_ssrc,
+                        rtx_ssrc: 0,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (client.snapshot().participants.is_empty()
+                || client.resolve_ssrc_media(old_ssrc, OPUS_PT).is_none())
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(client.resolve_ssrc_media(old_ssrc, OPUS_PT).is_some());
+
+            let dec = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let mut enc = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let opus_pkt = make_opus_packet(&mut enc);
+            let mut audio = AudioPipeline::new(
+                dec,
+                0x9999,
+                false,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            audio.transport_is_quic.store(true, Ordering::Release);
+            let t0 = Instant::now();
+            audio.ingest_rtp(
+                InboundRtp::from_parts(1, t0, OPUS_PT, 0, 0, old_ssrc, opus_pkt.clone()),
+                &client,
+                t0,
+                0,
+            );
+            assert_eq!(audio.rx_tracks[&old_ssrc].primary_ssrc, old_ssrc);
+
+            // Simulate handover: same logical track (sess-remote, track 1) moves to new_ssrc.
+            srv.send_event(&SfuEvent::CallState(CallState {
+                epoch: 2,
+                version: 1,
+                is_snapshot: true,
+                participants: vec![Participant {
+                    participant_id: 3,
+                    user_id: "user-remote".into(),
+                    session_id: "sess-remote".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 1,
+                            track_type: TrackType::Audio,
+                            encodings: vec![Encoding {
+                                codec: CodecId::Opus,
+                                payload_type: OPUS_PT as u32,
+                                clock_rate: SAMPLE_RATE,
+                                channels: 1,
+                                ..Default::default()
+                            }],
+                            layers: vec![Layer {
+                                ssrc: new_ssrc,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            srv.send_event(&SfuEvent::SessionUpdate(SessionUpdate {
+                inbound_tracks: Some(InboundTracks {
+                    is_snapshot: true,
+                    tracks: vec![InboundTrack {
+                        receiver_id: 11,
+                        participant_id: 3,
+                        track_id: 1,
+                        paused: false,
+                        ssrc: new_ssrc,
+                        rtx_ssrc: 0,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (client.snapshot().epoch < 2
+                || client.resolve_ssrc_media(new_ssrc, OPUS_PT).is_none())
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(client.resolve_ssrc_media(new_ssrc, OPUS_PT).is_some());
+
+            audio.reconcile_inbound(&client, 20);
+            assert_eq!(audio.rx_tracks[&old_ssrc].primary_ssrc, new_ssrc);
+
+            // Skip seq 1 on new_ssrc, deliver seq 2 -> NACK must target new_ssrc, not old_ssrc.
+            audio.ingest_rtp(
+                InboundRtp::from_parts(1, t0, OPUS_PT, 2, 1920, new_ssrc, opus_pkt),
+                &client,
+                t0,
+                40,
+            );
+            let raw_rtcp = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(raw_rtcp[0] as u64, media_signal::FLOW_RTCP);
+            let mut nacked = Vec::new();
+            for_each_nack(&raw_rtcp[1..], |media, seq| nacked.push((media, seq)));
+            assert_eq!(nacked, vec![(new_ssrc, 1)]);
+            let _ = client.leave(None).await;
+        });
+    }
+
+    #[test]
+    fn start_muted_publishes_muted_true_and_toggle_republishes() {
+        let conn = Arc::new(TunnelMockConnector::new("tcp"));
+        let mut srv = conn.push("wss://sfu.example:4433");
+        let host = Host::new_with_connector(test_cfg("wss://sfu.example:4433", Some("jwt")), conn)
+            .unwrap();
+        host.set_muted(true);
+        host.join();
+
+        let first_pub = loop {
+            match wait_req(&mut srv.req_rx) {
+                SfuRequest::Publish(p) => break p.tracks,
+                SfuRequest::Attach(a) => {
+                    attach_ok_tunnel(&srv, 9103);
+                    if let Some(tracks) = a.active_tracks {
+                        if !tracks.is_empty() {
+                            break tracks;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(first_pub.len(), 1);
+        assert!(
+            first_pub[0].muted,
+            "startMuted=true must publish muted=true"
+        );
+
+        let _att = wait_event(&host, Duration::from_secs(2), |v| v["type"] == "attached");
+
+        // Toggling mute off must republish muted=false.
+        host.set_muted(false);
+        let second_pub = loop {
+            if let SfuRequest::Publish(p) = wait_req(&mut srv.req_rx) {
+                break p.tracks;
+            }
+        };
+        assert_eq!(second_pub.len(), 1);
+        assert!(!second_pub[0].muted, "unmute must republish muted=false");
+        host.close();
     }
 }

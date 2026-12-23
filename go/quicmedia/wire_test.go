@@ -332,3 +332,68 @@ func TestPackREDAndRTXAndHistoryAndNackTracker(t *testing.T) {
 	}
 	require.ElementsMatch(t, []uint16{10, 11, 13, 26}, got)
 }
+
+func TestPackREDMultiIntoCapSheddingAt1162(t *testing.T) {
+	var buf [MaxRTPDatagram]byte
+	const maxRTP = 1162
+	p2 := make([]byte, 400)
+	p1 := make([]byte, 400)
+	curr := make([]byte, 400)
+	p2[0], p1[0], curr[0] = 2, 1, 0
+
+	// RED-2 total = 12 + 8 + 1 + 400 + 400 + 400 = 1221 > 1162 -> sheds n-2 to RED-1 (12+4+1+800 = 817).
+	red, ok := PackREDMultiIntoCap(buf[:0], REDPayloadType, DefaultPayloadType, false, 12, 9600, 0x42, []REDBlock{
+		{TS: 9600 - 1920, Payload: p2},
+		{TS: 9600 - 960, Payload: p1},
+	}, curr, maxRTP)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(red), maxRTP)
+	split := SplitRED(red, DefaultPayloadType)
+	require.Len(t, split, 2)
+	require.Equal(t, byte(1), split[0][MinRTP])
+	require.Equal(t, byte(0), split[1][MinRTP])
+
+	// When even RED-1 exceeds maxRTP (12 + 4 + 1 + 700 + 450 = 1167 > 1162), sheds to (nil, false) for plain Opus.
+	big1 := make([]byte, 700)
+	bigCurr := make([]byte, 450)
+	_, ok = PackREDMultiIntoCap(buf[:0], REDPayloadType, DefaultPayloadType, false, 13, 10560, 0x42, []REDBlock{
+		{TS: 10560 - 1920, Payload: p2},
+		{TS: 10560 - 960, Payload: big1},
+	}, bigCurr, maxRTP)
+	require.False(t, ok)
+
+	// Zero or >MaxRTPDatagram cap clamps to MaxRTPDatagram.
+	redFull, ok := PackREDMultiIntoCap(buf[:0], REDPayloadType, DefaultPayloadType, false, 14, 11520, 0x42, []REDBlock{
+		{TS: 11520 - 1920, Payload: p2},
+		{TS: 11520 - 960, Payload: p1},
+	}, curr, 0)
+	require.True(t, ok)
+	require.Len(t, SplitRED(redFull, DefaultPayloadType), 3)
+}
+
+func TestNackTrackerPerSeqRetryAndOldestFirstWrap(t *testing.T) {
+	var nt NackTracker
+	t0 := time.Unix(200, 0)
+	var dst []uint16
+
+	// Missing seqs straddling mod-64 wrap: 62, 63, 64, 65 (slots 62, 63, 0, 1).
+	nt.Record(61)
+	nt.Record(66)
+	dst = nt.CollectInto(dst[:0], t0)
+	require.Equal(t, []uint16{62, 63, 64, 65}, dst)
+
+	// At +25ms burst interval (20ms) has elapsed, but per-seq retry interval (40ms) has not.
+	dst = nt.CollectInto(dst[:0], t0.Add(25*time.Millisecond))
+	require.Empty(t, dst)
+
+	// At +40ms per-seq retry interval has elapsed, emits oldest-first again.
+	dst = nt.CollectInto(dst[:0], t0.Add(40*time.Millisecond))
+	require.Equal(t, []uint16{62, 63, 64, 65}, dst)
+
+	// uint16 wraparound oldest-first ordering: 65534, 65535, 0, 1.
+	nt.Reset()
+	nt.Record(65533)
+	nt.Record(2)
+	dst = nt.CollectInto(dst[:0], t0.Add(time.Second))
+	require.Equal(t, []uint16{65534, 65535, 0, 1}, dst)
+}

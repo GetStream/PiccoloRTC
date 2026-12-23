@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
@@ -342,11 +343,14 @@ func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
 func (c *quicStreamConn) Close() error {
 	c.closeOnce.Do(func() {
 		c.stream.CancelRead(0)
-		// CancelWrite unblocks any concurrent Write without racing Close.
-		c.stream.CancelWrite(0)
+		// Half-close write side cleanly (FIN) before falling back to CancelWrite
+		// so final Close frames are delivered reliably instead of being reset.
 		c.writeMu.Lock()
 		c.closed = true
-		_ = c.stream.Close()
+		_ = c.stream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if err := c.stream.Close(); err != nil {
+			c.stream.CancelWrite(0)
+		}
 		c.writeMu.Unlock()
 		if c.onClose != nil {
 			c.closeErr = c.onClose()
@@ -497,28 +501,81 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				SkipHeaderCheck: false,
 				OnIntermediate:  controlHandler,
 			}
+			inFrag := false
+			var buf []byte
+			total := 0
 			for {
 				hdr, err := rd.NextFrame()
 				if err != nil {
 					return nil, err
 				}
 				if hdr.OpCode.IsControl() {
-					if err := controlHandler(hdr, rd); err != nil {
-						return nil, err
+					// When fragmented, wsutil.Reader.NextFrame already invoked
+					// OnIntermediate (controlHandler) and drained the frame body.
+					if !inFrag {
+						if err := controlHandler(hdr, rd); err != nil {
+							return nil, err
+						}
 					}
 					continue
 				}
-				if hdr.Length <= 0 || hdr.Length > MaxMessageBytes {
-					return nil, fmt.Errorf("piccolo: invalid ws frame length %d", hdr.Length)
+				ctrlCount = 0
+				if !inFrag {
+					if hdr.OpCode != ws.OpBinary {
+						return nil, fmt.Errorf("piccolo: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
+					}
+					if hdr.Length < 0 || hdr.Length > MaxMessageBytes {
+						return nil, fmt.Errorf("piccolo: invalid ws frame length %d", hdr.Length)
+					}
+					if hdr.Fin {
+						if hdr.Length == 0 {
+							return nil, fmt.Errorf("piccolo: invalid ws frame length %d", hdr.Length)
+						}
+						out := reuseOrGrow(dst, int(hdr.Length))
+						if _, err := io.ReadFull(rd, out); err != nil {
+							return nil, err
+						}
+						return out, nil
+					}
+					inFrag = true
+					if hdr.Length > 0 {
+						buf = reuseOrGrow(dst, int(hdr.Length))
+						if _, err := io.ReadFull(rd, buf); err != nil {
+							return nil, err
+						}
+						total = int(hdr.Length)
+					} else {
+						buf = dst[:0]
+						total = 0
+					}
+					continue
 				}
-				if hdr.OpCode != ws.OpBinary || !hdr.Fin {
-					return nil, fmt.Errorf("piccolo: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
+				if hdr.OpCode != ws.OpContinuation {
+					return nil, fmt.Errorf("piccolo: unexpected ws opcode %d during fragmentation (fin=%v)", hdr.OpCode, hdr.Fin)
 				}
-				buf := reuseOrGrow(dst, int(hdr.Length))
-				if _, err := io.ReadFull(rd, buf); err != nil {
-					return nil, err
+				if hdr.Length < 0 || hdr.Length > MaxMessageBytes-int64(total) {
+					return nil, fmt.Errorf("piccolo: invalid ws frame length %d", int64(total)+hdr.Length)
 				}
-				return buf, nil
+				if hdr.Length > 0 {
+					need := total + int(hdr.Length)
+					if cap(buf) < need {
+						next := make([]byte, need, max(need, cap(buf)*2))
+						copy(next, buf[:total])
+						buf = next
+					} else {
+						buf = buf[:need]
+					}
+					if _, err := io.ReadFull(rd, buf[total:need]); err != nil {
+						return nil, err
+					}
+					total = need
+				}
+				if hdr.Fin {
+					if total == 0 {
+						return nil, fmt.Errorf("piccolo: invalid ws frame length 0")
+					}
+					return buf[:total], nil
+				}
 			}
 		},
 	)
@@ -646,30 +703,211 @@ func ReadUniFrame(ctx context.Context, st *quic.ReceiveStream, maxBytes int) ([]
 	return buf, nil
 }
 
+func interleaveUDPAddrs(ips []net.IPAddr, port int) []net.UDPAddr {
+	var v6, v4 []net.UDPAddr
+	for _, ipa := range ips {
+		ua := net.UDPAddr{IP: ipa.IP, Port: port, Zone: ipa.Zone}
+		if ipa.IP.To4() != nil {
+			v4 = append(v4, ua)
+		} else {
+			v6 = append(v6, ua)
+		}
+	}
+	const maxCandidates = 4
+	out := make([]net.UDPAddr, 0, min(len(v6)+len(v4), maxCandidates))
+	for i := 0; len(out) < maxCandidates && (i < len(v6) || i < len(v4)); i++ {
+		if i < len(v6) {
+			out = append(out, v6[i])
+		}
+		if i < len(v4) && len(out) < maxCandidates {
+			out = append(out, v4[i])
+		}
+	}
+	return out
+}
+
+func dialQUICHappyEyeballs(
+	ctx context.Context,
+	targets []net.UDPAddr,
+	tlsCfg *tls.Config,
+	qCfg *quic.Config,
+) (*quic.Conn, *quic.Transport, net.PacketConn, error) {
+	type dialResult struct {
+		conn *quic.Conn
+		tr   *quic.Transport
+		pc   net.PacketConn
+		err  error
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	defer dialCancel()
+	var won atomic.Bool
+	resCh := make(chan dialResult, len(targets))
+
+	start := func(target net.UDPAddr) {
+		go func() {
+			network := "udp6"
+			var laddr *net.UDPAddr
+			if target.IP.To4() != nil {
+				network = "udp4"
+			} else {
+				laddr = &net.UDPAddr{IP: net.IPv6unspecified}
+			}
+			pc, err := net.ListenUDP(network, laddr)
+			if err != nil {
+				resCh <- dialResult{err: err}
+				return
+			}
+			tr := &quic.Transport{Conn: pc}
+			conn, err := tr.Dial(dialCtx, &target, CloneTLS(tlsCfg, ALPN), qCfg)
+			if err != nil {
+				_ = tr.Close()
+				_ = pc.Close()
+				resCh <- dialResult{err: err}
+				return
+			}
+			if !won.CompareAndSwap(false, true) {
+				_ = conn.CloseWithError(0, "lost race")
+				_ = tr.Close()
+				_ = pc.Close()
+				return
+			}
+			resCh <- dialResult{conn: conn, tr: tr, pc: pc}
+		}()
+	}
+
+	const happyEyeballsDelay = 250 * time.Millisecond
+	nextIdx := 0
+	inFlight := 0
+	var firstErr error
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	launchNext := func() {
+		start(targets[nextIdx])
+		nextIdx++
+		inFlight++
+		if nextIdx < len(targets) {
+			if timer == nil {
+				timer = time.NewTimer(happyEyeballsDelay)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(happyEyeballsDelay)
+			}
+			timerC = timer.C
+		} else {
+			if timer != nil {
+				timer.Stop()
+			}
+			timerC = nil
+		}
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	launchNext()
+	for inFlight > 0 || nextIdx < len(targets) {
+		select {
+		case res := <-resCh:
+			inFlight--
+			if res.err == nil {
+				return res.conn, res.tr, res.pc, nil
+			}
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			if nextIdx < len(targets) {
+				launchNext()
+			}
+		case <-timerC:
+			if nextIdx < len(targets) {
+				launchNext()
+			}
+		case <-ctx.Done():
+			if won.CompareAndSwap(false, true) {
+				return nil, nil, nil, ctx.Err()
+			}
+			res := <-resCh
+			if res.err == nil {
+				_ = res.conn.CloseWithError(0, "canceled")
+				_ = res.tr.Close()
+				_ = res.pc.Close()
+			}
+			return nil, nil, nil, ctx.Err()
+		}
+	}
+	if firstErr != nil {
+		return nil, nil, nil, firstErr
+	}
+	return nil, nil, nil, ErrUnavailable
+}
+
 // DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
 // Fails with ErrUnavailable if the peer did not negotiate RFC 9221 datagram support.
 func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
-	conn, err := quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), &quic.Config{
+	qCfg := &quic.Config{
 		EnableDatagrams:       true,
 		MaxIncomingUniStreams: MaxIncomingUniStreams,
 		MaxIdleTimeout:        15 * time.Second,
 		KeepAlivePeriod:       5 * time.Second,
-	})
-	if err != nil {
-		return nil, nil, err
+	}
+	var conn *quic.Conn
+	var tr *quic.Transport
+	var pc net.PacketConn
+	host, portStr, splitErr := net.SplitHostPort(addr)
+	if splitErr == nil && net.ParseIP(host) == nil {
+		port, pErr := net.LookupPort("udp", portStr)
+		if pErr != nil {
+			return nil, nil, pErr
+		}
+		ips, lErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if lErr != nil {
+			return nil, nil, lErr
+		}
+		targets := interleaveUDPAddrs(ips, port)
+		if len(targets) == 0 {
+			return nil, nil, fmt.Errorf("%w: no addresses for %q", ErrUnavailable, host)
+		}
+		var err error
+		conn, tr, pc, err = dialQUICHappyEyeballs(ctx, targets, tlsCfg, qCfg)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		var err error
+		conn, err = quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), qCfg)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	closeResources := func(code quic.ApplicationErrorCode, msg string) error {
+		err := conn.CloseWithError(code, msg)
+		if tr != nil {
+			_ = tr.Close()
+		}
+		if pc != nil {
+			_ = pc.Close()
+		}
+		return err
 	}
 	if !conn.ConnectionState().SupportsDatagrams.Remote {
-		_ = conn.CloseWithError(1, "datagrams not supported")
+		_ = closeResources(1, "datagrams not supported")
 		return nil, nil, fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
 	}
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		_ = conn.CloseWithError(1, "open stream failed")
+		_ = closeResources(1, "open stream failed")
 		return nil, nil, err
 	}
 	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
 	fc := NewQUICStreamConn(stream, dgram, func() error {
-		return conn.CloseWithError(0, "closed")
+		return closeResources(0, "closed")
 	})
 	switch w := fc.(type) {
 	case *quicStreamConn:

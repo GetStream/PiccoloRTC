@@ -115,12 +115,17 @@ describe("CallStateStore & policy", () => {
     const tracker = new SubscriptionTracker();
     tracker.set([{ sessionId: "sess-late", trackType: TrackType.Video }]);
 
-    // Before late publisher appears, intent is preserved verbatim.
+    // Before late publisher appears, resolveForAttach emits participantId: 0 with sessionId preserved.
     assert.deepEqual(tracker.resolveForAttach(store), [
+      { sessionId: "sess-late", trackType: TrackType.Video, participantId: 0 },
+    ]);
+    // Mid-call Subscribe preserves unresolved sessionId intent verbatim.
+    assert.deepEqual(tracker.resolveForSubscribe(store), [
       { sessionId: "sess-late", trackType: TrackType.Video },
     ]);
 
-    // After epoch rollover and publisher arrival with new pid/trackId, resolves automatically.
+    // After epoch rollover and publisher arrival with new pid/trackId:
+    // Attach still emits participantId: 0 alongside sessionId; mid-call Subscribe strips sessionId/trackType.
     store.apply({
       epoch: 2,
       version: 1,
@@ -140,8 +145,153 @@ describe("CallStateStore & policy", () => {
       ],
     });
     assert.deepEqual(tracker.resolveForAttach(store), [
-      { sessionId: "sess-late", trackType: TrackType.Video, participantId: 77, trackId: 9 },
+      { sessionId: "sess-late", trackType: TrackType.Video, participantId: 0, trackId: 9 },
     ]);
+    assert.deepEqual(tracker.resolveForSubscribe(store), [
+      { participantId: 77, trackId: 9 },
+    ]);
+  });
+
+  it("defers multi-chunk epoch switch until commit and preserves state on abort", () => {
+    const store = new CallStateStore();
+    assert.equal(
+      store.apply({
+        epoch: 10,
+        version: 5,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 1, backstage: false, userId: "alice", sessionId: "sa" }],
+      }).outcome,
+      "committed",
+    );
+    store.applyInboundTracks(10, {
+      isSnapshot: true,
+      tracks: [{ receiverId: 1, participantId: 1, trackId: 1, paused: false, ssrc: 0x1111, rtxSsrc: 0 }],
+      removedReceiverIds: [],
+    });
+
+    // Start chunk 0 of a 2-chunk epoch switch (10 -> 20, lower version 1).
+    const c0 = store.apply({
+      epoch: 20,
+      version: 1,
+      isSnapshot: true,
+      chunkIndex: 0,
+      moreChunks: true,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [{ participantId: 2, backstage: false, userId: "bob", sessionId: "sb" }],
+    });
+    assert.equal(c0.outcome, "incomplete");
+    assert.equal(c0.epochChanged, true);
+    // Committed state, epoch, and inboundById must remain untouched before commit.
+    assert.equal(store.epoch, 10);
+    assert.equal(store.participantBySession("sa")?.participantId, 1);
+    assert.equal(store.inboundTracks().length, 1);
+
+    // Abort via gap chunk -> resync_needed, committed epoch 10 state still preserved.
+    const abort = store.apply({
+      epoch: 20,
+      version: 1,
+      isSnapshot: true,
+      chunkIndex: 2,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [],
+    });
+    assert.equal(abort.outcome, "resync_needed");
+    assert.equal(store.epoch, 10);
+    assert.equal(store.participantBySession("sa")?.participantId, 1);
+    assert.equal(store.inboundTracks().length, 1);
+
+    // Now complete a full 2-chunk epoch switch (10 -> 20).
+    assert.equal(
+      store.apply({
+        epoch: 20,
+        version: 2,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: true,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 2, backstage: false, userId: "bob", sessionId: "sb" }],
+      }).outcome,
+      "incomplete",
+    );
+    const done = store.apply({
+      epoch: 20,
+      version: 2,
+      isSnapshot: true,
+      chunkIndex: 1,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [{ participantId: 3, backstage: false, userId: "carol", sessionId: "sc" }],
+    });
+    assert.equal(done.outcome, "committed");
+    assert.equal(done.epochChanged, true);
+    assert.equal(store.epoch, 20);
+    assert.equal(store.participantBySession("sa"), undefined);
+    assert.equal(store.participantBySession("sb")?.participantId, 2);
+    assert.equal(store.participantBySession("sc")?.participantId, 3);
+    assert.equal(store.inboundTracks().length, 0);
+  });
+
+  it("deletes zeroed inbound slots and propagates inherited receiverId when InboundTrack.ssrc === 0", () => {
+    const store = new CallStateStore();
+    store.apply({
+      epoch: 1,
+      version: 1,
+      isSnapshot: true,
+      chunkIndex: 0,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [
+        {
+          participantId: 5,
+          backstage: false,
+          userId: "alice",
+          sessionId: "sa",
+          tracks: [
+            {
+              trackId: 7,
+              trackType: TrackType.Audio,
+              encodings: [{ codec: CodecId.Opus, payloadType: 111 }],
+              layers: [{ ssrc: 0x5001, rtxSsrc: 0x5002 }],
+            },
+          ],
+        },
+      ],
+    });
+    // InboundTrack with ssrc === 0 and rtxSsrc === 0 propagates receiverId 42.
+    store.applyInboundTracks(1, {
+      isSnapshot: true,
+      tracks: [
+        { receiverId: 42, participantId: 5, trackId: 7, paused: false, ssrc: 0, rtxSsrc: 0 },
+        { receiverId: 99, participantId: 5, trackId: 7, paused: false, ssrc: 0x6001, rtxSsrc: 0x6002 },
+      ],
+      removedReceiverIds: [],
+    });
+    assert.equal(store.resolveSSRC(0x5001)?.receiverId, 42);
+    assert.equal(store.resolveSSRC(0x5002)?.receiverId, 42);
+    assert.equal(store.resolveSSRC(0x6001)?.receiverId, 99);
+
+    // Zero participantId or trackId deletes the slot.
+    store.applyInboundTracks(1, {
+      isSnapshot: false,
+      tracks: [
+        { receiverId: 42, participantId: 0, trackId: 7, paused: false, ssrc: 0, rtxSsrc: 0 },
+        { receiverId: 99, participantId: 5, trackId: 0, paused: false, ssrc: 0, rtxSsrc: 0 },
+      ],
+      removedReceiverIds: [],
+    });
+    assert.equal(store.inboundTracks().length, 0);
+    assert.equal(store.resolveSSRC(0x5001)?.receiverId, 0);
+    assert.equal(store.resolveSSRC(0x6001), undefined);
   });
 
   it("parses targets strictly and blocks ws:// migrate downgrades", () => {

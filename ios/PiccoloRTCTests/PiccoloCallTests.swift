@@ -7,6 +7,7 @@ private final class MockAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
     var mutedHistory: [Bool] = []
     var outputMutedHistory: [Bool] = []
     var dtxHistory: [Bool] = []
+    var captureEnabledHistory: [Bool] = []
     var enqueuedPackets: [InboundRTPPacket] = []
     var droppedReceiverSessionIDs: [String] = []
     var startError: Error?
@@ -17,8 +18,17 @@ private final class MockAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
     func setDTX(_ enabled: Bool) { dtxHistory.append(enabled) }
     func setOutputMuted(_ muted: Bool) { outputMutedHistory.append(muted) }
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
+        try start(ssrc: ssrc, payloadType: payloadType, captureEnabled: true, onRTP: onRTP)
+    }
+    func start(
+        ssrc: UInt32,
+        payloadType: UInt8,
+        captureEnabled: Bool,
+        onRTP: @escaping @Sendable (Data) -> Void
+    ) throws {
         if let startError { throw startError }
         started = true
+        captureEnabledHistory.append(captureEnabled)
     }
     func stop() { stopped = true }
     func enqueueInboundRTP(_ pkt: InboundRTPPacket) { enqueuedPackets.append(pkt) }
@@ -322,7 +332,8 @@ final class PiccoloCallTests: XCTestCase {
             return XCTFail("expected .error event for mic permission denied, got \(String(describing: deniedEvent))")
         }
         XCTAssertEqual(deniedCode, "mic_permission_denied")
-        XCTAssertFalse(deniedAdapter.started)
+        XCTAssertTrue(deniedAdapter.started, "Playout-only startup must run when mic permission is denied")
+        XCTAssertEqual(deniedAdapter.captureEnabledHistory, [false], "Mic capture must NOT start when permission is denied")
 
         // 2. adapter.start throw emits audio_start_failed with error description.
         let failingAdapter = MockAudioAdapter()
@@ -912,5 +923,237 @@ final class PiccoloCallTests: XCTestCase {
         let dummyRTCP = Data([0x80, 201, 0, 1, 0, 0, 0, 0])
         call.audio.handleInboundRTCP(dummyRTCP)
         XCTAssertEqual(spy.receivedRTCP, [dummyRTCP])
+    }
+
+    func testLeaveRacingPermissionDialogDoesNotStartMic() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Bool, Never>?
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var entered = false
+
+            func waitForEntry() async {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        c.resume()
+                    } else {
+                        enteredCont = c
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func block() async -> Bool {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    entered = true
+                    let ec = enteredCont
+                    enteredCont = nil
+                    cont = c
+                    lock.unlock()
+                    ec?.resume()
+                }
+            }
+
+            func resolve(_ value: Bool) {
+                lock.lock()
+                let c = cont
+                cont = nil
+                lock.unlock()
+                c?.resume(returning: value)
+            }
+        }
+
+        let gate = Gate()
+        call.audio.requestRecordPermission = { await gate.block() }
+
+        let startup = Task { await call.audio.ensureStartedAndPublished() }
+        await gate.waitForEntry()
+
+        // Leave fires while the OS permission dialog is still pending.
+        await call.leave()
+        let epochAfterLeave = call.audio.lifecycleEpoch
+        XCTAssertGreaterThan(epochAfterLeave, 0)
+
+        // Late permission grant after leave() must NOT start the mic.
+        gate.resolve(true)
+        await startup.value
+
+        XCTAssertFalse(adapter.started)
+        XCTAssertTrue(adapter.captureEnabledHistory.isEmpty)
+        XCTAssertFalse(call.audio.isRunning)
+    }
+
+    func testReceiveOnlyParticipantStartsPlayoutOnlyAndReceivesInboundRTP() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+
+        final class BoolFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() { lock.lock(); value = true; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let prompted = BoolFlag()
+        call.audio.requestRecordPermission = {
+            prompted.set()
+            return true
+        }
+
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "viewer-sess",
+            selfParticipantID: 7,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+
+        // Receive-only viewer starts playout-only without prompting for mic permission.
+        XCTAssertFalse(prompted.get())
+        XCTAssertTrue(adapter.started)
+        XCTAssertEqual(adapter.captureEnabledHistory, [false])
+        XCTAssertTrue(call.audio.isRunning)
+
+        // Inbound RTP continues to flow cleanly to the audio adapter.
+        let pkt = makeRTPPacket(participantID: 2, publisherSessionID: "speaker-1", seq: 1)
+        call.handleInboundRTP(pkt)
+        XCTAssertEqual(adapter.enqueuedPackets, [pkt])
+
+        // Later grant upgrades to capture-enabled startup.
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        let deadline = Date().addingTimeInterval(2.0)
+        while !adapter.captureEnabledHistory.contains(true) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(prompted.get())
+        XCTAssertEqual(adapter.captureEnabledHistory, [false, true])
+    }
+
+    func testCallEventsContinueFlowingWhilePermissionRequestPending() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Bool, Never>?
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var entered = false
+
+            func waitForEntry() async {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        c.resume()
+                    } else {
+                        enteredCont = c
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func block() async -> Bool {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    entered = true
+                    let ec = enteredCont
+                    enteredCont = nil
+                    cont = c
+                    lock.unlock()
+                    ec?.resume()
+                }
+            }
+
+            func resolve(_ value: Bool) {
+                lock.lock()
+                let c = cont
+                cont = nil
+                lock.unlock()
+                c?.resume(returning: value)
+            }
+        }
+
+        let gate = Gate()
+        call.audio.requestRecordPermission = { await gate.block() }
+
+        // Grant triggers permission prompt inside a tracked Task (non-blocking).
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        await gate.waitForEntry()
+
+        // While permission dialog is still pending, subsequent events MUST deliver immediately.
+        let receivedCustom = expectation(description: "custom event delivered during pending permission")
+        let unsub = call.onEvent("chat.ping") { _ in receivedCustom.fulfill() }
+        defer { unsub() }
+
+        await call.handle(.customEvent(name: "chat.ping", data: Data("ok".utf8)))
+        await fulfillment(of: [receivedCustom], timeout: 1.0)
+        XCTAssertTrue(adapter.captureEnabledHistory.isEmpty)
+
+        gate.resolve(true)
+        let deadline = Date().addingTimeInterval(2.0)
+        while !adapter.captureEnabledHistory.contains(true) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(adapter.captureEnabledHistory, [true])
+    }
+
+    func testEngineFailureCallbackResetsIsRunningAndEmitsError() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.requestRecordPermission = { true }
+        await call.audio.ensureStartedAndPublished()
+        XCTAssertTrue(call.audio.isRunning)
+
+        let boom = NSError(domain: "PiccoloTest", code: 99, userInfo: [NSLocalizedDescriptionKey: "restart failed"])
+        call.audio.handleEngineFailure(boom)
+        XCTAssertFalse(call.audio.isRunning)
+
+        let errEvent = await nextEvent(from: call.events)
+        guard case let .error(code: code, message: msg) = errEvent else {
+            return XCTFail("expected .error event after engine failure, got \(String(describing: errEvent))")
+        }
+        XCTAssertEqual(code, "audio_start_failed")
+        XCTAssertTrue(msg.contains("restart failed"), "unexpected message: \(msg)")
     }
 }

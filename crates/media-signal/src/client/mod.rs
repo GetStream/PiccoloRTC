@@ -2068,8 +2068,23 @@ impl MediaSink for ClientMediaBridge {
         if let Some(inner) = self.inner.upgrade() {
             if let Some((&FRAME_SERVER_EVENT, body)) = frame.split_first() {
                 if let Ok(ev) = decode_custom_event(body, true) {
-                    if inner.is_current(self.link_id) {
-                        inner.listener.on_custom_event(ev);
+                    let queued = {
+                        let mut st = lock_mu(&inner.mu);
+                        if !st.closed_queued
+                            && st.state != ClientState::Closed
+                            && st.lnk.as_ref().is_some_and(|l| l.id == self.link_id)
+                        {
+                            st.transition_queue.push_back(TransitionEvent::CustomEvent {
+                                link_id: self.link_id,
+                                ev,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if queued {
+                        inner.drain_transitions();
                     }
                 }
             }
@@ -2831,5 +2846,84 @@ mod tests {
         client.set_media_sink(Some(sink.clone()));
         assert_eq!(*lock_mu(&sink.gens), vec![1, 2]);
         assert!(lock_mu(&client.inner.mu).media_sink.is_some());
+    }
+
+    #[test]
+    fn on_uni_frame_serializes_with_transitions_and_drops_after_close() {
+        struct NoopConnector;
+        impl Connector for NoopConnector {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                Box::pin(async { Err(SignalError::Closed(CloseCode::Unspecified)) })
+            }
+        }
+        struct NopWriter;
+        impl ReliableWriter for NopWriter {
+            fn write_frame<'a>(
+                &'a mut self,
+                _frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+        struct RecordingListener {
+            events: Mutex<Vec<&'static str>>,
+        }
+        impl Listener for RecordingListener {
+            fn on_custom_event(&self, _ev: CustomEvent) {
+                lock_mu(&self.events).push("custom");
+            }
+            fn on_closed(&self, _code: CloseCode) {
+                lock_mu(&self.events).push("closed");
+            }
+        }
+
+        let listener = Arc::new(RecordingListener {
+            events: Mutex::new(Vec::new()),
+        });
+        let mut cfg = ClientConfig::new(
+            "wss://sfu.example/signal/v2",
+            "default:uni-close",
+            Arc::new(NoopConnector),
+        );
+        cfg.listener = Some(listener.clone());
+        let client = Client::new(cfg);
+
+        let link_id = 7u64;
+        {
+            let mut st = lock_mu(&client.inner.mu);
+            st.state = ClientState::Attached;
+            st.lnk = Some(ClientLink::new(link_id, "quic", Box::new(NopWriter), None));
+            // Simulate an in-flight transition drain so on_uni_frame must queue FIFO.
+            st.transition_draining = true;
+        }
+        let bridge = ClientMediaBridge {
+            inner: Arc::downgrade(&client.inner),
+            link_id,
+        };
+        let mut frame = Vec::new();
+        encode_custom_event_into(FRAME_SERVER_EVENT, "ping", b"1", &mut frame).unwrap();
+        bridge.on_uni_frame(&frame);
+        // Must NOT have invoked on_custom_event re-entrantly while transition_draining = true.
+        assert!(lock_mu(&listener.events).is_empty());
+
+        // Queue close after the uni frame and release the draining flag.
+        {
+            let mut st = lock_mu(&client.inner.mu);
+            ClientInner::push_closed_locked(&mut st, ClientState::Attached, CloseCode::Leave);
+            st.transition_draining = false;
+        }
+        client.inner.drain_transitions();
+        assert_eq!(*lock_mu(&listener.events), vec!["custom", "closed"]);
+
+        // Any uni frame arriving after close must be dropped.
+        bridge.on_uni_frame(&frame);
+        assert_eq!(*lock_mu(&listener.events), vec!["custom", "closed"]);
     }
 }

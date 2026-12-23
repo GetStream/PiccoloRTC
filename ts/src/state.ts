@@ -51,6 +51,7 @@ export type ApplyResult =
 
 interface PendingSeq {
   epoch: number;
+  epochChanged: boolean;
   version: number;
   isSnapshot: boolean;
   truncated: boolean;
@@ -161,22 +162,18 @@ export class CallStateStore {
     }
     // `epoch` is an opaque non-zero SFU instance ID, never ordered with `<` or `>`.
     const epochChanged = this.epoch !== 0 && cs.epoch !== this.epoch;
-    if (epochChanged) {
-      if (!cs.isSnapshot) {
-        this.markNeedsResync();
-        return { outcome: "resync_needed", epochChanged: true };
-      }
-      this.clearCallState();
-      this.epoch = cs.epoch;
+    if (epochChanged && !cs.isSnapshot) {
+      this.markNeedsResync();
+      return { outcome: "resync_needed", epochChanged: true };
     }
     if (!cs.isSnapshot && (!this.hasSnapshot || this.needsResync)) {
       this.markNeedsResync();
       return { outcome: "resync_needed", epochChanged };
     }
-    if (this.hasSnapshot && !cs.isSnapshot && cs.version <= this.version) {
+    if (!epochChanged && this.hasSnapshot && !cs.isSnapshot && cs.version <= this.version) {
       return { outcome: "incomplete", epochChanged };
     }
-    if (this.hasSnapshot && cs.isSnapshot && cs.version < this.version) {
+    if (!epochChanged && this.hasSnapshot && cs.isSnapshot && cs.version < this.version) {
       return { outcome: "incomplete", epochChanged };
     }
     if (!this.pending) {
@@ -186,6 +183,7 @@ export class CallStateStore {
       }
       this.pending = {
         epoch: cs.epoch,
+        epochChanged,
         version: cs.version,
         isSnapshot: cs.isSnapshot,
         truncated: cs.truncated,
@@ -202,6 +200,7 @@ export class CallStateStore {
       if (cs.isSnapshot && cs.chunkIndex === 0) {
         this.pending = {
           epoch: cs.epoch,
+          epochChanged,
           version: cs.version,
           isSnapshot: true,
           truncated: cs.truncated,
@@ -233,13 +232,21 @@ export class CallStateStore {
 
     const seq = this.pending;
     this.pending = undefined;
-    return this.commit(seq, epochChanged);
+    return this.commit(seq);
   }
 
-  private commit(seq: PendingSeq, epochChanged: boolean): ApplyResult {
+  private commit(seq: PendingSeq): ApplyResult {
+    const epochChanged = seq.epochChanged;
     const upserted: ParticipantView[] = [];
     const removed: number[] = [];
     let pinsChanged = false;
+
+    if (epochChanged) {
+      this.clearCallState();
+      this.inboundById.clear();
+      this.epoch = seq.epoch;
+      this.inboundEpoch = seq.epoch;
+    }
 
     if (seq.isSnapshot) {
       this.byId.clear();
@@ -342,6 +349,10 @@ export class CallStateStore {
       this.inboundById.delete(rid);
     }
     for (const tr of upd.tracks) {
+      if (tr.participantId === 0 || tr.trackId === 0) {
+        this.inboundById.delete(tr.receiverId);
+        continue;
+      }
       if (this.inboundById.size >= MAX_TRACKED_RECEIVERS && !this.inboundById.has(tr.receiverId)) {
         continue;
       }
@@ -351,8 +362,14 @@ export class CallStateStore {
 
   private rebuildSsrcIndex(): void {
     this.ssrcIndex.clear();
+    const inheritedPrimary = new Map<string, number>();
+    const inheritedRtx = new Map<string, number>();
     for (const it of this.inboundById.values()) {
-      if (it.ssrc !== 0) {
+      const key = `${it.participantId}:${it.trackId}`;
+      if (it.ssrc === 0) {
+        const prev = inheritedPrimary.get(key) ?? 0;
+        if (it.receiverId > prev) inheritedPrimary.set(key, it.receiverId);
+      } else {
         this.ssrcIndex.set(it.ssrc >>> 0, {
           participantId: it.participantId,
           trackId: it.trackId,
@@ -361,7 +378,10 @@ export class CallStateStore {
           isRtx: false,
         });
       }
-      if (it.rtxSsrc !== 0) {
+      if (it.rtxSsrc === 0) {
+        const prev = inheritedRtx.get(key) ?? 0;
+        if (it.receiverId > prev) inheritedRtx.set(key, it.receiverId);
+      } else {
         this.ssrcIndex.set(it.rtxSsrc >>> 0, {
           participantId: it.participantId,
           trackId: it.trackId,
@@ -374,13 +394,16 @@ export class CallStateStore {
     for (const p of this.byId.values()) {
       if (!p.tracks) continue;
       for (const tr of p.tracks) {
+        const key = `${p.participantId}:${tr.trackId}`;
+        const rxPrimary = inheritedPrimary.get(key) ?? 0;
+        const rxRtx = inheritedRtx.get(key) ?? 0;
         for (let idx = 0; idx < tr.layers.length; idx++) {
           const l = tr.layers[idx]!;
           if (l.ssrc !== 0 && !this.ssrcIndex.has(l.ssrc >>> 0)) {
             this.ssrcIndex.set(l.ssrc >>> 0, {
               participantId: p.participantId,
               trackId: tr.trackId,
-              receiverId: 0,
+              receiverId: rxPrimary,
               layerIndex: idx,
               isRtx: false,
             });
@@ -389,7 +412,7 @@ export class CallStateStore {
             this.ssrcIndex.set(l.rtxSsrc >>> 0, {
               participantId: p.participantId,
               trackId: tr.trackId,
-              receiverId: 0,
+              receiverId: rxRtx,
               layerIndex: idx,
               isRtx: true,
             });

@@ -261,16 +261,21 @@ export interface PackRedMultiOptions {
   ssrc: number;
   prev: readonly RedPrevFrame[];
   currPayload: Uint8Array;
+  maxBytes?: number;
 }
 
 /**
  * Pack up to 3 consecutive redundant frames (ordered oldest-first: n-k .. n-1)
  * plus primary frame using RFC 2198 RED. Drops any oldest prefix that exceeds
- * the 14-bit timestamp offset, 10-bit length, or MAX_RTP_DATAGRAM.
+ * the 14-bit timestamp offset, 10-bit length, or `maxBytes` (clamped to MAX_RTP_DATAGRAM).
  */
 export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null {
   const currLen = opts.currPayload.length;
   if (currLen === 0) return null;
+  const maxBytes =
+    opts.maxBytes !== undefined && opts.maxBytes > 0
+      ? Math.min(opts.maxBytes, MAX_RTP_DATAGRAM)
+      : MAX_RTP_DATAGRAM;
   let start = Math.max(0, opts.prev.length - 3);
   for (let i = start; i < opts.prev.length; i++) {
     const p = opts.prev[i]!;
@@ -286,7 +291,7 @@ export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null
     let dataLen = 0;
     for (const b of chosen) dataLen += b.payload.length;
     total = MIN_RTP_HEADER + hdrLen + dataLen + currLen;
-    if (total <= MAX_RTP_DATAGRAM) break;
+    if (total <= maxBytes) break;
     if (chosen.length === 0) return null;
     chosen = chosen.slice(1);
   }
@@ -550,6 +555,7 @@ export function parseNacks(compound: Uint8Array): ParsedNack[] {
     if (b0 >>> 6 !== 2) {
       break;
     }
+    const hasPadding = (b0 & 0x20) !== 0;
     const fmt = b0 & 0x1f;
     const pt = compound[off + 1]!;
     const lenWords = view.getUint16(off + 2, false);
@@ -557,9 +563,21 @@ export function parseNacks(compound: Uint8Array): ParsedNack[] {
     if (off + lenBytes > compound.length) {
       break;
     }
-    if (pt === 205 && fmt === 1 && lenBytes >= 16 && (lenBytes - 12) % 4 === 0) {
+    let payloadEnd = lenBytes;
+    if (hasPadding) {
+      // RFC 3550 §6.4.1: padding is only allowed on the final sub-packet.
+      if (off + lenBytes !== compound.length || lenBytes <= 4) {
+        break;
+      }
+      const pad = compound[off + lenBytes - 1]!;
+      if (pad < 1 || pad > lenBytes - 4) {
+        break;
+      }
+      payloadEnd = lenBytes - pad;
+    }
+    if (pt === 205 && fmt === 1 && payloadEnd >= 16 && (payloadEnd - 12) % 4 === 0) {
       const mediaSsrc = view.getUint32(off + 8, false);
-      for (let fci = off + 12; fci + 4 <= off + lenBytes; fci += 4) {
+      for (let fci = off + 12; fci + 4 <= off + payloadEnd; fci += 4) {
         const pid = view.getUint16(fci, false);
         const blp = view.getUint16(fci + 2, false);
         out.push({ mediaSsrc, seq: pid });
@@ -618,6 +636,7 @@ export interface NackTrackerOptions {
   maxGapWindow?: number;
   maxSeqsPerNack?: number;
   minIntervalMs?: number;
+  retryIntervalMs?: number;
   maxRetries?: number;
 }
 
@@ -629,29 +648,36 @@ export class NackTracker {
   private readonly maxGapWindow: number;
   private readonly maxSeqsPerNack: number;
   private readonly minIntervalMs: number;
+  private readonly retryIntervalMs: number;
   private readonly maxRetries: number;
   private initialized = false;
   private maxSeq = 0;
   private hi = 0;
   private lo = 0;
   private lastSentMs = -Infinity;
-  private readonly pending = new Map<number, number>();
+  private readonly pending = new Map<number, { retries: number; lastSentMs: number }>();
 
   constructor(opts?: NackTrackerOptions) {
     this.maxGapWindow = Math.min(64, Math.max(1, opts?.maxGapWindow ?? 64));
     this.maxSeqsPerNack = Math.min(16, Math.max(1, opts?.maxSeqsPerNack ?? 16));
     this.minIntervalMs = Math.max(0, opts?.minIntervalMs ?? 20);
+    this.retryIntervalMs = Math.max(0, opts?.retryIntervalMs ?? 40);
     this.maxRetries = Math.max(1, opts?.maxRetries ?? 3);
   }
 
   record(seq: number, nowMs = Date.now()): number[] {
+    this.recordSeq(seq);
+    return this.collect(nowMs);
+  }
+
+  recordSeq(seq: number): void {
     const s = seq & 0xffff;
     if (!this.initialized) {
       this.initialized = true;
       this.maxSeq = s;
       this.hi = 0;
       this.lo = 1;
-      return [];
+      return;
     }
     let diff = (s - this.maxSeq) & 0xffff;
     if (diff >= 0x8000) diff -= 0x10000;
@@ -661,7 +687,7 @@ export class NackTracker {
         this.initialized = true;
         this.maxSeq = s;
         this.lo = 1;
-        return [];
+        return;
       }
       if (diff > 1) {
         const missingCount = Math.min(diff - 1, this.maxGapWindow);
@@ -673,7 +699,7 @@ export class NackTracker {
               const oldest = this.pending.keys().next().value;
               if (oldest !== undefined) this.pending.delete(oldest);
             }
-            this.pending.set(m, 0);
+            this.pending.set(m, { retries: 0, lastSentMs: -Infinity });
           }
         }
       }
@@ -701,7 +727,7 @@ export class NackTracker {
         this.initialized = true;
         this.maxSeq = s;
         this.lo = 1;
-        return [];
+        return;
       }
       if (ago < 64) {
         if (ago >= 32) {
@@ -712,19 +738,22 @@ export class NackTracker {
       }
       this.pending.delete(s);
     }
+  }
 
+  collect(nowMs = Date.now()): number[] {
     if (this.pending.size === 0 || nowMs - this.lastSentMs < this.minIntervalMs) {
       return [];
     }
     const out: number[] = [];
-    for (const [m, retries] of [...this.pending.entries()]) {
+    for (const [m, entry] of [...this.pending.entries()]) {
       if (out.length >= this.maxSeqsPerNack) break;
+      if (entry.retries > 0 && nowMs - entry.lastSentMs < this.retryIntervalMs) continue;
       out.push(m);
-      const next = retries + 1;
+      const next = entry.retries + 1;
       if (next >= this.maxRetries) {
         this.pending.delete(m);
       } else {
-        this.pending.set(m, next);
+        this.pending.set(m, { retries: next, lastSentMs: nowMs });
       }
     }
     if (out.length > 0) {

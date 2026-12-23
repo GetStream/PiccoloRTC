@@ -160,10 +160,27 @@ export class SubscriptionTracker {
     this.hasSent = true;
   }
 
-  /** Resolve intents for the current `CallStateStore`, preserving unresolved `sessionId` entries. */
+  /** Resolve intents for `Attach.subscribe`, emitting `participantId: 0` when `sessionId` is present. */
   resolveForAttach(store: CallStateStore): TrackSubscription[] | undefined {
     if (!this.hasSent && this.intents.length === 0) return undefined;
-    return this.resolveList(store);
+    return this.resolveList(store).map((sub) => {
+      if (sub.sessionId) {
+        return { ...sub, participantId: 0 };
+      }
+      return sub;
+    });
+  }
+
+  /** Resolve intents for mid-call `Subscribe`, stripping `sessionId`/`trackType` from resolved entries. */
+  resolveForSubscribe(store: CallStateStore): TrackSubscription[] | undefined {
+    if (!this.hasSent && this.intents.length === 0) return undefined;
+    return this.resolveList(store).map((sub) => {
+      if (sub.participantId) {
+        const { sessionId: _sid, trackType: _tt, ...rest } = sub;
+        return rest;
+      }
+      return sub;
+    });
   }
 
   /** Re-sync `sessionId` and `trackType` onto intents from the current snapshot before epoch rollover. */
@@ -190,7 +207,7 @@ export class SubscriptionTracker {
     epochChanged: boolean,
   ): TrackSubscription[] | undefined {
     if (this.intents.length === 0) return undefined;
-    const resolved = this.resolveList(store);
+    const resolved = this.resolveForSubscribe(store) ?? [];
     const key = wireKey(resolved);
     if (key !== this.lastWireKey) {
       return resolved;

@@ -288,8 +288,11 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		durationSamples = defaultOpusFrameSamples
 	}
 	c := a.call
+	conn := c.client.State()
 	c.mu.Lock()
-	if !c.published {
+	if !c.published || !c.canPublishLocked(conn) {
+		c.txHasPrev1 = false
+		c.txHasPrev2 = false
 		c.mu.Unlock()
 		return false
 	}
@@ -341,7 +344,11 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	var pktBuf [quicmedia.MaxRTPDatagram]byte
 	var pkt []byte
 	if !c.audio.DisableRED && prevCount > 0 && c.client.Transport() == "quic" {
-		if red, ok := quicmedia.PackREDMultiInto(
+		maxRTP := c.client.MaxRTPSize()
+		if maxRTP <= 0 {
+			maxRTP = quicmedia.MaxRTPDatagram
+		}
+		if red, ok := quicmedia.PackREDMultiIntoCap(
 			pktBuf[:0],
 			c.audio.REDPayloadType,
 			c.audio.PayloadType,
@@ -351,6 +358,7 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 			c.audio.SSRC,
 			prevBlocks[:prevCount],
 			opusPayload,
+			maxRTP,
 		); ok {
 			pkt = red
 		}
@@ -902,6 +910,8 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 	for _, rm := range upd.GetRemoteMutes() {
 		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
 			c.muted = true
+			c.txHasPrev1 = false
+			c.txHasPrev2 = false
 			changed = true
 		}
 	}
@@ -1147,7 +1157,7 @@ func (c *Call) handleRTP(raw []byte) {
 		outRoute.IsRTX = false
 		outRoute.IsRED = false
 		outRoute.PayloadType = primaryPT
-		c.deliverAudioRTP(outRoute, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true)
+		c.deliverAudioRTPWithNack(outRoute, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false)
 		return
 	}
 	if route.IsRED {
@@ -1159,6 +1169,9 @@ func (c *Call) handleRTP(raw []byte) {
 		if len(split) == 0 {
 			return
 		}
+		var redSeqs [4]uint16 // max 3 redundant + 1 primary
+		redCount := 0
+		primaryIdx := -1
 		for i, sp := range split {
 			if _, ok := quicmedia.RTPPayload(sp); !ok {
 				continue
@@ -1172,11 +1185,44 @@ func (c *Call) handleRTP(raw []byte) {
 			outRoute.IsRTX = false
 			outRoute.IsRED = false
 			outRoute.PayloadType = spPT
-			c.deliverAudioRTP(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, i < len(split)-1)
+			isRec := i < len(split)-1
+			if redCount < len(redSeqs) {
+				redSeqs[redCount] = spSeq
+				if !isRec {
+					primaryIdx = redCount
+				}
+				redCount++
+			}
+			c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true)
+		}
+		if c.client.Transport() == "quic" && primarySSRC != 0 && primaryIdx >= 0 {
+			var missingBuf [quicmedia.DefaultNackMaxPerBurst]uint16
+			var missing []uint16
+			c.mu.Lock()
+			nt := c.nackTrackers[primarySSRC]
+			if nt == nil && len(c.nackTrackers) < 64 {
+				nt = &quicmedia.NackTracker{}
+				c.nackTrackers[primarySSRC] = nt
+			}
+			if nt != nil {
+				nt.Record(redSeqs[primaryIdx])
+				for i := range redCount {
+					if i != primaryIdx {
+						nt.MarkReceived(redSeqs[i])
+					}
+				}
+				missing = nt.CollectInto(missingBuf[:0], time.Now())
+			}
+			c.mu.Unlock()
+			if len(missing) > 0 {
+				if compound, err := quicmedia.BuildNACKCompound(c.audio.SSRC, primarySSRC, missing); err == nil && len(compound) > 0 {
+					c.client.SendRTCP(compound)
+				}
+			}
 		}
 		return
 	}
-	c.deliverAudioRTP(route, raw, ssrc, seq, ts, pt, marker, false)
+	c.deliverAudioRTPWithNack(route, raw, ssrc, seq, ts, pt, marker, false, false)
 }
 
 func (c *Call) deliverAudioRTP(
@@ -1188,6 +1234,20 @@ func (c *Call) deliverAudioRTP(
 	pt uint8,
 	marker bool,
 	isRecovered bool,
+) {
+	c.deliverAudioRTPWithNack(route, raw, primarySSRC, seq, ts, pt, marker, isRecovered, false)
+}
+
+func (c *Call) deliverAudioRTPWithNack(
+	route ResolvedMediaRoute,
+	raw []byte,
+	primarySSRC uint32,
+	seq uint16,
+	ts uint32,
+	pt uint8,
+	marker bool,
+	isRecovered bool,
+	skipNack bool,
 ) {
 	var part *ParticipantView
 	var key dedupKey
@@ -1217,7 +1277,9 @@ func (c *Call) deliverAudioRTP(
 	allowed := d.Allow(seq)
 	if !allowed {
 		c.mu.Unlock()
-		c.duplicatesDropped.Add(1)
+		if !(skipNack && isRecovered) {
+			c.duplicatesDropped.Add(1)
+		}
 		return
 	}
 	if sessionID != "" {
@@ -1226,7 +1288,7 @@ func (c *Call) deliverAudioRTP(
 			return
 		}
 	}
-	if isQUIC && primarySSRC != 0 {
+	if !skipNack && isQUIC && primarySSRC != 0 {
 		nt := c.nackTrackers[primarySSRC]
 		if nt == nil && !isRecovered && len(c.nackTrackers) < 64 {
 			nt = &quicmedia.NackTracker{}

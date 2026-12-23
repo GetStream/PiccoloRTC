@@ -6,6 +6,7 @@ import {
   isPayloadTypeMuxSafe,
   isRtcp,
   NackTracker,
+  packRedMultiPacket,
   packRedPacket,
   packRtxPacket,
   parseNacks,
@@ -266,5 +267,90 @@ describe("RTP & QST1", () => {
     assert.ok(retry.length > 0 && retry.length <= 16);
     tracker.markReceived(101);
     assert.equal(tracker.record(128, 1050).includes(101), false);
+  });
+
+  it("validates and strips RFC 3550 RTCP padding in parseNacks", () => {
+    // Valid padded NACK as final sub-packet (4B trailing padding).
+    const base = encodeNackCompound(0xaaa, 0xbbb, [42, 43]);
+    const padded = new Uint8Array(base.length + 4);
+    padded.set(base, 0);
+    // Second sub-packet starts at offset 8 (after 8B empty RR).
+    padded[8] = padded[8]! | 0x20;
+    const view = new DataView(padded.buffer, padded.byteOffset, padded.byteLength);
+    const oldWords = view.getUint16(10, false);
+    view.setUint16(10, oldWords + 1, false);
+    padded[padded.length - 1] = 4;
+    assert.deepEqual(
+      parseNacks(padded).map((n) => n.seq).sort((a, b) => a - b),
+      [42, 43],
+    );
+
+    // Malformed: P=1 on non-final sub-packet (empty RR with trailing NACK) must be rejected.
+    const badNonFinal = encodeNackCompound(0xaaa, 0xbbb, [7]);
+    badNonFinal[0] = badNonFinal[0]! | 0x20;
+    badNonFinal[7] = 1;
+    assert.deepEqual(parseNacks(badNonFinal), []);
+
+    // Malformed: pad length 0 on final sub-packet.
+    const badZero = padded.slice();
+    badZero[badZero.length - 1] = 0;
+    assert.deepEqual(parseNacks(badZero), []);
+
+    // Malformed: pad length > lenBytes - 4 on final sub-packet.
+    const badOverflow = padded.slice();
+    badOverflow[badOverflow.length - 1] = (oldWords + 2) * 4;
+    assert.deepEqual(parseNacks(badOverflow), []);
+  });
+
+  it("sheds oldest RED frames to fit maxBytes and preserves NackTracker cooldown on recovered gaps", () => {
+    const f1 = new Uint8Array(400).fill(1);
+    const f2 = new Uint8Array(400).fill(2);
+    const f3 = new Uint8Array(400).fill(3);
+    // With maxBytes = 830, n-2 (400B) + n-1 (400B) + n (400B) doesn't fit; n-1 + n = 817B fits.
+    const red = packRedMultiPacket({
+      primaryPt: 111,
+      seq: 3,
+      ts: 2880,
+      ssrc: 0x1234,
+      prev: [
+        { ts: 960, payload: f1 },
+        { ts: 1920, payload: f2 },
+      ],
+      currPayload: f3,
+      maxBytes: 830,
+    });
+    assert.ok(red && red.length <= 830);
+    const blocks = unpackRedPacket(red, 111);
+    assert.ok(blocks);
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0]!.seq, 2);
+    assert.equal(blocks[1]!.seq, 3);
+
+    // Primary alone larger than maxBytes returns null.
+    assert.equal(
+      packRedMultiPacket({
+        primaryPt: 111,
+        seq: 4,
+        ts: 3840,
+        ssrc: 0x1234,
+        prev: [{ ts: 2880, payload: f3 }],
+        currPayload: new Uint8Array(500).fill(4),
+        maxBytes: 400,
+      }),
+      null,
+    );
+
+    // recordSeq + markReceived + collect must NOT burn NACK cooldown when RED covers the gap.
+    const tracker = new NackTracker({ minIntervalMs: 20, retryIntervalMs: 40 });
+    tracker.recordSeq(1);
+    tracker.recordSeq(3);
+    tracker.markReceived(2);
+    assert.deepEqual(tracker.collect(1000), []);
+    // Real gap immediately 5ms later emits without waiting 20ms cooldown.
+    tracker.recordSeq(5);
+    assert.deepEqual(tracker.collect(1005), [4]);
+    // Per-seq 40ms retry cooldown suppresses re-NACK of seq 4 at +25ms, emits at +45ms.
+    assert.deepEqual(tracker.collect(1030), []);
+    assert.deepEqual(tracker.collect(1045), [4]);
   });
 });

@@ -1572,4 +1572,170 @@ describe("PiccoloCall", () => {
     assert.notEqual(aliceStats.sourceEpoch, bobStats.sourceEpoch);
     call.close();
   });
+
+  it("reorders BrowserAudioAdapter frames by RTP timestamp, detects DTX silence, honors dtx option, and clears RED history on remote mute", async () => {
+    // 1. Remote mute clears prev1Opus/prev2Opus so pre-mute audio never leaks into first RED packet on unmute.
+    class QuicFakeLink extends FakeLink {
+      override readonly transport = TransportKind.Quic;
+      override readonly usesDatagrams = true;
+    }
+    const qLink = new QuicFakeLink();
+    const qAudio = new MockAudioAdapter();
+    const qCall = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:remote-mute-red",
+      connector: { connect: async () => qLink },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: qAudio },
+    });
+    await qCall.join();
+    await qCall.audio.setMic(true);
+    qAudio.pushTestOpus(new Uint8Array([1, 2, 3, 4]));
+    qAudio.pushTestOpus(new Uint8Array([5, 6, 7, 8]));
+    assert.equal(qLink.sentRTP.length, 2);
+
+    // Remote mute pauses audio and clears RED history.
+    qLink.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [{ trackId: 1, reason: 1 }],
+        },
+      }),
+    );
+    assert.equal(qCall.audio.muted, true);
+    // Remote unmute via publishOptions.
+    qLink.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [],
+          publishOptions: [
+            {
+              trackType: TrackType.Audio,
+              codec: CodecId.Opus,
+              maxBitrateBps: 0,
+              maxWidth: 0,
+              maxHeight: 0,
+              maxFps: 0,
+              paused: false,
+              layers: [],
+              trackId: 1,
+              audioBitrates: [],
+              degradationPreference: 0,
+            },
+          ],
+        },
+      }),
+    );
+    assert.equal(qCall.audio.muted, false);
+    qAudio.pushTestOpus(new Uint8Array([9, 10, 11, 12]));
+    assert.equal(qLink.sentRTP.length, 3);
+    const firstAfterUnmute = parseRtpPacket(qLink.sentRTP[2]!);
+    assert.equal(firstAfterUnmute.payloadType, 111, "first frame after unmute must NOT carry stale RED");
+    assert.deepEqual(firstAfterUnmute.payload, new Uint8Array([9, 10, 11, 12]));
+    qCall.close();
+
+    // 2. BrowserAudioAdapter: reorder buffer, DTX worklet notify, and dtx encoder option.
+    const g = globalThis as Record<string, unknown>;
+    const savedDecoder = g.AudioDecoder;
+    const savedEncoder = g.AudioEncoder;
+    const savedChunk = g.EncodedAudioChunk;
+    const decodedPayloads: number[] = [];
+    const encoderConfigs: unknown[] = [];
+    const workletMessages: unknown[] = [];
+
+    class FakeAudioDecoder {
+      state = "configured";
+      decodeQueueSize = 0;
+      configure() {}
+      decode(chunk: { data: Uint8Array }) {
+        decodedPayloads.push(chunk.data[0]!);
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeAudioEncoder {
+      state = "configured";
+      configure(cfg: unknown) {
+        encoderConfigs.push(cfg);
+      }
+      encode() {}
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeEncodedAudioChunk {
+      data: Uint8Array;
+      timestamp: number;
+      constructor(init: { data: Uint8Array; timestamp: number }) {
+        this.data = init.data;
+        this.timestamp = init.timestamp;
+      }
+    }
+    g.AudioDecoder = FakeAudioDecoder;
+    g.AudioEncoder = FakeAudioEncoder;
+    g.EncodedAudioChunk = FakeEncodedAudioChunk;
+
+    try {
+      const adapter = new BrowserAudioAdapter({ dtx: false });
+      const internal = adapter as unknown as {
+        ctx?: AudioContext;
+        gain?: GainNode;
+        streams: Map<number, { worklet?: { port: { postMessage(msg: unknown): void } } }>;
+        createOpusEncoder(sr: number, onOpus: (b: Uint8Array) => void, onErr: (m: string) => void): unknown;
+      };
+      internal.ctx = { state: "running", sampleRate: 48_000, close: async () => {} } as unknown as AudioContext;
+      internal.gain = {} as unknown as GainNode;
+
+      const makeFrame = (ts: number, firstByte: number, len = 4) => ({
+        route: { participantId: 1, trackId: 1, receiverId: 1, layerIndex: 0, isRtx: false, isRed: false, trackType: TrackType.Audio, codec: CodecId.Opus, payloadType: 111 },
+        participant: undefined,
+        packet: {
+          version: 2,
+          padding: false,
+          extension: false,
+          marker: false,
+          payloadType: 111,
+          sequenceNumber: ts / 960,
+          timestamp: ts,
+          ssrc: 0x2222,
+          csrcs: [],
+          payload: new Uint8Array(len).fill(firstByte),
+        },
+        raw: new Uint8Array(0),
+      });
+
+      // Push out-of-order: 1920, 0, 960, 2880 -> 0 decodes first; then 3840 -> 960; then stale 0 dropped!
+      adapter.decode(makeFrame(1920, 3));
+      const st = internal.streams.get(0x2222)!;
+      st.worklet = { port: { postMessage: (msg: unknown) => workletMessages.push(msg) } };
+      adapter.decode(makeFrame(0, 1));
+      adapter.decode(makeFrame(960, 2));
+      adapter.decode(makeFrame(2880, 4));
+      assert.deepEqual(decodedPayloads, [1]);
+      adapter.decode(makeFrame(3840, 5));
+      assert.deepEqual(decodedPayloads, [1, 2]);
+      // Late frame older than already-decoded ts=960 must be dropped.
+      adapter.decode(makeFrame(0, 99));
+      // DTX silence frame (len=1) flushes remaining speech frames in order and notifies worklet.
+      adapter.decode(makeFrame(4800, 0xf8, 1));
+      assert.deepEqual(decodedPayloads, [1, 2, 3, 4, 5]);
+      assert.deepEqual(workletMessages, [{ type: "dtx" }]);
+
+      // dtx: false must propagate to opus.usedtx.
+      internal.createOpusEncoder(48_000, () => {}, () => {});
+      assert.equal(
+        (encoderConfigs[0] as { opus?: { usedtx?: boolean } }).opus?.usedtx,
+        false,
+      );
+      adapter.close();
+    } finally {
+      g.AudioDecoder = savedDecoder;
+      g.AudioEncoder = savedEncoder;
+      g.EncodedAudioChunk = savedChunk;
+    }
+  });
 });

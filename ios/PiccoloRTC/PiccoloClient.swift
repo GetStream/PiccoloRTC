@@ -121,6 +121,7 @@ public final class PiccoloClient: @unchecked Sendable {
             repeat {
                 drainPending = false
                 var coalescedCustom: [CallEvent] = []
+                var closedLinkIDs = Set<UInt32>()
 
                 while !closed {
                     let kind = qa_signal_poll_command(handle, &cmd)
@@ -154,6 +155,7 @@ public final class PiccoloClient: @unchecked Sendable {
                             callbackQueue.async { cb(err) }
                         }
                     case Int32(QA_SIGNAL_CMD_CLOSE_LINK.rawValue):
+                        closedLinkIDs.insert(cmd.link_id)
                         if drainingLinkID != 0, cmd.link_id == drainingLinkID {
                             drainingSessionByPID.removeAll(keepingCapacity: true)
                             drainingLinkID = 0
@@ -204,11 +206,20 @@ public final class PiccoloClient: @unchecked Sendable {
                         if case let .attached(info) = ev {
                             let nextActiveID = qa_signal_active_link_id(handle)
                             if activeLinkID != 0, nextActiveID != 0, activeLinkID != nextActiveID {
-                                drainingLinkID = activeLinkID
-                                drainingSessionByPID = sessionByPID
+                                if !closedLinkIDs.contains(activeLinkID) {
+                                    drainingLinkID = activeLinkID
+                                    drainingSessionByPID = sessionByPID
+                                } else {
+                                    drainingLinkID = 0
+                                    drainingSessionByPID.removeAll(keepingCapacity: true)
+                                }
                             }
                             activeLinkID = nextActiveID
                             activeGeneration = info.generation
+                        }
+                        if case let .stateChanged(_, to) = ev, to == .reconnecting {
+                            drainingLinkID = 0
+                            drainingSessionByPID.removeAll(keepingCapacity: true)
                         }
                         if case let .callState(cs) = ev {
                             sessionByPID.removeAll(keepingCapacity: true)
@@ -928,6 +939,17 @@ public final class PiccoloClient: @unchecked Sendable {
         onEngineQueueSync { core in
             guard !core.closed else { return 0 }
             return qa_signal_generation(core.handle)
+        }
+    }
+
+    func usableMediaDatagramSize() -> Int {
+        onEngineQueueSync { core in
+            guard !core.closed, qa_signal_media_capable(core.handle) else { return 0 }
+            let activeLinkID = qa_signal_active_link_id(core.handle)
+            guard activeLinkID != 0 else { return 0 }
+            let usable = core.transport.usableDatagramSize(for: activeLinkID)
+            let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
+            return tr == .quic ? max(0, usable - 1) : usable
         }
     }
 

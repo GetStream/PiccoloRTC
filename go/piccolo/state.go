@@ -473,6 +473,9 @@ func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, up
 		routesDirty = true
 	} else {
 		if sessionChanged {
+			s.ver = 0
+			s.hasSnapshot = false
+			s.needsResync = false
 			if len(s.inbound) > 0 {
 				clear(s.inbound)
 				routesDirty = true
@@ -734,6 +737,11 @@ func (s *CallStateStore) apply(cs *piccolopb.CallState, wantDelta bool) (ApplyRe
 	var singleChunk [1]*piccolopb.CallState
 	var chunks []*piccolopb.CallState
 	if cs.ChunkIndex == 0 {
+		if !cs.IsSnapshot && s.hasPending {
+			s.clearPendingLocked()
+			s.needsResync = true
+			return ApplyResyncNeeded, false, CallStateDelta{}
+		}
 		s.clearPendingLocked()
 		if chunkBytes > maxPendingBytes {
 			s.needsResync = true
@@ -810,6 +818,32 @@ func (s *CallStateStore) apply(cs *piccolopb.CallState, wantDelta bool) (ApplyRe
 		if cs.Version <= s.ver {
 			// Stale delta (including version=0 rollback): ignore.
 			return ApplyRejected, false, CallStateDelta{}
+		}
+	}
+
+	if !cs.IsSnapshot {
+		var added map[uint32]struct{}
+		for _, ch := range chunks {
+			for _, p := range ch.Participants {
+				if p == nil || p.ParticipantId == 0 {
+					continue
+				}
+				if p.UserId != "" {
+					if _, exists := s.byID[p.ParticipantId]; !exists {
+						if added == nil {
+							added = make(map[uint32]struct{})
+						}
+						added[p.ParticipantId] = struct{}{}
+					}
+					continue
+				}
+				if _, exists := s.byID[p.ParticipantId]; !exists {
+					if _, wasAdded := added[p.ParticipantId]; !wasAdded {
+						s.needsResync = true
+						return ApplyResyncNeeded, false, CallStateDelta{}
+					}
+				}
+			}
 		}
 	}
 

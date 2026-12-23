@@ -26,6 +26,7 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
         sendRTCP: @escaping @Sendable (Data) -> Void
     )
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws
+    func start(ssrc: UInt32, payloadType: UInt8, captureEnabled: Bool, onRTP: @escaping @Sendable (Data) -> Void) throws
     func stop()
     func enqueueInboundRTP(_ pkt: InboundRTPPacket)
     func handleInboundRTCP(_ data: Data)
@@ -55,6 +56,14 @@ public extension PiccoloAudioAdapter {
     func dropReceiver(sessionID: String) {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
+    }
+    func start(
+        ssrc: UInt32,
+        payloadType: UInt8,
+        captureEnabled: Bool,
+        onRTP: @escaping @Sendable (Data) -> Void
+    ) throws {
+        try start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
     }
 }
 
@@ -99,6 +108,14 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     }
     public func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
         try engine.start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
+    }
+    public func start(
+        ssrc: UInt32,
+        payloadType: UInt8,
+        captureEnabled: Bool,
+        onRTP: @escaping @Sendable (Data) -> Void
+    ) throws {
+        try engine.start(ssrc: ssrc, payloadType: payloadType, captureEnabled: captureEnabled, onRTP: onRTP)
     }
     public func stop() { engine.stop() }
     public func enqueueInboundRTP(_ pkt: InboundRTPPacket) { engine.enqueueInboundRTP(pkt) }
@@ -228,7 +245,10 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var _isOutputMuted: Bool
     private var _isEchoCancellationEnabled: Bool
     private var _isRunning = false
+    private var _captureRunning = false
     private var _isPublished = false
+    private var _lifecycleEpoch: UInt64 = 0
+    private var _startupTask: Task<Void, Never>?
     private var _playedMs: UInt32 = 0
     private var _underruns: UInt32 = 0
     private var _localSSRC: UInt32
@@ -237,6 +257,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
 
     var localSSRC: UInt32 { withLock { _localSSRC } }
     var localRTXSSRC: UInt32 { withLock { _localRTXSSRC } }
+    var isRunning: Bool { withLock { _isRunning } }
+    var lifecycleEpoch: UInt64 { withLock { _lifecycleEpoch } }
 
     private static func allocateDistinctSSRC(avoiding primary: UInt32) -> UInt32 {
         var candidate = UInt32.random(in: 1...UInt32.max)
@@ -270,6 +292,9 @@ public final class PiccoloAudioController: @unchecked Sendable {
         adapter.setMuted(true)
         adapter.setOutputMuted(config.startOutputMuted)
         configureAdapterRedundancy(rtxSSRC: self._localRTXSSRC)
+        (adapter as? DefaultAudioAdapter)?.engine.onEngineFailure = { [weak self] error in
+            self?.handleEngineFailure(error)
+        }
     }
 
     private func configureAdapterRedundancy(rtxSSRC: UInt32) {
@@ -283,6 +308,18 @@ public final class PiccoloAudioController: @unchecked Sendable {
             isQUIC: { [weak cli] in cli?.capabilities.transport == .quic },
             sendRTCP: { [weak cli] data in _ = cli?.sendRTCP(data) }
         )
+        (adapter as? DefaultAudioAdapter)?.engine.maxDatagramSizeProvider = { [weak cli] in
+            cli?.usableMediaDatagramSize() ?? 0
+        }
+    }
+
+    func handleEngineFailure(_ error: Error) {
+        withLock {
+            _isRunning = false
+            _captureRunning = false
+        }
+        onError(.audioStartFailed(error.localizedDescription))
+        onStateChange()
     }
 
     func handleInboundRTCP(_ data: Data) {
@@ -396,7 +433,12 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func resetForJoin() {
-        let rtxSSRC = withLock { () -> UInt32 in
+        let (oldTask, rtxSSRC) = withLock { () -> (Task<Void, Never>?, UInt32) in
+            _lifecycleEpoch &+= 1
+            let t = _startupTask
+            _startupTask = nil
+            _isRunning = false
+            _captureRunning = false
             _isPublished = false
             _canPublish = false
             _playedMs = 0
@@ -405,21 +447,28 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _localSSRC = primary
             _localRTXSSRC = config.rtx ? Self.allocateDistinctSSRC(avoiding: primary) : 0
             _mutedParticipants.removeAll()
-            return _localRTXSSRC
+            return (t, _localRTXSSRC)
         }
+        oldTask?.cancel()
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
     }
 
     func stopAndReset() {
-        adapter.stop()
-        withLock {
+        let oldTask = withLock { () -> Task<Void, Never>? in
+            _lifecycleEpoch &+= 1
+            let t = _startupTask
+            _startupTask = nil
             _isRunning = false
+            _captureRunning = false
             _isPublished = false
             _canPublish = false
             _playedMs = 0
             _underruns = 0
             _mutedParticipants.removeAll()
+            return t
         }
+        oldTask?.cancel()
+        adapter.stop()
     }
 
     @discardableResult
@@ -436,7 +485,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             adapter.setMuted(true)
         } else if becameAllowed {
             adapter.setMuted(muted)
-            await ensureStartedAndPublished()
+            beginStartup(allowPermissionPrompt: true)
         }
         if changed {
             onStateChange()
@@ -491,35 +540,130 @@ public final class PiccoloAudioController: @unchecked Sendable {
         )
     }
 
+    private func isCurrentEpoch(_ epoch: UInt64) -> Bool {
+        !Task.isCancelled && withLock { _lifecycleEpoch == epoch }
+    }
+
+    func beginStartup(allowPermissionPrompt: Bool = true) {
+        let (shouldPrompt, running) = withLock {
+            (_canPublish || allowPermissionPrompt, _isRunning)
+        }
+        if !shouldPrompt {
+            if !running {
+                startPlayoutOnly()
+            }
+            return
+        }
+        let prev = withLock { () -> Task<Void, Never>? in
+            let old = _startupTask
+            _startupTask = Task { [weak self] in
+                guard let self else { return }
+                await self.ensureStartedAndPublished()
+            }
+            return old
+        }
+        prev?.cancel()
+    }
+
+    private func startPlayoutOnly() {
+        let (epoch, running, ssrc, rtxSSRC) = withLock {
+            (_lifecycleEpoch, _isRunning, _localSSRC, _localRTXSSRC)
+        }
+        guard !running else { return }
+        configureAdapterRedundancy(rtxSSRC: rtxSSRC)
+        let cli = client
+        do {
+            try adapter.start(
+                ssrc: ssrc,
+                payloadType: config.payloadType,
+                captureEnabled: false
+            ) { _ = cli.sendRTP($0) }
+            adapter.setMuted(true)
+            let stale = withLock { () -> Bool in
+                if _lifecycleEpoch != epoch { return true }
+                _isRunning = true
+                _captureRunning = false
+                return false
+            }
+            if stale {
+                adapter.stop()
+            }
+        } catch {
+            onError(.audioStartFailed(error.localizedDescription))
+        }
+    }
+
     func ensureStartedAndPublished() async {
-        let (running, ssrc, rtxSSRC, muted, allowed) = withLock {
-            (_isRunning, _localSSRC, _localRTXSSRC, _isMuted, _canPublish)
+        let (epoch, running, captureRunning, ssrc, rtxSSRC, muted, allowed) = withLock {
+            (_lifecycleEpoch, _isRunning, _captureRunning, _localSSRC, _localRTXSSRC, _isMuted, _canPublish)
         }
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
-        if !running {
+        if !running || !captureRunning {
             let ok = await requestRecordPermission()
-            guard ok else {
+            guard isCurrentEpoch(epoch) else { return }
+            let cli = client
+            if !ok {
                 onError(.micPermissionDenied)
+                if !running {
+                    do {
+                        try adapter.start(
+                            ssrc: ssrc,
+                            payloadType: config.payloadType,
+                            captureEnabled: false
+                        ) { _ = cli.sendRTP($0) }
+                        adapter.setMuted(true)
+                        let stale = withLock { () -> Bool in
+                            if _lifecycleEpoch != epoch { return true }
+                            _isRunning = true
+                            _captureRunning = false
+                            return false
+                        }
+                        if stale {
+                            adapter.stop()
+                        }
+                    } catch {
+                        onError(.audioStartFailed(error.localizedDescription))
+                    }
+                }
                 return
             }
-            let cli = client
+            guard isCurrentEpoch(epoch) else { return }
             do {
-                try adapter.start(ssrc: ssrc, payloadType: config.payloadType) { _ = cli.sendRTP($0) }
+                try adapter.start(
+                    ssrc: ssrc,
+                    payloadType: config.payloadType,
+                    captureEnabled: true
+                ) { _ = cli.sendRTP($0) }
+                let stale = withLock { () -> Bool in
+                    if _lifecycleEpoch != epoch { return true }
+                    _isRunning = true
+                    _captureRunning = true
+                    return false
+                }
+                if stale {
+                    adapter.stop()
+                    return
+                }
                 adapter.setMuted(muted || !allowed)
-                withLock { _isRunning = true }
             } catch {
                 onError(.audioStartFailed(error.localizedDescription))
                 return
             }
         }
-        guard config.autoPublishWhenGranted else { return }
-        let shouldPublish = withLock { _canPublish && !_isPublished }
+        guard isCurrentEpoch(epoch), config.autoPublishWhenGranted else { return }
+        let shouldPublish = withLock { _lifecycleEpoch == epoch && _canPublish && !_isPublished }
         guard shouldPublish else { return }
         let spec = makePublishTrackSpec()
         do {
             try await client.publish(tracks: [spec])
-            withLock { _isPublished = true }
+            guard isCurrentEpoch(epoch) else { return }
+            withLock {
+                if _lifecycleEpoch == epoch && _canPublish {
+                    _isPublished = true
+                }
+            }
         } catch {
+            guard isCurrentEpoch(epoch) else { return }
             onError(.transportFailed("publish failed: \(error.localizedDescription)"))
         }
     }
@@ -727,7 +871,7 @@ public final class PiccoloCall: @unchecked Sendable {
     deinit {
         eventTask?.cancel()
         cancelStatsTask()
-        audio.adapter.stop()
+        audio.stopAndReset()
         watcher?.stop()
         continuation.finish()
         stateContinuation.finish()
@@ -959,7 +1103,7 @@ public final class PiccoloCall: @unchecked Sendable {
                 _transport = info.transport
             }
             notifyStateChange()
-            await audio.ensureStartedAndPublished()
+            audio.beginStartup(allowPermissionPrompt: false)
         case let .callState(cs):
             let sessionMap = Dictionary(
                 cs.participants.compactMap { p -> (UInt32, String)? in

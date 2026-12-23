@@ -613,28 +613,24 @@ func (c *Client) flushTransitions() {
 	c.mu.Unlock()
 }
 
-func (c *Client) dispatchCallState(lnk *clientLink, cs *piccolopb.CallState) (committed, epochChanged bool) {
+func (c *Client) dispatchCallState(lnk *clientLink, cs *piccolopb.CallState) (res ApplyResult, epochChanged bool) {
 	if !c.beginDispatch(lnk) {
-		return false, false
+		return ApplyRejected, false
 	}
 	if c.deltaLis != nil {
-		var res ApplyResult
 		var delta CallStateDelta
 		res, epochChanged, delta = c.store.ApplyWithDelta(cs)
-		committed = res == ApplyCommitted
-		if committed {
+		if res == ApplyCommitted {
 			c.deltaLis.OnStateDelta(delta)
 		}
 	} else {
-		committed, epochChanged = c.store.Apply(cs)
-		if committed {
-			if c.wantSnap {
-				c.listener.OnStateChanged(c.store.Snapshot())
-			}
+		res, epochChanged = c.store.ApplyWithResult(cs)
+		if res == ApplyCommitted && c.wantSnap {
+			c.listener.OnStateChanged(c.store.Snapshot())
 		}
 	}
 	c.endDispatch()
-	return committed, epochChanged
+	return res, epochChanged
 }
 
 func (c *Client) beginDispatch(lnk *clientLink) bool {
@@ -792,6 +788,19 @@ func (c *Client) MaxDatagramSize() int {
 	return lnk.media.MaxDatagramSize()
 }
 
+// MaxRTPSize returns the maximum outbound RTP packet size currently permitted
+// by the active link's media transport, or 0 when unavailable.
+func (c *Client) MaxRTPSize() int {
+	c.mu.Lock()
+	lnk := c.lnk
+	closed := c.state == StateClosed
+	c.mu.Unlock()
+	if closed || lnk == nil || lnk.media == nil {
+		return 0
+	}
+	return lnk.media.MaxRTPSize()
+}
+
 // Snapshot returns the latest committed materialized CallSnapshot.
 func (c *Client) Snapshot() CallSnapshot { return c.store.Snapshot() }
 
@@ -882,6 +891,24 @@ func (c *Client) detachDrainingLocked() (*clientLink, *time.Timer) {
 	return old, t
 }
 
+func (c *Client) retireDrainingAsync(old *clientLink, t *time.Timer, spawn bool) {
+	if t != nil {
+		t.Stop()
+	}
+	if old == nil {
+		return
+	}
+	old.stopMedia()
+	if !spawn {
+		old.closeNonBlocking()
+		return
+	}
+	go func() {
+		defer c.wg.Done()
+		c.retireLink(old, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
+	}()
+}
+
 func (c *Client) retireDrainingIfCurrent(expected *clientLink) {
 	c.mu.Lock()
 	if expected != nil && c.drainingLnk != expected {
@@ -889,14 +916,12 @@ func (c *Client) retireDrainingIfCurrent(expected *clientLink) {
 		return
 	}
 	old, t := c.detachDrainingLocked()
+	spawn := old != nil && c.state != StateClosed
+	if spawn {
+		c.wg.Add(1)
+	}
 	c.mu.Unlock()
-	if t != nil {
-		t.Stop()
-	}
-	if old != nil {
-		old.stopMedia()
-		c.retireLink(old, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-	}
+	c.retireDrainingAsync(old, t, spawn)
 }
 
 func (c *Client) maybeRetireDrainingOnRTP(activeLnk *clientLink) {
@@ -911,14 +936,12 @@ func (c *Client) maybeRetireDrainingOnRTP(activeLnk *clientLink) {
 		return
 	}
 	old, t := c.detachDrainingLocked()
+	spawn := old != nil && c.state != StateClosed
+	if spawn {
+		c.wg.Add(1)
+	}
 	c.mu.Unlock()
-	if t != nil {
-		t.Stop()
-	}
-	if old != nil {
-		old.stopMedia()
-		c.retireLink(old, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-	}
+	c.retireDrainingAsync(old, t, spawn)
 }
 
 // SendRTCP sends one outbound compound RTCP packet on FlowRTCP when connected over QUIC.
@@ -1261,13 +1284,28 @@ func (c *Client) installLink(
 	}
 
 	var stagedRemap bool
+	stagedResync := stagedOverflow
 	for _, cs := range staged {
-		committed, csEpochChanged := c.dispatchCallState(lnk, cs)
-		if committed {
+		res, csEpochChanged := c.dispatchCallState(lnk, cs)
+		switch res {
+		case ApplyCommitted:
 			if c.remapSubsOnCommit(lnk, csEpochChanged, c.store.Epoch()) {
 				stagedRemap = true
 			}
+		case ApplyResyncNeeded:
+			stagedResync = true
 		}
+		if stagedResync {
+			break
+		}
+	}
+	if stagedResync {
+		c.store.MarkResyncNeeded()
+		c.retireAndReconnect(lnk)
+		if useOverlap {
+			return nil, oldSessionID, true
+		}
+		return old, oldSessionID, true
 	}
 
 	c.mu.Lock()
@@ -1936,6 +1974,9 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 		desired[i] = desiredSub{sessionID: sessID, trackType: tt, originEpoch: originEpoch, sub: compact}
 	}
 	hasUnresolved := len(cp) > 0 && wireCount < len(cp)
+	snapshotValid := hasSnap && !resync && curEpoch != 0
+	crossEpochDefer := inCrossEpochGap && len(cp) > 0 && !snapshotValid
+	deferSend := crossEpochDefer || (hasUnresolved && (wireCount == 0 || !snapshotValid))
 
 	c.mu.Lock()
 	if c.state == StateClosed {
@@ -1949,7 +1990,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 	c.subsSet = true
 	c.lastSentValid = false
 	c.lastSentWireSubs = nil
-	if hasUnresolved {
+	if hasUnresolved || deferSend {
 		c.subsNeedRemap = true
 	} else {
 		c.subsEpoch = curEpoch
@@ -1957,14 +1998,14 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 	}
 	lnk := c.lnk
 	c.mu.Unlock()
-	if lnk == nil || hasUnresolved {
+	if lnk == nil || deferSend {
 		return nil
 	}
 	lnk.pubSubMu.Lock()
 	defer lnk.pubSubMu.Unlock()
 	c.mu.Lock()
 	latest := append([]desiredSub(nil), c.subs...)
-	isCurrent := c.lnk == lnk && c.state != StateClosed && !c.subsNeedRemap && c.subsRev == sendRev
+	isCurrent := c.lnk == lnk && c.state != StateClosed && (!c.subsNeedRemap || hasUnresolved) && c.subsRev == sendRev
 	c.mu.Unlock()
 	if !isCurrent {
 		return nil
@@ -2031,13 +2072,20 @@ func (c *Client) readLoop(lnk *clientLink) {
 		case FrameCallState:
 			cs := &piccolopb.CallState{}
 			if cs.UnmarshalVT(b[1:]) != nil {
-				continue
+				c.store.MarkResyncNeeded()
+				c.reconnect(lnk, piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE)
+				return
 			}
-			committed, epochChanged := c.dispatchCallState(lnk, cs)
-			if committed {
+			res, epochChanged := c.dispatchCallState(lnk, cs)
+			switch res {
+			case ApplyCommitted:
 				if c.remapSubsOnCommit(lnk, epochChanged, c.store.Epoch()) {
 					c.reconcileDesired(c.ctx, lnk, ^uint64(0), true)
 				}
+			case ApplyResyncNeeded:
+				c.store.MarkResyncNeeded()
+				c.reconnect(lnk, piccolopb.CloseCode_CLOSE_CODE_UNAVAILABLE)
+				return
 			}
 		case FrameSessionUpdate:
 			upd := &piccolopb.SessionUpdate{}

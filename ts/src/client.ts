@@ -327,7 +327,7 @@ export class PiccoloClient {
     if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
       return;
     }
-    const resolved = this.subs.resolveForAttach(this.store) ?? [];
+    const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
     this.subs.markSent(resolved);
     await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
   }
@@ -777,7 +777,7 @@ export class PiccoloClient {
         .catch(() => {});
     }
     if (this.subsRev > pending.sentSubsRev) {
-      const resolved = this.subs.resolveForAttach(this.store) ?? [];
+      const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
       this.subs.markSent(resolved);
       void pending.link
         .sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }))
@@ -1059,6 +1059,9 @@ export class PiccoloClient {
       try {
         while (this._state !== ClientState.Closed && !signal.aborted && this.handoverSeq === seq) {
           try {
+            if (!isResume) {
+              token = toBytes(await this.cfg.tokens(signal));
+            }
             await this.dialAndAttach({
               targetUrl,
               isResume,
@@ -1084,8 +1087,7 @@ export class PiccoloClient {
                 });
                 break;
               }
-              // Candidate rejected resume token -> refresh and fall back to cold Join.
-              token = toBytes(await this.cfg.tokens(signal));
+              // Candidate rejected resume token -> fall back to cold Join (token fetched inside try).
               isResume = false;
               continue;
             }

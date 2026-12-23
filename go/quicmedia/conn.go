@@ -365,9 +365,28 @@ func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.mu.Unlock()
 }
 
+// MaxRTPSize returns the maximum outbound RTP packet size currently permitted
+// on this connection (MaxRTPDatagram in tunnel mode, 0 if datagrams are
+// unavailable, or min(MaxRTPDatagram, MaxDatagramSize()-1) in QUIC mode to
+// account for the 1-byte FlowRTP prefix).
+func (c *Conn) MaxRTPSize() int {
+	if c == nil {
+		return 0
+	}
+	if c.tunnelSend != nil {
+		return MaxRTPDatagram
+	}
+	maxDgram := c.MaxDatagramSize()
+	if maxDgram <= 1 {
+		return 0
+	}
+	return min(MaxRTPDatagram, maxDgram-1)
+}
+
 // SendRTP queues one outbound RTP packet on FlowRTP without blocking.
 func (c *Conn) SendRTP(pkt []byte) bool {
-	if len(pkt) <= MinRTP || len(pkt) > MaxRTPDatagram {
+	maxRTP := c.MaxRTPSize()
+	if len(pkt) <= MinRTP || maxRTP == 0 || len(pkt) > maxRTP {
 		return false
 	}
 	return c.enqueue(FlowRTP, pkt)

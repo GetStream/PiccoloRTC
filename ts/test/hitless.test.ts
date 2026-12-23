@@ -806,3 +806,74 @@ test("WireFragmentAssembler drops partial entry on out-of-order chunk and MediaT
   assert.equal(got.length, 1);
   assert.deepEqual(got[0], early);
 });
+
+test("handover Resume Unauthorized with failing token refresh rolls back instead of sticking in Handover", async () => {
+  const linkA = new MockMediaLink();
+  const linkB = new MockMediaLink();
+  let tokenCalls = 0;
+  const links: Record<string, MockMediaLink> = {
+    "wss://sfu-a.example/signal/v2": linkA,
+    "wss://sfu-a.example:8443/signal/v2": linkB,
+  };
+  const errors: Error[] = [];
+  const cli = new PiccoloClient({
+    url: "wss://sfu-a.example/signal/v2",
+    callCid: "default:tok-fail",
+    tokens: () => {
+      tokenCalls++;
+      if (tokenCalls >= 2) {
+        throw new Error("token service unavailable");
+      }
+      return "initial-jwt";
+    },
+    connector: {
+      connect: async (url) => {
+        const l = links[url];
+        if (!l) throw new Error(`unexpected ${url}`);
+        return l;
+      },
+    },
+  });
+  cli.on("error", (ev) => errors.push(ev.error));
+
+  const joinP = cli.join();
+  await new Promise((r) => setTimeout(r, 10));
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "attached",
+      attached: {
+        sessionId: "s-tok",
+        resumeToken: new Uint8Array([1]),
+        resumeTtlSeconds: 60,
+        selfParticipantId: 1,
+        epoch: 1,
+        startedAtUnix: 1,
+        e2eeEnabled: false,
+      },
+    }),
+  );
+  await joinP;
+  assert.equal(cli.state, ClientState.Attached);
+
+  // Trigger same-host migrate with short deadline; candidate rejects Resume with Unauthorized,
+  // then cfg.tokens throws on cold-Join fallback. Must NOT throw unhandled or stick in Handover.
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "migrate",
+      migrate: {
+        url: "wss://sfu-a.example:8443/signal/v2",
+        resumeToken: new Uint8Array([2]),
+        deadlineMs: 300,
+        reason: 0,
+      },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  linkB.onFrame?.(encodeEvent({ type: "close", code: CloseCode.Unauthorized }));
+  await new Promise((r) => setTimeout(r, 400));
+
+  assert.ok(tokenCalls >= 2, "must attempt token refresh after Unauthorized on Resume");
+  assert.ok(errors.some((e) => e.message.includes("token service unavailable")));
+  assert.equal(cli.state, ClientState.Attached, "must roll back cleanly to incumbent Attached state");
+  await cli.leave();
+});

@@ -237,6 +237,8 @@ export class PiccoloPeer {
   }
 
   async join(): Promise<AttachedInfo> {
+    this.rxStats.clear();
+    this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     const info = await this.client.join();
     this.startStatsLoop();
     return info;
@@ -333,6 +335,8 @@ export class PiccoloPeer {
           prev.push({ ts: this.prev2Opus.ts, payload: this.prev2Opus.payload });
         }
         prev.push({ ts: this.prev1Opus.ts, payload: this.prev1Opus.payload });
+        const liveMax = this.client.maxDatagramSize;
+        const maxBytes = liveMax > 1 ? liveMax - 1 : undefined;
         const redPkt = packRedMultiPacket({
           redPt: this.redPayloadType || RED_PAYLOAD_TYPE,
           primaryPt: this.packetizer.payloadType,
@@ -342,6 +346,7 @@ export class PiccoloPeer {
           ssrc: this.packetizer.ssrc,
           prev,
           currPayload: opusPayload,
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
         });
         if (redPkt) {
           outPkt = redPkt;
@@ -379,6 +384,35 @@ export class PiccoloPeer {
     }
     if (health.uplinkDrops !== undefined) {
       this.health.uplinkDrops = health.uplinkDrops;
+    }
+  }
+
+  /** Reconcile a sequence number recovered via RED/RTX so `_sequenceGaps` does not drift. */
+  markSeqRecovered(ssrc: number, seq: number): void {
+    const route = this.client.resolveSSRC(ssrc >>> 0);
+    if (!route) return;
+    const pubSid = this.client.publisherSessionFor(route.participantId, ssrc >>> 0);
+    const logicalKey = `${pubSid || `pid:${route.participantId}`}:${route.trackId}`;
+    const st = this.seqDedup.get(logicalKey);
+    if (!st) return;
+    const s = seq & 0xffff;
+    let diff = (s - st.maxSeq) & 0xffff;
+    if (diff >= 0x8000) diff -= 0x10000;
+    if (diff >= 0) return;
+    const ago = -diff;
+    if (ago >= 64) return;
+    if (ago >= 32) {
+      const bit = (1 << (ago - 32)) >>> 0;
+      if ((st.hi & bit) === 0) {
+        st.hi = (st.hi | bit) >>> 0;
+        if (this._sequenceGaps > 0) this._sequenceGaps--;
+      }
+    } else {
+      const bit = (1 << ago) >>> 0;
+      if ((st.lo & bit) === 0) {
+        st.lo = (st.lo | bit) >>> 0;
+        if (this._sequenceGaps > 0) this._sequenceGaps--;
+      }
     }
   }
 
@@ -438,6 +472,8 @@ export class PiccoloPeer {
     this.rtxHistory.clear();
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
+    this.rxStats.clear();
+    this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     await this.client.leave(finalReport);
   }
 
@@ -447,6 +483,8 @@ export class PiccoloPeer {
     this.rtxHistory.clear();
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
+    this.rxStats.clear();
+    this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     this.client.close();
   }
 
@@ -463,12 +501,18 @@ export class PiccoloPeer {
       for (const opt of upd.publishOptions) {
         if (opt.trackType === TrackType.Audio || opt.trackId === this.audioTrackId) {
           this.muted = opt.paused;
+          if (opt.paused) {
+            this.prev2Opus = undefined;
+            this.prev1Opus = undefined;
+          }
         }
       }
     }
     for (const rm of upd.remoteMutes) {
       if (rm.trackId === 0 || rm.trackId === this.audioTrackId) {
         this.muted = true;
+        this.prev2Opus = undefined;
+        this.prev1Opus = undefined;
       }
       for (const fn of this.muteListeners) fn(rm);
     }

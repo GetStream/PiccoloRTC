@@ -317,6 +317,7 @@ export class PiccoloAudioController {
         }
         this._packetsRecovered++;
         this.nackTrackers.get(primarySsrc >>> 0)?.markReceived(unwrapped.origSeq);
+        this.peer.markSeqRecovered(primarySsrc, unwrapped.origSeq);
         let packet;
         try {
           packet = parseRtpPacket(unwrapped.rtp);
@@ -787,12 +788,6 @@ export class PiccoloAudioController {
     this._micEnabled = false;
     this._sourceEnabled = false;
     this._published = false;
-    for (const [trackId, st] of this.rxTrackStats.entries()) {
-      if (st.sessionId && !activeSessions.has(st.sessionId)) {
-        this.rxTrackStats.delete(trackId);
-        this.peer.removeRxStats(trackId);
-      }
-    }
     if (changed) this.invalidate();
     return changed;
   }
@@ -950,20 +945,14 @@ export class PiccoloAudioController {
     primarySeq: number,
     blocks: readonly { seq: number; isRecovered: boolean }[],
   ): void {
-    const recoveredSet = new Set<number>();
+    tracker.recordSeq(primarySeq);
     for (const b of blocks) {
-      if (b.isRecovered) recoveredSet.add(b.seq & 0xffff);
-    }
-    const missing = tracker.record(primarySeq).filter((s) => {
-      if (recoveredSet.has(s & 0xffff)) {
-        tracker.markReceived(s);
-        return false;
+      if (b.isRecovered) {
+        tracker.markReceived(b.seq & 0xffff);
+        this.peer.markSeqRecovered(ssrc, b.seq);
       }
-      return true;
-    });
-    for (const r of recoveredSet) {
-      tracker.markReceived(r);
     }
+    const missing = tracker.collect();
     if (missing.length === 0) return;
     const compound = encodeNackCompound(this.peer.audioSsrc, ssrc, missing);
     if (compound.length > 0) {
@@ -1088,6 +1077,8 @@ export class PiccoloCall {
   private watcher?: NetworkWatcherLike;
   private _transport: TransportKind | undefined;
   private _stateCache: PiccoloCallState | undefined;
+  private qualityBaselineUnderruns = 0;
+  private readonly qualityWindow: Array<{ at: number; underruns: number }> = [];
   private readonly stateListeners = new Set<(state: PiccoloCallState) => void>();
   private readonly errorListeners = new Set<(ev: { type: "error"; error: Error }) => void>();
   private readonly customHandlers = new Map<string, Set<(payload: unknown, raw: Uint8Array, reliable: boolean) => void>>();
@@ -1217,6 +1208,27 @@ export class PiccoloCall {
     return this.peer.snapshot().participants;
   }
 
+  private windowedUnderruns(total: number, now = Date.now()): number {
+    const last = this.qualityWindow[this.qualityWindow.length - 1];
+    if (total < this.qualityBaselineUnderruns || (last && total < last.underruns)) {
+      this.qualityWindow.length = 0;
+      this.qualityBaselineUnderruns = 0;
+    }
+    if (this.qualityWindow.length === 0) {
+      this.qualityWindow.push({ at: now, underruns: total });
+    } else if (total !== this.qualityWindow[this.qualityWindow.length - 1]!.underruns) {
+      this.qualityWindow.push({ at: now, underruns: total });
+      if (this.qualityWindow.length > 128) {
+        this.qualityBaselineUnderruns = this.qualityWindow.shift()!.underruns;
+      }
+    }
+    const cutoff = now - 10_000;
+    while (this.qualityWindow.length > 0 && this.qualityWindow[0]!.at < cutoff) {
+      this.qualityBaselineUnderruns = this.qualityWindow.shift()!.underruns;
+    }
+    return Math.max(0, total - this.qualityBaselineUnderruns);
+  }
+
   get stats(): CallStatsSnapshot {
     const state = this.peer.state;
     const rxPackets = this.audio.rxPackets;
@@ -1232,7 +1244,7 @@ export class PiccoloCall {
       rxPackets,
       sequenceGaps,
       duplicatesDropped,
-      quality: deriveQuality(state, rxPackets, sequenceGaps, underruns),
+      quality: deriveQuality(state, rxPackets, sequenceGaps, this.windowedUnderruns(underruns)),
     };
   }
 
@@ -1305,6 +1317,8 @@ export class PiccoloCall {
   }
 
   async join(): Promise<AttachedInfo> {
+    this.qualityWindow.length = 0;
+    this.qualityBaselineUnderruns = 0;
     this.audio.prepareJoin();
     if (this.watcherFactory && !this.watcher) {
       this.watcher = this.watcherFactory(this.peer.client);
@@ -1324,6 +1338,8 @@ export class PiccoloCall {
   }
 
   async leave(): Promise<void> {
+    this.qualityWindow.length = 0;
+    this.qualityBaselineUnderruns = 0;
     this.audio.stopLocal();
     this.watcher?.stop();
     this.watcher = undefined;

@@ -6,6 +6,10 @@ import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /** Typed Signal v2 connection lifecycle state. */
 enum class ConnectionState {
@@ -348,9 +352,9 @@ class PiccoloAudioController internal constructor(
         } else {
             driver?.preferredRoute = config.defaultRoute
         }
-        driver?.inputMuted = config.startMuted
+        driver?.inputMuted = true
         driver?.echoCancellation = config.echoCancellation
-        client.setMuted(config.startMuted)
+        client.setMuted(true)
     }
 
     fun setMuted(muted: Boolean) {
@@ -404,6 +408,8 @@ class PiccoloAudioController internal constructor(
     }
 
     fun isParticipantMuted(sessionId: String): Boolean = sessionId in mutedParticipants
+
+    internal fun hasMutedParticipants(): Boolean = mutedParticipants.isNotEmpty()
 
     internal fun updateRoute(route: AudioRoute) {
         val changed = lastReportedRoute != route
@@ -500,6 +506,11 @@ class PiccoloCall @JvmOverloads constructor(
     private val eventHandlers = HashMap<String, CopyOnWriteArrayList<(ByteArray) -> Unit>>()
     private val eventLock = Any()
     private val subLock = Any()
+    private val subGen = AtomicLong(0L)
+    private val subExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "piccolo-subscribe").apply { isDaemon = true }
+    }
+    private var pendingSubscribedTargets: List<SubscriptionTarget>? = null
 
     @Volatile var connection: ConnectionState = ConnectionState.IDLE
         private set
@@ -648,6 +659,11 @@ class PiccoloCall @JvmOverloads constructor(
 
     fun leave() {
         failPendingJoins(IllegalStateException("call closed before attach"))
+        synchronized(subLock) {
+            subGen.incrementAndGet()
+            pendingSubscribedTargets = null
+        }
+        subExecutor.shutdownNow()
         watcher?.stop()
         audio.stop()
         client.close()
@@ -681,42 +697,79 @@ class PiccoloCall @JvmOverloads constructor(
         fullStateListeners.forEach { it(snapshot) }
     }
 
+    internal fun awaitSubscriptionsForTest() {
+        if (!subExecutor.isShutdown) {
+            runCatching { subExecutor.submit {}.get(2, TimeUnit.SECONDS) }
+        }
+    }
+
+    private fun computeDesiredSubscriptions(): Pair<List<SubscriptionTarget>, Boolean> {
+        val currentParts = participants
+        val selfId = selfParticipantId
+        val selfSid = sessionId
+        val policy = config.autoSubscribe
+        if (policy == AutoSubscribePolicy.None) {
+            if (!audio.hasMutedParticipants()) {
+                return emptyList<SubscriptionTarget>() to false
+            }
+            val desired = currentParts.filter { p ->
+                p.sessionId.isNotEmpty() &&
+                    !(selfId != 0 && p.participantId == selfId) &&
+                    !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
+                    !audio.isParticipantMuted(p.sessionId)
+            }.map { p ->
+                SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
+            }.sortedBy { it.sessionId }
+            return desired to true
+        }
+        val desired = currentParts.filter { p ->
+            p.sessionId.isNotEmpty() &&
+                !(selfId != 0 && p.participantId == selfId) &&
+                !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
+                !audio.isParticipantMuted(p.sessionId) &&
+                (policy !is AutoSubscribePolicy.Filter || policy.predicate(p))
+        }.map { p ->
+            SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
+        }.sortedBy { it.sessionId }
+        return desired to false
+    }
+
     private fun reconcileSubscriptions() {
         if (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER) return
-        val targets = synchronized(subLock) {
-            val currentParts = participants
-            val selfId = selfParticipantId
-            val selfSid = sessionId
-            val policy = config.autoSubscribe
-            val desired = if (policy == AutoSubscribePolicy.None) {
-                emptyList()
-            } else {
-                currentParts.filter { p ->
-                    p.sessionId.isNotEmpty() &&
-                        !(selfId != 0 && p.participantId == selfId) &&
-                        !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
-                        !audio.isParticipantMuted(p.sessionId) &&
-                        (policy !is AutoSubscribePolicy.Filter || policy.predicate(p))
-                }.map { p ->
-                    SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
-                }.sortedBy { it.sessionId }
-            }
-
-            if (desired == lastSubscribedTargetsForTest) return
-            if (desired.isEmpty() && lastSubscribedTargetsForTest == null) return
-            desired
+        val (targets, gen) = synchronized(subLock) {
+            if (subExecutor.isShutdown) return
+            val (desired, forceWhenEmpty) = computeDesiredSubscriptions()
+            val baseline = pendingSubscribedTargets ?: lastSubscribedTargetsForTest
+            if (desired == baseline) return
+            if (desired.isEmpty() && baseline == null && !forceWhenEmpty) return
+            pendingSubscribedTargets = desired
+            desired to subGen.incrementAndGet()
         }
-        val ok = runCatching { client.subscribe(targets) }
-            .onFailure { err ->
-                val ev = CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", "")
-                errorListeners.forEach { it(ev) }
-                callListeners.forEach { it(ev) }
+        runCatching {
+            subExecutor.execute {
+                if (subGen.get() != gen || (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER)) {
+                    return@execute
+                }
+                val ok = runCatching { client.subscribe(targets) }
+                    .onFailure { err ->
+                        if (subGen.get() != gen) return@onFailure
+                        val ev = CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", "")
+                        errorListeners.forEach { it(ev) }
+                        callListeners.forEach { it(ev) }
+                    }
+                    .isSuccess
+                synchronized(subLock) {
+                    if (subGen.get() != gen) return@synchronized
+                    pendingSubscribedTargets = null
+                    if (ok) {
+                        lastSubscribedTargetsForTest = targets
+                        subscribeCountForTest++
+                    }
+                }
             }
-            .isSuccess
-        if (ok) {
+        }.onFailure {
             synchronized(subLock) {
-                lastSubscribedTargetsForTest = targets
-                subscribeCountForTest++
+                if (subGen.get() == gen) pendingSubscribedTargets = null
             }
         }
     }
@@ -769,7 +822,11 @@ class PiccoloCall @JvmOverloads constructor(
                 transport = null
                 participants = emptyList()
                 grants = null
-                synchronized(subLock) { lastSubscribedTargetsForTest = null }
+                synchronized(subLock) {
+                    subGen.incrementAndGet()
+                    pendingSubscribedTargets = null
+                    lastSubscribedTargetsForTest = null
+                }
                 watcher?.stop()
                 audio.resetOnClosed(notify = false)
                 if (prev != ConnectionState.CLOSED) stateListeners.forEach { it(prev, ConnectionState.CLOSED) }

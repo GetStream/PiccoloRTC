@@ -51,7 +51,7 @@ const WS_CONTROL_WINDOW: Duration = Duration::from_secs(1);
 const RX_CHUNK_SIZE: usize = 8192;
 const MAX_RETAINED_BUF: usize = 16 * 1024;
 const STATS_BUCKET_CAP: u32 = 4;
-const STATS_REFILL_INTERVAL: Duration = Duration::from_millis(100);
+const STATS_REFILL_INTERVAL: Duration = Duration::from_millis(1000);
 const TUNNEL_MEDIA_QUEUE_CAP: usize = 64;
 const TUNNEL_SIG_QUEUE_CAP: usize = 64;
 const MAX_PRE_SINK_UNI_FRAMES: usize = 16;
@@ -70,6 +70,7 @@ struct StatsGate {
     last_seq: Option<u64>,
     tokens: u32,
     last_refill: tokio::time::Instant,
+    final_seen: bool,
 }
 
 impl StatsGate {
@@ -78,6 +79,7 @@ impl StatsGate {
             last_seq: None,
             tokens: STATS_BUCKET_CAP,
             last_refill: tokio::time::Instant::now(),
+            final_seen: false,
         }
     }
 
@@ -85,18 +87,21 @@ impl StatsGate {
         if self.last_seq.is_some_and(|last| seq <= last) {
             return false;
         }
-        let now = tokio::time::Instant::now();
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        let add = (elapsed.as_millis() / STATS_REFILL_INTERVAL.as_millis()) as u32;
-        if add > 0 {
-            self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
-            self.last_refill = now;
-        }
-        if !is_final {
+        if !is_final || self.final_seen {
+            let now = tokio::time::Instant::now();
+            let elapsed = now.saturating_duration_since(self.last_refill);
+            let add = (elapsed.as_millis() / STATS_REFILL_INTERVAL.as_millis()) as u32;
+            if add > 0 {
+                self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
+                self.last_refill = now;
+            }
             if self.tokens == 0 {
                 return false;
             }
             self.tokens -= 1;
+        }
+        if is_final {
+            self.final_seen = true;
         }
         self.last_seq = Some(seq);
         true
@@ -796,7 +801,9 @@ impl TunnelMediaConn {
         }
         let flow = frame[0] as u64;
         let payload = &frame[1..];
-        if matches!(flow, FLOW_RTP | FLOW_EPHEMERAL) && payload.len() > MAX_TUNNEL_MEDIA_FRAME {
+        if matches!(flow, FLOW_RTP | FLOW_RTCP | FLOW_EPHEMERAL)
+            && payload.len() > MAX_TUNNEL_MEDIA_FRAME
+        {
             return;
         }
         dispatch_media_flow(flow, payload, &self.sink, |seq, is_final| {
@@ -1223,6 +1230,61 @@ pub async fn dial_quic(
     Err(last_err.unwrap_or_else(|| SignalError::Transport("QUIC dial failed".into())))
 }
 
+async fn dial_tcp_one(sock_addr: SocketAddr) -> Result<TcpStream, SignalError> {
+    let tcp = TcpStream::connect(sock_addr)
+        .await
+        .map_err(|e| SignalError::Transport(e.to_string()))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+async fn dial_tcp_happy_eyeballs(addr: &str) -> Result<TcpStream, SignalError> {
+    let sock_addrs = interleave_addrs(resolve_addrs(addr).await?);
+    if sock_addrs.len() == 1 {
+        return dial_tcp_one(sock_addrs[0]).await;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut next_idx = 0usize;
+    let mut last_err = None;
+
+    set.spawn(dial_tcp_one(sock_addrs[next_idx]));
+    next_idx += 1;
+
+    while next_idx < sock_addrs.len() {
+        tokio::select! {
+            res = set.join_next() => match res {
+                Some(Ok(Ok(tcp))) => {
+                    set.abort_all();
+                    return Ok(tcp);
+                }
+                Some(Ok(Err(e))) => {
+                    last_err = Some(e);
+                }
+                Some(Err(e)) => {
+                    last_err = Some(SignalError::Transport(e.to_string()));
+                }
+                None => {}
+            },
+            _ = tokio::time::sleep(HAPPY_EYEBALLS_DELAY) => {}
+        }
+        set.spawn(dial_tcp_one(sock_addrs[next_idx]));
+        next_idx += 1;
+    }
+
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(tcp)) => {
+                set.abort_all();
+                return Ok(tcp);
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(SignalError::Transport(e.to_string())),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SignalError::Transport("TCP dial failed".into())))
+}
+
 /// Dial a TLS/TCP connection with ALPN `stream-sfu-v2` and varint framing.
 pub async fn dial_tcp(
     addr: &str,
@@ -1233,10 +1295,7 @@ pub async fn dial_tcp(
     let connector = TlsConnector::from(Arc::new(cfg));
     let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
         .map_err(|e| SignalError::Tls(e.to_string()))?;
-    let tcp = TcpStream::connect(addr)
-        .await
-        .map_err(|e| SignalError::Transport(e.to_string()))?;
-    let _ = tcp.set_nodelay(true);
+    let tcp = dial_tcp_happy_eyeballs(addr).await?;
     let stream = connector
         .connect(name, tcp)
         .await
@@ -1267,6 +1326,12 @@ pub async fn dial_ws(
         .as_bytes()
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"ws://"));
+    let host = req
+        .uri()
+        .host()
+        .ok_or_else(|| SignalError::Transport(format!("WebSocket URL missing host: {url}")))?;
+    let port = req.uri().port_u16().unwrap_or(if is_ws { 80 } else { 443 });
+    let dial_addr = format!("{host}:{port}");
     let connector = if is_ws {
         Some(tokio_tungstenite::Connector::Plain)
     } else {
@@ -1276,8 +1341,9 @@ pub async fn dial_ws(
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let tcp = dial_tcp_happy_eyeballs(&dial_addr).await?;
     let (ws, _) =
-        tokio_tungstenite::connect_async_tls_with_config(req, Some(ws_cfg), true, connector)
+        tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(ws_cfg), connector)
             .await
             .map_err(|e| SignalError::Transport(e.to_string()))?;
     let (wr, rd) = ws.split();
@@ -1745,5 +1811,76 @@ mod tests {
         set_sink_slot(&slot, Some(sink), 1);
         assert_eq!(*got.lock().unwrap(), vec![vec![0x25, 1], vec![0x25, 2]]);
         assert!(slot.lock().unwrap().pre_sink_uni.is_empty());
+    }
+
+    #[test]
+    fn stats_gate_allows_only_one_final_bypass_and_uses_1s_refill() {
+        assert_eq!(STATS_REFILL_INTERVAL, Duration::from_millis(1000));
+        let mut gate = StatsGate::new();
+        for seq in 1..=STATS_BUCKET_CAP as u64 {
+            assert!(gate.allow(seq, false));
+        }
+        assert!(!gate.allow(5, false));
+        // First final bypasses empty bucket once.
+        assert!(gate.allow(6, true));
+        // Subsequent final frames must obey the empty bucket.
+        assert!(!gate.allow(7, true));
+    }
+
+    #[test]
+    fn tunnel_inbound_rejects_oversized_rtcp_frame() {
+        struct CountingSink(Arc<Mutex<usize>>);
+        impl MediaSink for CountingSink {
+            fn on_rtcp_with_gen(&self, _gen: u32, _pkt: &[u8]) {
+                *self.0.lock().unwrap() += 1;
+            }
+        }
+        struct NopReader;
+        impl ReliableReader for NopReader {
+            fn read_frame<'a>(
+                &'a mut self,
+                _dst: &'a mut Vec<u8>,
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Err(SignalError::Eof) })
+            }
+        }
+        struct NopWriter;
+        impl ReliableWriter for NopWriter {
+            fn write_frame<'a>(
+                &'a mut self,
+                _frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (_link, tunnel) = TunnelMediaConn::wrap(ReliableLink {
+                transport: "tcp",
+                reader: Box::new(NopReader),
+                writer: Box::new(NopWriter),
+            });
+            let count = Arc::new(Mutex::new(0usize));
+            tunnel.set_sink(Some(Arc::new(CountingSink(Arc::clone(&count)))), 1);
+
+            let mut oversized = vec![0u8; 1 + MAX_TUNNEL_MEDIA_FRAME + 1];
+            oversized[0] = FLOW_RTCP as u8;
+            oversized[1] = 0x80; // valid RTCP version bits
+            tunnel.handle_inbound(&oversized);
+            assert_eq!(*count.lock().unwrap(), 0);
+
+            let mut valid = vec![0u8; 1 + 8];
+            valid[0] = FLOW_RTCP as u8;
+            valid[1] = 0x80;
+            tunnel.handle_inbound(&valid);
+            assert_eq!(*count.lock().unwrap(), 1);
+            tunnel.close();
+        });
     }
 }

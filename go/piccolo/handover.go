@@ -81,7 +81,7 @@ func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL s
 	}
 	if strings.Contains(target, "://") {
 		u, parseErr := url.Parse(target)
-		if parseErr != nil || u.Host == "" {
+		if parseErr != nil || u.Host == "" || u.User != nil {
 			return "", "", "", false, fmt.Errorf("%w: invalid target URL %q", ErrInvalid, target)
 		}
 		scheme := strings.ToLower(u.Scheme)
@@ -134,7 +134,7 @@ func isValidMigrateURL(activeURL, migURL string) bool {
 		return true
 	}
 	u, err := url.Parse(migURL)
-	if err != nil || u.Host == "" || u.Hostname() == "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
 		return false
 	}
 	switch strings.ToLower(u.Scheme) {
@@ -361,7 +361,7 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, super
 	if allowPolicy != nil && !allowPolicy(target) {
 		return
 	}
-	allowUnauthFresh := allowPolicy != nil || sameTargetHost(activeURL, target)
+	allowUnauthFresh := allowPolicy != nil || sameTargetHost(c.cfg.URL, target)
 
 	c.mu.Lock()
 	if c.lnk != oldLnk || c.state == StateClosed || c.activeURL != activeURL {

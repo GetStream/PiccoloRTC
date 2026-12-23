@@ -163,7 +163,19 @@ final class PiccoloTransportTests: XCTestCase {
         wait(for: [sendDone], timeout: 3.0)
 
         let firstRead = readUntil(pair.server, targetBytes: expected.count)
-        XCTAssertEqual(firstRead.data, expected, "All 8 sequential frames must arrive in full and in order without stalling")
+        XCTAssertEqual(firstRead.data.count, expected.count, "All 8 sequential frames must arrive in full without stalling")
+        var receivedFrames: [Data] = []
+        var offset = firstRead.data.startIndex
+        for _ in 0..<8 {
+            let end = firstRead.data.index(offset, offsetBy: 121)
+            receivedFrames.append(Data(firstRead.data[offset..<end]))
+            offset = end
+        }
+        XCTAssertEqual(Set(receivedFrames), Set(builtFrames), "All 8 frames must arrive uncorrupted")
+        let expectedSignals = builtFrames.filter { $0[1] == 0x2a }
+        let expectedMedia = builtFrames.filter { $0[1] == 0x00 }
+        XCTAssertEqual(receivedFrames.filter { $0[1] == 0x2a }, expectedSignals, "Signaling frames must preserve FIFO order")
+        XCTAssertEqual(receivedFrames.filter { $0[1] == 0x00 }, expectedMedia, "Media frames must preserve FIFO order")
         XCTAssertFalse(firstRead.sawFIN, "Non-final frames must not send TCP FIN")
 
         let tail = Data([0x20, 0x2a]) + Data(repeating: 0x5A, count: 31)
@@ -190,6 +202,58 @@ final class PiccoloTransportTests: XCTestCase {
         XCTAssertTrue(sawFINAfterTail, "closeLink must deliver TCP FIN after flushing tail frame")
     }
 
+    func testSignalPriorityOverQueuedMediaOnTCP() throws {
+        let pair = try makeTCPLoopback()
+        defer {
+            pair.client.cancel()
+            pair.server.cancel()
+            pair.listener.cancel()
+        }
+
+        let manager = PiccoloTransportManager(queue: queue, pinnedAnchor: nil)
+        let link = PiccoloTransportManager.LinkHandle(id: 11, transport: .tcp)
+        link.connection = pair.client
+        link.connected = true
+        queue.sync {
+            manager.links[11] = link
+        }
+
+        let mediaCount = 12
+        let framePayloadLen = 120
+        let mediaFrames: [Data] = (0..<mediaCount).map { i in
+            var f = Data([UInt8(framePayloadLen), 0x00])
+            f.append(Data(repeating: UInt8(0x80 + i), count: framePayloadLen - 1))
+            return f
+        }
+        let sigFrame = Data([UInt8(framePayloadLen), 0x2a]) + Data(repeating: 0x42, count: framePayloadLen - 1)
+        let totalBytes = (mediaCount + 1) * (framePayloadLen + 1)
+
+        let queued = expectation(description: "media + signal queued atomically")
+        queue.async {
+            for mf in mediaFrames {
+                XCTAssertEqual(manager.sendStream(linkID: 11, data: mf), .accepted)
+            }
+            XCTAssertEqual(manager.sendStream(linkID: 11, data: sigFrame), .accepted)
+            queued.fulfill()
+        }
+        wait(for: [queued], timeout: 3.0)
+
+        let got = readUntil(pair.server, targetBytes: totalBytes)
+        XCTAssertEqual(got.data.count, totalBytes)
+        var frames: [Data] = []
+        var pos = got.data.startIndex
+        for _ in 0..<(mediaCount + 1) {
+            let end = got.data.index(pos, offsetBy: framePayloadLen + 1)
+            frames.append(Data(got.data[pos..<end]))
+            pos = end
+        }
+        guard let sigIdx = frames.firstIndex(of: sigFrame) else {
+            return XCTFail("Signaling frame missing from received stream")
+        }
+        XCTAssertEqual(sigIdx, 1, "Signaling frame queued behind in-flight media[0] must preempt queued media[1..<\(mediaCount)]")
+        queue.sync { manager.closeLink(linkID: 11) }
+    }
+
     // MARK: - I9: TCP tunnel allows full 1,400-byte payload and rejects 1,401 bytes
 
     func testTunneledMediaPayloadLimitsOnTCP() throws {
@@ -208,8 +272,8 @@ final class PiccoloTransportTests: XCTestCase {
             manager.links[7] = link
         }
 
-        let maxPayload = Data(repeating: 0xAB, count: 1400)
-        let oversizePayload = Data(repeating: 0xCD, count: 1401)
+        let maxPayload = Data(repeating: 0xAB, count: 1401)
+        let oversizePayload = Data(repeating: 0xCD, count: 1402)
 
         var usable = 0
         var acceptResult: SendResult = .dropped(.closed)
@@ -221,10 +285,10 @@ final class PiccoloTransportTests: XCTestCase {
         }
 
         XCTAssertEqual(usable, 1400)
-        XCTAssertEqual(acceptResult, .accepted, "1,400-byte tunneled payload must be accepted")
-        XCTAssertEqual(rejectResult, .dropped(.datagramTooLarge(size: 1401, max: 1400)))
+        XCTAssertEqual(acceptResult, .accepted, "1,401-byte tunneled datagram (1B FlowID + 1,400B payload) must be accepted")
+        XCTAssertEqual(rejectResult, .dropped(.datagramTooLarge(size: 1402, max: 1401)))
 
-        let expectedWire = Data([0xF8, 0x0A]) + maxPayload
+        let expectedWire = Data([0xF9, 0x0A]) + maxPayload
         let got = readUntil(pair.server, targetBytes: expectedWire.count)
         XCTAssertEqual(got.data, expectedWire)
         XCTAssertFalse(got.sawFIN)
