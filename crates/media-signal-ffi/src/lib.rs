@@ -1443,15 +1443,15 @@ pub unsafe extern "C" fn qa_signal_pack_rtp(
     out: *mut u8,
     out_cap: usize,
 ) -> usize {
-    let Some(p) = (unsafe { opt_slice(payload, payload_len) }) else {
-        return 0;
-    };
     if out.is_null() || out_cap > isize::MAX as usize {
         return 0;
     }
-    if ranges_overlap(p.as_ptr(), p.len(), out as *const u8, out_cap) {
+    if ranges_overlap(payload, payload_len, out as *const u8, out_cap) {
         return 0;
     }
+    let Some(p) = (unsafe { opt_slice(payload, payload_len) }) else {
+        return 0;
+    };
     let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
     media::pack_rtp(pt, marker, seq, ts, ssrc, p, dst).unwrap_or(0)
 }
@@ -1517,19 +1517,19 @@ pub unsafe extern "C" fn qa_signal_pack_red(
     out: *mut u8,
     out_cap: usize,
 ) -> usize {
+    if out.is_null() || out_cap > isize::MAX as usize {
+        return 0;
+    }
+    if ranges_overlap(primary, primary_len, out as *const u8, out_cap)
+        || ranges_overlap(prev, prev_len, out as *const u8, out_cap)
+    {
+        return 0;
+    }
     let (Some(prim), Some(prv)) = (unsafe { opt_slice(primary, primary_len) }, unsafe {
         opt_slice(prev, prev_len)
     }) else {
         return 0;
     };
-    if out.is_null() || out_cap > isize::MAX as usize {
-        return 0;
-    }
-    if ranges_overlap(prim.as_ptr(), prim.len(), out as *const u8, out_cap)
-        || ranges_overlap(prv.as_ptr(), prv.len(), out as *const u8, out_cap)
-    {
-        return 0;
-    }
     let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
     media::pack_red(
         red_pt,
@@ -1706,19 +1706,11 @@ mod tests {
     #[test]
     fn pack_rtp_and_red_reject_overlap_and_oversized_cap() {
         let mut buf = [0xAAu8; 64];
-        // Direct overlap: payload inside out.
+        let buf_len = buf.len();
+        let base = buf.as_mut_ptr();
+        // Direct overlap: payload inside out (both derived from `base` for valid provenance).
         let n = unsafe {
-            qa_signal_pack_rtp(
-                111,
-                false,
-                1,
-                960,
-                0x1234,
-                buf[8..].as_ptr(),
-                8,
-                buf.as_mut_ptr(),
-                buf.len(),
-            )
+            qa_signal_pack_rtp(111, false, 1, 960, 0x1234, base.add(8), 8, base, buf_len)
         };
         assert_eq!(n, 0);
 
@@ -1733,7 +1725,7 @@ mod tests {
                 0x1234,
                 payload.as_ptr(),
                 payload.len(),
-                buf.as_mut_ptr(),
+                base,
                 (isize::MAX as usize) + 1,
             )
         };
@@ -1749,14 +1741,14 @@ mod tests {
                 0x1234,
                 111,
                 false,
-                buf[4..].as_ptr(),
+                base.add(4),
                 4,
                 111,
                 960,
                 prev.as_ptr(),
                 prev.len(),
-                buf.as_mut_ptr(),
-                buf.len(),
+                base,
+                buf_len,
             )
         };
         assert_eq!(n, 0);
@@ -1774,10 +1766,10 @@ mod tests {
                 payload.len(),
                 111,
                 960,
-                buf[10..].as_ptr(),
+                base.add(10),
                 4,
-                buf.as_mut_ptr(),
-                buf.len(),
+                base,
+                buf_len,
             )
         };
         assert_eq!(n, 0);
