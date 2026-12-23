@@ -128,7 +128,7 @@ type telemetryEvent struct {
 
 type testPeer struct {
 	client    *piccolo.Client
-	connector *transportConnector
+	connector *hintedConnector
 
 	mu          sync.Mutex
 	attached    piccolo.AttachedInfo
@@ -244,10 +244,8 @@ func joinTestPeer(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTr
 		"name":    name,
 		"roles":   []string{"participant"},
 	})
-	conn := &transportConnector{
-		tlsCfg: env.ca.ClientTLSConfig("localhost"),
-		prefer: preferTransport,
-	}
+	conn := &hintedConnector{tlsCfg: env.ca.ClientTLSConfig("localhost")}
+	conn.SetPreferred(preferTransport)
 	peer := &testPeer{connector: conn}
 	cli := piccolo.NewClient(piccolo.ClientConfig{
 		URL:             env.hub.Node(nodeID).Addr(),
@@ -255,7 +253,7 @@ func joinTestPeer(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTr
 		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
 		IncludeMetadata: true,
 		Connector:       conn,
-		Tokens:          staticTokenProvider(tok),
+		Tokens:          piccolo.StaticToken(tok),
 		Listener:        peer,
 		AllowMigrate:    func(string) bool { return true },
 	})

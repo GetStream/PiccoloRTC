@@ -99,11 +99,11 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 		seq := binary.BigEndian.Uint16(pkt[2:4])
 		s.sess.dedupMu.Lock()
 		if s.sess.uplinkDedup == nil {
-			s.sess.uplinkDedup = make(map[uint32]*rtpSeqDedup)
+			s.sess.uplinkDedup = make(map[uint32]*quicmedia.RTPSeqDedup)
 		}
 		d := s.sess.uplinkDedup[trackID]
 		if d == nil {
-			d = &rtpSeqDedup{}
+			d = &quicmedia.RTPSeqDedup{}
 			s.sess.uplinkDedup[trackID] = d
 		}
 		allow := d.Allow(seq)

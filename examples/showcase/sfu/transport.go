@@ -1,13 +1,9 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,14 +14,12 @@ import (
 	"github.com/GetStream/getstream-go-webrtc/piccolo"
 	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 	"github.com/quic-go/quic-go"
 )
 
 const (
 	wsSignalPath     = "/signal/v2"
 	handshakeTimeout = 5 * time.Second
-	wsWriteTimeout   = 2 * time.Second
 )
 
 // nodeListener serves one micro-SFU node on a single host:port over QUIC UDP,
@@ -200,114 +194,7 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
-	fc, mc := piccolo.WrapMediaTunnel(nl.ctx, newWSServerConn(tlsConn))
+	fc, mc := piccolo.WrapMediaTunnel(nl.ctx, piccolo.NewGobwasWSServerConn(tlsConn, nil))
 	defer func() { _ = fc.Close(); mc.Wait() }()
 	nl.node.serveConn(nl.ctx, fc, mc, nil, "wss")
-}
-
-// wsServerConn implements piccolo.ReliableConn for a server-side binary WebSocket.
-type wsServerConn struct {
-	conn     net.Conn
-	br       *bufio.Reader
-	rd       wsutil.Reader
-	ctrl     func(ws.Header, io.Reader) error
-	writeMu  sync.Mutex
-	writeErr error
-}
-
-func newWSServerConn(conn net.Conn) *wsServerConn {
-	c := &wsServerConn{
-		conn: conn,
-		br:   bufio.NewReaderSize(conn, 8192),
-		ctrl: wsutil.ControlFrameHandler(conn, ws.StateServerSide),
-	}
-	c.rd = wsutil.Reader{Source: c.br, State: ws.StateServerSide, OnIntermediate: c.handleCtrl}
-	return c
-}
-
-func (c *wsServerConn) Transport() string    { return "wss" }
-func (c *wsServerConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
-func (c *wsServerConn) Close() error         { return c.conn.Close() }
-
-func (c *wsServerConn) handleCtrl(h ws.Header, r io.Reader) error {
-	if h.Length < 0 || h.Length > 125 {
-		return fmt.Errorf("ws control frame length %d invalid", h.Length)
-	}
-	var payloadBuf [125]byte
-	payload := payloadBuf[:h.Length]
-	if h.Length > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return err
-		}
-	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if h.OpCode == ws.OpClose {
-		_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-		_ = c.ctrl(h, bytes.NewReader(payload))
-		return io.EOF
-	}
-	if c.writeErr != nil {
-		return c.writeErr
-	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
-	if err := c.ctrl(h, bytes.NewReader(payload)); err != nil {
-		c.writeErr = err
-		return err
-	}
-	return nil
-}
-
-func (c *wsServerConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
-	return piccolo.WithReadDeadline(ctx, c.conn.SetReadDeadline, func() { _ = c.conn.SetReadDeadline(time.Time{}) }, func() ([]byte, error) {
-		for {
-			hdr, err := c.rd.NextFrame()
-			if err != nil {
-				return nil, err
-			}
-			if hdr.OpCode.IsControl() {
-				if err := c.handleCtrl(hdr, &c.rd); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			if hdr.Length <= 0 || hdr.Length > piccolo.MaxMessageBytes {
-				return nil, fmt.Errorf("invalid ws frame length %d", hdr.Length)
-			}
-			if hdr.OpCode != ws.OpBinary {
-				return nil, fmt.Errorf("unexpected ws opcode %d", hdr.OpCode)
-			}
-			buf := dst
-			if cap(buf) < int(hdr.Length) {
-				buf = make([]byte, hdr.Length)
-			} else {
-				buf = buf[:hdr.Length]
-			}
-			if _, err := io.ReadFull(&c.rd, buf); err != nil {
-				return nil, err
-			}
-			if !hdr.Fin {
-				return nil, errors.New("fragmented ws frames unsupported")
-			}
-			return buf, nil
-		}
-	})
-}
-
-func (c *wsServerConn) WriteFrame(ctx context.Context, frame []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.writeErr != nil {
-		return c.writeErr
-	}
-	dl := time.Now().Add(wsWriteTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = c.conn.SetWriteDeadline(dl)
-	if err := wsutil.WriteServerBinary(c.conn, frame); err != nil {
-		c.writeErr = err
-		return err
-	}
-	return nil
 }

@@ -13,37 +13,6 @@ const (
 	defaultLeaseTTL         = 30 * time.Second
 )
 
-// rtpSeqDedup is a 12-byte 64-bit sliding bitmap deduplicator keyed by RTP uint16 seq.
-type rtpSeqDedup struct {
-	initialized bool
-	maxSeq      uint16
-	bitmap      uint64
-}
-
-func (d *rtpSeqDedup) Allow(seq uint16) bool {
-	if !d.initialized {
-		d.initialized, d.maxSeq, d.bitmap = true, seq, 1
-		return true
-	}
-	if diff := int16(seq - d.maxSeq); diff > 0 {
-		if diff >= 64 {
-			d.bitmap = 1
-		} else {
-			d.bitmap = (d.bitmap << uint16(diff)) | 1
-		}
-		d.maxSeq = seq
-		return true
-	} else if ago := uint16(-diff); ago > 3000 {
-		d.maxSeq, d.bitmap = seq, 1
-		return true
-	} else if ago >= 64 || d.bitmap&(uint64(1)<<ago) != 0 {
-		return false
-	} else {
-		d.bitmap |= uint64(1) << ago
-		return true
-	}
-}
-
 type MigrationPlan struct {
 	LeaseID     string
 	Assignments map[string]string // sessionID -> targetNodeID

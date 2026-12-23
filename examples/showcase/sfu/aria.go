@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"net"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,81 +25,41 @@ const (
 	ariaAudioTrackID uint32 = 1
 )
 
-type transportConnector struct {
+type hintedConnector struct {
 	tlsCfg *tls.Config
 	mu     sync.Mutex
-	prefer string
+	prefer piccolo.TransportMode
 }
 
-func (c *transportConnector) SetPreferred(t string) { c.mu.Lock(); c.prefer = t; c.mu.Unlock() }
-func (c *transportConnector) preferred() string     { c.mu.Lock(); defer c.mu.Unlock(); return c.prefer }
-func (c *transportConnector) tlsFor(host string) *tls.Config {
-	cfg := piccolo.CloneTLS(c.tlsCfg)
-	if cfg.ServerName == "" {
-		cfg.ServerName = host
-	}
-	return cfg
-}
-
-func (c *transportConnector) dialWSS(ctx context.Context, wssURL string) (piccolo.ReliableConn, *quicmedia.Conn, error) {
-	u, err := url.Parse(wssURL)
-	if err != nil {
-		return nil, nil, err
-	}
-	cc, err := piccolo.DialWS(ctx, wssURL, c.tlsFor(u.Hostname()))
-	if err != nil {
-		return nil, nil, err
-	}
-	fc, mc := piccolo.WrapMediaTunnel(context.Background(), cc.ReliableConn())
-	return fc, mc, nil
-}
-
-func (c *transportConnector) Connect(ctx context.Context, target string) (piccolo.ReliableConn, *quicmedia.Conn, error) {
-	if strings.HasPrefix(strings.ToLower(target), "wss://") {
-		return c.dialWSS(ctx, target)
-	}
-	host, _, err := net.SplitHostPort(target)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid target %q: %w", target, err)
-	}
-	tlsCfg := c.tlsFor(host)
-	dialTCP := func() (piccolo.ReliableConn, *quicmedia.Conn, error) {
-		cc, err := piccolo.DialTCP(ctx, target, tlsCfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		fc, mc := piccolo.WrapMediaTunnel(context.Background(), cc.ReliableConn())
-		return fc, mc, nil
-	}
-	switch c.preferred() {
-	case "wss":
-		return c.dialWSS(ctx, "wss://"+target+wsSignalPath)
+func (c *hintedConnector) SetPreferred(t string) {
+	c.mu.Lock()
+	switch t {
+	case "quic":
+		c.prefer = piccolo.TransportQUIC
 	case "tcp":
-		return dialTCP()
+		c.prefer = piccolo.TransportTCP
+	case "wss":
+		c.prefer = piccolo.TransportWSS
 	default:
-		if cc, qc, err := piccolo.DialQUIC(ctx, target, tlsCfg); err == nil {
-			return cc.ReliableConn(), quicmedia.NewConn(qc), nil
-		}
-		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
-		if fc, mc, err := dialTCP(); err == nil {
-			return fc, mc, nil
-		}
-		return c.dialWSS(ctx, "wss://"+target+wsSignalPath)
+		c.prefer = piccolo.TransportAuto
 	}
+	c.mu.Unlock()
 }
 
-type staticTokenProvider []byte
-
-func (p staticTokenProvider) Token(context.Context) ([]byte, error) {
-	return append([]byte(nil), p...), nil
+func (c *hintedConnector) Connect(ctx context.Context, target string) (piccolo.ReliableConn, *quicmedia.Conn, error) {
+	c.mu.Lock()
+	mode := c.prefer
+	c.mu.Unlock()
+	if strings.HasPrefix(strings.ToLower(target), "wss://") {
+		mode = piccolo.TransportWSS
+	}
+	return (piccolo.DefaultConnector{TLS: c.tlsCfg, WSPath: wsSignalPath, Transport: mode}).Connect(ctx, target)
 }
 
 // AriaPeer is a Go SDK participant streaming live Opus audio, QST1 stats, and auto-replies.
 type AriaPeer struct {
 	client    *piccolo.Client
-	connector *transportConnector
+	connector *hintedConnector
 	sessionID atomic.Value
 	muted     atomic.Bool
 	chimeLeft atomic.Int32
@@ -115,7 +73,7 @@ type AriaPeer struct {
 
 func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub *Hub) (*AriaPeer, error) {
 	tok, _ := json.Marshal(map[string]any{"user_id": "aria", "name": "Aria (Go SDK)", "roles": []string{"host"}})
-	conn := &transportConnector{tlsCfg: ca.ClientTLSConfig("localhost")}
+	conn := &hintedConnector{tlsCfg: ca.ClientTLSConfig("localhost")}
 	aCtx, cancel := context.WithCancel(context.Background())
 	peer := &AriaPeer{connector: conn, replyCh: make(chan []byte, 8), ctx: aCtx, cancel: cancel}
 
@@ -123,7 +81,7 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 		URL: entryURL, CallCID: callCID, UnifiedSessionID: "aria-go-sdk",
 		ClientDetails:   &piccolopb.ClientDetails{Sdk: "getstream-go-webrtc", SdkVersion: "showcase", Os: "go", Device: "aria-peer"},
 		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
-		IncludeMetadata: true, Connector: conn, Tokens: staticTokenProvider(tok),
+		IncludeMetadata: true, Connector: conn, Tokens: piccolo.StaticToken(tok),
 		Listener: &ariaListener{peer: peer}, AllowMigrate: func(string) bool { return true },
 	})
 	peer.client = cli

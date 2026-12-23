@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/GetStream/getstream-go-webrtc/piccolo"
+	"github.com/GetStream/getstream-go-webrtc/quicmedia"
 	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/thesyncim/gopus"
 	"google.golang.org/protobuf/proto"
@@ -148,7 +149,7 @@ type Session struct {
 	closed          bool
 
 	dedupMu     sync.Mutex
-	uplinkDedup map[uint32]*rtpSeqDedup
+	uplinkDedup map[uint32]*quicmedia.RTPSeqDedup
 
 	meterMu     sync.Mutex
 	opusDec     *gopus.Decoder
