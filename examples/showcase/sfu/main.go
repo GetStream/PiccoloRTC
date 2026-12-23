@@ -15,6 +15,7 @@ import (
 func main() {
 	sfuAAddr := flag.String("sfu-a", "127.0.0.1:14543", "sfu-a QUIC+TLS/TCP+WSS listen address")
 	sfuBAddr := flag.String("sfu-b", "127.0.0.1:14544", "sfu-b QUIC+TLS/TCP+WSS listen address")
+	sfuCAddr := flag.String("sfu-c", "127.0.0.1:14547", "sfu-c QUIC+TLS/TCP+WSS listen address (optional)")
 	controlAddr := flag.String("control", "127.0.0.1:14545", "control HTTP listen address")
 	callCID := flag.String("call-cid", defaultCallCID, "showcase call CID")
 	flag.Parse()
@@ -27,7 +28,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	hub, err := NewHub(*callCID, *sfuAAddr, *sfuBAddr, ca)
+	hub, err := NewHub(*callCID, *sfuAAddr, *sfuBAddr, ca, *sfuCAddr)
 	if err != nil {
 		slog.Error("start dual SFU hub failed", "err", err)
 		os.Exit(1)
@@ -63,13 +64,17 @@ func main() {
 	}
 	defer aria.Close()
 
-	slog.Info("PiccoloRTC dual micro-SFU showcase ready",
+	args := []any{
 		"call_cid", *callCID,
 		"sfu_a", hub.Node("sfu-a").Addr(),
 		"sfu_b", hub.Node("sfu-b").Addr(),
-		"control", "http://"+ctrlLn.Addr().String(),
+		"control", "http://" + ctrlLn.Addr().String(),
 		"aria_session", aria.SessionID(),
-	)
+	}
+	if n := hub.Node("sfu-c"); n != nil {
+		args = append(args, "sfu_c", n.Addr())
+	}
+	slog.Info("PiccoloRTC multi-node micro-SFU showcase ready", args...)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

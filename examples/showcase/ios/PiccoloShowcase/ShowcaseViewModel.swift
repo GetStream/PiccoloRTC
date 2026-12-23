@@ -7,64 +7,52 @@ import Security
 @Observable
 @MainActor
 final class ShowcaseViewModel {
-    // MARK: - Configuration
+    // Configuration
     var controlBaseURL: String = "http://127.0.0.1:14545"
-    var signalingURLOverride: String = ""
     var displayName: String = "iOS Showcase"
     var selectedTransportMode: TransportChoice = .auto
     var migrationTransport: TransportChoice = .quic
 
-    // MARK: - Connection & Protocol State
+    // Connection state
     var fsmState: ConnectionState = .idle
     var activeNode: String = "—"
     var activeTransport: TransportKind?
     var activeURL: String = ""
     var generation: UInt32 = 0
-    var epoch: UInt32 = 0
-    var stateVersion: UInt32 = 0
-    var mediaCapable: Bool = false
-    var usableDatagramSize: Int = 0
     var selfSessionID: String = ""
     var selfParticipantID: UInt32 = 0
-    var callCID: String = "default:showcase"
+    var callCID: String = "default:piccolo-showcase"
     var isJoining: Bool = false
     var errorBanner: String?
-    var infoBanner: String?
 
-    // MARK: - Call Participants & Live State
+    // Participants & control state
     var participantsByID: [UInt32: Participant] = [:]
     var pinnedParticipantIDs: Set<UInt32> = []
-    var dominantSpeakerID: UInt32 = 0
     var liveByParticipantID: [UInt32: CallTelemetryParticipant] = [:]
-    var selectedSessionID: String = ""
-
-    // MARK: - Grants & Audio / Opus Controls
-    var canPublishAudio: Bool = true
-    var canPublishVideo: Bool = false
-    var canScreenshare: Bool = false
-    var remoteMuteReason: UInt32?
-    var publishOptionsSummary: String?
-    var isMicMuted: Bool = false
-    var isAudioRunning: Bool = false
-    var localAudioSSRC: UInt32 = 0
-    var bitrateBps: Int32 = AudioEngine.defaultBitrateBps
-    var dtxEnabled: Bool = true
-    var lossHintPercent: Int32 = AudioEngine.defaultLossHintPercent
-
-    // MARK: - Control Plane State (GET /status)
     var controlReachable: Bool = false
     var controlNodes: [ControlNodeInfo] = []
     var controlSessions: [ControlSessionInfo] = []
     var pendingPermissions: [PendingPermissionInfo] = []
-    var qualityOverride: QualityLevel = .excellent
+    var continuity = ControlContinuity()
+    var qualityOverride: QualityLevel = .auto
 
-    // MARK: - QST1 & Timeline
-    var localQST1 = LocalQST1Display()
-    var sfuSelfQST1: SFUQST1Display?
+    // Audio & grants
+    var canPublishAudio: Bool = false
+    var micPending: Bool = false
+    var isMicMuted: Bool = false
+    var isAudioRunning: Bool = false
+    var localPlayedMs: UInt32 = 0
+    var localUnderruns: UInt32 = 0
+    var sfuRTTMs: Double?
+
+    // Chat, reactions, large event & log
+    var chatMessages: [ChatMessage] = []
     var chatDraft: String = ""
+    var lastReaction: String?
+    var largeEventStatus: String?
     var timeline: [TimelineEntry] = []
 
-    // MARK: - Private Runtime State
+    // Private runtime
     private var client: PiccoloClient?
     private var audio: AudioEngine?
     private var networkWatcher: NetworkWatcher?
@@ -72,117 +60,97 @@ final class ShowcaseViewModel {
     private var statsTask: Task<Void, Never>?
     private var statusPollTask: Task<Void, Never>?
     private var qst1Seq: UInt64 = 0
+    private var localAudioSSRC: UInt32 = 0
     private var hasPublishedAudioTrack = false
     private var subscribedSessionIDs: [String] = []
-    private var lastLiveTimelineLog: Date = .distantPast
-
-    private let maxTimelineEntries = 100
     private let localAudioTrackID: UInt32 = 1
-
-    // MARK: - Computed Properties
+    private let maxTimeline = 80
 
     var isCallActive: Bool {
         fsmState == .connecting || fsmState == .attached || fsmState == .handover || fsmState == .reconnecting
     }
 
+    var isSelfPermissionPending: Bool {
+        micPending || (!selfSessionID.isEmpty && pendingPermissions.contains(where: { $0.sessionID == selfSessionID }))
+    }
+
+    var statusSummary: String {
+        guard isCallActive else { return fsmState.displayName }
+        let tr = activeTransport?.displayLabel ?? selectedTransportMode.label
+        return generation > 0 ? "\(activeNode) · \(tr) · g\(generation)" : fsmState.displayName
+    }
+
     var participants: [CallParticipant] {
-        let controlBySession = Dictionary(
-            uniqueKeysWithValues: controlSessions.map { ($0.sessionID, $0) }
-        )
+        let ctrlBySID = Dictionary(uniqueKeysWithValues: controlSessions.map { ($0.sessionID, $0) })
+        let pendingSIDs = Set(pendingPermissions.map(\.sessionID))
 
-        var list: [CallParticipant] = participantsByID.values.map { raw in
-            let live = liveByParticipantID[raw.participantID]
-            let ctrl = controlBySession[raw.sessionID]
-            let audioTrack = raw.tracks.first(where: { $0.trackType == .audio })
-            let isSelf = raw.participantID == selfParticipantID || (!selfSessionID.isEmpty && raw.sessionID == selfSessionID)
-            let name: String = {
-                if let mdName = raw.metadata?.name, !mdName.isEmpty { return mdName }
-                if let ctrlName = ctrl?.name, !ctrlName.isEmpty { return ctrlName }
-                if !raw.userID.isEmpty { return raw.userID }
-                return "Participant #\(raw.participantID)"
-            }()
-            let roles = raw.metadata?.roles.isEmpty == false ? (raw.metadata?.roles ?? []) : (ctrl?.roles ?? [])
-            let isMuted = audioTrack?.muted ?? ctrl?.muted ?? (isSelf ? isMicMuted : false)
-            let isPinned = pinnedParticipantIDs.contains(raw.participantID) || (ctrl?.pinned ?? false)
-            return CallParticipant(
-                participantID: raw.participantID,
-                sessionID: raw.sessionID,
-                userID: raw.userID,
-                displayName: name,
-                roles: roles,
-                backstage: raw.backstage,
-                isMuted: isMuted,
-                isPinned: isPinned,
-                isSelf: isSelf,
-                isDominantSpeaker: dominantSpeakerID != 0 && dominantSpeakerID == raw.participantID,
-                isSpeaking: live?.isSpeaking ?? ctrl?.isSpeaking ?? false,
-                audioLevel: live?.audioLevel ?? ctrl?.audioLevel ?? 0,
-                connQuality: live?.connQuality ?? ctrl?.connQuality ?? 3,
-                hasAudioTrack: audioTrack != nil || (ctrl?.publishedTracksCount ?? 0) > 0,
-                nodeName: ctrl?.node.isEmpty == false ? ctrl?.node : nil,
-                transportName: ctrl?.transport.isEmpty == false ? ctrl?.transport : nil
-            )
-        }
-
-        // Before joining, show active SFU sessions (e.g. Aria) from /status so the user sees who is in the call.
-        if list.isEmpty && !controlSessions.isEmpty {
+        let list: [CallParticipant]
+        if !participantsByID.isEmpty {
+            list = participantsByID.values.map { raw in
+                let ctrl = ctrlBySID[raw.sessionID]
+                let live = liveByParticipantID[raw.participantID]
+                let isSelf = raw.participantID == selfParticipantID || (!selfSessionID.isEmpty && raw.sessionID == selfSessionID)
+                let name = raw.metadata?.name.nilIfEmpty ?? ctrl?.name.nilIfEmpty ?? raw.userID.nilIfEmpty ?? "#\(raw.participantID)"
+                let audioTrack = raw.tracks.first(where: { $0.trackType == .audio })
+                return CallParticipant(
+                    participantID: raw.participantID,
+                    sessionID: raw.sessionID,
+                    userID: raw.userID,
+                    displayName: name,
+                    node: ctrl?.node ?? "—",
+                    transport: ctrl?.transport.uppercased() ?? "—",
+                    generation: ctrl?.generation ?? 0,
+                    rttMs: ctrl?.lastQST1?.rttMs,
+                    backstage: raw.backstage,
+                    isMuted: audioTrack?.muted ?? ctrl?.muted ?? (isSelf ? isMicMuted : false),
+                    isPinned: pinnedParticipantIDs.contains(raw.participantID) || (ctrl?.pinned ?? false),
+                    isSelf: isSelf,
+                    isAria: raw.userID == "aria",
+                    isSpeaking: live?.isSpeaking ?? ctrl?.isSpeaking ?? false,
+                    audioLevel: live?.audioLevel ?? ctrl?.audioLevel ?? 0,
+                    connQuality: live?.connQuality ?? ctrl?.connQuality ?? 3,
+                    hasPendingPermission: pendingSIDs.contains(raw.sessionID)
+                )
+            }
+        } else {
             list = controlSessions.map { ctrl in
                 CallParticipant(
                     participantID: ctrl.participantID,
                     sessionID: ctrl.sessionID,
                     userID: ctrl.userID,
-                    displayName: ctrl.name.isEmpty ? (ctrl.userID.isEmpty ? ctrl.sessionID : ctrl.userID) : ctrl.name,
-                    roles: ctrl.roles,
+                    displayName: ctrl.name.nilIfEmpty ?? ctrl.userID.nilIfEmpty ?? ctrl.sessionID,
+                    node: ctrl.node.nilIfEmpty ?? "—",
+                    transport: ctrl.transport.uppercased(),
+                    generation: ctrl.generation,
+                    rttMs: ctrl.lastQST1?.rttMs,
                     backstage: ctrl.backstage,
                     isMuted: ctrl.muted,
                     isPinned: ctrl.pinned,
                     isSelf: !selfSessionID.isEmpty && ctrl.sessionID == selfSessionID,
-                    isDominantSpeaker: false,
+                    isAria: ctrl.userID == "aria",
                     isSpeaking: ctrl.isSpeaking,
                     audioLevel: ctrl.audioLevel,
                     connQuality: ctrl.connQuality,
-                    hasAudioTrack: ctrl.publishedTracksCount > 0,
-                    nodeName: ctrl.node.isEmpty ? nil : ctrl.node,
-                    transportName: ctrl.transport.isEmpty ? nil : ctrl.transport
+                    hasPendingPermission: pendingSIDs.contains(ctrl.sessionID)
                 )
             }
         }
 
         return list.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
-            if lhs.isDominantSpeaker != rhs.isDominantSpeaker { return lhs.isDominantSpeaker }
             if lhs.isSelf != rhs.isSelf { return lhs.isSelf }
             return lhs.participantID < rhs.participantID
         }
     }
 
-    var effectiveTargetSessionID: String {
-        if !selectedSessionID.isEmpty,
-           participants.contains(where: { $0.sessionID == selectedSessionID }) || controlSessions.contains(where: { $0.sessionID == selectedSessionID }) {
-            return selectedSessionID
-        }
-        if !selfSessionID.isEmpty {
-            return selfSessionID
-        }
-        if let aria = participants.first(where: { $0.userID.lowercased() == "aria" || $0.displayName.lowercased().contains("aria") }) {
-            return aria.sessionID
-        }
-        return participants.first?.sessionID ?? controlSessions.first?.sessionID ?? ""
-    }
-
-    var availableNodeNames: [String] {
-        let discovered = controlNodes.map(\.name).filter { !$0.isEmpty }
-        return discovered.isEmpty ? ["sfu-a", "sfu-b"] : discovered
-    }
-
-    // MARK: - Lifecycle & Status Polling
+    // MARK: - Polling
 
     func startStatusPolling() {
         guard statusPollTask == nil else { return }
         statusPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
-                await self.refreshStatus(silent: true)
+                await self.refreshStatus()
                 try? await Task.sleep(for: .milliseconds(1500))
             }
         }
@@ -193,103 +161,70 @@ final class ShowcaseViewModel {
         statusPollTask = nil
     }
 
-    func refreshStatus(silent: Bool = false) async {
-        guard let url = controlEndpoint("/status") else {
-            controlReachable = false
-            if !silent {
-                errorBanner = "Invalid control base URL: \(controlBaseURL)"
-            }
-            return
-        }
+    func refreshStatus() async {
+        guard let url = endpoint("/status") else { controlReachable = false; return }
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) from /status"])
+            let (data, resp) = try await URLSession.shared.data(from: url)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                controlReachable = false
+                return
             }
-            let status = try JSONDecoder().decode(ControlStatusResponse.self, from: data)
+            let st = try JSONDecoder().decode(ControlStatusResponse.self, from: data)
             controlReachable = true
-            callCID = status.callCID
-            controlNodes = status.nodes
-            controlSessions = status.sessions
-            pendingPermissions = status.pendingPermissions
-            if let q = status.qualityOverride?.lowercased(), let parsed = QualityLevel(rawValue: q) {
-                qualityOverride = parsed
-            }
-            if !selfSessionID.isEmpty,
-               let mine = status.sessions.first(where: { $0.sessionID == selfSessionID }) {
-                if !mine.node.isEmpty {
-                    activeNode = mine.node
-                }
-                sfuSelfQST1 = SFUQST1Display(from: mine.lastQST1)
+            callCID = st.callCID
+            controlNodes = st.nodes
+            controlSessions = st.sessions
+            pendingPermissions = st.pendingPermissions
+            continuity = st.continuity
+            qualityOverride = QualityLevel(rawValue: st.qualityOverride.lowercased()) ?? .auto
+
+            if !selfSessionID.isEmpty, let mine = st.sessions.first(where: { $0.sessionID == selfSessionID }) {
+                if !mine.node.isEmpty { activeNode = mine.node }
+                sfuRTTMs = mine.lastQST1?.rttMs
             } else if !activeURL.isEmpty {
                 activeNode = inferNodeName(from: activeURL)
             }
-            if selectedSessionID.isEmpty {
-                selectedSessionID = effectiveTargetSessionID
-            }
         } catch {
             controlReachable = false
-            if !silent {
-                errorBanner = "Control API /status unreachable: \(error.localizedDescription)"
-                appendTimeline(.error, title: "GET /status failed", detail: error.localizedDescription)
-            }
         }
     }
 
-    // MARK: - Join & Leave
+    // MARK: - Join / Leave
 
     func joinCall() async {
         guard !isJoining else { return }
         isJoining = true
         errorBanner = nil
-        infoBanner = nil
         defer { isJoining = false }
 
-        // Clean up any previous terminal session before creating a new client.
-        if client != nil {
-            await teardownSession(sendFinalStats: false)
-        }
+        if client != nil { await teardown(sendFinalStats: false) }
 
-        // 1. Fetch pinned CA certificate strictly from /ca.der (never bypass TLS).
-        guard let caURL = controlEndpoint("/ca.der") else {
-            errorBanner = "Invalid control base URL: \(controlBaseURL)"
+        guard let caURL = endpoint("/ca.der") else {
+            errorBanner = "Invalid control URL."
             return
         }
-        let caData: Data
+        let pinnedCert: SecCertificate
         do {
-            let (data, response) = try await URLSession.shared.data(from: caURL)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
-                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(code) fetching /ca.der"])
+            let (caData, resp) = try await URLSession.shared.data(from: caURL)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let cert = SecCertificateCreateWithData(nil, caData as CFData) else {
+                throw URLError(.badServerResponse)
             }
-            caData = data
+            pinnedCert = cert
         } catch {
-            let msg = "Failed to fetch CA certificate from \(caURL.absoluteString): \(error.localizedDescription)"
-            errorBanner = msg
-            appendTimeline(.error, title: "GET /ca.der failed", detail: msg)
+            errorBanner = "Failed to fetch CA cert from \(caURL.absoluteString)"
+            log(.error, "CA fetch failed", error.localizedDescription)
             return
         }
 
-        guard let pinnedCert = SecCertificateCreateWithData(nil, caData as CFData) else {
-            let msg = "Invalid DER certificate returned by /ca.der"
-            errorBanner = msg
-            appendTimeline(.error, title: "Invalid CA DER", detail: msg)
-            return
-        }
-
-        // 2. Refresh /status to discover call_cid and node URLs.
-        await refreshStatus(silent: true)
+        await refreshStatus()
         let targetURL = resolveSignalingURL()
-        let cid = callCID.isEmpty ? "default:showcase" : callCID
-        let tokenData = makeDevJWT(displayName: displayName)
+        let cid = callCID.isEmpty ? "default:piccolo-showcase" : callCID
+        let token = makeDevJWT(displayName: displayName)
 
-        // 3. Configure AudioEngine & PiccoloClient with strict TLS pinning.
         let audioEngine = AudioEngine()
-        audioEngine.setBitrate(bitrateBps)
-        audioEngine.setDTX(dtxEnabled)
-        audioEngine.setLossHint(lossHintPercent)
-        audioEngine.setMuted(isMicMuted)
+        audioEngine.setDTX(true)
+        audioEngine.setMuted(true)
 
         let options = ClientOptions(
             transportMode: selectedTransportMode.sdkMode,
@@ -300,15 +235,9 @@ final class ShowcaseViewModel {
             requireMediaCapable: false,
             pinnedAnchor: pinnedCert
         )
-
         let callbacks = ClientCallbacks(
-            onInboundRTP: { pkt in
-                audioEngine.enqueueInboundRTP(pkt)
-            },
-            onDatagramDropped: { _ in },
-            tokenProvider: { _, completion in
-                completion(tokenData)
-            }
+            onInboundRTP: { pkt in audioEngine.enqueueInboundRTP(pkt) },
+            tokenProvider: { _, done in done(token) }
         )
 
         do {
@@ -316,86 +245,61 @@ final class ShowcaseViewModel {
             let watcher = NetworkWatcher(client: signalClient, observeForeground: true)
             watcher.start()
 
-            self.audio = audioEngine
-            self.client = signalClient
-            self.networkWatcher = watcher
-            self.localAudioSSRC = UInt32.random(in: 1...UInt32.max)
-            self.hasPublishedAudioTrack = false
-            self.subscribedSessionIDs = []
-            self.qst1Seq = 0
-            self.localQST1 = LocalQST1Display()
-            self.sfuSelfQST1 = nil
-            self.remoteMuteReason = nil
-            self.publishOptionsSummary = nil
-            self.activeURL = targetURL
-            self.activeNode = inferNodeName(from: targetURL)
+            client = signalClient
+            audio = audioEngine
+            networkWatcher = watcher
+            localAudioSSRC = UInt32.random(in: 1...UInt32.max)
+            hasPublishedAudioTrack = false
+            canPublishAudio = false
+            micPending = false
+            isMicMuted = false
+            subscribedSessionIDs = []
+            qst1Seq = 0
+            localPlayedMs = 0
+            localUnderruns = 0
+            sfuRTTMs = nil
+            activeURL = targetURL
+            activeNode = inferNodeName(from: targetURL)
 
-            appendTimeline(
-                .control,
-                title: "Joining \(cid)",
-                detail: "url=\(targetURL) mode=\(selectedTransportMode.label) tls=pinned-ca"
-            )
+            log(.control, "Joining \(cid)", "\(targetURL) (\(selectedTransportMode.label))")
 
-            // Start event consumer before calling join so initial state transitions are never missed.
             eventTask = Task { [weak self] in
                 for await event in signalClient.events {
                     guard let self else { break }
-                    await self.handleSignalEvent(event)
+                    await self.handleEvent(event)
                 }
             }
-
-            try await signalClient.join(url: targetURL, callCID: cid, token: tokenData)
+            try await signalClient.join(url: targetURL, callCID: cid, token: token)
             startStatsLoop()
         } catch {
             errorBanner = "Join failed: \(error.localizedDescription)"
-            appendTimeline(.error, title: "Join failed", detail: error.localizedDescription)
-            await teardownSession(sendFinalStats: false)
+            log(.error, "Join failed", error.localizedDescription)
+            await teardown(sendFinalStats: false)
         }
     }
 
     func leaveCall() async {
-        appendTimeline(.control, title: "Leaving call", detail: "Flushing FINAL QST1 & closing session")
-        await teardownSession(sendFinalStats: true)
-        await refreshStatus(silent: true)
+        log(.control, "Leaving call", "")
+        await teardown(sendFinalStats: true)
+        await refreshStatus()
     }
 
     func triggerNetworkChanged() {
-        guard let client else { return }
-        client.networkChanged()
-        appendTimeline(.control, title: "Network Changed", detail: "Triggered client.networkChanged()")
+        client?.networkChanged()
+        log(.control, "Network switch", "client.networkChanged()")
     }
 
-    private func teardownSession(sendFinalStats: Bool) async {
-        statsTask?.cancel()
-        statsTask = nil
-
+    private func teardown(sendFinalStats: Bool) async {
+        statsTask?.cancel(); statsTask = nil
         if sendFinalStats, let client, let audio {
             qst1Seq &+= 1
             let (tracks, health) = audio.qst1Snapshot()
-            let res = client.sendStats(seq: qst1Seq, isFinal: true, tracks: tracks, health: health)
-            localQST1 = LocalQST1Display(
-                seq: qst1Seq,
-                lastIsFinal: true,
-                tracks: tracks,
-                health: health,
-                lastSentAt: Date()
-            )
-            appendTimeline(.signal, title: "QST1 FINAL #\(qst1Seq)", detail: "result=\(describeSendResult(res))")
+            _ = client.sendStats(seq: qst1Seq, isFinal: true, tracks: tracks, health: health)
         }
-
-        audio?.stop()
-        audio = nil
-        isAudioRunning = false
-
-        networkWatcher?.stop()
-        networkWatcher = nil
-
-        eventTask?.cancel()
-        eventTask = nil
-
-        if let client {
-            await client.leave()
-        }
+        audio?.stop(); audio = nil; isAudioRunning = false
+        networkWatcher?.stop(); networkWatcher = nil
+        eventTask?.cancel(); eventTask = nil
+        if let client { await client.leave() }
         client = nil
 
         fsmState = .idle
@@ -403,189 +307,120 @@ final class ShowcaseViewModel {
         activeNode = "—"
         activeURL = ""
         generation = 0
-        epoch = 0
-        stateVersion = 0
-        mediaCapable = false
-        usableDatagramSize = 0
         selfSessionID = ""
         selfParticipantID = 0
         participantsByID = [:]
         pinnedParticipantIDs = []
-        dominantSpeakerID = 0
         liveByParticipantID = [:]
+        canPublishAudio = false
+        micPending = false
+        isMicMuted = false
         hasPublishedAudioTrack = false
         subscribedSessionIDs = []
-        remoteMuteReason = nil
-        publishOptionsSummary = nil
     }
 
-    // MARK: - Piccolo Event Handling
+    // MARK: - Event handling
 
-    private func handleSignalEvent(_ event: CallEvent) async {
+    private func handleEvent(_ event: CallEvent) async {
         switch event {
         case let .stateChanged(from, to):
             fsmState = to
-            appendTimeline(.state, title: "State \(from.displayName) → \(to.displayName)", detail: "")
-            if to == .attached {
-                updateCapabilities()
-            }
+            log(.state, "\(from.displayName) → \(to.displayName)", "")
+            if to == .attached { syncCapabilities() }
 
         case let .attached(info):
             fsmState = .attached
             selfSessionID = info.sessionID
             selfParticipantID = info.selfParticipantID
-            epoch = info.epoch
             generation = info.generation
             activeURL = info.url
             activeTransport = info.transport
-            mediaCapable = info.mediaCapable
             activeNode = inferNodeName(from: info.url)
-            if selectedSessionID.isEmpty {
-                selectedSessionID = info.sessionID
-            }
-            updateCapabilities()
-
-            appendTimeline(
-                .signal,
-                title: "Attached (\(info.transport.displayLabel) gen \(info.generation))",
-                detail: "node=\(activeNode) pid=\(info.selfParticipantID) e=\(info.epoch) media=\(info.mediaCapable)"
-            )
-
+            syncCapabilities()
+            log(.signal, "Attached g\(info.generation)", "\(activeNode) · \(info.transport.displayLabel)")
             await ensureAudioStartedAndPublished()
-            await refreshStatus(silent: true)
+            await refreshStatus()
 
         case let .callState(state):
-            epoch = state.epoch
-            stateVersion = state.version
-            var next: [UInt32: Participant] = [:]
-            for p in state.participants {
-                next[p.participantID] = p
-            }
-            participantsByID = next
+            participantsByID = Dictionary(uniqueKeysWithValues: state.participants.map { ($0.participantID, $0) })
             pinnedParticipantIDs = Set(state.pins)
-            liveByParticipantID = liveByParticipantID.filter { next[$0.key] != nil }
-            if selectedSessionID.isEmpty {
-                selectedSessionID = effectiveTargetSessionID
-            }
-            appendTimeline(
-                .signal,
-                title: "Call State \(state.epoch):\(state.version)",
-                detail: "participants=\(next.count) pins=\(state.pins.count)\(state.truncated ? " (truncated)" : "")"
-            )
+            liveByParticipantID = liveByParticipantID.filter { participantsByID[$0.key] != nil }
             await syncSubscriptions()
 
         case let .grantsChanged(grants):
-            let prevAudioGrant = canPublishAudio
+            let prev = canPublishAudio
             canPublishAudio = grants.canPublishAudio
-            canPublishVideo = grants.canPublishVideo
-            canScreenshare = grants.canScreenshare
             if !grants.canPublishAudio {
+                hasPublishedAudioTrack = false
                 isMicMuted = true
                 audio?.setMuted(true)
-            } else if !prevAudioGrant && grants.canPublishAudio {
-                remoteMuteReason = nil
-                infoBanner = "Microphone permission granted."
-                Task { [weak self] in
-                    await self?.ensureAudioStartedAndPublished()
-                }
+            } else if !prev && grants.canPublishAudio {
+                micPending = false
+                isMicMuted = false
+                audio?.setMuted(false)
+                log(.signal, "Mic granted", "Publishing audio")
+                Task { [weak self] in await self?.ensureAudioStartedAndPublished() }
             }
-            appendTimeline(
-                .signal,
-                title: "Grants Changed",
-                detail: "audio=\(grants.canPublishAudio) video=\(grants.canPublishVideo) screen=\(grants.canScreenshare)"
-            )
 
         case let .remoteMuted(mute):
             if mute.trackID == localAudioTrackID || mute.trackID == 0 {
-                remoteMuteReason = mute.reason
                 isMicMuted = true
                 audio?.setMuted(true)
-                infoBanner = "Muted by moderator (track \(mute.trackID))."
+                if mute.reason == 1 { hasPublishedAudioTrack = false }
+                log(.signal, "Remote muted", "track=\(mute.trackID) reason=\(mute.reason)")
             }
-            appendTimeline(
-                .signal,
-                title: "Remote Muted",
-                detail: "track=\(mute.trackID) reason=\(mute.reason)"
-            )
 
         case let .customEvent(name, data):
-            if name == "call.telemetry",
-               let telemetry = try? JSONDecoder().decode(CallTelemetryPayload.self, from: data) {
-                applyTelemetry(
-                    seq: telemetry.seq,
-                    dominant: telemetry.dominantSpeakerID,
-                    participants: telemetry.participants,
-                    source: "call.telemetry"
-                )
-                return
-            }
-            if name == "large.payload" {
-                let checksum = data.reduce(UInt32(0)) { ($0 &+ UInt32($1)) & 0xFFFF_FFFF }
-                appendTimeline(.custom, title: "Large Event Received", detail: "\(name): \(data.count) B csum=\(checksum)")
-                infoBanner = "Received \(data.count) B reliable event (\(name))."
-                return
-            }
-            let text = String(data: data, encoding: .utf8) ?? "<\(data.count) bytes>"
-            appendTimeline(.custom, title: "CustomEvent: \(name)", detail: text)
-            handleCustomEventNotification(name: name, payload: text)
+            handleCustomEvent(name: name, data: data)
 
         case let .closed(code, reason):
+            errorBanner = code == .leave ? nil : "Closed: \(reason)"
+            log(.error, "Closed", "\(reason) (\(code.rawValue))")
+            await teardown(sendFinalStats: false)
             fsmState = .closed
-            let msg = "Call closed: \(reason) (code \(code.rawValue))"
-            appendTimeline(.error, title: "Closed (\(reason))", detail: msg)
-            if code == .kicked {
-                errorBanner = "You were kicked from the call by a moderator."
-            } else if code != .leave {
-                errorBanner = msg
-            }
-            await teardownSession(sendFinalStats: false)
-            fsmState = .closed
-            await refreshStatus(silent: true)
+            await refreshStatus()
 
         case let .error(code, message):
-            let msg = "\(code): \(message)"
-            errorBanner = msg
-            appendTimeline(.error, title: "Error (\(code))", detail: message)
+            errorBanner = "\(code): \(message)"
+            log(.error, code, message)
         }
     }
 
-    private func applyTelemetry(seq: UInt32, dominant: UInt32, participants list: [CallTelemetryParticipant], source: String) {
-        dominantSpeakerID = dominant
-        var updated = liveByParticipantID
-        for item in list {
-            updated[item.participantID] = item
+    private func handleCustomEvent(name: String, data: Data) {
+        if name == "call.telemetry", let tele = try? JSONDecoder().decode(CallTelemetryPayload.self, from: data) {
+            liveByParticipantID = Dictionary(uniqueKeysWithValues: tele.participants.map { ($0.participantID, $0) })
+            return
         }
-        liveByParticipantID = updated
-
-        let now = Date()
-        if now.timeIntervalSince(lastLiveTimelineLog) >= 2.5 {
-            lastLiveTimelineLog = now
-            let speakers = list.filter(\.isSpeaking).map { "#\($0.participantID)(\($0.audioLevel))" }
-            let detail = "seq=\(seq) dom=#\(dominant) active=\(list.count)" + (speakers.isEmpty ? "" : " speaking=\(speakers.joined(separator: ","))")
-            appendTimeline(.live, title: source, detail: detail)
+        if name == "chat.message" || name == "aria.reply" {
+            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let text = (obj["text"] as? String) ?? String(data: data, encoding: .utf8) ?? ""
+            let isAria = name == "aria.reply"
+            let author = isAria ? "Aria" : ((obj["from"] as? String)?.nilIfEmpty ?? "Peer")
+            appendChat(ChatMessage(author: author, text: text, kind: isAria ? .aria : .peer))
+            log(.event, name, "\(author): \(text)")
+            return
         }
+        if name == "reaction.burst" || name == "aria.reaction" {
+            let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            let emoji = (obj["emoji"] as? String) ?? "✨"
+            let from = name == "aria.reaction" ? "Aria" : (obj["from"] as? String)
+            lastReaction = from.map { "\($0) \(emoji)" } ?? emoji
+            log(.event, "\(name)*", emoji)
+            return
+        }
+        if name.hasPrefix("permission.") {
+            if name == "permission.denied" { micPending = false }
+            log(.state, name, "")
+            Task { [weak self] in await self?.refreshStatus() }
+            return
+        }
+        if data.count > 4096 {
+            largeEventStatus = "rx \(data.count / 1024) KiB"
+        }
+        log(.event, name, data.count > 80 ? "\(data.count) B" : (String(data: data, encoding: .utf8) ?? ""))
     }
 
-    private func handleCustomEventNotification(name: String, payload: String) {
-        switch name {
-        case "permission.requested":
-            Task { [weak self] in await self?.refreshStatus(silent: true) }
-        case "permission.granted":
-            infoBanner = "Permission granted: \(payload)"
-            Task { [weak self] in await self?.refreshStatus(silent: true) }
-        case "permission.denied":
-            infoBanner = "Permission denied: \(payload)"
-            Task { [weak self] in await self?.refreshStatus(silent: true) }
-        case "aria.reply":
-            infoBanner = "Aria replied: \(extractTextField(from: payload) ?? payload)"
-        case "aria.reaction":
-            infoBanner = "Aria reacted: \(extractEmojiField(from: payload) ?? payload)"
-        default:
-            break
-        }
-    }
-
-    // MARK: - Audio Publishing & Subscriptions
+    // MARK: - Audio & Subscriptions
 
     private func ensureAudioStartedAndPublished() async {
         guard let client, let audio else { return }
@@ -593,26 +428,19 @@ final class ShowcaseViewModel {
         if !isAudioRunning {
             #if os(iOS)
             let granted = await AVAudioApplication.requestRecordPermission()
-            // The session may have been torn down (or replaced) while the prompt was up.
             guard self.client === client, self.audio === audio else { return }
             if !granted {
-                errorBanner = "Microphone permission denied. Audio capture disabled; signaling remains active."
-                appendTimeline(.error, title: "Mic permission denied", detail: "Enable microphone access in Settings")
+                errorBanner = "Mic permission denied; audio engine inactive."
+                log(.error, "Mic denied", "Enable Microphone in Settings")
             } else {
                 do {
-                    let ssrc = localAudioSSRC
-                    try audio.start(ssrc: ssrc, payloadType: 96) { rtpPacket in
-                        _ = client.sendRTP(rtpPacket)
-                    }
+                    try audio.start(ssrc: localAudioSSRC, payloadType: 96) { pkt in _ = client.sendRTP(pkt) }
                     audio.setMuted(isMicMuted || !canPublishAudio)
-                    audio.setBitrate(bitrateBps)
-                    audio.setDTX(dtxEnabled)
-                    audio.setLossHint(lossHintPercent)
                     isAudioRunning = true
-                    appendTimeline(.control, title: "Audio Pipeline Started", detail: "48kHz Opus SSRC=\(ssrc)")
+                    log(.control, "Audio started", "48 kHz Opus playout ready")
                 } catch {
                     errorBanner = "Audio start warning: \(error.localizedDescription)"
-                    appendTimeline(.error, title: "Audio start failed", detail: error.localizedDescription)
+                    log(.error, "Audio start failed", error.localizedDescription)
                 }
             }
             #endif
@@ -628,345 +456,231 @@ final class ShowcaseViewModel {
                 payloadType: 96,
                 clockRate: 48_000,
                 channels: 1,
-                dtx: dtxEnabled,
+                dtx: true,
                 ssrc: localAudioSSRC
             )
             do {
                 try await client.publish(tracks: [track])
                 hasPublishedAudioTrack = true
-                appendTimeline(.signal, title: "Published Audio Track", detail: "trackID=\(localAudioTrackID) ssrc=\(localAudioSSRC)")
+                log(.signal, "Published audio", "ssrc=\(localAudioSSRC)")
             } catch {
-                appendTimeline(.error, title: "Publish failed", detail: error.localizedDescription)
+                log(.error, "Publish failed", error.localizedDescription)
             }
         }
     }
 
     private func syncSubscriptions() async {
         guard let client, fsmState == .attached else { return }
-        let remoteSessions = participantsByID.values
+        let remote = participantsByID.values
             .filter { $0.participantID != selfParticipantID && !$0.sessionID.isEmpty }
             .map(\.sessionID)
             .sorted()
-        guard remoteSessions != subscribedSessionIDs else { return }
-        subscribedSessionIDs = remoteSessions
-        let subs = remoteSessions.map { sid in
-            Subscription(target: .session(id: sid, trackType: .audio))
-        }
+        guard remote != subscribedSessionIDs else { return }
+        subscribedSessionIDs = remote
+        let subs = remote.map { Subscription(target: .session(id: $0, trackType: .audio)) }
         do {
             try await client.subscribe(subscriptions: subs)
-            appendTimeline(.signal, title: "Subscribed", detail: "remote audio sessions=\(remoteSessions.count)")
         } catch {
-            appendTimeline(.error, title: "Subscribe failed", detail: error.localizedDescription)
+            log(.error, "Subscribe failed", error.localizedDescription)
         }
     }
 
-    // MARK: - Audio & Opus Controls
-
-    func toggleMicMute() async {
-        guard canPublishAudio else {
-            infoBanner = "Audio publish grant is revoked. Request Mic Permission first."
+    func handleMicButton() async {
+        guard let client, isCallActive else { return }
+        if !canPublishAudio {
+            if isSelfPermissionPending {
+                await decidePermission(sessionID: selfSessionID, approve: true)
+                return
+            }
+            micPending = true
+            let data = (try? JSONSerialization.data(withJSONObject: ["reason": "Mic request from \(displayName)"])) ?? Data()
+            do {
+                try await client.sendEvent(name: "permission.request", data: data)
+                log(.event, "permission.request", "Sent")
+                await refreshStatus()
+            } catch {
+                micPending = false
+                errorBanner = "Permission request failed: \(error.localizedDescription)"
+            }
             return
         }
         let nextMuted = !isMicMuted
         isMicMuted = nextMuted
-        if !nextMuted {
-            remoteMuteReason = nil
-        }
         audio?.setMuted(nextMuted)
-        if let client, hasPublishedAudioTrack {
-            do {
-                try await client.setMuted(trackID: localAudioTrackID, muted: nextMuted)
-                appendTimeline(.control, title: nextMuted ? "Mic Muted" : "Mic Unmuted", detail: "trackID=\(localAudioTrackID)")
-            } catch {
-                appendTimeline(.error, title: "setMuted failed", detail: error.localizedDescription)
-            }
+        if hasPublishedAudioTrack {
+            try? await client.setMuted(trackID: localAudioTrackID, muted: nextMuted)
         }
+        log(.control, nextMuted ? "Mic muted" : "Mic unmuted", "")
     }
 
-    func setBitrate(_ bps: Int32) {
-        bitrateBps = bps
-        audio?.setBitrate(bps)
-        appendTimeline(.control, title: "Opus Bitrate", detail: "\(bps / 1000) kbps")
-    }
-
-    func setDTX(_ enabled: Bool) {
-        dtxEnabled = enabled
-        audio?.setDTX(enabled)
-        appendTimeline(.control, title: "Opus DTX", detail: enabled ? "enabled" : "disabled")
-    }
-
-    func setLossHint(_ percent: Int32) {
-        lossHintPercent = percent
-        audio?.setLossHint(percent)
-        appendTimeline(.control, title: "Opus Loss Hint", detail: "\(percent)%")
-    }
-
-    // MARK: - QST1 Stats Loop (1s periodic while attached)
+    // MARK: - Stats loop
 
     private func startStatsLoop() {
         statsTask?.cancel()
         statsTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self else { break }
-                self.sendPeriodicStatsTick()
+                guard !Task.isCancelled, let self, self.fsmState == .attached,
+                      let client = self.client, let audio = self.audio else { continue }
+                self.syncCapabilities()
+                self.qst1Seq &+= 1
+                let (tracks, health) = audio.qst1Snapshot()
+                _ = client.sendStats(seq: self.qst1Seq, isFinal: false, tracks: tracks, health: health)
+                self.localPlayedMs = tracks.reduce(0) { max($0, $1.playedMs) }
+                self.localUnderruns = tracks.reduce(0) { $0 &+ $1.underruns }
             }
         }
     }
 
-    private func sendPeriodicStatsTick() {
-        guard fsmState == .attached, let client, let audio else { return }
-        updateCapabilities()
-        qst1Seq &+= 1
-        let (tracks, health) = audio.qst1Snapshot()
-        _ = client.sendStats(seq: qst1Seq, isFinal: false, tracks: tracks, health: health)
-        localQST1 = LocalQST1Display(
-            seq: qst1Seq,
-            lastIsFinal: false,
-            tracks: tracks,
-            health: health,
-            lastSentAt: Date()
-        )
-    }
-
-    private func updateCapabilities() {
+    private func syncCapabilities() {
         guard let client else { return }
         let caps = client.capabilities
-        if let tr = caps.transport {
-            activeTransport = tr
-        }
-        mediaCapable = caps.mediaCapable
-        usableDatagramSize = caps.usableDatagramSize
-        if !caps.url.isEmpty {
-            activeURL = caps.url
-        }
+        if let tr = caps.transport { activeTransport = tr }
+        if !caps.url.isEmpty { activeURL = caps.url }
         generation = client.generation
     }
 
-    // MARK: - Custom Events
-
-    func requestMicPermission() async {
-        guard let client, fsmState == .attached else {
-            errorBanner = "Join the call before requesting mic permission."
-            return
-        }
-        let payload: [String: String] = [
-            "reason": "Requesting microphone access from \(displayName)"
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        do {
-            try await client.sendEvent(name: "permission.request", data: data)
-            infoBanner = "Sent permission.request — approve or deny below."
-            appendTimeline(.custom, title: "Sent permission.request", detail: "reliable")
-            await refreshStatus(silent: true)
-        } catch {
-            errorBanner = "permission.request failed: \(error.localizedDescription)"
-            appendTimeline(.error, title: "permission.request failed", detail: error.localizedDescription)
-        }
-    }
+    // MARK: - Chat & Custom Events
 
     func sendChatMessage() async {
-        let trimmed = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        guard let client, fsmState == .attached else {
-            errorBanner = "Join the call before sending chat messages."
-            return
-        }
-        let payload: [String: String] = ["text": trimmed, "from": displayName]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let client, isCallActive else { return }
+        let author = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "iOS Showcase"
+        chatDraft = ""
+        appendChat(ChatMessage(author: "\(author) (You)", text: text, kind: .selfUser))
+        guard let data = try? JSONSerialization.data(withJSONObject: ["text": text, "from": author]) else { return }
         do {
             try await client.sendEvent(name: "chat.message", data: data)
-            chatDraft = ""
-            appendTimeline(.custom, title: "Sent chat.message", detail: trimmed)
+            log(.event, "chat.message", text)
         } catch {
-            errorBanner = "chat.message failed: \(error.localizedDescription)"
-            appendTimeline(.error, title: "chat.message failed", detail: error.localizedDescription)
+            errorBanner = "Chat failed: \(error.localizedDescription)"
         }
     }
 
     func sendReactionBurst(_ emoji: String) {
-        guard let client, fsmState == .attached else {
-            errorBanner = "Join the call before sending reactions."
-            return
-        }
-        let payload: [String: String] = ["emoji": emoji, "from": displayName]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        guard let client, isCallActive else { return }
+        let author = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "iOS Showcase"
+        guard let data = try? JSONSerialization.data(withJSONObject: ["emoji": emoji, "from": author]) else { return }
         let res = client.sendUnreliableEvent(name: "reaction.burst", data: data)
-        appendTimeline(.custom, title: "Sent reaction.burst \(emoji)", detail: "unreliable (\(describeSendResult(res)))")
+        lastReaction = "\(author) \(emoji)"
+        log(.event, "reaction.burst*", "\(emoji) (\(res == .accepted ? "ok" : "drop"))")
     }
 
     func sendLargeEvent48KiB() async {
-        guard let client, fsmState == .attached else {
-            errorBanner = "Join the call before sending a large event."
-            return
-        }
+        guard let client, isCallActive else { return }
         var bytes = Data(count: 48 * 1024)
         bytes.withUnsafeMutableBytes { raw in
-            for i in 0..<raw.count {
-                raw[i] = UInt8((i * 31 + 7) & 0xff)
-            }
+            for i in 0..<raw.count { raw[i] = UInt8((i * 31 + 7) & 0xff) }
         }
-        let checksum = bytes.reduce(UInt32(0)) { ($0 &+ UInt32($1)) & 0xFFFF_FFFF }
+        largeEventStatus = "sending…"
+        let t0 = Date()
         do {
-            try await client.sendEvent(name: "large.payload", data: bytes)
-            infoBanner = "Sent 48 KiB reliable event (csum=\(checksum))."
-            appendTimeline(.custom, title: "Sent large.payload", detail: "\(bytes.count) B reliable csum=\(checksum)")
+            try await client.sendEvent(name: "large.from-ios", data: bytes)
+            let ms = max(1, Int(Date().timeIntervalSince(t0) * 1000))
+            largeEventStatus = "48 KiB · \(ms)ms"
+            log(.event, "large.from-ios", "48 KiB in \(ms)ms")
         } catch {
-            errorBanner = "large.payload failed: \(error.localizedDescription)"
-            appendTimeline(.error, title: "large.payload failed", detail: error.localizedDescription)
+            largeEventStatus = "failed"
+            errorBanner = "Large event failed: \(error.localizedDescription)"
         }
     }
 
-    // MARK: - Control Plane POST Actions
+    // MARK: - Control API
 
-    func migrate(to targetNode: String) async {
-        let sessionID = effectiveTargetSessionID
-        guard !sessionID.isEmpty else {
-            errorBanner = "No active session selected to migrate."
-            return
-        }
+    func migrateSelf(to targetNode: String) async {
+        guard !selfSessionID.isEmpty else { return }
         let tr = migrationTransport == .auto ? "quic" : migrationTransport.rawValue
-        let body: [String: String] = [
-            "session_id": sessionID,
-            "target": targetNode,
-            "transport": tr,
-        ]
-        await postControl("/migrate", body: body, logTitle: "Migrate → \(targetNode) (\(tr.uppercased()))")
+        await postControl("/migrate", ["session_id": selfSessionID, "target": targetNode, "transport": tr], "Migrate → \(targetNode) (\(tr.uppercased()))")
     }
 
-    func moderate(_ action: ModerationAction) async {
-        let sessionID = effectiveTargetSessionID
-        guard !sessionID.isEmpty else {
-            errorBanner = "No participant session selected for moderation."
-            return
-        }
-        let body: [String: String] = [
-            "session_id": sessionID,
-            "action": action.rawValue,
-        ]
-        await postControl("/moderate", body: body, logTitle: "Moderate: \(action.label)")
+    func drain(node: String) async {
+        await postControl("/drain", ["node": node, "transport": "auto"], "Drain \(node)")
     }
 
-    func decidePermission(sessionID: String, decision: PermissionDecision) async {
-        let body: [String: String] = [
-            "session_id": sessionID,
-            "action": decision.rawValue,
-        ]
-        await postControl("/permission", body: body, logTitle: "Permission \(decision.rawValue)")
+    func moderate(sessionID: String, action: String) async {
+        await postControl("/moderate", ["session_id": sessionID, "action": action], "Moderate: \(action)")
+    }
+
+    func decidePermission(sessionID: String, approve: Bool) async {
+        let action = approve ? "approve" : "deny"
+        await postControl("/permission", ["session_id": sessionID, "action": action], "Permission \(action)")
     }
 
     func setQualityOverride(_ level: QualityLevel) async {
         qualityOverride = level
-        let body: [String: String] = ["level": level.rawValue]
-        await postControl("/quality", body: body, logTitle: "Quality Override → \(level.label)")
+        await postControl("/quality", ["level": level.rawValue], "Quality → \(level.label)")
     }
 
-    private func postControl(_ path: String, body: [String: String], logTitle: String) async {
-        guard let url = controlEndpoint(path) else {
-            errorBanner = "Invalid control base URL: \(controlBaseURL)"
-            return
-        }
+    private func postControl(_ path: String, _ body: [String: String], _ label: String) async {
+        guard let url = endpoint(path) else { return }
         do {
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                throw URLError(.badServerResponse)
-            }
-            guard (200...299).contains(http.statusCode) else {
-                let serverMsg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-                throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(serverMsg)"])
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP error"
+                throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: msg])
             }
             errorBanner = nil
-            appendTimeline(.control, title: logTitle, detail: body.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " "))
-            await refreshStatus(silent: true)
+            log(.control, label, "")
+            await refreshStatus()
         } catch {
             errorBanner = "\(path) failed: \(error.localizedDescription)"
-            appendTimeline(.error, title: "\(path) failed", detail: error.localizedDescription)
+            log(.error, "\(path) failed", error.localizedDescription)
         }
     }
 
-    // MARK: - Timeline & Utilities
+    // MARK: - Helpers
 
-    func clearTimeline() {
-        timeline.removeAll()
+    func clearTimeline() { timeline.removeAll() }
+
+    private func appendChat(_ msg: ChatMessage) {
+        chatMessages.append(msg)
+        if chatMessages.count > 40 { chatMessages.removeFirst(chatMessages.count - 40) }
     }
 
-    private func appendTimeline(_ category: TimelineCategory, title: String, detail: String) {
-        timeline.insert(
-            TimelineEntry(timestamp: Date(), category: category, title: title, detail: detail),
-            at: 0
-        )
-        if timeline.count > maxTimelineEntries {
-            timeline.removeLast(timeline.count - maxTimelineEntries)
-        }
+    private func log(_ category: LogCategory, _ title: String, _ detail: String) {
+        timeline.insert(TimelineEntry(category: category, title: title, detail: detail), at: 0)
+        if timeline.count > maxTimeline { timeline.removeLast(timeline.count - maxTimeline) }
     }
 
-    private func controlEndpoint(_ path: String) -> URL? {
+    private func endpoint(_ path: String) -> URL? {
         let base = controlBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return URL(string: base + path)
     }
 
     private func resolveSignalingURL() -> String {
-        let override = signalingURLOverride.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !override.isEmpty {
-            return normalizeSignalingURL(override)
-        }
-        let preferred = controlNodes.first(where: { $0.name == "sfu-a" }) ?? controlNodes.first
-        if selectedTransportMode == .wss, let ws = preferred?.wsURL, !ws.isEmpty {
-            return normalizeSignalingURL(ws)
-        }
-        if let u = preferred?.url, !u.isEmpty {
-            return normalizeSignalingURL(u)
-        }
-        if let ws = preferred?.wsURL, !ws.isEmpty {
-            return normalizeSignalingURL(ws)
-        }
-        return "127.0.0.1:14541"
+        let preferred = controlNodes.first(where: { $0.id == "sfu-a" }) ?? controlNodes.first
+        if selectedTransportMode == .wss, let ws = preferred?.wssURL.nilIfEmpty { return ws }
+        if let addr = preferred?.addr.nilIfEmpty { return addr }
+        if let ws = preferred?.wssURL.nilIfEmpty { return ws }
+        return "127.0.0.1:14543"
     }
 
-    private func normalizeSignalingURL(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("wss://") || trimmed.hasPrefix("ws://") {
-            return trimmed
+    private func inferNodeName(from url: String) -> String {
+        let clean = normalizeHost(url)
+        for n in controlNodes where normalizeHost(n.addr) == clean || normalizeHost(n.wssURL) == clean {
+            return n.id
         }
-        for prefix in ["https://", "http://", "quic://", "tls://"] {
-            if trimmed.lowercased().hasPrefix(prefix) {
-                return String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            }
-        }
-        return trimmed
+        return clean.isEmpty ? "—" : clean
     }
 
-    private func inferNodeName(from urlString: String) -> String {
-        let normalized = normalizeSignalingURL(urlString)
-        for node in controlNodes {
-            if let u = node.url, normalizeSignalingURL(u) == normalized {
-                return node.name
-            }
-            if let w = node.wsURL, normalizeSignalingURL(w) == normalized {
-                return node.name
-            }
+    private func normalizeHost(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("wss://") || s.hasPrefix("ws://") { return s }
+        for p in ["https://", "http://", "quic://", "tls://"] where s.lowercased().hasPrefix(p) {
+            return String(s.dropFirst(p.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         }
-        if urlString.localizedCaseInsensitiveContains("sfu-b") { return "sfu-b" }
-        if urlString.localizedCaseInsensitiveContains("sfu-a") { return "sfu-a" }
-        return normalized.isEmpty ? "—" : normalized
+        return s
     }
 
     private func makeDevJWT(displayName: String) -> Data {
-        let cleanName = displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "iOS Showcase" : displayName
-        let header: [String: String] = ["alg": "HS256", "typ": "JWT"]
-        let payload: [String: Any] = [
-            "user_id": "ios-user",
-            "name": cleanName,
-            "roles": ["user"],
-        ]
-        let hData = (try? JSONSerialization.data(withJSONObject: header)) ?? Data()
-        let pData = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
-        let jwt = "\(base64URL(hData)).\(base64URL(pData)).showcase-dev"
-        return Data(jwt.utf8)
+        let clean = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "iOS Showcase"
+        let header = base64URL((try? JSONSerialization.data(withJSONObject: ["alg": "HS256", "typ": "JWT"])) ?? Data())
+        let payload = base64URL((try? JSONSerialization.data(withJSONObject: ["user_id": "ios-user", "name": clean, "roles": ["user"]])) ?? Data())
+        return Data("\(header).\(payload).showcase-dev".utf8)
     }
 
     private func base64URL(_ data: Data) -> String {
@@ -975,27 +689,8 @@ final class ShowcaseViewModel {
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
     }
+}
 
-    private func describeSendResult(_ result: SendResult) -> String {
-        switch result {
-        case .accepted: return "accepted"
-        case let .dropped(err): return "dropped(\(err))"
-        }
-    }
-
-    private func extractTextField(from jsonString: String) -> String? {
-        guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return (obj["text"] as? String) ?? (obj["message"] as? String)
-    }
-
-    private func extractEmojiField(from jsonString: String) -> String? {
-        guard let data = jsonString.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return obj["emoji"] as? String
-    }
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

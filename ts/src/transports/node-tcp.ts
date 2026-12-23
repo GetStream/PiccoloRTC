@@ -144,10 +144,14 @@ function encodeClientWsFrame(opcode: number, payload: Uint8Array): Uint8Array {
 }
 
 class WsFrameDecoder {
+  private static readonly MAX_BUF = 2 * (MAX_MESSAGE_BYTES + 14);
   private buf = Buffer.alloc(0);
 
   push(chunk: Buffer): void {
     if (chunk.length === 0) return;
+    if (this.buf.length + chunk.length > WsFrameDecoder.MAX_BUF) {
+      throw new PiccoloError("protocol", `ws buffer exceeded ${WsFrameDecoder.MAX_BUF} bytes`);
+    }
     this.buf = this.buf.length === 0 ? chunk : Buffer.concat([this.buf, chunk]);
   }
 
@@ -155,9 +159,15 @@ class WsFrameDecoder {
     if (this.buf.length < 2) return undefined;
     const b0 = this.buf[0]!;
     const b1 = this.buf[1]!;
+    if ((b0 & 0x70) !== 0) {
+      throw new PiccoloError("protocol", "ws frame has non-zero reserved bits");
+    }
     const fin = (b0 & 0x80) !== 0;
     const opcode = b0 & 0x0f;
     const masked = (b1 & 0x80) !== 0;
+    if (masked) {
+      throw new PiccoloError("protocol", "server ws frame must not be masked");
+    }
     let len = b1 & 0x7f;
     let off = 2;
 
@@ -180,25 +190,16 @@ class WsFrameDecoder {
     if (opcode >= 0x8 && len > 125) {
       throw new PiccoloError("protocol", `ws control frame length ${len} exceeds 125`);
     }
-    const maskLen = masked ? 4 : 0;
-    const total = off + maskLen + len;
+    const total = off + len;
     if (this.buf.length < total) return undefined;
 
-    let payload: Uint8Array;
-    if (masked) {
-      const m0 = this.buf[off]!;
-      const m1 = this.buf[off + 1]!;
-      const m2 = this.buf[off + 2]!;
-      const m3 = this.buf[off + 3]!;
-      const mask = [m0, m1, m2, m3];
-      payload = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-        payload[i] = this.buf[off + 4 + i]! ^ mask[i & 3]!;
-      }
+    const payload = new Uint8Array(this.buf.subarray(off, off + len));
+    if (total === this.buf.length) {
+      this.buf = Buffer.alloc(0);
     } else {
-      payload = new Uint8Array(this.buf.subarray(off, off + len));
+      const rest = this.buf.subarray(total);
+      this.buf = this.buf.buffer.byteLength > 64 * 1024 ? Buffer.from(rest) : rest;
     }
-    this.buf = total === this.buf.length ? Buffer.alloc(0) : this.buf.subarray(total);
     return { fin, opcode, payload };
   }
 }
@@ -279,6 +280,7 @@ export class NodeConnector implements Connector {
         }
       },
     };
+    const link = new MediaTunnelLink(channel);
     socket.on("data", (chunk: Buffer) => {
       try {
         reader.push(chunk);
@@ -295,7 +297,7 @@ export class NodeConnector implements Connector {
     });
     socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
     socket.on("close", () => emitClose());
-    return new MediaTunnelLink(channel);
+    return link;
   }
 
   private async dialWss(
@@ -362,6 +364,7 @@ export class NodeConnector implements Connector {
         }
         if (
           headers.get("upgrade")?.toLowerCase() !== "websocket" ||
+          !headers.get("connection")?.toLowerCase().split(",").some((v) => v.trim() === "upgrade") ||
           headers.get("sec-websocket-accept") !== expectedAccept
         ) {
           fail(new PiccoloError("protocol", "invalid WebSocket upgrade response headers"));
@@ -415,6 +418,7 @@ export class NodeConnector implements Connector {
         }
       },
     };
+    const link = new MediaTunnelLink(channel);
     const handleChunk = (chunk: Buffer): void => {
       try {
         decoder.push(chunk);
@@ -425,7 +429,9 @@ export class NodeConnector implements Connector {
             if (!f.fin) throw new PiccoloError("protocol", "fragmented ws frames unsupported");
             channel.onMessage?.(f.payload);
           } else if (f.opcode === 0x9) {
-            if (!socket.destroyed) socket.write(encodeClientWsFrame(0xa, f.payload));
+            if (!socket.destroyed && socket.writable) {
+              socket.write(encodeClientWsFrame(0xa, f.payload), () => {});
+            }
           } else if (f.opcode === 0x8) {
             socket.end();
             emitClose();
@@ -442,6 +448,6 @@ export class NodeConnector implements Connector {
     socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
     socket.on("close", () => emitClose());
     if (leftover.length > 0) handleChunk(leftover);
-    return new MediaTunnelLink(channel);
+    return link;
   }
 }

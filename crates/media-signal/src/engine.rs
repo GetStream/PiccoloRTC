@@ -34,7 +34,8 @@ use crate::proto::{
 };
 use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
-    ResolvedMediaRoute, StateDelta, TrackRoute, MAX_PENDING_BYTES, MAX_PENDING_CHUNKS,
+    ResolvedMediaRoute, RouteSnapshot, StateDelta, TrackRoute, MAX_PENDING_BYTES,
+    MAX_PENDING_CHUNKS,
 };
 use crate::wire::{
     decode_flow, encode_flow_into, encode_uvarint, write_varint_frame_into, VarintFrameReader,
@@ -55,6 +56,10 @@ const DEFAULT_MAX_BACKOFF_MS: u64 = 5_000;
 const MAX_QUEUED_EVENTS: usize = 1024;
 const MAX_QUEUED_COMMANDS: usize = 1024;
 const MAX_INBOUND_TUNNELED: usize = 64;
+const MAX_HANDOVER_OVERLAP_MS: u64 = 500;
+const MIN_HANDOVER_OVERLAP_MS: u64 = 40;
+const HANDOVER_OVERLAP_NEW_RTP: u8 = 3;
+const HANDOVER_UPLINK_BICAST: u8 = 3;
 
 /// Transport selection mode for [`SignalEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,6 +122,9 @@ pub struct EngineConfig {
     pub max_retries: u32,
     pub attach_timeout_ms: u64,
     pub token_timeout_ms: u64,
+    /// Optional bounded overlap window (ms, clamped `<= 500`) keeping the old
+    /// media-capable link alive during same-session Resume handover. `0` disables.
+    pub handover_overlap_ms: u64,
     pub codecs: Vec<CodecId>,
 }
 
@@ -138,6 +146,7 @@ impl Default for EngineConfig {
             max_retries: 0,
             attach_timeout_ms: DEFAULT_ATTACH_TIMEOUT_MS,
             token_timeout_ms: DEFAULT_TOKEN_TIMEOUT_MS,
+            handover_overlap_ms: 0,
             codecs: Vec::new(),
         }
     }
@@ -406,6 +415,15 @@ struct PendingToken {
     deadline_ms: u64,
 }
 
+struct DrainingLink {
+    link: Link,
+    deadline_ms: u64,
+    min_retire_ms: u64,
+    new_rtp_seen: u8,
+    bicast_left: u8,
+    routes: RouteSnapshot,
+}
+
 /// Sans-IO Signal v2 client engine.
 pub struct SignalEngine {
     cfg: EngineConfig,
@@ -420,6 +438,7 @@ pub struct SignalEngine {
     initial_token: Option<Vec<u8>>,
     primary: Option<Link>,
     candidate: Option<Link>,
+    draining: Option<DrainingLink>,
     handover: Option<HandoverState>,
     reconnect: Option<ReconnectState>,
     pending_token: Option<PendingToken>,
@@ -467,6 +486,7 @@ impl SignalEngine {
             initial_token: None,
             primary: None,
             candidate: None,
+            draining: None,
             handover: None,
             reconnect: None,
             pending_token: None,
@@ -516,11 +536,20 @@ impl SignalEngine {
     }
 
     pub fn resolve_ssrc(&self, ssrc: u32) -> Option<TrackRoute> {
-        self.store.resolve_ssrc(ssrc)
+        self.store
+            .resolve_ssrc(ssrc)
+            .or_else(|| self.draining.as_ref()?.routes.resolve_ssrc(ssrc))
     }
 
     pub fn resolve_ssrc_media(&self, ssrc: u32, payload_type: u8) -> Option<ResolvedMediaRoute> {
-        self.store.resolve_ssrc_media(ssrc, payload_type)
+        self.store
+            .resolve_ssrc_media(ssrc, payload_type)
+            .or_else(|| {
+                self.draining
+                    .as_ref()?
+                    .routes
+                    .resolve_ssrc_media(ssrc, payload_type)
+            })
     }
 
     pub fn inbound_track(&self, receiver_id: u32) -> Option<InboundTrack> {
@@ -651,6 +680,9 @@ impl SignalEngine {
         }
         if let Some(pt) = self.pending_token {
             consider(pt.deadline_ms);
+        }
+        if let Some(d) = &self.draining {
+            consider(d.deadline_ms);
         }
         min_dl
     }
@@ -1158,15 +1190,21 @@ impl SignalEngine {
         }
         // Process frames one by one so a later decode error never discards earlier valid events.
         loop {
-            let is_attached_primary = self
+            let is_attached_media = self
                 .primary
                 .as_ref()
-                .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams());
+                .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams())
+                || self
+                    .draining
+                    .as_ref()
+                    .is_some_and(|d| d.link.id == link_id && !d.link.transport.uses_datagrams());
             let step = {
                 let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
                     self.primary.as_mut()
                 } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
                     self.candidate.as_mut()
+                } else if self.draining.as_ref().is_some_and(|d| d.link.id == link_id) {
+                    self.draining.as_mut().map(|d| &mut d.link)
                 } else {
                     None
                 };
@@ -1179,7 +1217,7 @@ impl SignalEngine {
                             && !link.rx_buf.is_empty()
                             && link.rx_buf[0] < 0x08
                         {
-                            if is_attached_primary {
+                            if is_attached_media {
                                 push_tunneled_into(
                                     &mut self.inbound_tunneled,
                                     link_id,
@@ -1270,12 +1308,17 @@ impl SignalEngine {
         link_id: u32,
         dg: &'a [u8],
     ) -> Option<InboundDatagram<'a>> {
-        let (uses_datagrams, gen) = {
-            let p = self.primary.as_ref()?;
-            if p.id != link_id || !p.attached || !p.transport.media_capable() {
-                return None;
-            }
-            (p.transport.uses_datagrams(), p.gen)
+        let (is_primary, uses_datagrams, gen) = if let Some(p) = self
+            .primary
+            .as_ref()
+            .filter(|p| p.id == link_id && p.attached && p.transport.media_capable())
+        {
+            (true, p.transport.uses_datagrams(), p.gen)
+        } else {
+            let d = self.draining.as_ref().filter(|d| {
+                d.link.id == link_id && d.link.attached && d.link.transport.media_capable()
+            })?;
+            (false, d.link.transport.uses_datagrams(), d.link.gen)
         };
         let (flow, payload) = decode_flow(dg).ok()?;
         match flow {
@@ -1288,7 +1331,12 @@ impl SignalEngine {
                 }
                 let pt = payload[1] & 0x7f;
                 let ssrc = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                let route = self.store.resolve_ssrc_media(ssrc, pt);
+                let route = self.resolve_ssrc_media(ssrc, pt);
+                if is_primary {
+                    if let Some(d) = self.draining.as_mut() {
+                        d.new_rtp_seen = d.new_rtp_seen.saturating_add(1);
+                    }
+                }
                 Some(InboundDatagram::Rtp {
                     link_id,
                     generation: gen,
@@ -1298,7 +1346,7 @@ impl SignalEngine {
                     payload,
                 })
             }
-            FLOW_RTCP => {
+            FLOW_RTCP if is_primary => {
                 if payload.len() < 8 || (payload[0] >> 6) != 2 {
                     return None;
                 }
@@ -1308,7 +1356,7 @@ impl SignalEngine {
                     payload,
                 })
             }
-            FLOW_STATS => {
+            FLOW_STATS if is_primary => {
                 let (seq, is_final, tracks, health) = decode_stats_report(payload).ok()?;
                 if self.last_stats_seq.is_some_and(|last| seq <= last) {
                     return None;
@@ -1322,7 +1370,7 @@ impl SignalEngine {
                     health,
                 })
             }
-            FLOW_EPHEMERAL => match decode_custom_event(payload, false) {
+            FLOW_EPHEMERAL if is_primary => match decode_custom_event(payload, false) {
                 Ok(ev) => {
                     self.push_event(EngineEvent::CustomEvent(ev.clone()));
                     Some(InboundDatagram::CustomEvent { link_id, event: ev })
@@ -1466,6 +1514,37 @@ impl SignalEngine {
                 self.launch_reconnect_attempt(now_ms);
             }
         }
+        if let Some(d) = self.draining.as_ref() {
+            if now_ms >= d.deadline_ms
+                || (d.new_rtp_seen >= HANDOVER_OVERLAP_NEW_RTP && now_ms >= d.min_retire_ms)
+            {
+                self.retire_draining(true);
+            }
+        }
+    }
+
+    fn send_close_on(&mut self, link: &Link, code: CloseCode) {
+        if !link.attached {
+            return;
+        }
+        let mut frame = Vec::with_capacity(16);
+        if SfuRequest::Close(Close { code })
+            .encode_frame_into(&mut frame)
+            .is_ok()
+        {
+            self.send_payload_on(link.id, link.transport, &frame);
+        }
+    }
+
+    fn retire_draining(&mut self, send_close: bool) {
+        let Some(d) = self.draining.take() else {
+            return;
+        };
+        if send_close {
+            self.send_close_on(&d.link, CloseCode::Replaced);
+        }
+        self.clear_tunneled_for(d.link.id);
+        self.push_cmd(EngineCommand::CloseLink { link_id: d.link.id });
     }
 
     /// Gracefully leave the call and close all active links.
@@ -1474,19 +1553,8 @@ impl SignalEngine {
             return;
         }
         if let Some(p) = self.primary.take() {
-            if p.attached {
-                let mut frame = Vec::with_capacity(16);
-                let close = SfuRequest::Close(Close {
-                    code: CloseCode::Leave,
-                });
-                if close.encode_frame_into(&mut frame).is_ok() {
-                    self.send_payload_on(p.id, p.transport, &frame);
-                }
-            }
+            self.send_close_on(&p, CloseCode::Leave);
             self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
-        }
-        if let Some(c) = self.candidate.take() {
-            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
         }
         self.finish_close(CloseCode::Leave);
     }
@@ -1496,9 +1564,6 @@ impl SignalEngine {
         if let Some(p) = self.primary.take() {
             self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
         }
-        if let Some(c) = self.candidate.take() {
-            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
-        }
         self.finish_close(code);
     }
 
@@ -1507,6 +1572,12 @@ impl SignalEngine {
     // -------------------------------------------------------------------------
 
     fn handle_sfu_event(&mut self, link_id: u32, ev: SfuEvent, now_ms: u64) {
+        if self.draining.as_ref().is_some_and(|d| d.link.id == link_id) {
+            if matches!(ev, SfuEvent::Close(_)) {
+                self.retire_draining(false);
+            }
+            return;
+        }
         let role = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
             LinkRole::Primary
         } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
@@ -1626,22 +1697,35 @@ impl SignalEngine {
         let prev_epoch = self.store.epoch();
         let prev_session = self.store.session_id().to_string();
         if let Some(old) = old_primary {
-            if old.attached {
-                let retire_code = if !prev_session.is_empty() && prev_session == att.session_id {
+            self.retire_draining(true);
+            let same_session = !prev_session.is_empty() && prev_session == att.session_id;
+            let overlap_ms = self.cfg.handover_overlap_ms.min(MAX_HANDOVER_OVERLAP_MS);
+            if matches!(role, LinkRole::Candidate)
+                && overlap_ms > 0
+                && same_session
+                && old.attached
+                && old.transport.media_capable()
+                && link.transport.media_capable()
+            {
+                let routes = self.store.snapshot_routes();
+                self.draining = Some(DrainingLink {
+                    link: old,
+                    deadline_ms: now_ms.saturating_add(overlap_ms),
+                    min_retire_ms: now_ms.saturating_add(MIN_HANDOVER_OVERLAP_MS.min(overlap_ms)),
+                    new_rtp_seen: 0,
+                    bicast_left: HANDOVER_UPLINK_BICAST,
+                    routes,
+                });
+            } else {
+                let retire_code = if same_session {
                     CloseCode::Replaced
                 } else {
                     CloseCode::Leave
                 };
-                let mut frame = Vec::with_capacity(16);
-                if SfuRequest::Close(Close { code: retire_code })
-                    .encode_frame_into(&mut frame)
-                    .is_ok()
-                {
-                    self.send_payload_on(old.id, old.transport, &frame);
-                }
+                self.send_close_on(&old, retire_code);
+                self.clear_tunneled_for(old.id);
+                self.push_cmd(EngineCommand::CloseLink { link_id: old.id });
             }
-            self.clear_tunneled_for(old.id);
-            self.push_cmd(EngineCommand::CloseLink { link_id: old.id });
         }
         link.attached = true;
         let gen = link.gen;
@@ -2079,6 +2163,10 @@ impl SignalEngine {
         if self.state == ClientState::Closed {
             return;
         }
+        if self.draining.as_ref().is_some_and(|d| d.link.id == link_id) {
+            self.retire_draining(false);
+            return;
+        }
         if self.candidate.as_ref().is_some_and(|c| c.id == link_id) {
             let mut c = self.candidate.take().unwrap();
             self.clear_tunneled_for(link_id);
@@ -2490,27 +2578,28 @@ impl SignalEngine {
         self.inbound_tunneled.retain(|(id, _)| *id != link_id);
     }
 
-    fn send_flow(&mut self, flow: u64, payload: &[u8]) -> bool {
-        let Some(p) = &self.primary else {
-            return false;
-        };
-        if !p.attached || !p.transport.media_capable() || payload.is_empty() {
+    fn send_flow_on(
+        &mut self,
+        link_id: u32,
+        transport: TransportKind,
+        flow: u64,
+        payload: &[u8],
+    ) -> bool {
+        if !transport.media_capable() || payload.is_empty() {
             return false;
         }
-        if !p.transport.uses_datagrams()
+        if !transport.uses_datagrams()
             && (flow > FLOW_STATS
                 || (matches!(flow, FLOW_RTP | FLOW_RTCP) && payload.len() > MAX_TUNNEL_MEDIA_FRAME))
         {
             return false;
         }
-        let (link_id, transport) = (p.id, p.transport);
         let inner_len = varint_len(flow) + payload.len();
         if transport == TransportKind::Tcp {
             if inner_len > MAX_MESSAGE_BYTES {
                 return false;
             }
-            let total = leb128_len(inner_len as u64) + inner_len;
-            let mut bytes = Vec::with_capacity(total);
+            let mut bytes = Vec::with_capacity(leb128_len(inner_len as u64) + inner_len);
             encode_uvarint(inner_len as u64, &mut bytes);
             if put_varint(flow, &mut bytes).is_err() {
                 return false;
@@ -2531,6 +2620,33 @@ impl SignalEngine {
         true
     }
 
+    fn send_flow(&mut self, flow: u64, payload: &[u8]) -> bool {
+        let Some(p) = self.primary.as_ref().filter(|p| p.attached) else {
+            return false;
+        };
+        let (link_id, transport) = (p.id, p.transport);
+        if !self.send_flow_on(link_id, transport, flow, payload) {
+            return false;
+        }
+        if flow == FLOW_RTP {
+            if let Some((did, dt)) = self.draining.as_mut().and_then(|d| {
+                if d.bicast_left > 0
+                    && d.link.transport.media_capable()
+                    && (d.link.transport.uses_datagrams()
+                        || payload.len() <= MAX_TUNNEL_MEDIA_FRAME)
+                {
+                    d.bicast_left -= 1;
+                    Some((d.link.id, d.link.transport))
+                } else {
+                    None
+                }
+            }) {
+                let _ = self.send_flow_on(did, dt, flow, payload);
+            }
+        }
+        true
+    }
+
     fn attached_primary_id(&self) -> Option<u32> {
         self.primary.as_ref().filter(|p| p.attached).map(|p| p.id)
     }
@@ -2540,6 +2656,8 @@ impl SignalEngine {
             self.primary.as_ref()
         } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
             self.candidate.as_ref()
+        } else if self.draining.as_ref().is_some_and(|d| d.link.id == link_id) {
+            self.draining.as_ref().map(|d| &d.link)
         } else {
             None
         }
@@ -2550,6 +2668,8 @@ impl SignalEngine {
             self.primary.as_mut()
         } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
             self.candidate.as_mut()
+        } else if self.draining.as_ref().is_some_and(|d| d.link.id == link_id) {
+            self.draining.as_mut().map(|d| &mut d.link)
         } else {
             None
         }
@@ -2570,6 +2690,10 @@ impl SignalEngine {
     }
 
     fn finish_close(&mut self, code: CloseCode) {
+        if let Some(c) = self.candidate.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
+        }
+        self.retire_draining(false);
         self.handover = None;
         self.reconnect = None;
         self.pending_token = None;
@@ -4205,5 +4329,252 @@ mod tests {
             ),
             (2, 7)
         );
+    }
+
+    #[test]
+    fn hitless_overlap_routes_old_ssrc_bicasts_and_retires() {
+        let mut cfg = test_cfg();
+        cfg.handover_overlap_ms = 150;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let SfuEvent::Attached(mut att1) = attached(1, b"r1") else {
+            panic!("expected Attached");
+        };
+        att1.session_id = "sess-alice".into();
+        att1.session_update = Some(SessionUpdate {
+            inbound_tracks: Some(crate::proto::InboundTracks {
+                is_snapshot: true,
+                tracks: vec![InboundTrack {
+                    receiver_id: 1,
+                    participant_id: 2,
+                    track_id: 7,
+                    ssrc: 0x1111,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&SfuEvent::Attached(att1)), 20);
+        let _ = eng.drain_commands();
+
+        // Trigger same-session handover; new link rebinds Bob to SSRC 0x2222.
+        eng.network_changed(30);
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_id, 40);
+        let _ = eng.drain_commands();
+        let SfuEvent::Attached(mut att2) = attached(2, b"r2") else {
+            panic!("expected Attached");
+        };
+        att2.session_id = "sess-alice".into();
+        att2.session_update = Some(SessionUpdate {
+            inbound_tracks: Some(crate::proto::InboundTracks {
+                is_snapshot: true,
+                tracks: vec![InboundTrack {
+                    receiver_id: 1,
+                    participant_id: 9,
+                    track_id: 7,
+                    ssrc: 0x2222,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(c_id, &encode_event_frame(&SfuEvent::Attached(att2)), 50);
+        // Old link must NOT be closed yet during overlap.
+        let cmds = eng.drain_commands();
+        assert!(!cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
+
+        // Uplink bicast: first 3 RTP packets hit both c_id and p_id; 4th hits only c_id.
+        let make_rtp = |seq: u16, ssrc: u32| -> Vec<u8> {
+            let mut b = vec![0u8; 22];
+            b[0] = 0x80;
+            b[1] = 111;
+            b[2..4].copy_from_slice(&seq.to_be_bytes());
+            b[4..8].copy_from_slice(&(seq as u32 * 960).to_be_bytes());
+            b[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            b
+        };
+        for seq in 1u16..=4 {
+            assert!(eng.send_rtp(&make_rtp(seq, 0xAAAA)));
+        }
+        let dgs: Vec<u32> = eng
+            .drain_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                EngineCommand::SendDatagram { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dgs.iter().filter(|&&id| id == p_id).count(), 3);
+        assert_eq!(dgs.iter().filter(|&&id| id == c_id).count(), 4);
+
+        // Downlink overlap: old SSRC 0x1111 on p_id resolves via draining routes!
+        let mut dg_old = vec![FLOW_RTP as u8];
+        dg_old.extend_from_slice(&make_rtp(10, 0x1111));
+        match eng.classify_datagram(p_id, &dg_old) {
+            Some(InboundDatagram::Rtp { link_id, route, .. }) => {
+                assert_eq!(link_id, p_id);
+                assert_eq!(route.unwrap().track_id, 7);
+            }
+            other => panic!("expected Rtp from draining link, got {other:?}"),
+        }
+
+        // 3 new RTP packets on c_id + >= 40ms grace -> early retire with Close(Replaced).
+        let mut dg_new = vec![FLOW_RTP as u8];
+        dg_new.extend_from_slice(&make_rtp(11, 0x2222));
+        for _ in 0..3 {
+            assert!(eng.classify_datagram(c_id, &dg_new).is_some());
+        }
+        eng.poll_timers(89);
+        assert!(eng
+            .drain_commands()
+            .iter()
+            .all(|c| !matches!(c, EngineCommand::CloseLink { .. })));
+        eng.poll_timers(90);
+        let cmds = eng.drain_commands();
+        assert!(cmds.iter().any(
+            |c| matches!(c, EngineCommand::SendStream { link_id, .. } if *link_id == p_id)
+        ));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
+    }
+
+    #[test]
+    fn hitless_draining_resolves_custom_pt_red_and_retires_on_non_overlap_attach() {
+        let mut cfg = test_cfg();
+        cfg.handover_overlap_ms = 200;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"tok".to_vec()), 0).unwrap();
+        let p_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+
+        let SfuEvent::Attached(mut att1) = attached(1, b"r1") else {
+            panic!("expected Attached");
+        };
+        att1.session_id = "sess-alice".into();
+        att1.session_update = Some(SessionUpdate {
+            inbound_tracks: Some(crate::proto::InboundTracks {
+                is_snapshot: true,
+                tracks: vec![InboundTrack {
+                    receiver_id: 1,
+                    participant_id: 2,
+                    track_id: 9,
+                    ssrc: 0x3333,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&SfuEvent::Attached(att1)), 20);
+        let cs = SfuEvent::CallState(CallState {
+            epoch: 1,
+            version: 1,
+            is_snapshot: true,
+            participants: vec![crate::proto::Participant {
+                participant_id: 2,
+                user_id: "bob".into(),
+                session_id: "bob-sess".into(),
+                tracks: Some(crate::proto::TrackList {
+                    tracks: vec![Track {
+                        track_id: 9,
+                        track_type: TrackType::ScreenShareAudio,
+                        encodings: vec![crate::proto::Encoding {
+                            codec: CodecId::Opus,
+                            payload_type: 105,
+                            red_payload_type: 106,
+                            ..Default::default()
+                        }],
+                        layers: vec![crate::proto::Layer {
+                            ssrc: 0x3333,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&cs), 21);
+        let _ = eng.drain_commands();
+
+        // Handover 1 (same session): enters overlap with full RouteSnapshot.
+        eng.network_changed(30);
+        let c_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(c_id, 40);
+        let _ = eng.drain_commands();
+        let SfuEvent::Attached(mut att2) = attached(2, b"r2") else {
+            panic!("expected Attached");
+        };
+        att2.session_id = "sess-alice".into();
+        att2.epoch = 2;
+        eng.on_link_stream_bytes(c_id, &encode_event_frame(&SfuEvent::Attached(att2)), 50);
+        let _ = eng.drain_commands();
+
+        // Draining route MUST resolve custom PT 105, RED PT 106, and ScreenShareAudio.
+        let r_prim = eng.resolve_ssrc_media(0x3333, 105).expect("custom PT must resolve");
+        assert_eq!(r_prim.track_type, TrackType::ScreenShareAudio);
+        assert!(!r_prim.is_red);
+        let r_red = eng.resolve_ssrc_media(0x3333, 106).expect("RED PT must resolve");
+        assert_eq!(r_red.track_type, TrackType::ScreenShareAudio);
+        assert!(r_red.is_red);
+
+        // Handover 2 (different session): non-overlap attach MUST immediately retire draining p_id.
+        eng.network_changed(60);
+        let d_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(d_id, 70);
+        let _ = eng.drain_commands();
+        let SfuEvent::Attached(mut att3) = attached(3, b"r3") else {
+            panic!("expected Attached");
+        };
+        att3.session_id = "sess-new".into();
+        att3.epoch = 3;
+        eng.on_link_stream_bytes(d_id, &encode_event_frame(&SfuEvent::Attached(att3)), 80);
+        let cmds = eng.drain_commands();
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
+        assert!(eng.resolve_ssrc(0x3333).is_none());
     }
 }

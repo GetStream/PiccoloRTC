@@ -329,6 +329,7 @@ export class WireFragmentAssembler {
       this.entries.set(msgId, entry);
     }
     if (chunkIdx !== entry.nextIdx) {
+      this.drop(msgId);
       throw new PiccoloError("protocol", `expected fragment index ${entry.nextIdx}, got ${chunkIdx}`);
     }
     if (entry.bytes + slice.length > this.maxMessageBytes) {

@@ -616,4 +616,124 @@ final class AudioEngineTests: XCTestCase {
         throw XCTSkip("iOS-only observer test")
         #endif
     }
+
+    func testHitlessHandoverPreservesDecoderAndZeroPLC() throws {
+        let frames = try encodeSineOpusFrames(count: 6)
+        let audio = AudioEngine()
+        var outPCM = [Float](repeating: 0, count: AudioEngine.frameSamples)
+
+        func makeRTP(seq: UInt16, ts: UInt32, ssrc: UInt32, payload: [UInt8]) -> Data {
+            var buf = [UInt8](repeating: 0, count: 12 + payload.count)
+            let n = payload.withUnsafeBufferPointer { src in
+                buf.withUnsafeMutableBufferPointer { dst in
+                    qa_signal_pack_rtp(111, false, seq, ts, ssrc, src.baseAddress, src.count, dst.baseAddress, dst.count)
+                }
+            }
+            return Data(buf.prefix(max(0, n)))
+        }
+
+        // First 3 frames arrive on gen=1, ssrc=0x1111, pid=2, receiverID=1.
+        for i in 0..<3 {
+            let pkt = InboundRTPPacket(
+                generation: 1, ssrc: 0x1111, payloadType: 111,
+                participantID: 2, trackID: 7, receiverID: 1, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "bob-sess-1",
+                data: makeRTP(seq: UInt16(i), ts: UInt32(i * AudioEngine.frameSamples), ssrc: 0x1111, payload: frames[i])
+            )
+            audio.handleInboundRTP(pkt)
+        }
+        XCTAssertEqual(audio.receivers.count, 1)
+        let origDecoder = audio.receivers[1]?.decoder
+
+        // Overlap: duplicate frame 2 + new frames 3..5 arrive on gen=2, ssrc=0x2222, pid=9, receiverID=42.
+        for i in 2..<6 {
+            let pkt = InboundRTPPacket(
+                generation: 2, ssrc: 0x2222, payloadType: 111,
+                participantID: 9, trackID: 7, receiverID: 42, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "bob-sess-1",
+                data: makeRTP(seq: UInt16(i), ts: UInt32(i * AudioEngine.frameSamples), ssrc: 0x2222, payload: frames[i])
+            )
+            audio.handleInboundRTP(pkt)
+        }
+        XCTAssertEqual(audio.receivers.count, 1, "must reuse single receiver across handover")
+        let rx = try XCTUnwrap(audio.receivers[1])
+        XCTAssertEqual(rx.decoder, origDecoder, "Opus decoder instance must never be reset across handover")
+        XCTAssertEqual(rx.sourceEpoch, 2)
+
+        // Late draining gen=1 packet arriving AFTER gen=2 must NOT rewind sourceEpoch or reset decoder.
+        let latePkt = InboundRTPPacket(
+            generation: 1, ssrc: 0x1111, payloadType: 111,
+            participantID: 2, trackID: 7, receiverID: 1, layerIndex: 0,
+            trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+            publisherSessionID: "bob-sess-1",
+            data: makeRTP(seq: 1, ts: UInt32(AudioEngine.frameSamples), ssrc: 0x1111, payload: frames[1])
+        )
+        audio.handleInboundRTP(latePkt)
+        XCTAssertEqual(audio.receivers.count, 1)
+        XCTAssertEqual(rx.decoder, origDecoder)
+        XCTAssertEqual(rx.sourceEpoch, 2, "late draining packet must not rewind sourceEpoch")
+        XCTAssertEqual(rx.participantID, 9, "late draining packet must not rewind participantID")
+
+        for _ in 0..<6 {
+            let played = outPCM.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+            XCTAssertTrue(played)
+        }
+        XCTAssertEqual(rx.concealedMs, 0)
+        XCTAssertEqual(rx.underruns, 0)
+        XCTAssertEqual(rx.packetsLost, 0)
+        XCTAssertEqual(rx.playedMs, 120)
+
+        // stop() clears receivers and receiverAlias cleanly.
+        audio.stop()
+        XCTAssertTrue(audio.receivers.isEmpty)
+    }
+
+    func testStaleReceiverAliasDoesNotClobberOriginalSpeakerDecoder() throws {
+        let frames = try encodeSineOpusFrames(count: 4)
+        let audio = AudioEngine()
+        func makeRTP(seq: UInt16, ts: UInt32, ssrc: UInt32, payload: [UInt8]) -> Data {
+            var buf = [UInt8](repeating: 0, count: 12 + payload.count)
+            let n = payload.withUnsafeBufferPointer { src in
+                buf.withUnsafeMutableBufferPointer { dst in
+                    qa_signal_pack_rtp(111, false, seq, ts, ssrc, src.baseAddress, src.count, dst.baseAddress, dst.count)
+                }
+            }
+            return Data(buf.prefix(max(0, n)))
+        }
+
+        // Bob starts on receiverID=1, migrates to receiverID=42 (creates alias 42 -> 1).
+        audio.handleInboundRTP(InboundRTPPacket(
+            generation: 1, ssrc: 0x1111, payloadType: 111,
+            participantID: 2, trackID: 7, receiverID: 1, layerIndex: 0,
+            trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+            publisherSessionID: "bob-sess-1",
+            data: makeRTP(seq: 0, ts: 0, ssrc: 0x1111, payload: frames[0])
+        ))
+        audio.handleInboundRTP(InboundRTPPacket(
+            generation: 2, ssrc: 0x2222, payloadType: 111,
+            participantID: 9, trackID: 7, receiverID: 42, layerIndex: 0,
+            trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+            publisherSessionID: "bob-sess-1",
+            data: makeRTP(seq: 1, ts: UInt32(AudioEngine.frameSamples), ssrc: 0x2222, payload: frames[1])
+        ))
+        let bobDecoder = audio.receivers[1]?.decoder
+        XCTAssertNotNil(bobDecoder)
+
+        // Carol is later assigned receiverID=42 while Bob stays alive at key=1.
+        // Carol's packet must drop the stale alias and open its own slot at 42 without touching Bob.
+        audio.handleInboundRTP(InboundRTPPacket(
+            generation: 2, ssrc: 0x9999, payloadType: 111,
+            participantID: 3, trackID: 7, receiverID: 42, layerIndex: 0,
+            trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+            publisherSessionID: "carol-sess-1",
+            data: makeRTP(seq: 0, ts: 0, ssrc: 0x9999, payload: frames[2])
+        ))
+        XCTAssertEqual(audio.receivers.count, 2)
+        XCTAssertEqual(audio.receivers[1]?.sessionKey, "bob-sess-1")
+        XCTAssertEqual(audio.receivers[1]?.decoder, bobDecoder, "Bob's live Opus decoder must remain untouched")
+        XCTAssertEqual(audio.receivers[42]?.sessionKey, "carol-sess-1")
+        audio.stop()
+    }
 }

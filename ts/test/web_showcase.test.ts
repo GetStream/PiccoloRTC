@@ -44,7 +44,7 @@ async function startShowcaseSfu(): Promise<{
   });
   const proc = spawn(
     binPath,
-    ["-sfu-a", "127.0.0.1:0", "-sfu-b", "127.0.0.1:0", "-control", "127.0.0.1:0"],
+    ["-sfu-a", "127.0.0.1:0", "-sfu-b", "127.0.0.1:0", "-sfu-c", "127.0.0.1:0", "-control", "127.0.0.1:0"],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
   let logs = "";

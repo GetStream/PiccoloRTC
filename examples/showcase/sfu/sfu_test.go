@@ -704,3 +704,79 @@ func TestLargeReliableCustomEvent48KiBRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestShowcaseHitlessThreeNodeMigrationAndDrain(t *testing.T) {
+	ca, err := newDevCA()
+	if err != nil {
+		t.Fatalf("newDevCA: %v", err)
+	}
+	hub, err := NewHub(defaultCallCID, "127.0.0.1:0", "127.0.0.1:0", ca, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewHub 3-node: %v", err)
+	}
+	defer hub.Close()
+
+	ctrlSrv := httptest.NewServer(newControlHandler(hub, ca))
+	defer ctrlSrv.Close()
+	aria, err := StartAriaPeer(context.Background(), hub.Node("sfu-a").Addr(), defaultCallCID, ca, hub)
+	if err != nil {
+		t.Fatalf("StartAriaPeer: %v", err)
+	}
+	defer aria.Close()
+
+	env := &showcaseEnv{hub: hub, ca: ca, ctrlSrv: ctrlSrv, aria: aria}
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+	bob := joinTestPeer(t, env, "bob", "Bob", "sfu-a", "quic")
+
+	waitUntil(t, 3*time.Second, "alice receives Aria RTP on sfu-a", func() bool {
+		return alice.rtpCount.Load() >= 5
+	})
+
+	// Migrate Alice sfu-a -> sfu-b -> sfu-c -> sfu-a via coordinator + prewarm.
+	for _, target := range []string{"sfu-b", "sfu-c", "sfu-a"} {
+		res := env.postJSON(t, "/migrate", map[string]any{
+			"session_id": alice.sessionID(),
+			"target":     target,
+			"transport":  "quic",
+		})
+		if res["ok"] != true {
+			t.Fatalf("migrate to %s failed: %v", target, res)
+		}
+		waitUntil(t, 5*time.Second, "alice moved to "+target, func() bool {
+			s, ok := findSession(env.getStatus(t), alice.sessionID())
+			return ok && s.Node == target
+		})
+	}
+	if hub.prewarmsCompleted.Load() < 3 || hub.migrationsCompleted.Load() < 3 {
+		t.Fatalf("expected >= 3 prewarms & migrations, got prewarms=%d migrations=%d",
+			hub.prewarmsCompleted.Load(), hub.migrationsCompleted.Load())
+	}
+
+	// Drain sfu-a: Alice, Bob, and Aria must all leave sfu-a across sfu-b / sfu-c.
+	env.postJSON(t, "/drain", map[string]any{"node": "sfu-a", "transport": "quic"})
+	waitUntil(t, 5*time.Second, "sfu-a drained to 0 sessions", func() bool {
+		st := env.getStatus(t)
+		for _, n := range st.Nodes {
+			if n.ID == "sfu-a" && n.SessionCount == 0 {
+				return true
+			}
+		}
+		return false
+	})
+	_ = bob
+}
+
+func TestDrainAutoPreservesPerSessionTransport(t *testing.T) {
+	env := startShowcaseEnv(t)
+	quicPeer := joinTestPeer(t, env, "quic-u", "QUIC User", "sfu-a", "quic")
+	wssPeer := joinTestPeer(t, env, "wss-u", "WSS User", "sfu-a", "wss")
+
+	env.postJSON(t, "/drain", map[string]any{"node": "sfu-a"})
+	waitUntil(t, 5*time.Second, "sfu-a drained preserving per-session transport", func() bool {
+		st := env.getStatus(t)
+		qs, qOK := findSession(st, quicPeer.sessionID())
+		ws, wOK := findSession(st, wssPeer.sessionID())
+		return qOK && wOK && qs.Node == "sfu-b" && qs.Transport == "quic" &&
+			ws.Node == "sfu-b" && ws.Transport == "wss"
+	})
+}

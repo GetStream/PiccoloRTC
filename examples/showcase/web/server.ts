@@ -128,9 +128,33 @@ function serveTypeScript(res: ServerResponse, filePath: string): void {
   res.end(stripped);
 }
 
+const MAX_PROXY_BODY_BYTES = 64 * 1024;
+
+function isAllowedOrigin(req: IncomingMessage, bindHost: string): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const port = req.socket.localPort;
+  if (!port) return false;
+  return (
+    origin === `http://${bindHost}:${port}` ||
+    origin === `http://localhost:${port}` ||
+    origin === `http://127.0.0.1:${port}`
+  );
+}
+
 async function proxyApi(controlUrl: string, req: IncomingMessage, res: ServerResponse, subPath: string): Promise<void> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(Buffer.from(c));
+  let total = 0;
+  for await (const c of req) {
+    const buf = Buffer.from(c);
+    total += buf.length;
+    if (total > MAX_PROXY_BODY_BYTES) {
+      res.writeHead(413, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ error: "request body too large" }));
+      return;
+    }
+    chunks.push(buf);
+  }
   const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
   const upstream = await fetch(`${controlUrl}${subPath}`, {
     method: req.method ?? "GET",
@@ -158,6 +182,26 @@ export async function startWebShowcaseServer(options: {
 }): Promise<WebShowcaseServer> {
   const host = options.host ?? "127.0.0.1";
   const controlUrl = options.controlUrl.replace(/\/$/, "");
+  let allowedTargets = new Set<string>();
+  const refreshAllowedTargets = async (): Promise<Set<string>> => {
+    const resp = await fetch(`${controlUrl}/status`);
+    if (!resp.ok) throw new Error(`GET /status failed (${resp.status})`);
+    const body = (await resp.json()) as { nodes?: Array<{ addr?: string; wss_url?: string }> };
+    const next = new Set<string>();
+    for (const n of body.nodes ?? []) {
+      if (n.addr) next.add(n.addr);
+      if (n.wss_url) {
+        try {
+          const u = new URL(n.wss_url);
+          next.add(`${u.hostname}:${u.port || "443"}`);
+        } catch {
+          // ignore malformed wss_url
+        }
+      }
+    }
+    allowedTargets = next;
+    return next;
+  };
   const getCaPem = async (): Promise<string> => {
     const resp = await fetch(`${controlUrl}/ca.der`);
     if (!resp.ok) throw new Error(`GET /ca.der failed (${resp.status})`);
@@ -169,6 +213,11 @@ export async function startWebShowcaseServer(options: {
     const p = reqUrl.pathname;
 
     if (p.startsWith("/api/")) {
+      if (!isAllowedOrigin(req, host)) {
+        res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: "forbidden origin" }));
+        return;
+      }
       void proxyApi(controlUrl, req, res, p.slice(4) + reqUrl.search).catch((err) => {
         res.writeHead(502, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: String(err) }));
@@ -193,6 +242,10 @@ export async function startWebShowcaseServer(options: {
     }
     if (p === "/app.ts") {
       serveTypeScript(res, path.join(__dirname, "app.ts"));
+      return;
+    }
+    if (p === "/audio.ts") {
+      serveTypeScript(res, path.join(__dirname, "audio.ts"));
       return;
     }
     if (p.startsWith("/ts/src/") && p.endsWith(".ts")) {
@@ -225,9 +278,24 @@ export async function startWebShowcaseServer(options: {
       return;
     }
 
+    if (!isAllowedOrigin(req, host)) {
+      clientSock.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      clientSock.destroy();
+      return;
+    }
+
     void (async () => {
       const upstream = normalizeUpstreamTarget(rawTarget);
+      const targetKey = `${upstream.host}:${upstream.port}`;
       if (!isLocalhost(upstream.host)) {
+        clientSock.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        clientSock.destroy();
+        return;
+      }
+      if (!allowedTargets.has(targetKey)) {
+        await refreshAllowedTargets();
+      }
+      if (!allowedTargets.has(targetKey)) {
         clientSock.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         clientSock.destroy();
         return;
@@ -252,7 +320,7 @@ export async function startWebShowcaseServer(options: {
       const sfuKey = randomBytes(16).toString("base64");
       const sfuAccept = createHash("sha1").update(sfuKey + WS_GUID).digest("base64");
       sfuSock.write(
-        `GET ${upstream.path} HTTP/1.1\r\n` +
+        `GET /signal/v2 HTTP/1.1\r\n` +
           `Host: ${upstream.host}:${upstream.port}\r\n` +
           `Upgrade: websocket\r\n` +
           `Connection: Upgrade\r\n` +

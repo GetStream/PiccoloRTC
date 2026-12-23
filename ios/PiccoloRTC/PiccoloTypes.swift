@@ -354,7 +354,38 @@ public struct InboundRTPPacket: Sendable, Equatable {
     public let codec: CodecId
     public let isRTX: Bool
     public let isRED: Bool
+    public let publisherSessionID: String
     public let data: Data
+
+    public init(
+        generation: UInt32,
+        ssrc: UInt32,
+        payloadType: UInt8,
+        participantID: UInt32,
+        trackID: UInt32,
+        receiverID: UInt32,
+        layerIndex: UInt32,
+        trackType: TrackType,
+        codec: CodecId,
+        isRTX: Bool,
+        isRED: Bool,
+        publisherSessionID: String = "",
+        data: Data
+    ) {
+        self.generation = generation
+        self.ssrc = ssrc
+        self.payloadType = payloadType
+        self.participantID = participantID
+        self.trackID = trackID
+        self.receiverID = receiverID
+        self.layerIndex = layerIndex
+        self.trackType = trackType
+        self.codec = codec
+        self.isRTX = isRTX
+        self.isRED = isRED
+        self.publisherSessionID = publisherSessionID
+        self.data = data
+    }
 }
 
 public struct AttachedInfo: Sendable, Equatable {

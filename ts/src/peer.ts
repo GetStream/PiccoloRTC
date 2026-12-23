@@ -73,6 +73,10 @@ export class PiccoloPeer {
   private statsSeq = 0;
   private readonly rxStats = new Map<number, TrackRxStats>();
   private health: AudioHealthStats = { maxGlitchMs: 0, uplinkDrops: 0 };
+  private readonly seqDedup = new Map<string, { maxSeq: number; hi: number; lo: number }>();
+  private readonly maxSeqDedupEntries = 256;
+  private _duplicatesDropped = 0;
+  private _sequenceGaps = 0;
   private readonly audioListeners = new Set<(frame: InboundAudioFrame) => void>();
   private readonly grantsListeners = new Set<(grants: CallGrants) => void>();
   private readonly muteListeners = new Set<(mute: RemoteMute) => void>();
@@ -96,6 +100,37 @@ export class PiccoloPeer {
       if (ev.info.sessionUpdate) this.applySessionUpdate(ev.info.sessionUpdate);
     });
     this.client.on("session_update", (ev) => this.applySessionUpdate(ev.update));
+    this.client.on("state_updated", (ev) => {
+      if (ev.delta?.removed && ev.delta.removed.length > 0 && this.seqDedup.size > 0) {
+        const removed = new Set(ev.delta.removed);
+        for (const k of [...this.seqDedup.keys()]) {
+          if (k.startsWith("pid:")) {
+            const colon = k.indexOf(":", 4);
+            const pid = Number(colon > 0 ? k.slice(4, colon) : k.slice(4));
+            if (removed.has(pid)) this.seqDedup.delete(k);
+          }
+        }
+      }
+      if (ev.snapshot && this.seqDedup.size > 128) {
+        const activeSids = new Set<string>();
+        const activePids = new Set<number>();
+        for (const p of ev.snapshot.participants) {
+          if (p.sessionId) activeSids.add(p.sessionId);
+          activePids.add(p.participantId);
+        }
+        for (const k of [...this.seqDedup.keys()]) {
+          if (k.startsWith("pid:")) {
+            const colon = k.indexOf(":", 4);
+            const pid = Number(colon > 0 ? k.slice(4, colon) : k.slice(4));
+            if (!activePids.has(pid)) this.seqDedup.delete(k);
+          } else {
+            const colon = k.lastIndexOf(":");
+            const sid = colon > 0 ? k.slice(0, colon) : k;
+            if (!activeSids.has(sid)) this.seqDedup.delete(k);
+          }
+        }
+      }
+    });
     this.client.on("closed", () => this.stopStatsLoop());
   }
 
@@ -125,6 +160,11 @@ export class PiccoloPeer {
 
   get isMuted(): boolean {
     return this.muted;
+  }
+
+  /** Hitless receive continuity counters deduplicated by logical track `(sessionId, trackId)`. */
+  get continuity(): { duplicatesDropped: number; sequenceGaps: number } {
+    return { duplicatesDropped: this._duplicatesDropped, sequenceGaps: this._sequenceGaps };
   }
 
   onAudioFrame(handler: (frame: InboundAudioFrame) => void): () => void {
@@ -274,11 +314,13 @@ export class PiccoloPeer {
         health: { ...this.health },
       };
     }
+    this.seqDedup.clear();
     await this.client.leave(finalReport);
   }
 
   close(): void {
     this.stopStatsLoop();
+    this.seqDedup.clear();
     this.client.close();
   }
 
@@ -315,9 +357,79 @@ export class PiccoloPeer {
     }
     const route = this.client.resolveSSRCMedia(packet.ssrc, packet.payloadType);
     if (!route) return;
+    const pubSid = this.client.publisherSessionFor(route.participantId, packet.ssrc);
+    const logicalKey = `${pubSid || `pid:${route.participantId}`}:${route.trackId}`;
+    if (!this.checkAndRecordSeq(logicalKey, packet.sequenceNumber)) {
+      this._duplicatesDropped++;
+      return;
+    }
     const participant = this.client.participantById(route.participantId);
     const frame: InboundAudioFrame = { route, participant, packet, raw };
     for (const fn of this.audioListeners) fn(frame);
+  }
+
+  /**
+   * 64-bit sliding bitmap deduplicator keyed by RTP uint16 seq using two 32-bit
+   * ints (zero BigInt allocations, zero GC pressure on hot audio path).
+   */
+  private checkAndRecordSeq(key: string, seq: number): boolean {
+    const s = seq & 0xffff;
+    const st = this.seqDedup.get(key);
+    if (!st) {
+      if (this.seqDedup.size >= this.maxSeqDedupEntries) {
+        const oldest = this.seqDedup.keys().next().value;
+        if (oldest !== undefined) this.seqDedup.delete(oldest);
+      }
+      this.seqDedup.set(key, { maxSeq: s, hi: 0, lo: 1 });
+      return true;
+    }
+    if (this.seqDedup.size > 128) {
+      this.seqDedup.delete(key);
+      this.seqDedup.set(key, st);
+    }
+    let diff = (s - st.maxSeq) & 0xffff;
+    if (diff >= 0x8000) diff -= 0x10000;
+    if (diff > 0) {
+      if (diff > 3000) {
+        st.maxSeq = s;
+        st.hi = 0;
+        st.lo = 1;
+        return true;
+      }
+      if (diff > 1) this._sequenceGaps += diff - 1;
+      if (diff >= 64) {
+        st.hi = 0;
+        st.lo = 1;
+      } else if (diff >= 32) {
+        st.hi = (st.lo << (diff - 32)) >>> 0;
+        st.lo = 1;
+      } else {
+        st.hi = ((st.hi << diff) | (st.lo >>> (32 - diff))) >>> 0;
+        st.lo = ((st.lo << diff) | 1) >>> 0;
+      }
+      st.maxSeq = s;
+      return true;
+    }
+    const ago = -diff;
+    if (ago > 3000) {
+      st.maxSeq = s;
+      st.hi = 0;
+      st.lo = 1;
+      return true;
+    }
+    if (ago >= 64) return false;
+    if (ago >= 32) {
+      const bit = (1 << (ago - 32)) >>> 0;
+      if ((st.hi & bit) !== 0) return false;
+      st.hi = (st.hi | bit) >>> 0;
+      if (this._sequenceGaps > 0) this._sequenceGaps--;
+      return true;
+    }
+    const bit = (1 << ago) >>> 0;
+    if ((st.lo & bit) !== 0) return false;
+    st.lo = (st.lo | bit) >>> 0;
+    if (ago > 0 && this._sequenceGaps > 0) this._sequenceGaps--;
+    return true;
   }
 
   private startStatsLoop(): void {

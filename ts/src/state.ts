@@ -421,46 +421,20 @@ export class CallStateStore {
   }
 
   resolveSSRCMedia(ssrc: number, payloadType: number): ResolvedMediaRoute | undefined {
-    const route = this.ssrcIndex.get(ssrc >>> 0);
-    if (!route) return undefined;
-    const pt = payloadType & 0x7f;
-    const p = this.byId.get(route.participantId);
-    const track: Track | undefined = p?.tracks?.find((t) => t.trackId === route.trackId);
-    let codec: CodecId = pt === 0 ? CodecId.Pcmu : pt === 8 ? CodecId.Pcma : CodecId.Unspecified;
-    let isRed = false;
-    let isRtx = route.isRtx;
-    if (track) {
-      for (const e of track.encodings) {
-        if (e.payloadType === pt) {
-          codec = e.codec;
-          break;
-        }
-        if (e.rtxPayloadType && e.rtxPayloadType === pt) {
-          codec = e.codec;
-          isRtx = true;
-          break;
-        }
-        if (e.redPayloadType && e.redPayloadType === pt) {
-          codec = e.codec;
-          isRed = true;
-          break;
-        }
+    return resolveSSRCMediaIn(this.ssrcIndex, this.byId, ssrc, payloadType);
+  }
+
+  /** Capture an O(S) snapshot of active SSRC routes and only their referenced participants. */
+  snapshotRoutes(): RouteSnapshot {
+    const bySSRC = new Map(this.ssrcIndex);
+    const byId = new Map<number, ParticipantView>();
+    for (const r of bySSRC.values()) {
+      if (!byId.has(r.participantId)) {
+        const p = this.byId.get(r.participantId);
+        if (p) byId.set(r.participantId, p);
       }
     }
-    if (codec === CodecId.Unspecified && (pt === 96 || pt === 111)) {
-      codec = CodecId.Opus;
-    }
-    return {
-      participantId: route.participantId,
-      trackId: route.trackId,
-      receiverId: route.receiverId,
-      layerIndex: route.layerIndex,
-      isRtx,
-      isRed,
-      trackType: track?.trackType ?? 0,
-      codec,
-      payloadType: pt,
-    };
+    return new RouteSnapshot(bySSRC, byId);
   }
 
   snapshot(): CallSnapshot {
@@ -475,4 +449,78 @@ export class CallStateStore {
       participants,
     };
   }
+}
+
+export class RouteSnapshot {
+  private readonly bySSRC: Map<number, TrackRoute>;
+  private readonly byId: Map<number, ParticipantView>;
+
+  constructor(bySSRC: Map<number, TrackRoute>, byId: Map<number, ParticipantView>) {
+    this.bySSRC = bySSRC;
+    this.byId = byId;
+  }
+
+  resolveSSRC(ssrc: number): TrackRoute | undefined {
+    return this.bySSRC.get(ssrc >>> 0);
+  }
+
+  resolveSSRCMedia(ssrc: number, payloadType: number): ResolvedMediaRoute | undefined {
+    return resolveSSRCMediaIn(this.bySSRC, this.byId, ssrc, payloadType);
+  }
+
+  publisherSession(participantId: number, ssrc?: number): string | undefined {
+    if (ssrc !== undefined) {
+      const dr = this.bySSRC.get(ssrc >>> 0);
+      if (dr) return this.byId.get(dr.participantId)?.sessionId || undefined;
+    }
+    return this.byId.get(participantId)?.sessionId || undefined;
+  }
+}
+
+function resolveSSRCMediaIn(
+  ssrcIndex: Map<number, TrackRoute>,
+  byId: Map<number, ParticipantView>,
+  ssrc: number,
+  payloadType: number,
+): ResolvedMediaRoute | undefined {
+  const route = ssrcIndex.get(ssrc >>> 0);
+  if (!route) return undefined;
+  const pt = payloadType & 0x7f;
+  const p = byId.get(route.participantId);
+  const track: Track | undefined = p?.tracks?.find((t) => t.trackId === route.trackId);
+  let codec: CodecId = pt === 0 ? CodecId.Pcmu : pt === 8 ? CodecId.Pcma : CodecId.Unspecified;
+  let isRed = false;
+  let isRtx = route.isRtx;
+  if (track) {
+    for (const e of track.encodings) {
+      if (e.payloadType === pt) {
+        codec = e.codec;
+        break;
+      }
+      if (e.rtxPayloadType && e.rtxPayloadType === pt) {
+        codec = e.codec;
+        isRtx = true;
+        break;
+      }
+      if (e.redPayloadType && e.redPayloadType === pt) {
+        codec = e.codec;
+        isRed = true;
+        break;
+      }
+    }
+  }
+  if (codec === CodecId.Unspecified && (pt === 96 || pt === 111)) {
+    codec = CodecId.Opus;
+  }
+  return {
+    participantId: route.participantId,
+    trackId: route.trackId,
+    receiverId: route.receiverId,
+    layerIndex: route.layerIndex,
+    isRtx,
+    isRed,
+    trackType: track?.trackType ?? 0,
+    codec,
+    payloadType: pt,
+  };
 }

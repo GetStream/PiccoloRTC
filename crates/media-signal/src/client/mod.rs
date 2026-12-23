@@ -35,7 +35,8 @@ use crate::proto::{
 };
 use crate::state::{
     estimate_call_state_bytes, validate_attached, ApplyOutcome, CallSnapshot, CallStateStore,
-    ResolvedMediaRoute, StateDelta, TrackRoute, MAX_PENDING_BYTES, MAX_PENDING_CHUNKS,
+    ResolvedMediaRoute, RouteSnapshot, StateDelta, TrackRoute, MAX_PENDING_BYTES,
+    MAX_PENDING_CHUNKS,
 };
 use crate::transport::{
     BoxFuture, Connector, MediaSink, QuicMediaConn, ReliableReader, ReliableWriter, TunnelMediaConn,
@@ -111,6 +112,9 @@ pub struct ClientConfig {
     pub max_backoff: Duration,
     /// `0` means unlimited retries until `leave()` or terminal close code.
     pub max_retries: usize,
+    /// Bounded overlap keeping the previous media-capable link alive during
+    /// same-session Resume handover. Default `150ms`, clamped `<= 500ms`; zero disables.
+    pub handover_overlap: Duration,
 }
 
 impl ClientConfig {
@@ -135,6 +139,7 @@ impl ClientConfig {
             reconnect_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
             max_retries: 0,
+            handover_overlap: Duration::from_millis(150),
         }
     }
 }
@@ -375,7 +380,7 @@ struct LeaveGuard {
 impl Drop for LeaveGuard {
     fn drop(&mut self) {
         if self.armed {
-            let (read_task, handover_cancel, handover_task, retire_tasks, sink) = {
+            let (read_task, handover_cancel, handover_task, retire_tasks, draining, sink) = {
                 let mut st = lock_mu(&self.inner.mu);
                 st.state = ClientState::Closed;
                 ClientInner::push_closed_locked(&mut st, self.prev, CloseCode::Leave);
@@ -384,9 +389,14 @@ impl Drop for LeaveGuard {
                     st.handover_cancel.take(),
                     st.handover_task.take(),
                     core::mem::take(&mut st.retire_tasks),
+                    ClientInner::take_draining_locked(&mut st),
                     st.media_sink.take(),
                 )
             };
+            if let Some(d) = draining {
+                d.retire_sync();
+                d.close_media_sync();
+            }
             if let Some(tx) = handover_cancel {
                 let _ = tx.send(true);
             }
@@ -427,7 +437,7 @@ struct ClientOwnerGuard {
 
 impl Drop for ClientOwnerGuard {
     fn drop(&mut self) {
-        let (lnk, read_task, handover_cancel, handover_task, retire_tasks, sink) = {
+        let (lnk, draining, read_task, handover_cancel, handover_task, retire_tasks, sink) = {
             let mut st = lock_mu(&self.inner.mu);
             if st.state == ClientState::Closed {
                 return;
@@ -436,6 +446,7 @@ impl Drop for ClientOwnerGuard {
             st.transition_queue.clear();
             (
                 st.lnk.take(),
+                ClientInner::take_draining_locked(&mut st),
                 st.read_task.take(),
                 st.handover_cancel.take(),
                 st.handover_task.take(),
@@ -443,6 +454,10 @@ impl Drop for ClientOwnerGuard {
                 st.media_sink.take(),
             )
         };
+        if let Some(d) = draining {
+            d.retire_sync();
+            d.close_media_sync();
+        }
         if let Some(tx) = handover_cancel {
             let _ = tx.send(true);
         }
@@ -528,6 +543,15 @@ enum TransitionEvent {
     Closed(CloseCode),
 }
 
+struct DrainingState {
+    lnk: Arc<ClientLink>,
+    started_at: std::time::Instant,
+    routes: RouteSnapshot,
+    new_rtp_seen: u8,
+    bicast_left: u8,
+    timer: Option<JoinHandle<()>>,
+}
+
 struct MutableState {
     state: ClientState,
     gen: u32,
@@ -536,6 +560,7 @@ struct MutableState {
     active_url: String,
     resume_token: Vec<u8>,
     lnk: Option<Arc<ClientLink>>,
+    draining: Option<DrainingState>,
     media_sink: Option<Arc<dyn MediaSink>>,
     tracks: Arc<[Track]>,
     tracks_rev: u64,
@@ -762,7 +787,22 @@ impl ClientInner {
         }
         let inner = {
             let mut st = lock_mu(&self.mu);
-            if st.state == ClientState::Closed || st.lnk.as_ref().is_none_or(|l| l.id != link_id) {
+            if st.state == ClientState::Closed {
+                Inner::Stale
+            } else if st
+                .draining
+                .as_ref()
+                .is_some_and(|d| d.lnk.id == link_id)
+            {
+                if let Some(d) = st.draining.take() {
+                    if let Some(t) = d.timer {
+                        t.abort();
+                    }
+                    d.lnk.retire_sync();
+                    d.lnk.close_media_sync();
+                }
+                Inner::Stale
+            } else if st.lnk.as_ref().is_none_or(|l| l.id != link_id) {
                 Inner::Stale
             } else {
                 if mark_resync {
@@ -784,6 +824,10 @@ impl ClientInner {
                         let hc = st.handover_cancel.take();
                         let ht = st.handover_task.take();
                         let rt = core::mem::take(&mut st.retire_tasks);
+                        if let Some(d) = Self::take_draining_locked(&mut st) {
+                            d.retire_sync();
+                            d.close_media_sync();
+                        }
                         Inner::Closed(st.lnk.take(), hc, ht, rt, st.media_sink.take())
                     }
                 } else {
@@ -791,6 +835,10 @@ impl ClientInner {
                     let ht = st.handover_task.take();
                     st.handover_id = st.handover_id.wrapping_add(1);
                     st.handover_source_lost = false;
+                    if let Some(d) = Self::take_draining_locked(&mut st) {
+                        d.retire_sync();
+                        d.close_media_sync();
+                    }
                     let old = st.lnk.take();
                     Self::transition_locked(&mut st, ClientState::Reconnecting);
                     Inner::Reconnect(old, st.active_url.clone(), hc, ht)
@@ -860,6 +908,28 @@ impl ClientInner {
         }
     }
 
+    fn take_draining_locked(st: &mut MutableState) -> Option<Arc<ClientLink>> {
+        let d = st.draining.take()?;
+        if let Some(t) = d.timer {
+            t.abort();
+        }
+        Some(d.lnk)
+    }
+
+    fn retire_draining_if_current(self: &Arc<Self>, link_id: u64) {
+        let old = {
+            let mut st = lock_mu(&self.mu);
+            if st.draining.as_ref().is_some_and(|d| d.lnk.id == link_id) {
+                Self::take_draining_locked(&mut st)
+            } else {
+                None
+            }
+        };
+        if let Some(l) = old {
+            self.retire_link_bg(l, CloseCode::Replaced);
+        }
+    }
+
     fn retire_link_bg(self: &Arc<Self>, old: Arc<ClientLink>, code: CloseCode) {
         old.retire_sync();
         let inner = Arc::clone(self);
@@ -900,6 +970,10 @@ impl ClientInner {
             let hc = st.handover_cancel.take();
             let ht = st.handover_task.take();
             let rt = core::mem::take(&mut st.retire_tasks);
+            if let Some(d) = Self::take_draining_locked(&mut st) {
+                d.retire_sync();
+                d.close_media_sync();
+            }
             (st.lnk.take(), hc, ht, rt, st.media_sink.take())
         };
         if let Some(tx) = handover_cancel {
@@ -1191,7 +1265,7 @@ impl ClientInner {
         let session_update = att.session_update.clone();
         let want_snaps = self.listener.wants_state_snapshots();
         let want_deltas = self.listener.wants_state_deltas();
-        let (old, retire_code) = {
+        let (ret_old, retire_code, prev_drain) = {
             let mut st = lock_mu(&self.mu);
             if st.state == ClientState::Closed || attempt_gen != st.gen {
                 return InstallOutcome::Rejected;
@@ -1212,9 +1286,7 @@ impl ClientInner {
                 st.handover_source_lost = false;
             }
             let old = st.lnk.replace(Arc::clone(&lnk));
-            if let Some(prev) = &old {
-                prev.retire_sync();
-            }
+            let prev_gen = st.active_gen;
             if !active_url.is_empty() {
                 st.active_url = String::from(active_url);
             }
@@ -1230,10 +1302,11 @@ impl ClientInner {
             // Commit attached session/epoch/inbound routes BEFORE queueing (_, Attached).
             let staged_invalid = staged_overflow
                 || (att.epoch != 0 && staged.iter().any(|cs| cs.epoch != att.epoch));
-            let (epoch_changed_on_attach, old_session_id) = {
+            let (epoch_changed_on_attach, old_session_id, old_routes) = {
                 let mut store = write_rw(&self.store);
                 let prev_epoch = store.epoch();
                 let prev_session = String::from(store.session_id());
+                let routes = store.snapshot_routes();
                 store.apply_attached_session(
                     &att.session_id,
                     att.epoch,
@@ -1247,12 +1320,55 @@ impl ClientInner {
                 (
                     prev_epoch != 0 && att.epoch != 0 && att.epoch != prev_epoch,
                     prev_session,
+                    routes,
                 )
             };
             let retire_code = if !old_session_id.is_empty() && old_session_id == att.session_id {
                 CloseCode::Replaced
             } else {
                 CloseCode::Leave
+            };
+            let overlap = self
+                .cfg
+                .handover_overlap
+                .min(Duration::from_millis(500));
+            let use_overlap = handover.is_some()
+                && !overlap.is_zero()
+                && retire_code == CloseCode::Replaced
+                && prev_gen != 0
+                && old
+                    .as_ref()
+                    .is_some_and(|p| p.media.is_some() && lnk.media.is_some());
+            let prev_drain = Self::take_draining_locked(&mut st);
+            let ret_old = if use_overlap {
+                if let Some(prev) = old {
+                    let prev_id = prev.id;
+                    let inner_timer = Arc::clone(self);
+                    let timer = st
+                        .rt_handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok())
+                        .map(|h| {
+                            h.spawn(async move {
+                                tokio::time::sleep(overlap).await;
+                                inner_timer.retire_draining_if_current(prev_id);
+                            })
+                        });
+                    st.draining = Some(DrainingState {
+                        lnk: prev,
+                        started_at: std::time::Instant::now(),
+                        routes: old_routes,
+                        new_rtp_seen: 0,
+                        bicast_left: 3,
+                        timer,
+                    });
+                }
+                None
+            } else {
+                if let Some(prev) = &old {
+                    prev.retire_sync();
+                }
+                old
             };
             let session_changed_on_attach = !old_session_id.is_empty()
                 && !att.session_id.is_empty()
@@ -1331,12 +1447,15 @@ impl ClientInner {
                 gen,
                 needs_resync_after_stage,
             });
-            (old, retire_code)
+            (ret_old, retire_code, prev_drain)
         };
+        if let Some(pd) = prev_drain {
+            self.retire_link_bg(pd, CloseCode::Replaced);
+        }
         self.drain_transitions();
 
         if !self.is_current(lnk.id) {
-            if let Some(retired) = old {
+            if let Some(retired) = ret_old {
                 self.retire_link_bg(retired, retire_code);
             }
             return if self.state() == ClientState::Closed {
@@ -1345,7 +1464,7 @@ impl ClientInner {
                 InstallOutcome::Superseded
             };
         }
-        InstallOutcome::Installed(old.map(|l| (l, retire_code)))
+        InstallOutcome::Installed(ret_old.map(|l| (l, retire_code)))
     }
 
     /// Reconcile subscription intents against `self.store` while holding `self.mu`
@@ -1857,43 +1976,69 @@ struct ClientMediaBridge {
 }
 
 impl ClientMediaBridge {
-    fn current_sink(&self) -> Option<Arc<dyn MediaSink>> {
+    fn current_sink(&self, allow_draining: bool) -> Option<Arc<dyn MediaSink>> {
         let inner = self.inner.upgrade()?;
-        let st = lock_mu(&inner.mu);
-        if st.state == ClientState::Closed || st.lnk.as_ref().is_none_or(|l| l.id != self.link_id) {
-            return None;
+        let mut retire_id: Option<u64> = None;
+        let sink = {
+            let mut st = lock_mu(&inner.mu);
+            if st.state == ClientState::Closed {
+                return None;
+            }
+            let is_primary = st.lnk.as_ref().is_some_and(|l| l.id == self.link_id);
+            let is_draining = allow_draining
+                && st
+                    .draining
+                    .as_ref()
+                    .is_some_and(|d| d.lnk.id == self.link_id);
+            if !is_primary && !is_draining {
+                return None;
+            }
+            if is_primary && allow_draining {
+                if let Some(d) = st.draining.as_mut() {
+                    d.new_rtp_seen = d.new_rtp_seen.saturating_add(1);
+                    if d.new_rtp_seen >= 3
+                        && d.started_at.elapsed() >= Duration::from_millis(40)
+                    {
+                        retire_id = Some(d.lnk.id);
+                    }
+                }
+            }
+            st.media_sink.clone()
+        };
+        if let Some(id) = retire_id {
+            inner.retire_draining_if_current(id);
         }
-        st.media_sink.clone()
+        sink
     }
 }
 
 impl MediaSink for ClientMediaBridge {
     fn on_rtp(&self, pkt: &[u8]) {
-        if let Some(s) = self.current_sink() {
+        if let Some(s) = self.current_sink(true) {
             s.on_rtp(pkt);
         }
     }
 
     fn on_rtcp(&self, pkt: &[u8]) {
-        if let Some(s) = self.current_sink() {
+        if let Some(s) = self.current_sink(false) {
             s.on_rtcp(pkt);
         }
     }
 
     fn on_rtp_with_gen(&self, generation: u32, pkt: &[u8]) {
-        if let Some(s) = self.current_sink() {
+        if let Some(s) = self.current_sink(true) {
             s.on_rtp_with_gen(generation, pkt);
         }
     }
 
     fn on_rtcp_with_gen(&self, generation: u32, pkt: &[u8]) {
-        if let Some(s) = self.current_sink() {
+        if let Some(s) = self.current_sink(false) {
             s.on_rtcp_with_gen(generation, pkt);
         }
     }
 
     fn on_generation_changed(&self, generation: u32) {
-        if let Some(s) = self.current_sink() {
+        if let Some(s) = self.current_sink(false) {
             s.on_generation_changed(generation);
         }
     }
@@ -1905,7 +2050,7 @@ impl MediaSink for ClientMediaBridge {
         tracks: &[TrackRxStats],
         health: AudioHealthStats,
     ) {
-        if let Some(s) = self.current_sink() {
+        if let Some(s) = self.current_sink(false) {
             s.on_stats(seq, is_final, tracks, health);
         }
     }
@@ -1975,6 +2120,7 @@ impl Client {
                 active_url,
                 resume_token: Vec::new(),
                 lnk: None,
+                draining: None,
                 media_sink: None,
                 tracks: Arc::from([]),
                 tracks_rev: 0,
@@ -2013,13 +2159,62 @@ impl Client {
     }
 
     pub fn resolve_ssrc(&self, ssrc: u32) -> Option<TrackRoute> {
-        read_rw(&self.inner.store).resolve_ssrc(ssrc)
+        if let Some(r) = read_rw(&self.inner.store).resolve_ssrc(ssrc) {
+            return Some(r);
+        }
+        let st = lock_mu(&self.inner.mu);
+        st.draining.as_ref()?.routes.resolve_ssrc(ssrc)
     }
 
     /// Zero-allocation hot-path resolution of `(ssrc, payload_type)` to full media
     /// classification (participant, track, receiver slot, codec, RTX/RED).
     pub fn resolve_ssrc_media(&self, ssrc: u32, payload_type: u8) -> Option<ResolvedMediaRoute> {
-        read_rw(&self.inner.store).resolve_ssrc_media(ssrc, payload_type)
+        if let Some(r) = read_rw(&self.inner.store).resolve_ssrc_media(ssrc, payload_type) {
+            return Some(r);
+        }
+        let st = lock_mu(&self.inner.mu);
+        st.draining
+            .as_ref()?
+            .routes
+            .resolve_ssrc_media(ssrc, payload_type)
+    }
+
+    /// Returns `true` while a previous media-capable link is draining during hitless overlap.
+    pub fn is_draining(&self) -> bool {
+        lock_mu(&self.inner.mu).draining.is_some()
+    }
+
+    /// Generation-aware lookup of a publisher's durable `session_id` with draining fallback.
+    pub fn publisher_session_for(&self, participant_id: u32, generation: u32) -> Option<String> {
+        let active_gen = self.generation();
+        if generation != 0 && active_gen != 0 && generation < active_gen {
+            {
+                let st = lock_mu(&self.inner.mu);
+                if let Some(s) = st
+                    .draining
+                    .as_ref()
+                    .and_then(|d| d.routes.publisher_session(participant_id))
+                {
+                    return Some(String::from(s));
+                }
+            }
+            return read_rw(&self.inner.store)
+                .participant(participant_id)
+                .filter(|p| !p.session_id.is_empty())
+                .map(|p| p.session_id.clone());
+        }
+        if let Some(s) = read_rw(&self.inner.store)
+            .participant(participant_id)
+            .filter(|p| !p.session_id.is_empty())
+            .map(|p| p.session_id.clone())
+        {
+            return Some(s);
+        }
+        let st = lock_mu(&self.inner.mu);
+        st.draining
+            .as_ref()
+            .and_then(|d| d.routes.publisher_session(participant_id))
+            .map(String::from)
     }
 
     /// Returns `true` when the active link supports media flows (`RTP`, `RTCP`, `QST1`)
@@ -2076,8 +2271,27 @@ impl Client {
             .and_then(|l| l.media.clone())
     }
 
+    fn send_rtp_pair(&self) -> (Option<MediaTransport>, Option<MediaTransport>) {
+        let mut st = lock_mu(&self.inner.mu);
+        let primary = st.lnk.as_ref().and_then(|l| l.media.clone());
+        let draining = st.draining.as_mut().and_then(|d| {
+            if d.bicast_left > 0 {
+                d.bicast_left -= 1;
+                d.lnk.media.clone()
+            } else {
+                None
+            }
+        });
+        (primary, draining)
+    }
+
     pub fn send_rtp(&self, pkt: &[u8]) -> bool {
-        self.current_media().is_some_and(|m| m.send_rtp(pkt))
+        let (primary, draining) = self.send_rtp_pair();
+        let mut ok = primary.is_some_and(|m| m.send_rtp(pkt));
+        if let Some(d) = draining {
+            ok |= d.send_rtp(pkt);
+        }
+        ok
     }
 
     pub fn send_rtcp(&self, pkt: &[u8]) -> bool {
@@ -2086,8 +2300,12 @@ impl Client {
 
     /// Zero-allocation send for an RTP packet with leading `FLOW_RTP` byte reserved.
     pub fn send_rtp_bytes(&self, pkt_with_flow0: Bytes) -> bool {
-        self.current_media()
-            .is_some_and(|m| m.send_rtp_bytes(pkt_with_flow0))
+        let (primary, draining) = self.send_rtp_pair();
+        let mut ok = primary.is_some_and(|m| m.send_rtp_bytes(pkt_with_flow0.clone()));
+        if let Some(d) = draining {
+            ok |= d.send_rtp_bytes(pkt_with_flow0);
+        }
+        ok
     }
 
     /// Zero-allocation send for an RTCP packet with leading `FLOW_RTCP` byte reserved.
@@ -2466,7 +2684,7 @@ impl Client {
         &self,
         final_stats: Option<(u64, &[TrackRxStats], AudioHealthStats)>,
     ) -> Result<(), SignalError> {
-        let (prev, lnk, handover_cancel, handover_task, sink) = {
+        let (prev, lnk, draining, handover_cancel, handover_task, sink) = {
             let mut st = lock_mu(&self.inner.mu);
             if st.state == ClientState::Closed {
                 return Ok(());
@@ -2476,12 +2694,17 @@ impl Client {
             (
                 prev,
                 st.lnk.take(),
+                ClientInner::take_draining_locked(&mut st),
                 st.handover_cancel.take(),
                 st.handover_task.take(),
                 st.media_sink.take(),
             )
         };
         drop(sink);
+        if let Some(dl) = draining {
+            dl.retire_sync();
+            dl.close_media_sync();
+        }
         if let Some(tx) = handover_cancel {
             let _ = tx.send(true);
         }

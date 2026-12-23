@@ -33,12 +33,15 @@ export class MediaTunnelLink implements TransportLink {
   readonly maxDatagramSize = MAX_TUNNEL_MEDIA_FRAME;
   readonly usesDatagrams = false;
 
-  onFrame: ((frame: Uint8Array) => void) | undefined;
+  private _onFrame: ((frame: Uint8Array) => void) | undefined;
   onRTP: ((packet: Uint8Array) => void) | undefined;
   onRTCP: ((packet: Uint8Array) => void) | undefined;
   onStats: ((frame: Uint8Array) => void) | undefined;
   onEphemeral: ((frame: Uint8Array) => void) | undefined;
-  onClose: ((error?: Error) => void) | undefined;
+  private _onClose: ((error?: Error) => void) | undefined;
+
+  private readonly pendingFrames: Uint8Array[] = [];
+  private pendingClose: { err?: Error } | undefined;
 
   private readonly channel: ReliableFrameChannel;
   private readonly signalQueue: Array<{
@@ -49,6 +52,31 @@ export class MediaTunnelLink implements TransportLink {
   private readonly mediaQueue: Uint8Array[] = [];
   private flushing = false;
   private closed = false;
+
+  get onFrame(): ((frame: Uint8Array) => void) | undefined {
+    return this._onFrame;
+  }
+  set onFrame(cb: ((frame: Uint8Array) => void) | undefined) {
+    this._onFrame = cb;
+    if (cb && this.pendingFrames.length > 0) {
+      const queued = this.pendingFrames.splice(0);
+      for (const f of queued) {
+        this._onFrame?.(f);
+      }
+    }
+  }
+
+  get onClose(): ((error?: Error) => void) | undefined {
+    return this._onClose;
+  }
+  set onClose(cb: ((error?: Error) => void) | undefined) {
+    this._onClose = cb;
+    if (cb && this.pendingClose) {
+      const pc = this.pendingClose;
+      this.pendingClose = undefined;
+      cb(pc.err);
+    }
+  }
 
   constructor(channel: ReliableFrameChannel) {
     this.channel = channel;
@@ -83,7 +111,11 @@ export class MediaTunnelLink implements TransportLink {
       }
       return;
     }
-    this.onFrame?.(frame);
+    if (this._onFrame) {
+      this._onFrame(frame);
+    } else if (this.pendingFrames.length < 64) {
+      this.pendingFrames.push(frame);
+    }
   }
 
   private handleClose(err?: Error): void {
@@ -94,7 +126,11 @@ export class MediaTunnelLink implements TransportLink {
       this.signalQueue.shift()!.reject(closeErr);
     }
     this.mediaQueue.length = 0;
-    this.onClose?.(err);
+    if (this._onClose) {
+      this._onClose(err);
+    } else {
+      this.pendingClose = { err };
+    }
   }
 
   sendFrame(frame: Uint8Array): Promise<void> {

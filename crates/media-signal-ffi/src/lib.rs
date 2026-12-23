@@ -415,6 +415,7 @@ pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASig
         max_retries: c.max_retries,
         attach_timeout_ms: c.attach_timeout_ms as u64,
         token_timeout_ms: c.token_timeout_ms as u64,
+        handover_overlap_ms: 150,
         codecs,
         ..EngineConfig::default()
     })
@@ -448,6 +449,7 @@ pub unsafe extern "C" fn qa_signal_new_json(config_json: *const c_char) -> *mut 
         max_retries: parsed.max_retries,
         attach_timeout_ms: parsed.attach_timeout_ms as u64,
         token_timeout_ms: parsed.token_timeout_ms as u64,
+        handover_overlap_ms: 150,
         codecs: parsed.codecs.into_iter().map(CodecId::from_u32).collect(),
         ..EngineConfig::default()
     })

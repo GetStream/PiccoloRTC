@@ -202,6 +202,118 @@ impl ParticipantView {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RouteSnapshot {
+    by_ssrc: Vec<(u32, TrackRoute)>,
+    by_id: Vec<Arc<ParticipantView>>,
+}
+
+impl RouteSnapshot {
+    pub(crate) fn resolve_ssrc(&self, ssrc: u32) -> Option<TrackRoute> {
+        resolve_ssrc_in(&self.by_ssrc, ssrc)
+    }
+
+    pub(crate) fn resolve_ssrc_media(
+        &self,
+        ssrc: u32,
+        payload_type: u8,
+    ) -> Option<ResolvedMediaRoute> {
+        resolve_ssrc_media_in(&self.by_ssrc, &self.by_id, ssrc, payload_type)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn publisher_session(&self, participant_id: u32) -> Option<&str> {
+        let idx = find_participant_idx(&self.by_id, participant_id).ok()?;
+        let s = self.by_id[idx].session_id.as_str();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+#[inline(never)]
+fn find_participant_idx(by_id: &[Arc<ParticipantView>], pid: u32) -> Result<usize, usize> {
+    by_id.binary_search_by_key(&pid, |p| p.participant_id)
+}
+
+#[inline(never)]
+fn find_inbound_idx(inbound: &[InboundTrack], rid: u32) -> Result<usize, usize> {
+    inbound.binary_search_by_key(&rid, |t| t.receiver_id)
+}
+
+fn resolve_ssrc_in(by_ssrc: &[(u32, TrackRoute)], ssrc: u32) -> Option<TrackRoute> {
+    if ssrc == 0 {
+        return None;
+    }
+    let idx = by_ssrc.binary_search_by_key(&ssrc, |(s, _)| *s).ok()?;
+    Some(by_ssrc[idx].1)
+}
+
+#[inline(never)]
+fn resolve_ssrc_media_in(
+    by_ssrc: &[(u32, TrackRoute)],
+    by_id: &[Arc<ParticipantView>],
+    ssrc: u32,
+    payload_type: u8,
+) -> Option<ResolvedMediaRoute> {
+    let route = resolve_ssrc_in(by_ssrc, ssrc)?;
+    let mut res = ResolvedMediaRoute {
+        participant_id: route.participant_id,
+        track_id: route.track_id,
+        receiver_id: route.receiver_id,
+        layer_index: route.layer_index,
+        is_rtx: route.is_rtx,
+        is_red: false,
+        track_type: TrackType::Unspecified,
+        codec: CodecId::Unspecified,
+        payload_type,
+    };
+    let track = find_participant_idx(by_id, route.participant_id)
+        .ok()
+        .and_then(|idx| by_id[idx].tracks.as_deref())
+        .and_then(|tracks| tracks.iter().find(|t| t.track_id == route.track_id));
+
+    let Some(track) = track else {
+        if route.receiver_id != 0 && (payload_type == 96 || payload_type == 111) {
+            res.codec = CodecId::Opus;
+            return Some(res);
+        }
+        return None;
+    };
+
+    res.track_type = track.track_type;
+    if !track.encodings.is_empty() {
+        for enc in &track.encodings {
+            if (enc.payload_type != 0 || enc.codec == CodecId::Pcmu)
+                && u32::from(payload_type) == enc.payload_type
+            {
+                res.is_rtx = false;
+                res.codec = enc.codec;
+                return Some(res);
+            }
+            if enc.rtx_payload_type != 0 && u32::from(payload_type) == enc.rtx_payload_type {
+                res.is_rtx = true;
+                res.codec = enc.codec;
+                return Some(res);
+            }
+            if enc.red_payload_type != 0 && u32::from(payload_type) == enc.red_payload_type {
+                res.is_red = true;
+                res.codec = enc.codec;
+                return Some(res);
+            }
+        }
+        return None;
+    }
+
+    if track.track_type == TrackType::Audio {
+        if payload_type == 96 || payload_type == 111 {
+            res.codec = CodecId::Opus;
+            return Some(res);
+        }
+        return None;
+    }
+
+    Some(res)
+}
+
 /// Applies chunked `CallState` snapshots and deltas atomically.
 #[derive(Debug, Default)]
 pub struct CallStateStore {
@@ -271,11 +383,27 @@ impl CallStateStore {
     /// Per-subscriber `InboundTracks` bindings take precedence over `CallState`
     /// publisher SSRCs.
     pub fn resolve_ssrc(&self, ssrc: u32) -> Option<TrackRoute> {
-        if ssrc == 0 {
-            return None;
+        resolve_ssrc_in(&self.by_ssrc, ssrc)
+    }
+
+    pub(crate) fn snapshot_routes(&self) -> RouteSnapshot {
+        if self.by_ssrc.is_empty() {
+            return RouteSnapshot::default();
         }
-        let idx = self.by_ssrc.binary_search_by_key(&ssrc, |(s, _)| *s).ok()?;
-        Some(self.by_ssrc[idx].1)
+        let mut by_id = Vec::new();
+        for p in &self.by_id {
+            if self
+                .by_ssrc
+                .iter()
+                .any(|(_, r)| r.participant_id == p.participant_id)
+            {
+                by_id.push(Arc::clone(p));
+            }
+        }
+        RouteSnapshot {
+            by_ssrc: self.by_ssrc.clone(),
+            by_id,
+        }
     }
 
     /// Zero-allocation hot-path resolution of `(ssrc, payload_type)` to full media
@@ -288,106 +416,7 @@ impl CallStateStore {
     /// (`96` and `111`) are permitted with `track_type == Unspecified` so 1-RTT audio is not
     /// dropped during migration.
     pub fn resolve_ssrc_media(&self, ssrc: u32, payload_type: u8) -> Option<ResolvedMediaRoute> {
-        let route = self.resolve_ssrc(ssrc)?;
-        let track = self
-            .by_id
-            .binary_search_by_key(&route.participant_id, |p| p.participant_id)
-            .ok()
-            .and_then(|idx| self.by_id[idx].tracks.as_deref())
-            .and_then(|tracks| tracks.iter().find(|t| t.track_id == route.track_id));
-
-        let Some(track) = track else {
-            if route.receiver_id != 0 && (payload_type == 96 || payload_type == 111) {
-                return Some(ResolvedMediaRoute {
-                    participant_id: route.participant_id,
-                    track_id: route.track_id,
-                    receiver_id: route.receiver_id,
-                    layer_index: route.layer_index,
-                    is_rtx: route.is_rtx,
-                    is_red: false,
-                    track_type: TrackType::Unspecified,
-                    codec: CodecId::Opus,
-                    payload_type,
-                });
-            }
-            return None;
-        };
-
-        if !track.encodings.is_empty() {
-            for enc in &track.encodings {
-                if (enc.payload_type != 0 || enc.codec == CodecId::Pcmu)
-                    && u32::from(payload_type) == enc.payload_type
-                {
-                    return Some(ResolvedMediaRoute {
-                        participant_id: route.participant_id,
-                        track_id: route.track_id,
-                        receiver_id: route.receiver_id,
-                        layer_index: route.layer_index,
-                        is_rtx: false,
-                        is_red: false,
-                        track_type: track.track_type,
-                        codec: enc.codec,
-                        payload_type,
-                    });
-                }
-                if enc.rtx_payload_type != 0 && u32::from(payload_type) == enc.rtx_payload_type {
-                    return Some(ResolvedMediaRoute {
-                        participant_id: route.participant_id,
-                        track_id: route.track_id,
-                        receiver_id: route.receiver_id,
-                        layer_index: route.layer_index,
-                        is_rtx: true,
-                        is_red: false,
-                        track_type: track.track_type,
-                        codec: enc.codec,
-                        payload_type,
-                    });
-                }
-                if enc.red_payload_type != 0 && u32::from(payload_type) == enc.red_payload_type {
-                    return Some(ResolvedMediaRoute {
-                        participant_id: route.participant_id,
-                        track_id: route.track_id,
-                        receiver_id: route.receiver_id,
-                        layer_index: route.layer_index,
-                        is_rtx: route.is_rtx,
-                        is_red: true,
-                        track_type: track.track_type,
-                        codec: enc.codec,
-                        payload_type,
-                    });
-                }
-            }
-            return None;
-        }
-
-        if track.track_type == TrackType::Audio {
-            if payload_type == 96 || payload_type == 111 {
-                return Some(ResolvedMediaRoute {
-                    participant_id: route.participant_id,
-                    track_id: route.track_id,
-                    receiver_id: route.receiver_id,
-                    layer_index: route.layer_index,
-                    is_rtx: route.is_rtx,
-                    is_red: false,
-                    track_type: TrackType::Audio,
-                    codec: CodecId::Opus,
-                    payload_type,
-                });
-            }
-            return None;
-        }
-
-        Some(ResolvedMediaRoute {
-            participant_id: route.participant_id,
-            track_id: route.track_id,
-            receiver_id: route.receiver_id,
-            layer_index: route.layer_index,
-            is_rtx: route.is_rtx,
-            is_red: false,
-            track_type: track.track_type,
-            codec: CodecId::Unspecified,
-            payload_type,
-        })
+        resolve_ssrc_media_in(&self.by_ssrc, &self.by_id, ssrc, payload_type)
     }
 
     /// Look up a downlink receiver slot binding by `receiver_id`.
@@ -395,10 +424,7 @@ impl CallStateStore {
         if receiver_id == 0 {
             return None;
         }
-        let idx = self
-            .inbound
-            .binary_search_by_key(&receiver_id, |t| t.receiver_id)
-            .ok()?;
+        let idx = find_inbound_idx(&self.inbound, receiver_id).ok()?;
         self.inbound.get(idx).copied()
     }
 
@@ -530,7 +556,7 @@ impl CallStateStore {
             routes_dirty = true;
         }
         for &id in &u.removed_receiver_ids {
-            if let Ok(idx) = self.inbound.binary_search_by_key(&id, |t| t.receiver_id) {
+            if let Ok(idx) = find_inbound_idx(&self.inbound, id) {
                 self.inbound.remove(idx);
                 routes_dirty = true;
             }
@@ -540,19 +566,13 @@ impl CallStateStore {
                 continue;
             }
             if tr.participant_id == 0 || tr.track_id == 0 {
-                if let Ok(idx) = self
-                    .inbound
-                    .binary_search_by_key(&tr.receiver_id, |t| t.receiver_id)
-                {
+                if let Ok(idx) = find_inbound_idx(&self.inbound, tr.receiver_id) {
                     self.inbound.remove(idx);
                     routes_dirty = true;
                 }
                 continue;
             }
-            match self
-                .inbound
-                .binary_search_by_key(&tr.receiver_id, |t| t.receiver_id)
-            {
+            match find_inbound_idx(&self.inbound, tr.receiver_id) {
                 Ok(idx) => {
                     let prev = self.inbound[idx];
                     self.inbound[idx] = tr;
@@ -577,10 +597,7 @@ impl CallStateStore {
     }
 
     pub fn participant(&self, id: u32) -> Option<Arc<ParticipantView>> {
-        let idx = self
-            .by_id
-            .binary_search_by_key(&id, |p| p.participant_id)
-            .ok()?;
+        let idx = find_participant_idx(&self.by_id, id).ok()?;
         self.by_id.get(idx).cloned()
     }
 
@@ -770,9 +787,7 @@ impl CallStateStore {
                         } else if removed.contains(&pid) {
                             false
                         } else {
-                            self.by_id
-                                .binary_search_by_key(&pid, |x| x.participant_id)
-                                .is_ok()
+                            find_participant_idx(&self.by_id, pid).is_ok()
                         };
                         if !exists {
                             self.resync_needed = true;
@@ -831,7 +846,7 @@ impl CallStateStore {
                 }
             }
             for id in ch.removed_participant_ids {
-                if let Ok(idx) = self.by_id.binary_search_by_key(&id, |p| p.participant_id) {
+                if let Ok(idx) = find_participant_idx(&self.by_id, id) {
                     if self.by_id[idx].tracks.is_some() {
                         routes_dirty = true;
                     }
@@ -864,7 +879,7 @@ impl CallStateStore {
                         true
                     }
                 } else {
-                    match self.by_id.binary_search_by_key(&pid, |x| x.participant_id) {
+                    match find_participant_idx(&self.by_id, pid) {
                         Ok(i) => {
                             if !p.user_id.is_empty() {
                                 if self.by_id[i].tracks.is_some() {
@@ -920,8 +935,7 @@ impl CallStateStore {
                     }
                     let (pid, is_upsert) = touched[i];
                     if is_upsert {
-                        if let Ok(idx) = self.by_id.binary_search_by_key(&pid, |p| p.participant_id)
-                        {
+                        if let Ok(idx) = find_participant_idx(&self.by_id, pid) {
                             d.upserted.push(Arc::clone(&self.by_id[idx]));
                         }
                     } else {

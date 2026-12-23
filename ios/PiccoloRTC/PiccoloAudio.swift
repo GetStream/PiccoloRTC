@@ -88,6 +88,7 @@ public final class AudioEngine: @unchecked Sendable {
         var ssrc: UInt32
         var trackID: UInt32
         var sourceEpoch: UInt32
+        var sessionKey: String = ""
         var decoder: OpaquePointer?
         let pcmScratch: UnsafeMutablePointer<Float>
 
@@ -389,6 +390,7 @@ public final class AudioEngine: @unchecked Sendable {
     private var rtpOutScratch = [UInt8](repeating: 0, count: 12 + maxOpusFrameBytes)
     private var mixAccum = [Float](repeating: 0, count: frameSamples)
     var receivers: [UInt32: ReceiverState] = [:]
+    private var receiverAlias: [UInt32: UInt32] = [:]
 
     private var sendSSRC: UInt32 = 0
     private var sendPT: UInt8 = 96
@@ -555,6 +557,7 @@ public final class AudioEngine: @unchecked Sendable {
             self.uplinkDrops = 0
             self.maxGlitchMs = 0
             self.receivers.removeAll(keepingCapacity: true)
+            self.receiverAlias.removeAll(keepingCapacity: true)
         }
         self.onRTP = onRTP
         self.frameFIFO.removeAll(keepingCapacity: true)
@@ -670,6 +673,7 @@ public final class AudioEngine: @unchecked Sendable {
         }
         if !preserveReceivers {
             receivers.removeAll(keepingCapacity: true)
+            receiverAlias.removeAll(keepingCapacity: true)
         }
         frameFIFO.removeAll(keepingCapacity: true)
         captureRing.reset()
@@ -971,16 +975,41 @@ public final class AudioEngine: @unchecked Sendable {
         }
         guard parsed, pLen > 0, pOff + pLen <= pkt.data.count else { return }
 
-        let key = pkt.receiverID != 0 ? pkt.receiverID : pkt.ssrc
+        let incomingKey = pkt.receiverID != 0 ? pkt.receiverID : pkt.ssrc
         let nowMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
+        let pubSID = pkt.publisherSessionID
+        var key = receiverAlias[incomingKey] ?? incomingKey
+        let wasAliased = key != incomingKey
+        // Preserve decoder & jitter state across hitless handover when the same
+        // logical track (publisherSessionID, trackID) arrives on a new SSRC/receiverID.
+        if receivers[key] == nil, !pubSID.isEmpty,
+           let match = receivers.first(where: { $0.value.sessionKey == pubSID && $0.value.trackID == pkt.trackID }) {
+            key = match.key
+            receiverAlias[incomingKey] = key
+        }
         let rx: ReceiverState
         if let existing = receivers[key] {
-            if existing.trackID != pkt.trackID
-                || existing.sourceEpoch != pkt.generation
-                || existing.participantID != pkt.participantID
-                || existing.ssrc != ssrc
-            {
-                // Reassigned receiver: reset decoder & jitter state cleanly.
+            let sameLogical = !pubSID.isEmpty && existing.sessionKey == pubSID && existing.trackID == pkt.trackID
+            if sameLogical {
+                if pkt.generation == 0 || pkt.generation >= existing.sourceEpoch {
+                    existing.participantID = pkt.participantID
+                    existing.ssrc = ssrc
+                    existing.sourceEpoch = pkt.generation
+                }
+                rx = existing
+            } else if wasAliased {
+                // Stale alias collided with a different logical track: drop only the
+                // alias and leave the original speaker's live decoder untouched.
+                receiverAlias.removeValue(forKey: incomingKey)
+                key = incomingKey
+                if receivers[key] != nil {
+                    receiverAlias = receiverAlias.filter { $0.value != key }
+                } else if receivers.count >= Self.maxReceivers {
+                    if let oldestKey = receivers.min(by: { $0.value.lastActiveMs < $1.value.lastActiveMs })?.key {
+                        receivers.removeValue(forKey: oldestKey)
+                        receiverAlias = receiverAlias.filter { $0.value != oldestKey }
+                    }
+                }
                 guard let replacement = ReceiverState(
                     receiverID: key,
                     participantID: pkt.participantID,
@@ -990,15 +1019,39 @@ public final class AudioEngine: @unchecked Sendable {
                 ) else {
                     return
                 }
+                replacement.sessionKey = pubSID
+                receivers[key] = replacement
+                rx = replacement
+            } else if existing.trackID != pkt.trackID
+                || existing.sourceEpoch != pkt.generation
+                || existing.participantID != pkt.participantID
+                || existing.ssrc != ssrc
+            {
+                // Reassigned receiver: reset decoder & jitter state cleanly and drop stale aliases.
+                receiverAlias = receiverAlias.filter { $0.value != key }
+                guard let replacement = ReceiverState(
+                    receiverID: key,
+                    participantID: pkt.participantID,
+                    ssrc: ssrc,
+                    trackID: pkt.trackID,
+                    sourceEpoch: pkt.generation
+                ) else {
+                    return
+                }
+                replacement.sessionKey = pubSID
                 receivers[key] = replacement
                 rx = replacement
             } else {
+                if existing.sessionKey.isEmpty && !pubSID.isEmpty {
+                    existing.sessionKey = pubSID
+                }
                 rx = existing
             }
         } else {
             if receivers.count >= Self.maxReceivers {
                 if let oldestKey = receivers.min(by: { $0.value.lastActiveMs < $1.value.lastActiveMs })?.key {
                     receivers.removeValue(forKey: oldestKey)
+                    receiverAlias = receiverAlias.filter { $0.value != oldestKey }
                 }
             }
             guard let created = ReceiverState(
@@ -1010,6 +1063,7 @@ public final class AudioEngine: @unchecked Sendable {
             ) else {
                 return
             }
+            created.sessionKey = pubSID
             receivers[key] = created
             rx = created
         }

@@ -1,0 +1,294 @@
+package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"time"
+
+	"github.com/GetStream/getstream-go-webrtc/piccolo"
+	"github.com/GetStream/getstream-go-webrtc/quicmedia"
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/pion/rtcp"
+	"github.com/thesyncim/gopus"
+)
+
+type sessionMediaSink struct {
+	hub    *Hub
+	sess   *Session
+	connID uint64
+}
+
+func (s *sessionMediaSink) OnRTP(pkt []byte) {
+	if len(pkt) <= quicmedia.MinRTP {
+		return
+	}
+	payload, ok := quicmedia.RTPPayload(pkt)
+	if !ok {
+		return
+	}
+	srcSSRC, pt := binary.BigEndian.Uint32(pkt[8:12]), pkt[1]&0x7f
+	type fwd struct {
+		mc      *quicmedia.Conn
+		dstSSRC uint32
+	}
+	h := s.hub
+	h.mu.Lock()
+	active := !s.sess.closed && !s.sess.muted && s.sess.conn != nil && s.sess.conn.id == s.connID
+	draining := !s.sess.closed && !s.sess.muted && s.sess.drainingConn != nil && s.sess.drainingConn.id == s.connID
+	if !active && !draining {
+		zero := s.sess.closed || s.sess.muted
+		h.mu.Unlock()
+		if zero {
+			s.sess.audioLevel.Store(0)
+		}
+		return
+	}
+	var trackID uint32
+	isOpus := pt == quicmedia.DefaultPayloadType || pt == 111
+	for _, tr := range s.sess.tracks {
+		if tr == nil {
+			continue
+		}
+		for _, l := range tr.Layers {
+			if l != nil && l.Ssrc == srcSSRC {
+				trackID = tr.TrackId
+				for _, enc := range tr.Encodings {
+					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS && uint8(enc.PayloadType) == pt {
+						isOpus = true
+					}
+				}
+				break
+			}
+		}
+		if trackID != 0 {
+			break
+		}
+	}
+	if trackID == 0 {
+		for _, tr := range s.sess.tracks {
+			if tr != nil && tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
+				trackID = tr.TrackId
+				break
+			}
+		}
+	}
+	pubPID := s.sess.participantID
+	var targets []fwd
+	if trackID != 0 {
+		for _, peer := range h.sessions {
+			if peer.closed || peer.sessionID == s.sess.sessionID {
+				continue
+			}
+			for _, it := range peer.inbound {
+				if it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused {
+					if peer.conn != nil && peer.conn.mc != nil {
+						targets = append(targets, fwd{peer.conn.mc, it.Ssrc})
+					}
+					if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
+						targets = append(targets, fwd{peer.drainingConn.mc, it.Ssrc})
+					}
+					break
+				}
+			}
+		}
+	}
+	h.mu.Unlock()
+
+	if trackID != 0 {
+		seq := binary.BigEndian.Uint16(pkt[2:4])
+		s.sess.dedupMu.Lock()
+		if s.sess.uplinkDedup == nil {
+			s.sess.uplinkDedup = make(map[uint32]*rtpSeqDedup)
+		}
+		d := s.sess.uplinkDedup[trackID]
+		if d == nil {
+			d = &rtpSeqDedup{}
+			s.sess.uplinkDedup[trackID] = d
+		}
+		allow := d.Allow(seq)
+		s.sess.dedupMu.Unlock()
+		if !allow {
+			h.uplinkDupsDeduped.Add(1)
+			return
+		}
+	}
+	if isOpus {
+		s.sess.updateOpusLevel(payload)
+	}
+	var scratch [quicmedia.MaxRTPDatagram]byte
+	for _, t := range targets {
+		if t.dstSSRC != 0 && t.dstSSRC != srcSSRC && len(pkt) <= len(scratch) {
+			copy(scratch[:len(pkt)], pkt)
+			binary.BigEndian.PutUint32(scratch[8:12], t.dstSSRC)
+			t.mc.SendRTP(scratch[:len(pkt)])
+		} else {
+			t.mc.SendRTP(pkt)
+		}
+	}
+}
+
+func (s *sessionMediaSink) OnRTCP([]rtcp.Packet) {}
+
+func (s *sessionMediaSink) OnStats(snap quicmedia.StatsSnapshot) {
+	tracks := make([]QST1TrackSnapshot, len(snap.Report.Tracks))
+	for i, tr := range snap.Report.Tracks {
+		tracks[i] = QST1TrackSnapshot{tr.TrackID, tr.SourceEpoch, tr.PlayedMs, tr.ConcealedMs, tr.Underruns, tr.BufferMs, tr.PacketsLost, tr.PacketsRecovered}
+	}
+	qst := &QST1Snapshot{
+		snap.Report.Seq, snap.Report.Final, math.Round(float64(snap.RTT.Microseconds())/10.0) / 100.0,
+		snap.AttachmentGen, snap.Report.MaxGlitchMs, snap.Report.UplinkDrops, tracks, time.Now().UTC().Format(time.RFC3339),
+	}
+	s.hub.mu.Lock()
+	if !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID {
+		s.sess.lastQST1 = qst
+	}
+	s.hub.mu.Unlock()
+}
+
+func (s *sessionMediaSink) OnEphemeral(frame []byte) {
+	ce, err := piccolo.DecodeCustomEvent(frame, false)
+	if err != nil {
+		return
+	}
+	s.hub.mu.Lock()
+	active := !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID
+	s.hub.mu.Unlock()
+	if active {
+		s.hub.handleCustomEvent(s.sess, ce, false)
+	}
+}
+
+func (s *Session) updateOpusLevel(payload []byte) {
+	s.meterMu.Lock()
+	defer s.meterMu.Unlock()
+	if s.opusDec == nil {
+		dec, err := gopus.NewDecoder(gopus.DefaultDecoderConfig(audioSampleRate, audioChannels))
+		if err != nil {
+			return
+		}
+		s.opusDec, s.pcmBuf = dec, make([]float32, 5760)
+	}
+	n, err := s.opusDec.Decode(payload, s.pcmBuf)
+	if err != nil || n <= 0 {
+		return
+	}
+	var sumSq float64
+	for _, v := range s.pcmBuf[:n] {
+		sumSq += float64(v) * float64(v)
+	}
+	s.audioLevel.Store(uint32(rmsToLevel5Bit(math.Sqrt(sumSq / float64(n)))))
+	s.lastAudioNs.Store(time.Now().UnixNano())
+}
+
+func rmsToLevel5Bit(rms float64) uint8 {
+	if rms <= 1e-4 {
+		return 0
+	}
+	db := 20 * math.Log10(rms)
+	return uint8(min(31, max(0, int(math.Round(((db+60)/60)*31)))))
+}
+
+func (h *Hub) wakeTelemetry() {
+	select {
+	case h.telemetryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (h *Hub) telemetryLoop() {
+	defer h.wg.Done()
+	t := time.NewTicker(telemetryInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-t.C:
+			h.emitTelemetryTick()
+		case <-h.telemetryWake:
+			h.emitTelemetryTick()
+		}
+	}
+}
+
+func qualityTo2Bit(override string) uint8 {
+	switch override {
+	case "poor":
+		return 0
+	case "fair":
+		return 1
+	case "good":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (h *Hub) emitTelemetryTick() {
+	now := time.Now()
+	h.mu.Lock()
+	for _, s := range h.sessions {
+		if s.conn == nil && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > resumeTTLSeconds*time.Second {
+			h.removeSessionLocked(s)
+		}
+	}
+	if len(h.sessions) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	h.telemetrySeq++
+	if h.telemetrySeq == 0 {
+		h.telemetrySeq = 1
+	}
+	seq, connQ := h.telemetrySeq, qualityTo2Bit(h.qualityOverride)
+	type telePart struct {
+		ParticipantID uint32 `json:"participant_id"`
+		ConnQuality   uint8  `json:"conn_quality"`
+		IsSpeaking    bool   `json:"is_speaking"`
+		AudioLevel    uint8  `json:"audio_level"`
+	}
+	parts := make([]telePart, 0, len(h.sessions))
+	var domID uint32
+	var domLevel uint8
+	var deliveries []*activeConn
+	for _, s := range h.sessions {
+		if s.closed {
+			continue
+		}
+		level, speaking := s.currentAudioState(now)
+		if speaking && level > domLevel {
+			domLevel, domID = level, s.participantID
+		}
+		parts = append(parts, telePart{s.participantID, connQ, speaking, level})
+		if s.conn != nil {
+			deliveries = append(deliveries, s.conn)
+		}
+	}
+	h.mu.Unlock()
+	if len(deliveries) == 0 {
+		return
+	}
+	b, err := json.Marshal(map[string]any{"seq": seq, "dominant_speaker_id": domID, "participants": parts})
+	if err != nil || len(b) > piccolo.MaxUnreliableCustomEventData {
+		return
+	}
+	raw, err := piccolo.EncodeCustomEventPayloadInto(nil, "call.telemetry", b, false)
+	if err != nil {
+		return
+	}
+	for _, c := range deliveries {
+		if c.mc != nil {
+			_ = c.mc.SendEphemeral(raw)
+		}
+	}
+}
+
+func (s *Session) currentAudioState(now time.Time) (uint8, bool) {
+	last := s.lastAudioNs.Load()
+	if s.muted || last == 0 || now.Sub(time.Unix(0, last)) > speakingHoldDuration {
+		return 0, false
+	}
+	lvl := uint8(s.audioLevel.Load() & 0x1f)
+	return lvl, lvl >= 4
+}

@@ -207,7 +207,8 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.deepEqual(resumeReq.attach.activeTracks, []);
     assert.deepEqual(resumeReq.attach.resume?.token, new Uint8Array([42]));
 
-    // Old link retired with Close(REPLACED).
+    // Wait past default 150ms hitless overlap timer so old link retires cleanly.
+    await new Promise((r) => setTimeout(r, 200));
     const lastOld = decodeReq(links[0]!.sentFrames.at(-1)!);
     assert.deepEqual(lastOld, { type: "close", code: CloseCode.Replaced });
 
@@ -515,6 +516,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
       url: "sfu-a.test:443",
       callCid: "c",
       connector,
+      allowMigrate: () => true,
       tokens: () => `tok-${++tokens}`,
     });
     await cli.join();

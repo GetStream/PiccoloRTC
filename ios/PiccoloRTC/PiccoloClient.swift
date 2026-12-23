@@ -39,6 +39,18 @@ public final class PiccoloClient: @unchecked Sendable {
         var externalNetworkWatcherActive = false
         var lastNetworkChangedNs: UInt64 = 0
         var pendingUniCompletion: ((Error?) -> Void)?
+        var sessionByPID: [UInt32: String] = [:]
+        var drainingSessionByPID: [UInt32: String] = [:]
+        var activeLinkID: UInt32 = 0
+        var drainingLinkID: UInt32 = 0
+        var activeGeneration: UInt32 = 0
+
+        func resolvePublisherSession(_ participantID: UInt32, generation: UInt32) -> String {
+            if generation != 0, activeGeneration != 0, generation < activeGeneration {
+                return drainingSessionByPID[participantID] ?? sessionByPID[participantID] ?? ""
+            }
+            return sessionByPID[participantID] ?? drainingSessionByPID[participantID] ?? ""
+        }
 
         init(
             handle: OpaquePointer,
@@ -142,6 +154,10 @@ public final class PiccoloClient: @unchecked Sendable {
                             callbackQueue.async { cb(err) }
                         }
                     case Int32(QA_SIGNAL_CMD_CLOSE_LINK.rawValue):
+                        if drainingLinkID != 0, cmd.link_id == drainingLinkID {
+                            drainingSessionByPID.removeAll(keepingCapacity: true)
+                            drainingLinkID = 0
+                        }
                         transport.closeLink(linkID: cmd.link_id)
                     case Int32(QA_SIGNAL_CMD_REQUEST_TOKEN.rawValue):
                         let reason = String(data: payload, encoding: .utf8) ?? "join"
@@ -160,6 +176,7 @@ public final class PiccoloClient: @unchecked Sendable {
                                 codec: CodecId(rawValue: cmd.codec) ?? .unspecified,
                                 isRTX: cmd.is_rtx,
                                 isRED: cmd.is_red,
+                                publisherSessionID: resolvePublisherSession(cmd.participant_id, generation: cmd.generation),
                                 data: payload
                             )
                             callbackQueue.async { cb(pkt) }
@@ -184,6 +201,21 @@ public final class PiccoloClient: @unchecked Sendable {
                     let events = CallEvent.parseEvents(json: json)
                     var broke = false
                     for ev in events {
+                        if case let .attached(info) = ev {
+                            let nextActiveID = qa_signal_active_link_id(handle)
+                            if activeLinkID != 0, nextActiveID != 0, activeLinkID != nextActiveID {
+                                drainingLinkID = activeLinkID
+                                drainingSessionByPID = sessionByPID
+                            }
+                            activeLinkID = nextActiveID
+                            activeGeneration = info.generation
+                        }
+                        if case let .callState(cs) = ev {
+                            sessionByPID.removeAll(keepingCapacity: true)
+                            for p in cs.participants where !p.sessionID.isEmpty {
+                                sessionByPID[p.participantID] = p.sessionID
+                            }
+                        }
                         if case let .attached(info) = ev, requireMediaCapable {
                             let activeGen = qa_signal_generation(handle)
                             if activeGen != 0, activeGen == info.generation {
@@ -202,6 +234,11 @@ public final class PiccoloClient: @unchecked Sendable {
                             }
                         }
                         if case .closed = ev {
+                            drainingSessionByPID.removeAll(keepingCapacity: true)
+                            sessionByPID.removeAll(keepingCapacity: true)
+                            activeLinkID = 0
+                            drainingLinkID = 0
+                            activeGeneration = 0
                             for custom in coalescedCustom {
                                 emitEvent(custom)
                             }
@@ -264,6 +301,7 @@ public final class PiccoloClient: @unchecked Sendable {
                         codec: dgRes.has_route ? (CodecId(rawValue: dgRes.route.codec) ?? .unspecified) : .unspecified,
                         isRTX: dgRes.has_route && dgRes.route.is_rtx,
                         isRED: dgRes.has_route && dgRes.route.is_red,
+                        publisherSessionID: dgRes.has_route ? resolvePublisherSession(dgRes.route.participant_id, generation: dgRes.generation) : "",
                         data: pktBytes
                     )
                     callbackQueue.async { cb(pkt) }

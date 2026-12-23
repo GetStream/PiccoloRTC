@@ -56,7 +56,7 @@ async function startShowcaseSfu(): Promise<{
 
   const proc = spawn(
     binPath,
-    ["-sfu-a", "127.0.0.1:0", "-sfu-b", "127.0.0.1:0", "-control", "127.0.0.1:0"],
+    ["-sfu-a", "127.0.0.1:0", "-sfu-b", "127.0.0.1:0", "-sfu-c", "127.0.0.1:0", "-control", "127.0.0.1:0"],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
   let logs = "";
@@ -183,7 +183,25 @@ describe("Node PiccoloPeer live Go micro-SFU interop", () => {
       const rtpBefore = rtpCount;
       await waitFor(4_000, "RTP continues after migration to sfu-b WSS", () => rtpCount >= rtpBefore + 5);
 
-      // Migrate back to sfu-a (TCP): verifies opaque epoch rollover 1 -> 2 -> 1!
+      // Migrate to sfu-c (WSS) via coordinator + prewarm, then back to sfu-a (TCP): epoch 1 -> 2 -> 3 -> 1!
+      const migCResp = await fetch(`${sfu.controlUrl}/migrate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: peer.sessionId,
+          target: "sfu-c",
+          transport: "wss",
+        }),
+      });
+      assert.equal(migCResp.status, 200);
+      await waitFor(5_000, "peer migrated to sfu-c over wss", async () => {
+        const st = (await (await fetch(`${sfu.controlUrl}/status`)).json()) as StatusResp;
+        const me = st.sessions.find((s) => s.session_id === peer.sessionId);
+        return me?.node === "sfu-c" && me.transport === "wss" && me.generation >= 3;
+      });
+      const rtpBeforeC = rtpCount;
+      await waitFor(4_000, "RTP continues after migration to sfu-c WSS", () => rtpCount >= rtpBeforeC + 5);
+
       const migBackResp = await fetch(`${sfu.controlUrl}/migrate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -194,14 +212,15 @@ describe("Node PiccoloPeer live Go micro-SFU interop", () => {
         }),
       });
       assert.equal(migBackResp.status, 200);
-      await waitFor(5_000, "peer migrated back to sfu-a over tcp (epoch 2 -> 1)", async () => {
+      await waitFor(5_000, "peer migrated back to sfu-a over tcp (epoch 3 -> 1)", async () => {
         const st = (await (await fetch(`${sfu.controlUrl}/status`)).json()) as StatusResp;
         const me = st.sessions.find((s) => s.session_id === peer.sessionId);
-        return me?.node === "sfu-a" && me.transport === "tcp" && me.generation >= 3;
+        return me?.node === "sfu-a" && me.transport === "tcp" && me.generation >= 4;
       });
       const rtpBeforeBack = rtpCount;
       await waitFor(4_000, "RTP continues after migration back to sfu-a TCP", () => rtpCount >= rtpBeforeBack + 5);
       assert.equal(peer.client.cursor().epoch, 1);
+      assert.equal(peer.continuity.sequenceGaps, 0, "expected 0 RTP sequence gaps across sfu-a -> sfu-b -> sfu-c -> sfu-a");
 
       await peer.leave();
       await wssObserver.leave();
