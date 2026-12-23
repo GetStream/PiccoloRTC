@@ -778,3 +778,56 @@ func TestDrainAutoPreservesPerSessionTransport(t *testing.T) {
 			ws.Node == "sfu-b" && ws.Transport == "wss"
 	})
 }
+
+func TestSpeakerRoleCanPublishAndLeaveCleansReplicatedTracks(t *testing.T) {
+	env := startShowcaseEnv(t)
+	tok, _ := json.Marshal(map[string]any{"user_id": "spk", "name": "Speaker", "roles": []string{"speaker"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	peer := &testPeer{}
+	cli := piccolo.NewClient(piccolo.ClientConfig{
+		URL: env.hub.Node("sfu-a").Addr(), CallCID: defaultCallCID,
+		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
+		IncludeMetadata: true,
+		Connector:       piccolo.DefaultConnector{TLS: env.ca.ClientTLSConfig("localhost"), WSPath: wsSignalPath, Transport: piccolo.TransportQUIC},
+		Tokens:          piccolo.StaticToken(tok),
+		Listener:        peer,
+	})
+	peer.client = cli
+	if err := cli.Join(ctx); err != nil {
+		t.Fatalf("speaker join: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "speaker attached with can_publish_audio=true", func() bool {
+		s, ok := findSession(env.getStatus(t), peer.sessionID())
+		return ok && s.CanPublishAudio
+	})
+	track := &piccolopb.Track{
+		TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+		Encodings: []*piccolopb.Encoding{{Codec: piccolopb.CodecId_CODEC_ID_OPUS, PayloadType: quicmedia.DefaultPayloadType, ClockRate: audioSampleRate, Channels: audioChannels}},
+		Layers:    []*piccolopb.Layer{{Ssrc: 0x51520001}},
+	}
+	if err := cli.Publish(ctx, []*piccolopb.Track{track}); err != nil {
+		t.Fatalf("speaker publish: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "speaker track visible in status", func() bool {
+		s, ok := findSession(env.getStatus(t), peer.sessionID())
+		return ok && len(s.PublishedTracks) == 1
+	})
+	if err := (LocalStreamReplicator{}).PrewarmNode(ctx, env.hub, "sfu-b"); err != nil {
+		t.Fatalf("prewarm sfu-b: %v", err)
+	}
+	key := peer.sessionID() + ":1"
+	env.hub.mu.Lock()
+	_, replicated := env.hub.nodes["sfu-b"].replicatedTracks[key]
+	env.hub.mu.Unlock()
+	if !replicated {
+		t.Fatalf("expected %s to be replicated on sfu-b", key)
+	}
+	_ = cli.Leave(ctx, nil)
+	waitUntil(t, 3*time.Second, "replicated track removed on leave", func() bool {
+		env.hub.mu.Lock()
+		defer env.hub.mu.Unlock()
+		_, exists := env.hub.nodes["sfu-b"].replicatedTracks[key]
+		return !exists
+	})
+}

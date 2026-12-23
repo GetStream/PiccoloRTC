@@ -21,6 +21,7 @@ export interface WebSocketConnectorOptions {
   wsPath?: string;
   dialTimeoutMs?: number;
   WebSocket?: WebSocketConstructor;
+  transformUrl?: (target: string) => string;
 }
 
 const WS_OPEN = 1;
@@ -31,11 +32,13 @@ export class WebSocketConnector implements Connector {
   private readonly wsPath: string;
   private readonly dialTimeoutMs: number;
   private readonly wsCtor: WebSocketConstructor | undefined;
+  private readonly transformUrl: ((target: string) => string) | undefined;
 
   constructor(options?: WebSocketConnectorOptions) {
     this.wsPath = options?.wsPath ?? WS_PATH;
     this.dialTimeoutMs = options?.dialTimeoutMs ?? 10_000;
     this.wsCtor = options?.WebSocket;
+    this.transformUrl = options?.transformUrl;
   }
 
   async connect(target: string, signal: AbortSignal): Promise<TransportLink> {
@@ -47,7 +50,8 @@ export class WebSocketConnector implements Connector {
       throw new PiccoloError("unavailable", "WebSocket is not available in this runtime");
     }
     const parsed = parseConnectorTarget(target, this.wsPath);
-    const ws = await this.openSocket(Ctor, parsed.wsUrl, signal);
+    const wsUrl = this.transformUrl ? this.transformUrl(parsed.wsUrl) : parsed.wsUrl;
+    const ws = await this.openSocket(Ctor, wsUrl, signal);
     const channel: ReliableFrameChannel = {
       transport: TransportKind.Ws,
       onMessage: undefined,

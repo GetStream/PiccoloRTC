@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 import Observation
 import PiccoloRTC
@@ -10,6 +9,7 @@ import SwiftUI
 final class ShowcaseViewModel {
     var controlURL = "http://127.0.0.1:14545"
     var displayName = "iOS Showcase"
+    var roleMode: RoleChoice = .speaker
     var transportMode: TransportChoice = .auto
     var migrateVia: TransportChoice = .quic
 
@@ -36,7 +36,7 @@ final class ShowcaseViewModel {
     var canPublishAudio = false
     var micPending = false
     var isMicMuted = false
-    var isAudioRunning = false
+    var isSpeakerOn = true
     var playedMs: UInt32 = 0
     var underruns: UInt32 = 0
 
@@ -46,17 +46,9 @@ final class ShowcaseViewModel {
     var largeEvStatus: String?
     var logs: [LogEntry] = []
 
-    private var client: PiccoloClient?
-    private var audio: AudioEngine?
-    private var watcher: NetworkWatcher?
+    private var call: PiccoloCall?
     private var eventTask: Task<Void, Never>?
-    private var statsTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
-    private var qst1Seq: UInt64 = 0
-    private var localSSRC: UInt32 = 0
-    private var published = false
-    private var subbedSids: [String] = []
-    private let trackId: UInt32 = 1
 
     var isActive: Bool { [.connecting, .attached, .handover, .reconnecting].contains(fsmState) }
     var selfPending: Bool { micPending || (!selfSessionId.isEmpty && pendingPerms.contains { $0.sessionId == selfSessionId }) }
@@ -105,6 +97,11 @@ final class ShowcaseViewModel {
             while !Task.isCancelled {
                 guard let self else { break }
                 await self.refreshStatus()
+                if let c = self.call {
+                    self.playedMs = c.audio.playedMs
+                    self.underruns = c.audio.underruns
+                    self.generation = c.generation
+                }
                 try? await Task.sleep(for: .milliseconds(1500))
             }
         }
@@ -117,8 +114,7 @@ final class ShowcaseViewModel {
               let (data, resp) = try? await URLSession.shared.data(from: url),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let st = try? snakeDecoder.decode(ControlStatus.self, from: data) else {
-            controlReachable = false
-            return
+            controlReachable = false; return
         }
         controlReachable = true
         callCid = st.callCid?.nonEmpty ?? callCid
@@ -127,16 +123,14 @@ final class ShowcaseViewModel {
         pendingPerms = st.pendingPermissions ?? []
         continuity = st.continuity ?? ControlContinuity()
         quality = QualityLevel(rawValue: (st.qualityOverride ?? "").lowercased()) ?? .auto
-        if let mine = sessions.first(where: { $0.sessionId == selfSessionId }), let n = mine.node?.nonEmpty {
-            activeNode = n
-        }
+        if let mine = sessions.first(where: { $0.sessionId == selfSessionId }), let n = mine.node?.nonEmpty { activeNode = n }
     }
 
     func joinCall() async {
         guard !isJoining else { return }
         isJoining = true; errorBanner = nil
         defer { isJoining = false }
-        if client != nil { await teardown(finalStats: false) }
+        if call != nil { await teardown() }
 
         guard let caURL = endpoint("/ca.der"),
               let (caData, resp) = try? await URLSession.shared.data(from: caURL),
@@ -149,99 +143,87 @@ final class ShowcaseViewModel {
         let first = nodes.first { $0.id == "sfu-a" } ?? nodes.first
         let target = (transportMode == .wss ? first?.wssUrl : first?.addr)?.nonEmpty ?? first?.wssUrl ?? "127.0.0.1:14543"
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "iOS Showcase"
-        let token = (try? JSONSerialization.data(withJSONObject: ["user_id": "ios-user", "name": name])) ?? Data()
-        let eng = AudioEngine(); eng.setDTX(true); eng.setMuted(true)
-        let opts = ClientOptions(transportMode: transportMode.sdkMode, includeMetadata: true, e2ee: false,
-                                 allowCrossHostMigrate: true, codecs: [.opus], requireMediaCapable: false, pinnedAnchor: cert)
-        let cbs = ClientCallbacks(onInboundRTP: { eng.enqueueInboundRTP($0) }, tokenProvider: { _, done in done(token) })
+        var identity: [String: Any] = ["user_id": "ios-user", "name": name]
+        if roleMode == .speaker { identity["roles"] = ["speaker"] }
         do {
-            let cli = try PiccoloClient(options: opts, callbacks: cbs)
-            let w = NetworkWatcher(client: cli, observeForeground: true); w.start()
-            client = cli; audio = eng; watcher = w; localSSRC = .random(in: 1...UInt32.max)
-            published = false; canPublishAudio = false; micPending = false; isMicMuted = false
-            subbedSids = []; qst1Seq = 0; playedMs = 0; underruns = 0
+            let c = try PiccoloCall(config: .init(
+                options: ClientOptions(
+                    transportMode: transportMode.sdkMode, includeMetadata: true, e2ee: false,
+                    allowCrossHostMigrate: true, codecs: [.opus], requireMediaCapable: false, pinnedAnchor: cert
+                ),
+                auth: try .identity(identity),
+                audio: .init(dtx: true, startMuted: false, speakerEnabled: isSpeakerOn),
+                autoSubscribe: .all,
+                statsInterval: .seconds(1),
+                watchNetwork: true
+            ))
+            call = c
+            canPublishAudio = false; micPending = false; isMicMuted = false; playedMs = 0; underruns = 0
             activeNode = inferNode(target)
             log("JOIN", "\(target) (\(transportMode.label))", .teal)
-            eventTask = Task { [weak self] in
-                for await ev in cli.events { guard let self else { break }; await self.handle(ev) }
+            c.onEvent("call.telemetry", as: CallTelemetry.self, decoder: snakeDecoder) { [weak self] t in
+                Task { @MainActor [weak self] in
+                    guard let self, self.call === c else { return }
+                    self.liveTelemetry = Dictionary(uniqueKeysWithValues: t.participants.map { ($0.participantId, $0) })
+                }
             }
-            try await cli.join(url: target, callCID: callCid, token: token)
-            startStats()
+            eventTask = Task { [weak self] in
+                for await ev in c.events { guard let self else { break }; await self.handle(ev, call: c) }
+            }
+            try await c.join(url: target, callCID: callCid)
         } catch {
             errorBanner = "Join failed: \(error.localizedDescription)"
             log("ERR", errorBanner!, .red)
-            await teardown(finalStats: false)
+            await teardown()
         }
     }
 
-    func leaveCall() async { await teardown(finalStats: true); await refreshStatus() }
-    func networkSwitch() { client?.networkChanged(); log("NET", "networkChanged()", .teal) }
+    func leaveCall() async { await teardown(); await refreshStatus() }
+    func networkSwitch() { call?.networkChanged(); log("NET", "networkChanged()", .teal) }
+    func toggleSpeaker() { isSpeakerOn.toggle(); call?.audio.setSpeaker(isSpeakerOn) }
 
-    private func teardown(finalStats: Bool) async {
-        statsTask?.cancel(); statsTask = nil
-        if finalStats, let client, let audio {
-            qst1Seq &+= 1
-            let (t, h) = audio.qst1Snapshot()
-            _ = client.sendStats(seq: qst1Seq, isFinal: true, tracks: t, health: h)
-        }
-        audio?.stop(); audio = nil; isAudioRunning = false
-        watcher?.stop(); watcher = nil
+    private func teardown() async {
         eventTask?.cancel(); eventTask = nil
-        if let client { await client.leave() }
-        client = nil; fsmState = .idle; activeTransport = nil; activeNode = "—"; generation = 0
+        if let call { await call.leave() }
+        call = nil; fsmState = .idle; activeTransport = nil; activeNode = "—"; generation = 0
         selfSessionId = ""; selfPid = 0; participantsById = [:]; pinnedIds = []; liveTelemetry = [:]
-        canPublishAudio = false; micPending = false; isMicMuted = false; published = false; subbedSids = []
+        canPublishAudio = false; micPending = false; isMicMuted = false
     }
 
-    private func handle(_ ev: CallEvent) async {
+    private func handle(_ ev: CallEvent, call c: PiccoloCall) async {
+        guard call === c else { return }
         switch ev {
         case let .stateChanged(from, to):
             fsmState = to
             log("STATE", "\(from.label) → \(to.label)", .blue)
-            if to == .attached { syncCaps() }
+            if to == .attached { activeTransport = c.capabilities.transport; generation = c.generation }
         case let .attached(info):
             fsmState = .attached; selfSessionId = info.sessionID; selfPid = info.selfParticipantID
             generation = info.generation; activeTransport = info.transport; activeNode = inferNode(info.url)
-            syncCaps()
             log("ATTACH", "\(activeNode) · \(info.transport.displayLabel) · g\(info.generation)", .indigo)
-            await startAudioAndPublish()
             await refreshStatus()
         case let .callState(s):
             participantsById = Dictionary(uniqueKeysWithValues: s.participants.map { ($0.participantID, $0) })
             pinnedIds = Set(s.pins)
             liveTelemetry = liveTelemetry.filter { participantsById[$0.key] != nil }
-            await syncSubs()
         case let .grantsChanged(g):
-            let prev = canPublishAudio; canPublishAudio = g.canPublishAudio
-            if !g.canPublishAudio {
-                published = false; isMicMuted = true; audio?.setMuted(true)
-            } else if !prev {
-                micPending = false; isMicMuted = false; audio?.setMuted(false)
-                log("GRANT", "Mic granted", .green)
-                Task { [weak self] in await self?.startAudioAndPublish() }
-            }
+            canPublishAudio = g.canPublishAudio
+            if g.canPublishAudio { micPending = false; isMicMuted = c.audio.isMuted; log("GRANT", "Mic granted", .green) }
         case let .remoteMuted(rm):
-            if rm.trackID == trackId || rm.trackID == 0 {
-                isMicMuted = true; audio?.setMuted(true)
-                if rm.reason == 1 { published = false }
-                log("MUTE", "Remote mute (reason=\(rm.reason))", .orange)
-            }
+            if rm.trackID == 1 || rm.trackID == 0 { isMicMuted = true; log("MUTE", "Remote mute (reason=\(rm.reason))", .orange) }
         case let .customEvent(name, data):
             handleCustom(name, data)
         case let .closed(code, reason):
             errorBanner = code == .leave ? nil : "Closed: \(reason)"
             log("CLOSE", reason, .red)
-            await teardown(finalStats: false); fsmState = .closed; await refreshStatus()
+            await teardown(); fsmState = .closed; await refreshStatus()
         case let .error(code, msg):
             errorBanner = "\(code): \(msg)"; log("ERR", errorBanner!, .red)
         }
     }
 
     private func handleCustom(_ name: String, _ data: Data) {
-        if name == "call.telemetry", let t = try? snakeDecoder.decode(CallTelemetry.self, from: data) {
-            liveTelemetry = Dictionary(uniqueKeysWithValues: t.participants.map { ($0.participantId, $0) })
-            return
-        }
+        if name == "call.telemetry" { return }
         if name == "chat.message" || name == "aria.reply" {
             let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             let text = (obj["text"] as? String) ?? String(data: data, encoding: .utf8) ?? ""
@@ -266,83 +248,52 @@ final class ShowcaseViewModel {
         log("EVENT", "\(name) (\(data.count)B)", .purple)
     }
 
-    private func startAudioAndPublish() async {
-        guard let client, let audio else { return }
-        if !isAudioRunning {
-            #if os(iOS)
-            let ok = await AVAudioApplication.requestRecordPermission()
-            guard self.client === client, self.audio === audio else { return }
-            if ok {
-                do {
-                    try audio.start(ssrc: localSSRC, payloadType: 96) { _ = client.sendRTP($0) }
-                    audio.setMuted(isMicMuted || !canPublishAudio); isAudioRunning = true
-                } catch { errorBanner = "Audio: \(error.localizedDescription)" }
-            } else { errorBanner = "Mic permission denied" }
-            #endif
-        }
-        guard canPublishAudio, !published else { return }
-        let spec = TrackSpec(trackID: trackId, trackType: .audio, muted: isMicMuted, paused: false,
-                             codec: .opus, payloadType: 96, clockRate: 48_000, channels: 1, dtx: true, ssrc: localSSRC)
-        if (try? await client.publish(tracks: [spec])) != nil { published = true }
-    }
-
-    private func syncSubs() async {
-        guard let client, fsmState == .attached else { return }
-        let remote = participantsById.values.filter { $0.participantID != selfPid && !$0.sessionID.isEmpty }.map(\.sessionID).sorted()
-        guard remote != subbedSids else { return }
-        subbedSids = remote
-        try? await client.subscribe(subscriptions: remote.map { Subscription(target: .session(id: $0, trackType: .audio)) })
-    }
-
     func toggleMic() async {
-        guard let client, isActive else { return }
+        guard let call, isActive else { return }
         if !canPublishAudio {
-            if selfPending { return await decidePerm(selfSessionId, approve: true) }
+            if selfPending { return }
             micPending = true
-            let data = (try? JSONSerialization.data(withJSONObject: ["reason": "Mic request from \(displayName)"])) ?? Data()
-            do { try await client.sendEvent(name: "permission.request", data: data); await refreshStatus() }
+            do { try await call.send("permission.request", json: ["reason": "Mic request from \(displayName)"]); await refreshStatus() }
             catch { micPending = false; errorBanner = error.localizedDescription }
             return
         }
-        isMicMuted.toggle(); audio?.setMuted(isMicMuted)
-        if published { try? await client.setMuted(trackID: trackId, muted: isMicMuted) }
+        isMicMuted.toggle()
+        await call.audio.setMuted(isMicMuted)
     }
 
     func sendChat() async {
         let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, let client, isActive else { return }
+        guard !text.isEmpty, let call, isActive else { return }
         let from = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "iOS Showcase"
         chatDraft = ""; addChat(ChatMsg(author: "\(from) (You)", text: text, kind: .selfUser))
-        guard let data = try? JSONSerialization.data(withJSONObject: ["text": text, "from": from]) else { return }
-        do { try await client.sendEvent(name: "chat.message", data: data) }
+        do { try await call.send("chat.message", json: ["text": text, "from": from]) }
         catch { errorBanner = "Chat failed: \(error.localizedDescription)" }
     }
 
     func sendReaction(_ emoji: String) {
-        guard let client, isActive else { return }
+        guard let call, isActive else { return }
         let from = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "iOS Showcase"
-        guard let data = try? JSONSerialization.data(withJSONObject: ["emoji": emoji, "from": from]) else { return }
-        _ = client.sendUnreliableEvent(name: "reaction.burst", data: data)
+        _ = try? call.sendUnreliable("reaction.burst", json: ["emoji": emoji, "from": from])
         lastReaction = "\(from) \(emoji)"
     }
 
     func sendLarge48KiB() async {
-        guard let client, isActive else { return }
+        guard let call, isActive else { return }
         var bytes = Data(count: 48 * 1024)
-        bytes.withUnsafeMutableBytes { raw in
-            for i in 0..<raw.count { raw[i] = UInt8((i * 31 + 7) & 0xff) }
-        }
+        bytes.withUnsafeMutableBytes { raw in for i in 0..<raw.count { raw[i] = UInt8((i * 31 + 7) & 0xff) } }
         let t0 = Date(); largeEvStatus = "sending…"
         do {
-            try await client.sendEvent(name: "large.from-ios", data: bytes)
+            try await call.send("large.from-ios", data: bytes)
             largeEvStatus = "48 KiB · \(max(1, Int(Date().timeIntervalSince(t0) * 1000)))ms"
         } catch { largeEvStatus = "failed"; errorBanner = error.localizedDescription }
     }
 
     func migrate(to node: String) async {
         guard !selfSessionId.isEmpty else { return }
-        let tr = migrateVia == .auto ? "quic" : migrateVia.rawValue
-        await post("/migrate", ["session_id": selfSessionId, "target": node, "transport": tr], "Migrate → \(node)")
+        await migrate(sessionId: selfSessionId, to: node, transport: migrateVia == .auto ? "quic" : migrateVia.rawValue)
+    }
+    func migrate(sessionId: String, to node: String, transport: String = "quic") async {
+        await post("/migrate", ["session_id": sessionId, "target": node, "transport": transport], "Migrate → \(node)")
     }
     func drain(_ node: String) async { await post("/drain", ["node": node, "transport": "auto"], "Drain \(node)") }
     func moderate(_ sid: String, _ action: String) async { await post("/moderate", ["session_id": sid, "action": action], action) }
@@ -361,28 +312,6 @@ final class ShowcaseViewModel {
             }
             errorBanner = nil; log("CTRL", label, .teal); await refreshStatus()
         } catch { errorBanner = "\(path): \(error.localizedDescription)"; log("ERR", errorBanner!, .red) }
-    }
-
-    private func startStats() {
-        statsTask?.cancel()
-        statsTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, self.fsmState == .attached,
-                      let client = self.client, let audio = self.audio else { continue }
-                self.syncCaps(); self.qst1Seq &+= 1
-                let (t, h) = audio.qst1Snapshot()
-                _ = client.sendStats(seq: self.qst1Seq, isFinal: false, tracks: t, health: h)
-                self.playedMs = t.reduce(0) { max($0, $1.playedMs) }
-                self.underruns = t.reduce(0) { $0 &+ $1.underruns }
-            }
-        }
-    }
-
-    private func syncCaps() {
-        guard let client else { return }
-        if let tr = client.capabilities.transport { activeTransport = tr }
-        generation = client.generation
     }
 
     private func inferNode(_ url: String) -> String {

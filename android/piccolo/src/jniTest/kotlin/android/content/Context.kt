@@ -14,6 +14,9 @@ open class Context(
         else -> error("unsupported service: $name")
     }
 
+    open fun <T : Any> getSystemService(serviceClass: Class<T>): T =
+        error("unsupported service class: ${serviceClass.name}")
+
     open fun checkSelfPermission(permission: String): Int = recordPermission
 
     companion object {

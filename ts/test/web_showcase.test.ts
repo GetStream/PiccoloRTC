@@ -77,7 +77,7 @@ describe("Web showcase sample end-to-end", () => {
       const appResp = await fetch(`${web.url}/app.ts`);
       assert.equal(appResp.status, 200);
       assert.match(appResp.headers.get("content-type") ?? "", /javascript/);
-      assert.match(await appResp.text(), /createBrowserPeer|PiccoloPeer/);
+      assert.match(await appResp.text(), /createBrowserCall|PiccoloCall|createBrowserPeer|PiccoloPeer/);
 
       const sdkResp = await fetch(`${web.url}/ts/src/browser.ts`);
       assert.equal(sdkResp.status, 200);

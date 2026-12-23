@@ -488,6 +488,117 @@ object PiccoloJniTest {
             checkTrue("error" in events && "stopped" in events, "expected error+stopped on playout ERROR_DEAD_OBJECT, got $events")
         }
 
+        // 13. PiccoloCall high-level wrapper: auth encoding, speaker mute/route, grants, remote mute, JSON events.
+        test("piccolo_call_wrapper_and_audio_driver") {
+            val jsonAuth = PiccoloAuth.Json(mapOf("user_id" to "droid", "roles" to listOf("speaker")))
+            val parsedAuth = org.json.JSONObject(jsonAuth.resolveInitial()!!)
+            checkEq("droid", parsedAuth.optString("user_id"), "auth user_id")
+            checkEq("speaker", parsedAuth.optJSONArray("roles")?.optString(0), "auth role")
+            checkEq("dyn-tok", PiccoloAuth.Dynamic { "dyn-tok" }.resolveInitial(), "dynamic auth")
+            checkEq("raw-tok", PiccoloAuth.Token("raw-tok").resolveInitial(), "token auth")
+
+            var started = 0
+            var stopped = 0
+            val mockDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var speakerRoute = true
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean { started++; return true }
+                override fun stop() { stopped++ }
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:call-test",
+                    auth = jsonAuth,
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(
+                        speakerEnabled = true,
+                        speakerRoute = true,
+                        driverFactory = { mockDriver },
+                    ),
+                ),
+            )
+            checkTrue(call.audio.driver === mockDriver, "driver escape hatch")
+            checkTrue(call.audio.isSpeakerEnabled && !mockDriver.outputMuted, "speaker starts enabled")
+            call.audio.setSpeaker(false)
+            checkTrue(!call.audio.isSpeakerEnabled && mockDriver.outputMuted, "speaker mute forwarded")
+            call.audio.setSpeakerRoute(false)
+            checkTrue(!call.audio.isSpeakerRoute && !mockDriver.speakerRoute, "speaker route forwarded")
+            checkEq(null, call.audio.levels, "levels delegated to driver")
+
+            val chatCount = AtomicInteger(0)
+            val gotChat = AtomicReference<String?>(null)
+            val unsubChat = call.onJsonEvent("chat.message") { obj ->
+                chatCount.incrementAndGet()
+                gotChat.set(obj.optString("text"))
+            }
+            val callEventCount = AtomicInteger(0)
+            val unsubCall = call.onCallEvent { callEventCount.incrementAndGet() }
+
+            val h = call.client.currentHandleForTest()
+            val gen = call.client.currentLifecycleGenForTest()
+            call.client.dispatchEvent(h, gen, """{"type":"attached","session_id":"s1","self_participant_id":2,"generation":3,"transport":"quic","media_capable":true}""")
+            call.client.dispatchEvent(h, gen, """{"type":"session_update","grants":{"can_publish_audio":true}}""")
+            val b64 = android.util.Base64.encodeToString("""{"text":"hello android"}""".toByteArray(Charsets.UTF_8), android.util.Base64.DEFAULT)
+            call.client.dispatchEvent(h, gen, """{"type":"custom_event","name":"chat.message","data_b64":"$b64"}""")
+            Looper.getMainLooper().drainAll()
+
+            checkEq("s1", call.sessionId, "attached session_id")
+            checkEq(3, call.generation, "attached generation")
+            checkEq("quic", call.transport, "attached transport")
+            checkTrue(call.audio.canPublish && !mockDriver.inputMuted, "grant unmutes input")
+            checkEq("hello android", gotChat.get(), "onJsonEvent dispatched")
+            checkEq(1, chatCount.get(), "chat received once")
+            val eventsBeforeUnsub = callEventCount.get()
+            checkTrue(eventsBeforeUnsub >= 3, "onCallEvent received events")
+
+            unsubChat()
+            unsubCall()
+            val b64After = android.util.Base64.encodeToString("""{"text":"ignored"}""".toByteArray(Charsets.UTF_8), android.util.Base64.DEFAULT)
+            call.client.dispatchEvent(h, gen, """{"type":"custom_event","name":"chat.message","data_b64":"$b64After"}""")
+            Looper.getMainLooper().drainAll()
+            checkEq(1, chatCount.get(), "unsubscribed onJsonEvent not called")
+            checkEq(eventsBeforeUnsub, callEventCount.get(), "unsubscribed onCallEvent not called")
+
+            // Remote mute and grant revocation auto-enforce inputMuted.
+            call.client.dispatchEvent(h, gen, """{"type":"session_update","remote_mutes":[{"track_id":1,"reason":1}]}""")
+            Looper.getMainLooper().drainAll()
+            checkTrue(call.audio.isMuted && mockDriver.inputMuted, "remote mute enforced")
+
+            call.client.dispatchEvent(h, gen, """{"type":"session_update","grants":{"can_publish_audio":false}}""")
+            Looper.getMainLooper().drainAll()
+            checkTrue(!call.audio.canPublish && mockDriver.inputMuted, "grant revoke enforced")
+
+            expectThrows(IllegalStateException::class.java, "send reliable before attach") {
+                call.send("chat.message", mapOf("text" to "hi"))
+            }
+            expectThrows(IllegalStateException::class.java, "send unreliable before attach") {
+                call.send("reaction.burst", mapOf("emoji" to "🔥"), reliable = false)
+            }
+
+            // Terminal Closed clears stale session identity and publish grant.
+            call.client.dispatchEvent(h, gen, """{"type":"closed","code":"kicked"}""")
+            Looper.getMainLooper().drainAll()
+            checkEq("closed", call.state, "closed state")
+            checkEq("", call.sessionId, "sessionId cleared on closed")
+            checkEq(0, call.selfParticipantId, "selfParticipantId cleared on closed")
+            checkTrue(!call.audio.canPublish && mockDriver.inputMuted, "canPublish cleared on closed")
+            checkTrue(!call.send("ping"), "send returns false when closed")
+
+            call.close()
+            checkTrue(stopped >= 1, "close stops audio driver")
+
+            // DeviceAudio.outputMuted is settable without starting hardware.
+            val da = DeviceAudio(Context(), object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = 0
+            })
+            da.outputMuted = true
+            checkTrue(da.outputMuted, "DeviceAudio.outputMuted toggled")
+        }
+
         println("ALL $passed ANDROID JNI TESTS PASSED")
     }
 }

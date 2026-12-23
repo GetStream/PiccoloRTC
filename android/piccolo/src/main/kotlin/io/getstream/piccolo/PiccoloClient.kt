@@ -637,10 +637,6 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         }
     }
 
-    companion object {
-        private const val MAX_PENDING_EVENTS = 256
-    }
-
     internal fun currentLifecycleGenForTest(): Long = lifecycleGen.get()
     internal fun currentHandleForTest(): Long = handle
 
@@ -968,6 +964,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     }
 
     companion object {
+        private const val MAX_PENDING_EVENTS = 256
         private const val CLOSE_WAIT_NS = 3_000_000_000L
         private const val CLOSE_JOIN_TIMEOUT_MS = 3_500L
 

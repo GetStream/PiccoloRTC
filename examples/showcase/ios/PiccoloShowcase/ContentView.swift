@@ -8,13 +8,15 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                callBar
-                participantsCard
-                chatCard
+            Group {
+                if vm.isActive {
+                    callView
+                } else {
+                    joinView
+                }
             }
             .padding()
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: vm.isActive ? .top : .center)
             .background(Color(.systemGroupedBackground))
             .navigationTitle("PiccoloRTC")
             .navigationBarTitleDisplayMode(.inline)
@@ -34,55 +36,68 @@ struct ContentView: View {
         .onDisappear { vm.stopPolling() }
     }
 
-    private var callBar: some View {
+    private var joinView: some View {
         Card {
-            HStack(spacing: 8) {
-                Circle().fill(vm.fsmState.tint).frame(width: 9, height: 9)
-                Text(vm.statusPill).font(.subheadline.weight(.semibold).monospaced())
+            HStack {
+                Circle().fill(vm.controlReachable ? .green : .red).frame(width: 9, height: 9)
+                Text(vm.controlReachable ? "SFU Cluster Ready" : "SFU Offline")
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
-                if vm.isActive {
-                    pill(vm.underruns == 0 ? "0 underruns" : "\(vm.underruns) underruns",
-                         vm.underruns == 0 ? .green : .orange)
-                } else {
-                    Text(vm.controlReachable ? "SFU Ready" : "Offline").font(.caption).foregroundStyle(.secondary)
-                }
+                Text("\(vm.sessions.count) online")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if !vm.isActive {
-                HStack(spacing: 8) {
-                    TextField("Display name", text: $vm.displayName).textFieldStyle(.roundedBorder).autocorrectionDisabled()
-                    Picker("Transport", selection: $vm.transportMode) {
-                        ForEach(TransportChoice.allCases) { Text($0.label).tag($0) }
-                    }
-                }
+            TextField("Display name", text: $vm.displayName)
+                .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled()
+            Picker("Role", selection: $vm.roleMode) {
+                ForEach(RoleChoice.allCases) { Text($0.label).tag($0) }
             }
-            HStack(spacing: 8) {
-                Button {
-                    Task { if vm.isActive { await vm.leaveCall() } else { await vm.joinCall() } }
-                } label: {
-                    Label(vm.isActive ? "Leave" : (vm.isJoining ? "Joining…" : "Join Call"),
-                          systemImage: vm.isActive ? "phone.down.fill" : "phone.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(vm.isActive ? .red : .blue)
-                .disabled(vm.isJoining)
-
-                if vm.isActive {
-                    Button { Task { await vm.toggleMic() } } label: {
-                        Label(!vm.canPublishAudio ? (vm.selfPending ? "Approve" : "Req Mic") : (vm.isMicMuted ? "Unmute" : "Mute"),
-                              systemImage: !vm.canPublishAudio ? (vm.selfPending ? "checkmark.circle.fill" : "hand.raised.fill") : (vm.isMicMuted ? "mic.slash.fill" : "mic.fill"))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(!vm.canPublishAudio ? (vm.selfPending ? .orange : .secondary) : (vm.isMicMuted ? .orange : .green))
-
-                    Button { vm.networkSwitch() } label: { Image(systemName: "arrow.triangle.2.circlepath") }
-                        .buttonStyle(.bordered)
-                }
+            .pickerStyle(.segmented)
+            Picker("Transport", selection: $vm.transportMode) {
+                ForEach(TransportChoice.allCases) { Text($0.label).tag($0) }
             }
+            .pickerStyle(.segmented)
+            Button {
+                Task { await vm.joinCall() }
+            } label: {
+                Label(vm.isJoining ? "Joining…" : "Join Call", systemImage: "phone.fill")
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+            .disabled(vm.isJoining)
             if let err = vm.errorBanner {
                 Text(err).font(.caption).foregroundStyle(.red)
             }
+            Text("Browser: http://127.0.0.1:14546")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
+        .frame(maxWidth: 420)
+    }
+
+    private var callView: some View {
+        VStack(spacing: 12) {
+            statusHeader
+            participantsCard
+            chatCard
+            callDock
+        }
+    }
+
+    private var statusHeader: some View {
+        HStack(spacing: 8) {
+            Circle().fill(vm.fsmState.tint).frame(width: 9, height: 9)
+            Text(vm.statusPill).font(.caption.weight(.semibold).monospaced())
+            Spacer()
+            pill(vm.underruns == 0 ? "0 underruns" : "\(vm.underruns) underruns",
+                 vm.underruns == 0 ? .green : .orange)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
     }
 
     private var participantsCard: some View {
@@ -92,43 +107,76 @@ struct ContentView: View {
                 Spacer()
                 Text("\(vm.participants.count) online").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if vm.participants.isEmpty {
-                Text("No active participants").font(.subheadline).foregroundStyle(.secondary)
-            } else {
-                ForEach(vm.participants) { p in
-                    HStack(spacing: 10) {
-                        Text(String(p.name.prefix(1)).uppercased())
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(p.isAria ? .purple : (p.isSelf ? .blue : .teal))
-                            .frame(width: 32, height: 32)
-                            .background((p.isAria ? Color.purple : (p.isSelf ? .blue : .teal)).opacity(0.18), in: Circle())
-                            .overlay(Circle().stroke(p.isSpeaking ? .green : .clear, lineWidth: 2))
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 4) {
-                                Text(p.name).font(.subheadline.weight(.medium)).lineLimit(1)
-                                if p.isSelf { pill("You", .blue) }
-                                if p.isMuted { pill("muted", .orange) }
-                                if p.isPinned { pill("pin", .indigo) }
-                                if p.backstage { pill("back", .purple) }
-                            }
-                            Text("\(p.node) · \(p.transport) · g\(p.generation)\(p.rttMs.map { String(format: " · %.0fms", $0) } ?? "")")
-                                .font(.caption2.monospaced()).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(spacing: 8) {
+                    if vm.participants.isEmpty {
+                        Text("No active participants").font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(vm.participants) { p in
+                            participantRow(p)
                         }
-                        Spacer()
-                        if p.hasPendingPerm {
-                            Button("Approve") { Task { await vm.decidePerm(p.sessionId, approve: true) } }
-                                .buttonStyle(.borderedProminent).tint(.green).controlSize(.mini)
-                            Button("Deny") { Task { await vm.decidePerm(p.sessionId, approve: false) } }
-                                .buttonStyle(.bordered).tint(.red).controlSize(.mini)
-                        }
-                        Menu {
-                            Button(p.isMuted ? "Unmute" : "Mute") { Task { await vm.moderate(p.sessionId, p.isMuted ? "unmute" : "mute") } }
-                            Button(p.isPinned ? "Unpin" : "Pin") { Task { await vm.moderate(p.sessionId, p.isPinned ? "unpin" : "pin") } }
-                            Button(p.backstage ? "Stage" : "Backstage") { Task { await vm.moderate(p.sessionId, p.backstage ? "backstage_off" : "backstage_on") } }
-                            if !p.isSelf { Divider(); Button("Kick", role: .destructive) { Task { await vm.moderate(p.sessionId, "kick") } } }
-                        } label: { Image(systemName: "ellipsis.circle").foregroundStyle(.secondary) }
                     }
                 }
+            }
+            .frame(maxHeight: 195)
+        }
+    }
+
+    private func participantRow(_ p: CallParticipant) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text(String(p.name.prefix(1)).uppercased())
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(p.isAria ? .purple : (p.isSelf ? .blue : .teal))
+                    .frame(width: 34, height: 34)
+                    .background((p.isAria ? Color.purple : (p.isSelf ? .blue : .teal)).opacity(0.18), in: Circle())
+                    .overlay(Circle().stroke(p.isSpeaking ? .green : .clear, lineWidth: 2))
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(p.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                        if p.isSelf { pill("You", .blue) }
+                        if p.isAria { pill("Bot", .purple) }
+                        if p.isMuted { pill("muted", .orange) }
+                        if p.isPinned { pill("pin", .indigo) }
+                        if p.backstage { pill("back", .purple) }
+                    }
+                    Text("\(p.node) · \(p.transport) · g\(p.generation)\(p.rttMs.map { String(format: " · %.0fms", $0) } ?? "")")
+                        .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Menu {
+                    Button(p.isMuted ? "Unmute" : "Mute") { Task { await vm.moderate(p.sessionId, p.isMuted ? "unmute" : "mute") } }
+                    Button(p.isPinned ? "Unpin" : "Pin") { Task { await vm.moderate(p.sessionId, p.isPinned ? "unpin" : "pin") } }
+                    Button(p.backstage ? "Stage" : "Backstage") { Task { await vm.moderate(p.sessionId, p.backstage ? "backstage_off" : "backstage_on") } }
+                    let others = vm.nodes.filter { $0.id != p.node }
+                    if !others.isEmpty {
+                        Divider()
+                        Menu("Migrate to") {
+                            ForEach(others) { n in
+                                Button(n.id) {
+                                    let tr = p.transport == "WSS" ? "wss" : (p.transport == "TCP" ? "tcp" : "quic")
+                                    Task { await vm.migrate(sessionId: p.sessionId, to: n.id, transport: tr) }
+                                }
+                            }
+                        }
+                    }
+                    if !p.isSelf {
+                        Divider()
+                        Button("Kick", role: .destructive) { Task { await vm.moderate(p.sessionId, "kick") } }
+                    }
+                } label: { Image(systemName: "ellipsis.circle").foregroundStyle(.secondary) }
+            }
+            if p.hasPendingPerm {
+                HStack(spacing: 8) {
+                    Text("Hand raised").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                    Spacer()
+                    Button("Approve") { Task { await vm.decidePerm(p.sessionId, approve: true) } }
+                        .buttonStyle(.borderedProminent).tint(.green).controlSize(.mini)
+                    Button("Deny") { Task { await vm.decidePerm(p.sessionId, approve: false) } }
+                        .buttonStyle(.bordered).tint(.red).controlSize(.mini)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             }
         }
     }
@@ -140,41 +188,87 @@ struct ContentView: View {
                 Spacer()
                 if let rx = vm.lastReaction { pill(rx, .orange) }
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    if vm.chat.isEmpty {
-                        Text("Talk & chat with Web peers and Aria.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    ForEach(vm.chat) { m in
-                        VStack(alignment: m.kind == .selfUser ? .trailing : .leading, spacing: 2) {
-                            Text(m.author).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                            Text(m.text).font(.subheadline)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
-                                .background(m.kind == .selfUser ? Color.blue.opacity(0.18) : (m.kind == .aria ? Color.purple.opacity(0.16) : Color(.tertiarySystemGroupedBackground)),
-                                            in: RoundedRectangle(cornerRadius: 10))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if vm.chat.isEmpty {
+                            Text("Talk & chat with Web peers and Aria.").font(.caption).foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: .infinity, alignment: m.kind == .selfUser ? .trailing : .leading)
+                        ForEach(vm.chat) { m in
+                            VStack(alignment: m.kind == .selfUser ? .trailing : .leading, spacing: 2) {
+                                Text(m.author).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                Text(m.text).font(.subheadline)
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                                    .background(m.kind == .selfUser ? Color.blue.opacity(0.18) : (m.kind == .aria ? Color.purple.opacity(0.16) : Color(.tertiarySystemGroupedBackground)),
+                                                in: RoundedRectangle(cornerRadius: 10))
+                            }
+                            .id(m.id)
+                            .frame(maxWidth: .infinity, alignment: m.kind == .selfUser ? .trailing : .leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: .infinity)
+                .onChange(of: vm.chat.last?.id) { _, lastId in
+                    if let lastId {
+                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(lastId, anchor: .bottom) }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxHeight: .infinity)
             HStack(spacing: 8) {
                 TextField("Message Web & Aria…", text: $vm.chatDraft).textFieldStyle(.roundedBorder)
-                    .disabled(!vm.isActive).onSubmit { Task { await vm.sendChat() } }
+                    .onSubmit { Task { await vm.sendChat() } }
                 Button("Send") { Task { await vm.sendChat() } }
                     .buttonStyle(.borderedProminent).controlSize(.small)
-                    .disabled(!vm.isActive || vm.chatDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(vm.chatDraft.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             HStack(spacing: 6) {
                 ForEach(["🔥", "🎉", "👏"], id: \.self) { e in
-                    Button(e) { vm.sendReaction(e) }.buttonStyle(.bordered).controlSize(.small).disabled(!vm.isActive)
+                    Button(e) { vm.sendReaction(e) }.buttonStyle(.bordered).controlSize(.small)
                 }
                 Spacer()
                 if let st = vm.largeEvStatus { pill(st, st == "failed" ? .red : .green) }
                 Button("48 KiB") { Task { await vm.sendLarge48KiB() } }
-                    .buttonStyle(.bordered).controlSize(.small).disabled(!vm.isActive)
+                    .buttonStyle(.bordered).controlSize(.small)
             }
+        }
+    }
+
+    private var callDock: some View {
+        VStack(spacing: 6) {
+            if let err = vm.errorBanner {
+                Text(err).font(.caption).foregroundStyle(.red).lineLimit(2)
+            }
+            HStack(spacing: 10) {
+                Button { Task { await vm.toggleMic() } } label: {
+                    Label(!vm.canPublishAudio ? (vm.selfPending ? "Hand Raised" : "Raise Hand") : (vm.isMicMuted ? "Unmute" : "Mute"),
+                          systemImage: !vm.canPublishAudio ? (vm.selfPending ? "checkmark.circle.fill" : "hand.raised.fill") : (vm.isMicMuted ? "mic.slash.fill" : "mic.fill"))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(!vm.canPublishAudio ? (vm.selfPending ? .orange : .secondary) : (vm.isMicMuted ? .orange : .green))
+
+                Button { vm.toggleSpeaker() } label: {
+                    Image(systemName: vm.isSpeakerOn ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                }
+                .buttonStyle(.bordered)
+                .tint(vm.isSpeakerOn ? .green : .orange)
+                .accessibilityLabel(vm.isSpeakerOn ? "Speaker On" : "Speaker Off")
+
+                Button { vm.networkSwitch() } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Handover")
+
+                Button { Task { await vm.leaveCall() } } label: {
+                    Label("Leave", systemImage: "phone.down.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+            .padding(10)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
         }
     }
 

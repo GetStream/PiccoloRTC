@@ -26,16 +26,26 @@ fi
 export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
 export PATH="$JAVA_HOME/bin:$PATH"
 
-# Locate standalone Kotlin compiler (prefer KOTLINC, then PATH).
+# Locate standalone Kotlin compiler (prefer KOTLINC, then PATH, then Gradle's cached compiler jar).
 KOTLINC_CMD=()
 COMPILE_FLAGS=(-include-runtime -jvm-target 17 -d)
+RUNTIME_CP=""
 if [ -n "${KOTLINC:-}" ] && [ -x "$KOTLINC" ]; then
   KOTLINC_CMD=("$KOTLINC")
 elif command -v kotlinc >/dev/null 2>&1; then
   KOTLINC_CMD=("$(command -v kotlinc)")
 else
-  echo "error: kotlinc not found (set KOTLINC or install standalone Kotlin compiler)" >&2
-  exit 1
+  COMPILER_JAR="$(find "$HOME/.gradle/wrapper/dists" -name 'kotlin-compiler-embeddable-*.jar' 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [ -n "$COMPILER_JAR" ]; then
+    GRADLE_KOTLIN_LIB="$(dirname "$COMPILER_JAR")"
+    STDLIB_JAR="$(find "$GRADLE_KOTLIN_LIB" -maxdepth 1 -name 'kotlin-stdlib-*.jar' | head -n 1)"
+    KOTLINC_CMD=("$JAVA_BIN" -cp "$GRADLE_KOTLIN_LIB/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler)
+    COMPILE_FLAGS=(-no-stdlib -cp "$STDLIB_JAR" -jvm-target 17 -d)
+    RUNTIME_CP=":$STDLIB_JAR"
+  else
+    echo "error: kotlinc not found (set KOTLINC or install standalone Kotlin compiler)" >&2
+    exit 1
+  fi
 fi
 
 JNI_TARGET="$ROOT/target/android-jni-test"
@@ -50,9 +60,11 @@ SOURCES=(
   android/piccolo/src/main/kotlin/io/getstream/piccolo/AudioIO.kt
   android/piccolo/src/main/kotlin/io/getstream/piccolo/AudioTap.kt
   android/piccolo/src/main/kotlin/io/getstream/piccolo/NativeBridge.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/NetworkWatcher.kt
   android/piccolo/src/main/kotlin/io/getstream/piccolo/PiccoloClient.kt
   android/piccolo/src/main/kotlin/io/getstream/piccolo/FileAudio.kt
   android/piccolo/src/main/kotlin/io/getstream/piccolo/DeviceAudio.kt
+  android/piccolo/src/main/kotlin/io/getstream/piccolo/PiccoloCall.kt
 )
 while IFS= read -r f; do
   SOURCES+=("$f")
@@ -62,4 +74,4 @@ echo "==> Compiling Kotlin sources and jniTest suite..."
 "${KOTLINC_CMD[@]}" "${COMPILE_FLAGS[@]}" "$OUT_JAR" "${SOURCES[@]}"
 
 echo "==> Running PiccoloJniTest with -Xcheck:jni..."
-"$JAVA_BIN" -Xcheck:jni -Djava.library.path="$JNI_TARGET/debug" -cp "$OUT_JAR" io.getstream.piccolo.PiccoloJniTest
+"$JAVA_BIN" -Xcheck:jni -Djava.library.path="$JNI_TARGET/debug" -cp "${OUT_JAR}${RUNTIME_CP}" io.getstream.piccolo.PiccoloJniTest

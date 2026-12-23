@@ -45,6 +45,8 @@ class DeviceAudio @JvmOverloads constructor(
     @Volatile var tap: AudioTap? = null
     /** Capture sends silence; the tap is not called for the microphone. */
     @Volatile var inputMuted = false
+    /** Playout writes silence without interrupting jitter buffering or QST1 stats. */
+    @Volatile var outputMuted = false
     var onEvent: ((String, Map<String, Any?>) -> Unit)? = null
     val levels = AudioLevels()
 
@@ -365,6 +367,7 @@ class DeviceAudio @JvmOverloads constructor(
                 tap?.process(true, out, BLOCK)
                 levels.out(out, BLOCK)
                 renderCallbacks++
+                if (outputMuted) out.fill(0f, 0, BLOCK)
                 val w = t.write(out, 0, BLOCK, AudioTrack.WRITE_BLOCKING)
                 if (w < 0) {
                     if (w == AudioTrack.ERROR_DEAD_OBJECT) {

@@ -8,6 +8,12 @@ let snakeDecoder: JSONDecoder = {
     return d
 }()
 
+enum RoleChoice: String, CaseIterable, Identifiable, Sendable {
+    case speaker, listener
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+}
+
 enum TransportChoice: String, CaseIterable, Identifiable, Sendable {
     case auto, quic, tcp, wss
     var id: String { rawValue }

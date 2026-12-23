@@ -137,7 +137,7 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
     if (p === "/favicon.ico") { res.writeHead(204); res.end(); return; }
     if (p === "/" || p === "/index.html") { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }); res.end(fs.readFileSync(path.join(__dirname, "index.html"))); return; }
     if (p === "/styles.css") { res.writeHead(200, { "Content-Type": "text/css; charset=utf-8", "Cache-Control": "no-store" }); res.end(fs.readFileSync(path.join(__dirname, "styles.css"))); return; }
-    if (p === "/app.ts" || p === "/audio.ts") { serveTS(res, path.join(__dirname, p.slice(1))); return; }
+    if (p === "/app.ts") { serveTS(res, path.join(__dirname, "app.ts")); return; }
     if (p.startsWith("/ts/src/") && p.endsWith(".ts")) {
       const full = path.join(tsSrcDir, path.normalize(p.slice("/ts/src/".length)));
       if (!full.startsWith(tsSrcDir + path.sep) || !fs.existsSync(full)) { res.writeHead(404); res.end("not found"); return; }

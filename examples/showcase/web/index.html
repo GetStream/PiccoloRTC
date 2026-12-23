@@ -11,42 +11,53 @@
       <div class="brand">
         <span class="dot idle" id="state-dot" aria-hidden="true"></span>
         <h1>PiccoloRTC Web</h1>
-        <span class="pill" id="conn-pill">idle</span>
+        <span class="pill mono tabular" id="conn-pill">idle</span>
         <span class="pill subtle mono tabular" id="continuity-pill">0 pkt · 0 gaps · 0 dup</span>
       </div>
       <div class="join-bar">
         <input id="name-input" type="text" placeholder="Display name" aria-label="Display name" />
+        <div class="segmented" id="role-toggle" role="group" aria-label="Join role">
+          <button class="role-btn active" data-role="speaker" type="button">Speaker</button>
+          <button class="role-btn" data-role="listener" type="button">Listener</button>
+        </div>
         <button id="join-btn" class="primary" type="button">Join Call</button>
       </div>
     </header>
 
     <main class="workspace">
       <div class="stage">
-        <section class="card controls-strip" aria-label="Call controls">
-          <div class="controls-row">
-            <button id="speaker-btn" class="toggle active" type="button" aria-pressed="true">Speaker On</button>
-            <button id="mic-btn" type="button" disabled>Request Mic</button>
-            <button id="mute-btn" type="button" hidden>Mute</button>
-            <button id="net-switch-btn" type="button" disabled title="Trigger make-before-break handover via networkChanged()">Network Switch</button>
-          </div>
-          <div class="inline-meter" role="meter" aria-label="Downlink audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-            <div id="rx-meter" class="meter-fill"></div>
-          </div>
-        </section>
-
-        <section class="card" aria-labelledby="participants-heading">
+        <section class="card stage-card" aria-labelledby="participants-heading">
           <div class="card-head">
             <h2 id="participants-heading">Participants</h2>
             <span class="pill subtle tabular" id="participant-count">0 online</span>
           </div>
-          <div id="participants-list" class="stack">
+          <div id="participants-list" class="tile-grid">
             <div class="empty">Connecting to SFU cluster…</div>
           </div>
         </section>
 
+        <section class="dock" aria-label="Call controls">
+          <button id="mic-btn" class="dock-btn" type="button" disabled>
+            <span class="tx-dot" id="tx-dot" aria-hidden="true"></span>
+            <span id="mic-label">Mic</span>
+          </button>
+          <button id="tone-btn" class="dock-btn" type="button" disabled title="Publish a soft pulsed Opus chime (no mic required)">Test Tone</button>
+          <button id="mute-btn" class="dock-btn" type="button" hidden>Mute</button>
+          <div class="dock-speaker">
+            <button id="speaker-btn" class="dock-btn active" type="button" aria-pressed="true">Speaker On</button>
+            <div class="inline-meter" role="meter" aria-label="Downlink audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="rx-meter" class="meter-fill"></div>
+            </div>
+          </div>
+          <button id="net-switch-btn" class="dock-btn" type="button" disabled title="Trigger make-before-break handover via networkChanged()">Handover</button>
+        </section>
+
         <section class="card" aria-labelledby="cluster-heading">
           <div class="card-head">
-            <h2 id="cluster-heading">SFU Cluster</h2>
+            <div class="row">
+              <h2 id="cluster-heading">SFU Cluster</h2>
+              <span class="pill subtle mono tabular" id="cluster-stats">0 prewarm · 0 mig · 0 dedup</span>
+            </div>
             <div class="segmented" role="group" aria-label="Cluster quality override">
               <button class="q-btn" data-level="" type="button" disabled>Auto</button>
               <button class="q-btn" data-level="excellent" type="button" disabled>Excellent</button>
@@ -66,10 +77,10 @@
             <span class="pill aria mono" id="reaction-echo" hidden></span>
           </div>
           <div id="chat-feed" class="chat-feed" aria-live="polite">
-            <div class="empty">Say hello to Aria or send a reaction.</div>
+            <div class="empty">Join as Speaker to talk, or chat with Aria &amp; iOS.</div>
           </div>
           <form id="chat-form" class="chat-form">
-            <input id="chat-input" type="text" placeholder="Message Aria…" aria-label="Message Aria" disabled />
+            <input id="chat-input" type="text" placeholder="Message Aria &amp; peers…" aria-label="Message Aria" disabled />
             <button id="chat-btn" class="primary" type="submit" disabled>Send</button>
           </form>
           <div class="events-bar">

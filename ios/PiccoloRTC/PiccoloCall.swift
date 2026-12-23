@@ -1,0 +1,555 @@
+import AVFoundation
+import Foundation
+import os
+
+/// Pluggable audio engine boundary for `PiccoloCall`.
+public protocol PiccoloAudioAdapter: AnyObject, Sendable {
+    func setMuted(_ muted: Bool)
+    func setDTX(_ enabled: Bool)
+    func setSpeakerEnabled(_ enabled: Bool)
+    func setSpeakerRoute(_ speaker: Bool)
+    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws
+    func stop()
+    func enqueueInboundRTP(_ pkt: InboundRTPPacket)
+    func qst1Snapshot() -> ([RxStats], AudioHealth)
+}
+
+/// Default `PiccoloAudioAdapter` backed by PiccoloRTC's bundled `libopus` `AudioEngine`.
+public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
+    public let engine: AudioEngine
+
+    public init(engine: AudioEngine = AudioEngine()) {
+        self.engine = engine
+    }
+
+    public func setMuted(_ muted: Bool) { engine.setMuted(muted) }
+    public func setDTX(_ enabled: Bool) { engine.setDTX(enabled) }
+    public func setSpeakerEnabled(_ enabled: Bool) { engine.setSpeakerEnabled(enabled) }
+    public func setSpeakerRoute(_ speaker: Bool) { engine.setSpeakerRoute(speaker) }
+    public func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
+        try engine.start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
+    }
+    public func stop() { engine.stop() }
+    public func enqueueInboundRTP(_ pkt: InboundRTPPacket) { engine.enqueueInboundRTP(pkt) }
+    public func qst1Snapshot() -> ([RxStats], AudioHealth) { engine.qst1Snapshot() }
+}
+
+/// Simplified auth configuration for `PiccoloCall`.
+public enum PiccoloAuth: Sendable {
+    case token(Data)
+    case json([String: String])
+    case custom(@Sendable (_ reason: String) async throws -> Data?)
+
+    func resolve(reason: String) async -> Data? {
+        switch self {
+        case let .token(data):
+            return data
+        case let .json(dict):
+            return try? JSONSerialization.data(withJSONObject: dict)
+        case let .custom(provider):
+            return try? await provider(reason)
+        }
+    }
+
+    /// Encodes a dictionary with arbitrary JSON-serializable values into `.token(Data)`.
+    public static func identity(_ object: [String: Any]) throws -> PiccoloAuth {
+        .token(try JSONSerialization.data(withJSONObject: object))
+    }
+}
+
+/// Automatic remote audio subscription policy applied whenever `.callState` updates.
+public enum AutoSubscribePolicy: Sendable {
+    case all
+    case none
+    case filter(@Sendable (Participant) -> Bool)
+}
+
+/// Namespaced audio controller exposed at `call.audio`.
+/// Structured so a future `call.video` controller drops in as an exact sibling.
+public final class PiccoloAudioController: @unchecked Sendable {
+    public let adapter: PiccoloAudioAdapter
+
+    private let client: PiccoloClient
+    private let config: PiccoloCall.AudioConfig
+    private var lock = os_unfair_lock()
+    private var _canPublish = false
+    private var _isMuted: Bool
+    private var _isSpeakerEnabled: Bool
+    private var _isRunning = false
+    private var _isPublished = false
+    private var _playedMs: UInt32 = 0
+    private var _underruns: UInt32 = 0
+    private var _localSSRC: UInt32 = .random(in: 1...UInt32.max)
+
+    init(client: PiccoloClient, config: PiccoloCall.AudioConfig, adapter: PiccoloAudioAdapter) {
+        self.client = client
+        self.config = config
+        self.adapter = adapter
+        self._isMuted = config.startMuted
+        self._isSpeakerEnabled = config.speakerEnabled
+
+        adapter.setDTX(config.dtx)
+        adapter.setMuted(true)
+        adapter.setSpeakerEnabled(config.speakerEnabled)
+    }
+
+    public var canPublish: Bool { withLock { _canPublish } }
+    public var isMuted: Bool { withLock { _isMuted } }
+    public var isSpeakerEnabled: Bool { withLock { _isSpeakerEnabled } }
+    public var playedMs: UInt32 { withLock { _playedMs } }
+    public var underruns: UInt32 { withLock { _underruns } }
+
+    public func setMuted(_ muted: Bool) async {
+        let (shouldUpdateTrack, allowed) = withLock { () -> (Bool, Bool) in
+            _isMuted = muted
+            return (_isPublished, _canPublish)
+        }
+        adapter.setMuted(muted || !allowed)
+        if shouldUpdateTrack {
+            try? await client.setMuted(trackID: config.trackID, muted: muted)
+        }
+    }
+
+    public func setSpeaker(_ enabled: Bool) {
+        withLock { _isSpeakerEnabled = enabled }
+        adapter.setSpeakerEnabled(enabled)
+    }
+
+    public func setSpeakerRoute(_ speaker: Bool) {
+        adapter.setSpeakerRoute(speaker)
+    }
+
+    // MARK: - Internal lifecycle
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return body()
+    }
+
+    func resetForJoin() {
+        withLock {
+            _isPublished = false
+            _canPublish = false
+            _playedMs = 0
+            _underruns = 0
+            _localSSRC = .random(in: 1...UInt32.max)
+        }
+    }
+
+    func stopAndReset() {
+        adapter.stop()
+        withLock {
+            _isRunning = false
+            _isPublished = false
+            _canPublish = false
+        }
+    }
+
+    func applyGrants(_ g: CallGrants) async {
+        let (becameAllowed, muted) = withLock { () -> (Bool, Bool) in
+            let prev = _canPublish
+            _canPublish = g.canPublishAudio
+            if !g.canPublishAudio {
+                _isPublished = false
+            }
+            return (g.canPublishAudio && !prev, _isMuted)
+        }
+        if !g.canPublishAudio {
+            adapter.setMuted(true)
+        } else if becameAllowed {
+            adapter.setMuted(muted)
+            await ensureStartedAndPublished()
+        }
+    }
+
+    func applyRemoteMute(_ rm: RemoteMute) {
+        guard rm.trackID == config.trackID || rm.trackID == 0 else { return }
+        withLock {
+            _isMuted = true
+            if rm.reason == 1 { _isPublished = false }
+        }
+        adapter.setMuted(true)
+    }
+
+    func recordStats(playedMs: UInt32, underruns: UInt32) {
+        withLock {
+            _playedMs = playedMs
+            _underruns = underruns
+        }
+    }
+
+    func ensureStartedAndPublished() async {
+        let (running, ssrc, muted, allowed) = withLock { (_isRunning, _localSSRC, _isMuted, _canPublish) }
+        if !running {
+            #if os(iOS)
+            let ok = await AVAudioApplication.requestRecordPermission()
+            guard ok else { return }
+            #endif
+            let cli = client
+            if (try? adapter.start(ssrc: ssrc, payloadType: config.payloadType) { _ = cli.sendRTP($0) }) != nil {
+                adapter.setMuted(muted || !allowed)
+                withLock { _isRunning = true }
+            }
+        }
+        guard config.autoPublishWhenGranted else { return }
+        let shouldPublish = withLock { _canPublish && !_isPublished }
+        guard shouldPublish else { return }
+        let spec = TrackSpec(
+            trackID: config.trackID,
+            trackType: .audio,
+            muted: isMuted,
+            paused: false,
+            codec: .opus,
+            payloadType: UInt32(config.payloadType),
+            clockRate: 48_000,
+            channels: 1,
+            dtx: config.dtx,
+            ssrc: ssrc
+        )
+        if (try? await client.publish(tracks: [spec])) != nil {
+            withLock { _isPublished = true }
+        }
+    }
+}
+
+private final class SendableDecoder: @unchecked Sendable {
+    private let decoder: JSONDecoder
+    private var lock = os_unfair_lock()
+
+    init(_ decoder: JSONDecoder) {
+        self.decoder = decoder
+    }
+
+    func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return try? decoder.decode(type, from: data)
+    }
+}
+
+/// High-level, audio-first, video-ready call facade over `PiccoloClient` and `AudioEngine`.
+///
+/// Keeps call lifecycle, identity/state, unified custom signaling (`send`, `sendUnreliable`,
+/// `onEvent`), and `networkChanged()` on `PiccoloCall`, while scoping all audio controls to
+/// `call.audio`. Full low-level access remains available via `call.client` and `call.audio.adapter`.
+public final class PiccoloCall: @unchecked Sendable {
+    public struct AudioConfig: Sendable {
+        public var trackID: UInt32
+        public var payloadType: UInt8
+        public var dtx: Bool
+        public var startMuted: Bool
+        public var speakerEnabled: Bool
+        public var autoPublishWhenGranted: Bool
+
+        public init(
+            trackID: UInt32 = 1,
+            payloadType: UInt8 = 96,
+            dtx: Bool = true,
+            startMuted: Bool = false,
+            speakerEnabled: Bool = true,
+            autoPublishWhenGranted: Bool = true
+        ) {
+            self.trackID = trackID
+            self.payloadType = payloadType
+            self.dtx = dtx
+            self.startMuted = startMuted
+            self.speakerEnabled = speakerEnabled
+            self.autoPublishWhenGranted = autoPublishWhenGranted
+        }
+    }
+
+    public struct Config: Sendable {
+        public var options: ClientOptions
+        public var auth: PiccoloAuth
+        public var audio: AudioConfig
+        public var autoSubscribe: AutoSubscribePolicy
+        public var statsInterval: Duration?
+        public var watchNetwork: Bool
+
+        public init(
+            options: ClientOptions = ClientOptions(),
+            auth: PiccoloAuth,
+            audio: AudioConfig = AudioConfig(),
+            autoSubscribe: AutoSubscribePolicy = .all,
+            statsInterval: Duration? = .seconds(1),
+            watchNetwork: Bool = true
+        ) {
+            self.options = options
+            self.auth = auth
+            self.audio = audio
+            self.autoSubscribe = autoSubscribe
+            self.statsInterval = statsInterval
+            self.watchNetwork = watchNetwork
+        }
+    }
+
+    public let client: PiccoloClient
+    public let audio: PiccoloAudioController
+    public let events: AsyncStream<CallEvent>
+
+    private let config: Config
+    private let continuation: AsyncStream<CallEvent>.Continuation
+    private let watcher: NetworkWatcher?
+
+    private struct EventHandlerEntry: Sendable {
+        let id: UUID
+        let fn: @Sendable (Data) -> Void
+    }
+
+    private var lock = os_unfair_lock()
+    private var eventTask: Task<Void, Never>?
+    private var statsTask: Task<Void, Never>?
+    private var customHandlers: [String: [EventHandlerEntry]] = [:]
+    private var _sessionID = ""
+    private var _selfParticipantID: UInt32 = 0
+    private var _qst1Seq: UInt64 = 0
+    private var _subscribedSessions: [String] = []
+    private var _isLeaving = false
+
+    public init(config: Config, audio: PiccoloAudioAdapter = DefaultAudioAdapter()) throws {
+        self.config = config
+
+        var cont: AsyncStream<CallEvent>.Continuation!
+        self.events = AsyncStream { cont = $0 }
+        self.continuation = cont
+
+        let auth = config.auth
+        let cbs = ClientCallbacks(
+            onInboundRTP: { [audio] pkt in audio.enqueueInboundRTP(pkt) },
+            tokenProvider: { reason, done in
+                Task {
+                    let tok = await auth.resolve(reason: reason)
+                    done(tok)
+                }
+            }
+        )
+        let client = try PiccoloClient(options: config.options, callbacks: cbs)
+        self.client = client
+        self.audio = PiccoloAudioController(client: client, config: config.audio, adapter: audio)
+        self.watcher = config.watchNetwork ? NetworkWatcher(client: client, observeForeground: true) : nil
+        startEventBridge()
+    }
+
+    deinit {
+        eventTask?.cancel()
+        statsTask?.cancel()
+        watcher?.stop()
+        continuation.finish()
+    }
+
+    public var state: ConnectionState { client.state }
+    public var generation: UInt32 { client.generation }
+    public var capabilities: TransportCapabilities { client.capabilities }
+
+    public var sessionID: String { withLock { _sessionID } }
+    public var selfParticipantID: UInt32 { withLock { _selfParticipantID } }
+
+    public func join(url: String, callCID: String) async throws {
+        let initialToken = await config.auth.resolve(reason: "join") ?? Data()
+        withLock {
+            _isLeaving = false
+            _subscribedSessions = []
+            _qst1Seq = 0
+        }
+        audio.resetForJoin()
+        watcher?.start()
+        do {
+            try await client.join(url: url, callCID: callCID, token: initialToken)
+            startStatsLoop()
+        } catch {
+            watcher?.stop()
+            throw error
+        }
+    }
+
+    public func leave() async {
+        let shouldSendFinal = withLock { () -> Bool in
+            if _isLeaving { return false }
+            _isLeaving = true
+            return true
+        }
+        statsTask?.cancel()
+        statsTask = nil
+        if shouldSendFinal {
+            let seq = withLock { () -> UInt64 in
+                _qst1Seq &+= 1
+                return _qst1Seq
+            }
+            let (tracks, health) = audio.adapter.qst1Snapshot()
+            _ = client.sendStats(seq: seq, isFinal: true, tracks: tracks, health: health)
+        }
+        audio.stopAndReset()
+        watcher?.stop()
+        await client.leave()
+        withLock {
+            _sessionID = ""
+            _selfParticipantID = 0
+            _subscribedSessions = []
+        }
+    }
+
+    public func networkChanged() {
+        client.networkChanged()
+    }
+
+    public func send(_ name: String, data: Data = Data()) async throws {
+        try await client.sendEvent(name: name, data: data)
+    }
+
+    public func send<T: Encodable>(_ name: String, value: T, encoder: JSONEncoder = JSONEncoder()) async throws {
+        try await send(name, data: try encoder.encode(value))
+    }
+
+    public func send(_ name: String, json: [String: Any]) async throws {
+        try await send(name, data: try JSONSerialization.data(withJSONObject: json))
+    }
+
+    @discardableResult
+    public func sendUnreliable(_ name: String, data: Data = Data()) -> Bool {
+        client.sendUnreliableEvent(name: name, data: data) == .accepted
+    }
+
+    @discardableResult
+    public func sendUnreliable<T: Encodable>(_ name: String, value: T, encoder: JSONEncoder = JSONEncoder()) throws -> Bool {
+        sendUnreliable(name, data: try encoder.encode(value))
+    }
+
+    @discardableResult
+    public func sendUnreliable(_ name: String, json: [String: Any]) throws -> Bool {
+        sendUnreliable(name, data: try JSONSerialization.data(withJSONObject: json))
+    }
+
+    @discardableResult
+    public func onEvent(_ name: String, handler: @escaping @Sendable (Data) -> Void) -> @Sendable () -> Void {
+        let id = UUID()
+        withLock {
+            customHandlers[name, default: []].append(EventHandlerEntry(id: id, fn: handler))
+        }
+        return { [weak self] in
+            guard let self else { return }
+            self.withLock {
+                guard var list = self.customHandlers[name] else { return }
+                list.removeAll { $0.id == id }
+                if list.isEmpty {
+                    self.customHandlers.removeValue(forKey: name)
+                } else {
+                    self.customHandlers[name] = list
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func onEvent<T: Decodable>(
+        _ name: String,
+        as type: T.Type,
+        decoder: JSONDecoder = JSONDecoder(),
+        handler: @escaping @Sendable (T) -> Void
+    ) -> @Sendable () -> Void {
+        let box = SendableDecoder(decoder)
+        return onEvent(name) { data in
+            guard let decoded = box.decode(T.self, from: data) else { return }
+            handler(decoded)
+        }
+    }
+
+    // MARK: - Internal lifecycle
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return body()
+    }
+
+    private func startEventBridge() {
+        let stream = client.events
+        eventTask = Task { [weak self] in
+            for await ev in stream {
+                guard let self else { break }
+                await self.handle(ev)
+                self.continuation.yield(ev)
+            }
+            self?.continuation.finish()
+        }
+    }
+
+    /// Dispatches a `CallEvent` through call state, audio controls, and custom event handlers.
+    func handle(_ ev: CallEvent) async {
+        switch ev {
+        case let .attached(info):
+            withLock {
+                _sessionID = info.sessionID
+                _selfParticipantID = info.selfParticipantID
+            }
+            await audio.ensureStartedAndPublished()
+        case let .callState(cs):
+            await reconcileSubscriptions(cs)
+        case let .grantsChanged(g):
+            await audio.applyGrants(g)
+        case let .remoteMuted(rm):
+            audio.applyRemoteMute(rm)
+        case let .customEvent(name, data):
+            let handlers = withLock { customHandlers[name] ?? [] }
+            for entry in handlers { entry.fn(data) }
+        case .closed:
+            statsTask?.cancel()
+            statsTask = nil
+            audio.stopAndReset()
+            watcher?.stop()
+            withLock {
+                _sessionID = ""
+                _selfParticipantID = 0
+                _subscribedSessions = []
+            }
+        case .stateChanged, .error:
+            break
+        }
+    }
+
+    private func reconcileSubscriptions(_ state: CallState) async {
+        let selfPID = selfParticipantID
+        let wanted: [String]
+        switch config.autoSubscribe {
+        case .none:
+            return
+        case .all:
+            wanted = state.participants
+                .filter { $0.participantID != selfPID && !$0.sessionID.isEmpty }
+                .map(\.sessionID)
+                .sorted()
+        case let .filter(pred):
+            wanted = state.participants
+                .filter { $0.participantID != selfPID && !$0.sessionID.isEmpty && pred($0) }
+                .map(\.sessionID)
+                .sorted()
+        }
+        let changed = withLock { () -> Bool in
+            if _subscribedSessions == wanted { return false }
+            _subscribedSessions = wanted
+            return true
+        }
+        guard changed else { return }
+        try? await client.subscribe(subscriptions: wanted.map { Subscription(target: .session(id: $0, trackType: .audio)) })
+    }
+
+    private func startStatsLoop() {
+        statsTask?.cancel()
+        guard let interval = config.statsInterval else { return }
+        statsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self, self.client.state == .attached else { continue }
+                let seq = self.withLock { () -> UInt64 in
+                    self._qst1Seq &+= 1
+                    return self._qst1Seq
+                }
+                let (tracks, health) = self.audio.adapter.qst1Snapshot()
+                _ = self.client.sendStats(seq: seq, isFinal: false, tracks: tracks, health: health)
+                let played = tracks.reduce(0) { max($0, $1.playedMs) }
+                let drops = tracks.reduce(0) { $0 &+ $1.underruns }
+                self.audio.recordStats(playedMs: played, underruns: drops)
+            }
+        }
+    }
+}

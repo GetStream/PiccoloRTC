@@ -368,6 +368,7 @@ public final class AudioEngine: @unchecked Sendable {
     var interrupted = false
     var pendingConfigChange = false
     private var muted = false
+    private var speakerEnabled = true
     var sessionActivated = false
     #if os(iOS)
     var activateSession: () throws -> Void = {
@@ -441,6 +442,25 @@ public final class AudioEngine: @unchecked Sendable {
 
     public func setMuted(_ muted: Bool) {
         workQueue.async { self.muted = muted }
+    }
+
+    /// Mutes or unmutes decoded playout without tearing down the audio session or jitter buffers.
+    public func setSpeakerEnabled(_ enabled: Bool) {
+        workQueue.async {
+            self.speakerEnabled = enabled
+            self.engine.mainMixerNode.outputVolume = enabled ? 1.0 : 0.0
+        }
+    }
+
+    /// Overrides the iOS output route (`.speaker` vs system default/earpiece) when this engine
+    /// manages `AVAudioSession`.
+    public func setSpeakerRoute(_ speaker: Bool) {
+        #if os(iOS)
+        workQueue.async {
+            guard self.managesAudioSession else { return }
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .speaker : .none)
+        }
+        #endif
     }
 
     public func setBitrate(_ bitrateBps: Int32) {
@@ -601,6 +621,7 @@ public final class AudioEngine: @unchecked Sendable {
         self.sourceNode = node
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: monoFormat)
+        engine.mainMixerNode.outputVolume = speakerEnabled ? 1.0 : 0.0
 
         // Coalescing wakeup from real-time tap -> workQueue (zero tap allocations or async closures).
         let sig = DispatchSource.makeUserDataAddSource(queue: workQueue)

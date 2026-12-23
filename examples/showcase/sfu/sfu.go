@@ -292,7 +292,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 		sessionID: sid, participantID: h.nextParticipantID, userID: userID, name: name,
 		roles: roles, custom: custom, joinedAtOffset: joinedOffset,
 		nodeID: node.id, transport: ac.transport, generation: att.Generation,
-		canPublishAudio: userID == "aria", inbound: make(map[uint32]*piccolopb.InboundTrack), conn: ac,
+		canPublishAudio: userID == "aria" || slices.Contains(roles, "host") || slices.Contains(roles, "speaker"), inbound: make(map[uint32]*piccolopb.InboundTrack), conn: ac,
 	}
 	sess.resumeToken = h.issueResumeToken(sid)
 	h.sessions[sid] = sess
@@ -529,6 +529,14 @@ func (h *Hub) removeSessionLocked(sess *Session) {
 	sess.drainingConn, sess.closed, sess.conn = nil, true, nil
 	delete(h.sessions, sess.sessionID)
 	delete(h.pendingPermissions, sess.sessionID)
+	prefix := sess.sessionID + ":"
+	for _, node := range h.nodes {
+		for k := range node.replicatedTracks {
+			if strings.HasPrefix(k, prefix) {
+				delete(node.replicatedTracks, k)
+			}
+		}
+	}
 	pinsChanged := false
 	if idx := slices.Index(h.pins, sess.participantID); idx >= 0 {
 		h.pins, pinsChanged = slices.Delete(h.pins, idx, idx+1), true
