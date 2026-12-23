@@ -273,7 +273,7 @@ impl ClientInner {
                     break None;
                 }
                 Err(SignalError::Closed(CloseCode::ResumeExpired))
-                    if !use_fresh && self.cfg.tokens.is_some() =>
+                    if !use_fresh && allow_fresh_on_unauth && self.cfg.tokens.is_some() =>
                 {
                     resume_expired = true;
                     use_fresh = true;
@@ -566,7 +566,7 @@ impl ClientInner {
         seed: Option<ReconnectSeed>,
     ) {
         let mut entrypoint_resume_tok = lock_mu(&self.mu).resume_token.clone();
-        let (mut primary_resume_tok, mut resume_expired_on_primary, target_use_fresh) = match seed {
+        let (mut primary_resume_tok, resume_expired_on_target, target_use_fresh) = match seed {
             Some(s) => (
                 s.target_resume_tok,
                 s.resume_expired_on_target,
@@ -578,8 +578,6 @@ impl ClientInner {
                 false,
             ),
         };
-        let mut primary_unauth_rejected =
-            initial_code == CloseCode::Unauthorized && !primary_allow_fresh_on_unauth;
         let entrypoint_url = self.cfg.url.clone();
         let has_distinct_entrypoint = primary_url != entrypoint_url;
         let mut primary_failures = 0usize;
@@ -588,13 +586,15 @@ impl ClientInner {
 
         let mut need_fresh = target_use_fresh
             || match initial_code {
-                CloseCode::Unauthorized => primary_allow_fresh_on_unauth,
+                CloseCode::Unauthorized | CloseCode::ResumeExpired => primary_allow_fresh_on_unauth,
                 code => action_for_close_code(code) == CloseAction::RefreshToken,
             }
             || primary_resume_tok.is_empty();
-        if (initial_code == CloseCode::Unauthorized || primary_resume_tok.is_empty())
+        if (initial_code == CloseCode::Unauthorized
+            || initial_code == CloseCode::ResumeExpired
+            || resume_expired_on_target
+            || primary_resume_tok.is_empty())
             && !primary_allow_fresh_on_unauth
-            && (!resume_expired_on_primary || primary_unauth_rejected)
             && has_distinct_entrypoint
         {
             try_entrypoint = true;
@@ -617,8 +617,7 @@ impl ClientInner {
             }
 
             let mut on_entrypoint = has_distinct_entrypoint && try_entrypoint;
-            let primary_allows_fresh = primary_allow_fresh_on_unauth
-                || (resume_expired_on_primary && !primary_unauth_rejected);
+            let primary_allows_fresh = primary_allow_fresh_on_unauth;
             // Recheck destination authorization before EVERY fresh Join: never
             // forward a fresh JWT to an unapproved/rejected cross-host target.
             if need_fresh && !on_entrypoint && !primary_allows_fresh {
@@ -674,11 +673,9 @@ impl ClientInner {
                             return;
                         }
                         CloseAction::RefreshToken => {
-                            if code == CloseCode::ResumeExpired && !on_entrypoint {
-                                resume_expired_on_primary = true;
-                            }
-                            if code == CloseCode::Unauthorized && !allow_fresh_on_unauth {
-                                primary_unauth_rejected = true;
+                            if matches!(code, CloseCode::Unauthorized | CloseCode::ResumeExpired)
+                                && !allow_fresh_on_unauth
+                            {
                                 // Do not forward a fresh JWT to an unapproved cross-host target;
                                 // advance so fallback reaches the original entrypoint.
                                 if has_distinct_entrypoint {
@@ -750,7 +747,6 @@ impl ClientInner {
                     return;
                 }
                 Err(SignalError::Closed(CloseCode::Unauthorized)) if !allow_fresh_on_unauth => {
-                    primary_unauth_rejected = true;
                     {
                         let mut st = lock_mu(&self.mu);
                         Self::transition_locked(&mut st, ClientState::Reconnecting);

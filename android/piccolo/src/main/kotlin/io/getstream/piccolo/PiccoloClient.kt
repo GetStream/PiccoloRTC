@@ -6,6 +6,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -851,6 +852,21 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             return 0
         }
         return NativeBridge.nativePullRender(h, out, n)
+    }
+
+    internal fun pushCaptureDirect(buf: ByteBuffer, n: Int): Int {
+        val h = handle
+        return if (h != 0L) NativeBridge.nativePushCaptureDirect(h, buf, n) else 0
+    }
+
+    internal fun pullRenderDirect(buf: ByteBuffer, n: Int): Int {
+        val h = handle
+        if (h == 0L) {
+            val limit = minOf(n * 4, buf.capacity())
+            for (i in 0 until limit step 4) buf.putFloat(i, 0f)
+            return 0
+        }
+        return NativeBridge.nativePullRenderDirect(h, buf, n)
     }
 
     /** Send one raw RTP packet on Flow 0 (QUIC datagram or TCP/WSS tunnel). */

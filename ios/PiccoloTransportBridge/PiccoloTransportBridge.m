@@ -194,11 +194,11 @@ size_t PiccoloFloatRingWrite(PiccoloFloatRing *ring,
     }
     uint64_t w = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
     uint64_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
-    uint64_t used = w - r;
-    if (used >= ring->capacity) {
+    if (w < r || (w - r) >= ring->capacity) {
         atomic_fetch_add_explicit(&ring->overflow_count, 1, memory_order_relaxed);
         return 0;
     }
+    uint64_t used = w - r;
     size_t avail = ring->capacity - (size_t)used;
     size_t toWrite = count < avail ? count : avail;
     if (toWrite < count) {
@@ -231,10 +231,10 @@ size_t PiccoloFloatRingRead(PiccoloFloatRing *ring, float *dst, size_t count) {
     }
     uint64_t r = atomic_load_explicit(&ring->read_idx, memory_order_relaxed);
     uint64_t w = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
-    uint64_t avail = w - r;
-    if (avail == 0) {
+    if (w <= r) {
         return 0;
     }
+    uint64_t avail = w - r;
     size_t toRead = count < (size_t)avail ? count : (size_t)avail;
     size_t ri = (size_t)r & ring->mask;
     size_t first = ring->capacity - ri;

@@ -16,6 +16,7 @@ import {
 import { encodeVarintFrame, VarintFrameReader } from "../wire.ts";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_PING_PONG_PER_SEC = 16;
 
 export interface NodeConnectorOptions {
   /** `"auto"` tries TLS/TCP (`ALPN: stream-sfu-v2`) then pinned-CA binary WSS (`/signal/v2`). */
@@ -397,6 +398,8 @@ export class NodeConnector implements Connector {
 
     const decoder = new WsFrameDecoder();
     let closed = false;
+    let ctrlWindowStart = Date.now();
+    let ctrlWindowCount = 0;
     const emitClose = (err?: Error): void => {
       if (closed) return;
       closed = true;
@@ -420,16 +423,25 @@ export class NodeConnector implements Connector {
     };
     const link = new MediaTunnelLink(channel);
     const handleChunk = (chunk: Buffer): void => {
+      if (closed) return;
       try {
         decoder.push(chunk);
-        while (true) {
+        while (!closed) {
           const f = decoder.next();
           if (!f) break;
           if (f.opcode === 0x2) {
             if (!f.fin) throw new PiccoloError("protocol", "fragmented ws frames unsupported");
             channel.onMessage?.(f.payload);
-          } else if (f.opcode === 0x9) {
-            if (!socket.destroyed && socket.writable) {
+          } else if (f.opcode === 0x9 || f.opcode === 0xa) {
+            const now = Date.now();
+            if (now < ctrlWindowStart || now - ctrlWindowStart >= 1_000) {
+              ctrlWindowStart = now;
+              ctrlWindowCount = 0;
+            }
+            if (++ctrlWindowCount > MAX_WS_PING_PONG_PER_SEC) {
+              throw new PiccoloError("protocol", "ws ping/pong rate limit exceeded");
+            }
+            if (f.opcode === 0x9 && !socket.destroyed && socket.writable) {
               socket.write(encodeClientWsFrame(0xa, f.payload), () => {});
             }
           } else if (f.opcode === 0x8) {

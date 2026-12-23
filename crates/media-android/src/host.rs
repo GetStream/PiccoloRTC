@@ -551,6 +551,8 @@ impl Listener for HostListener {
 // Generation-fenced, ingress-timestamped, drop-oldest inbound RTP queue
 // -----------------------------------------------------------------------------
 
+const MAX_INLINE_RTP: usize = 1500;
+
 struct InboundRtp {
     generation: u32,
     arrival: Instant,
@@ -558,12 +560,17 @@ struct InboundRtp {
     seq: u16,
     ts: u32,
     ssrc: u32,
-    raw: Vec<u8>,
+    raw: [u8; MAX_INLINE_RTP],
+    raw_len: u16,
     payload_offset: usize,
     payload_len: usize,
 }
 
 impl InboundRtp {
+    fn raw(&self) -> &[u8] {
+        &self.raw[..self.raw_len as usize]
+    }
+
     fn payload(&self) -> &[u8] {
         &self.raw[self.payload_offset..self.payload_offset + self.payload_len]
     }
@@ -579,7 +586,10 @@ impl InboundRtp {
         payload: Vec<u8>,
     ) -> Self {
         let payload_len = payload.len();
-        let raw = encode_rtp(pt, false, seq, ts, ssrc, &payload);
+        let wire = encode_rtp(pt, false, seq, ts, ssrc, &payload);
+        assert!(wire.len() <= MAX_INLINE_RTP, "test RTP exceeds MTU");
+        let mut raw = [0u8; MAX_INLINE_RTP];
+        raw[..wire.len()].copy_from_slice(&wire);
         Self {
             generation,
             arrival,
@@ -588,6 +598,7 @@ impl InboundRtp {
             ts,
             ssrc,
             raw,
+            raw_len: wire.len() as u16,
             payload_offset: 12,
             payload_len,
         }
@@ -595,8 +606,11 @@ impl InboundRtp {
 
     #[cfg(test)]
     fn from_wire(generation: u32, arrival: Instant, wire: Vec<u8>) -> Self {
+        assert!(wire.len() <= MAX_INLINE_RTP, "test RTP exceeds MTU");
         let (pt, seq, ts, ssrc, payload_offset, payload_len) =
             decode_rtp_span(&wire).expect("valid test RTP packet");
+        let mut raw = [0u8; MAX_INLINE_RTP];
+        raw[..wire.len()].copy_from_slice(&wire);
         Self {
             generation,
             arrival,
@@ -604,7 +618,8 @@ impl InboundRtp {
             seq,
             ts,
             ssrc,
-            raw: wire,
+            raw,
+            raw_len: wire.len() as u16,
             payload_offset,
             payload_len,
         }
@@ -787,8 +802,13 @@ impl MediaSink for HostMediaSink {
     }
 
     fn on_rtp_with_gen(&self, generation: u32, pkt: &[u8]) {
+        if pkt.len() > MAX_INLINE_RTP {
+            return;
+        }
         if let Some((pt, seq, ts, ssrc, payload_offset, payload_len)) = decode_rtp_span(pkt) {
             if payload_len > 0 {
+                let mut raw = [0u8; MAX_INLINE_RTP];
+                raw[..pkt.len()].copy_from_slice(pkt);
                 self.queue.push(InboundRtp {
                     generation,
                     arrival: Instant::now(),
@@ -796,7 +816,8 @@ impl MediaSink for HostMediaSink {
                     seq,
                     ts,
                     ssrc,
-                    raw: pkt.to_vec(),
+                    raw,
+                    raw_len: pkt.len() as u16,
                     payload_offset,
                     payload_len,
                 });
@@ -1245,8 +1266,6 @@ impl VarJitter {
 struct RxTrackState {
     jitter: JitterBuffer,
     var_jitter: Option<VarJitter>,
-    /// Queued 20 ms packets mirrored until a non-20 ms packet triggers promotion to `VarJitter`.
-    pending_20ms: BTreeMap<u64, (VarPacket, u64)>,
     first_20ms_arrival_ms: Option<u64>,
     next_20ms_ts: Option<u64>,
     last_20ms_seq: Option<u64>,
@@ -1261,6 +1280,8 @@ struct RxTrackState {
     last_floor_decay_ms: u64,
     active_floor_ms: u32,
     session_key: String,
+    session_key_pid: u32,
+    session_key_gen: u32,
     source_epoch: u32,
     played_ms: u32,
     concealed_ms: u32,
@@ -1283,7 +1304,6 @@ impl RxTrackState {
         Self {
             jitter: JitterBuffer::new(JitterConfig::default()),
             var_jitter: None,
-            pending_20ms: BTreeMap::new(),
             first_20ms_arrival_ms: None,
             next_20ms_ts: None,
             last_20ms_seq: None,
@@ -1298,6 +1318,8 @@ impl RxTrackState {
             last_floor_decay_ms: 0,
             active_floor_ms: 0,
             session_key: String::new(),
+            session_key_pid: 0,
+            session_key_gen: 0,
             source_epoch,
             played_ms: 0,
             concealed_ms: 0,
@@ -1316,8 +1338,20 @@ impl RxTrackState {
             vj.next_ts = self.next_20ms_ts;
             vj.last_seq = self.last_20ms_seq;
             vj.started_at_ms = self.first_20ms_arrival_ms;
-            for (_, (vp, arr_ms)) in std::mem::take(&mut self.pending_20ms) {
-                vj.push(vp, arr_ms);
+            let start_ms = self.first_20ms_arrival_ms.unwrap_or(0);
+            for p in self.jitter.drain_packets() {
+                if self.next_20ms_ts.is_none_or(|nt| p.timestamp >= nt) {
+                    vj.push(
+                        VarPacket {
+                            ext_seq: p.ext_seq,
+                            timestamp: p.timestamp,
+                            samples: FRAME_SAMPLES,
+                            payload: p.payload,
+                            dtx: p.dtx,
+                        },
+                        start_ms,
+                    );
+                }
             }
             self.jitter.reset();
             self.first_20ms_arrival_ms = None;
@@ -1326,17 +1360,6 @@ impl RxTrackState {
             self.var_jitter = Some(vj);
         }
         self.var_jitter.as_mut().unwrap()
-    }
-
-    fn prune_pending_20ms_through(&mut self, ts: u64) {
-        let cutoff = ts.saturating_add(FRAME_SAMPLES as u64);
-        while let Some((&oldest, _)) = self.pending_20ms.first_key_value() {
-            if oldest < cutoff {
-                self.pending_20ms.remove(&oldest);
-            } else {
-                break;
-            }
-        }
     }
 
     fn note_played(&mut self) {
@@ -1888,6 +1911,8 @@ impl AudioPipeline {
             let src_epoch = self.alloc_source_epoch();
             let mut st = RxTrackState::new(rid, pid, tid, src_epoch, now_ms);
             st.session_key = session_of(pid).to_owned();
+            st.session_key_pid = pid;
+            st.session_key_gen = self.generation;
             self.rx_tracks.insert(ssrc, st);
         }
     }
@@ -1961,6 +1986,9 @@ impl AudioPipeline {
                 }
             }
             if prev_count > 0 {
+                let cap = client.max_datagram_size().map_or(self.red_buf.len(), |m| {
+                    m.saturating_sub(1).min(self.red_buf.len())
+                });
                 if let Some(red_len) = pack_red_multi_into(
                     self.red_pt,
                     hdr.payload_type,
@@ -1970,7 +1998,7 @@ impl AudioPipeline {
                     hdr.ssrc,
                     &prev_refs[..prev_count],
                     primary,
-                    &mut self.red_buf,
+                    &mut self.red_buf[..cap],
                 ) {
                     wire_pkt = &self.red_buf[..red_len];
                     sent_red = true;
@@ -2199,7 +2227,7 @@ impl AudioPipeline {
                 payload: payload.to_vec(),
                 dtx,
             };
-            let kept = match kind {
+            match kind {
                 RxFrameKind::Redundant => tr.jitter.push_redundant(pkt),
                 RxFrameKind::Retransmit => {
                     let is_new = tr.jitter.accepts(ext_ts) && !tr.jitter.has(ext_ts);
@@ -2210,30 +2238,7 @@ impl AudioPipeline {
                     tr.jitter.push(pkt, arrival_ms);
                     true
                 }
-            };
-            if kept {
-                if tr.pending_20ms.len() >= VAR_JITTER_MAX_PACKETS {
-                    if let Some((&oldest, _)) = tr.pending_20ms.first_key_value() {
-                        tr.pending_20ms.remove(&oldest);
-                    }
-                }
-                if tr.next_20ms_ts.is_none_or(|nt| ext_ts >= nt) {
-                    tr.pending_20ms.insert(
-                        ext_ts,
-                        (
-                            VarPacket {
-                                ext_seq,
-                                timestamp: ext_ts,
-                                samples: packet_samples,
-                                payload: payload.to_vec(),
-                                dtx,
-                            },
-                            arrival_ms,
-                        ),
-                    );
-                }
             }
-            kept
         };
         (kept, ext_ts)
     }
@@ -2362,14 +2367,36 @@ impl AudioPipeline {
             return;
         }
         let arrival_ms = pkt.arrival.saturating_duration_since(t0).as_millis() as u64;
-        let pub_session_id = client
-            .publisher_session_for(route.participant_id, pkt.generation)
-            .unwrap_or_default();
+        let cached_session = if route.is_rtx {
+            route.receiver_id != 0
+                && self.rx_tracks.values().any(|tr| {
+                    tr.receiver_id == route.receiver_id
+                        && !tr.session_key.is_empty()
+                        && tr.session_key_pid == route.participant_id
+                        && tr.session_key_gen == pkt.generation
+                })
+        } else {
+            let key = self.ssrc_alias.get(&pkt.ssrc).copied().unwrap_or(pkt.ssrc);
+            self.rx_tracks.get(&key).is_some_and(|tr| {
+                !tr.session_key.is_empty()
+                    && tr.session_key_pid == route.participant_id
+                    && tr.session_key_gen == pkt.generation
+                    && tr.receiver_id == route.receiver_id
+                    && tr.track_id == route.track_id
+            })
+        };
+        let pub_session_id = if cached_session {
+            String::new()
+        } else {
+            client
+                .publisher_session_for(route.participant_id, pkt.generation)
+                .unwrap_or_default()
+        };
 
         // Always handle inbound RFC 4588 RTX (even when publish == false or red/rtx == false).
         // Never key rx_tracks by rtx_ssrc and never reset the primary decoder.
         if route.is_rtx {
-            let Some((hdr, osn, orig_payload)) = unwrap_rtx(&pkt.raw) else {
+            let Some((hdr, osn, orig_payload)) = unwrap_rtx(pkt.raw()) else {
                 return;
             };
             let Some(packet_samples) = Self::valid_opus_samples(orig_payload) else {
@@ -2397,7 +2424,11 @@ impl AudioPipeline {
                     now_ms,
                 );
                 st.primary_ssrc = primary_key;
-                st.session_key = pub_session_id;
+                if !pub_session_id.is_empty() {
+                    st.session_key = pub_session_id;
+                    st.session_key_pid = route.participant_id;
+                    st.session_key_gen = pkt.generation;
+                }
                 self.rx_tracks.insert(primary_key, st);
             }
             let Some(tr) = self.rx_tracks.get_mut(&primary_key) else {
@@ -2426,7 +2457,7 @@ impl AudioPipeline {
 
         // Parse primary / RFC 2198 RED packet payloads before touching decoder state.
         let (primary_payload, red_opt) = if route.is_red {
-            let Some(blocks) = unpack_red(&pkt.raw) else {
+            let Some(blocks) = unpack_red(pkt.raw()) else {
                 return;
             };
             let mut arr = [(0u16, 0u16, &[][..]); 3];
@@ -2464,22 +2495,28 @@ impl AudioPipeline {
         let needs_new = match self.rx_tracks.get_mut(&decoder_key) {
             None => true,
             Some(tr) => {
-                let same_logical = !pub_session_id.is_empty()
-                    && tr.session_key == pub_session_id
-                    && tr.track_id == route.track_id;
-                if same_logical {
-                    // Only advance binding metadata for current/newer generation packets;
-                    // late draining packets reuse the decoder without rewinding metadata.
-                    if pkt.generation == 0 || pkt.generation >= self.generation {
-                        tr.receiver_id = route.receiver_id;
-                        tr.participant_id = route.participant_id;
-                        tr.primary_ssrc = pkt.ssrc;
-                    }
+                if cached_session {
                     false
                 } else {
-                    tr.receiver_id != route.receiver_id
-                        || tr.participant_id != route.participant_id
-                        || tr.track_id != route.track_id
+                    let same_logical = !pub_session_id.is_empty()
+                        && tr.session_key == pub_session_id
+                        && tr.track_id == route.track_id;
+                    if same_logical {
+                        // Only advance binding metadata for current/newer generation packets;
+                        // late draining packets reuse the decoder without rewinding metadata.
+                        if pkt.generation == 0 || pkt.generation >= self.generation {
+                            tr.receiver_id = route.receiver_id;
+                            tr.participant_id = route.participant_id;
+                            tr.primary_ssrc = pkt.ssrc;
+                            tr.session_key_pid = route.participant_id;
+                            tr.session_key_gen = pkt.generation;
+                        }
+                        false
+                    } else {
+                        tr.receiver_id != route.receiver_id
+                            || tr.participant_id != route.participant_id
+                            || tr.track_id != route.track_id
+                    }
                 }
             }
         };
@@ -2508,11 +2545,17 @@ impl AudioPipeline {
                 now_ms,
             );
             st.primary_ssrc = decoder_key;
-            st.session_key = pub_session_id;
+            if !pub_session_id.is_empty() {
+                st.session_key = pub_session_id;
+                st.session_key_pid = route.participant_id;
+                st.session_key_gen = pkt.generation;
+            }
             self.rx_tracks.insert(decoder_key, st);
         } else if let Some(tr) = self.rx_tracks.get_mut(&decoder_key) {
             if tr.session_key.is_empty() && !pub_session_id.is_empty() {
                 tr.session_key = pub_session_id;
+                tr.session_key_pid = route.participant_id;
+                tr.session_key_gen = pkt.generation;
             }
             if tr.primary_ssrc == 0 {
                 tr.primary_ssrc = decoder_key;
@@ -2607,7 +2650,6 @@ impl AudioPipeline {
             }
             match tr.jitter.pop(now_ms) {
                 Playout::Frame(p) => {
-                    tr.prune_pending_20ms_through(p.timestamp);
                     tr.next_20ms_ts = Some(p.timestamp + FRAME_SAMPLES as u64);
                     tr.last_20ms_seq = Some(p.ext_seq);
                     if self.codec.decode(ssrc, Some(&p.payload), &mut self.dec_buf) {
@@ -2622,7 +2664,6 @@ impl AudioPipeline {
                     }
                 }
                 Playout::Lost { timestamp, next } => {
-                    tr.prune_pending_20ms_through(timestamp);
                     tr.next_20ms_ts = Some(timestamp + FRAME_SAMPLES as u64);
                     let recovered = next.as_ref().is_some_and(|(np, dist)| {
                         *dist == FRAME_SAMPLES as u64
@@ -3456,6 +3497,9 @@ async fn host_loop(
     let mut explicit_publish = false;
     let mut published_tracks: Option<Vec<Track>> = None;
     let mut next_pub_seq = 1u64;
+    let mut latest_explicit_pub_seq = 0u64;
+    let mut last_mute_seq = 0u64;
+    let mut mute_pub_sent_seq = 0u64;
     let latest_pub_seq = Arc::new(AtomicU64::new(0));
     let (mute_pub_tx, mut mute_pub_rx) =
         tokio::sync::watch::channel::<Option<(u64, Vec<Track>)>>(None);
@@ -3520,6 +3564,7 @@ async fn host_loop(
                         let res = client.publish(tracks.clone()).await;
                         match res {
                             Ok(()) => {
+                                latest_explicit_pub_seq = seq;
                                 latest_pub_seq.store(seq, Ordering::Release);
                                 explicit_publish = true;
                                 published_tracks = Some(tracks.clone());
@@ -3532,6 +3577,7 @@ async fn host_loop(
                             Err(e) => {
                                 if !matches!(e, SignalError::ClientClosed) {
                                     // SigClient::publish commits desired tracks before writing.
+                                    latest_explicit_pub_seq = seq;
                                     latest_pub_seq.store(seq, Ordering::Release);
                                     explicit_publish = true;
                                     published_tracks = Some(tracks.clone());
@@ -3597,12 +3643,29 @@ async fn host_loop(
                         });
                     }
                 }
-                Some(Ctl::PublishCommitted { seq, tracks }) => {
-                    if seq >= latest_pub_seq.load(Ordering::Acquire) {
-                        latest_pub_seq.store(seq, Ordering::Release);
+                Some(Ctl::PublishCommitted { seq, mut tracks }) => {
+                    if seq >= latest_explicit_pub_seq {
+                        latest_explicit_pub_seq = seq;
                         explicit_publish = true;
+                        let mute_in_flight = last_mute_seq > seq;
+                        let mut needs_republish = false;
+                        if mute_in_flight {
+                            for t in tracks.iter_mut() {
+                                if t.track_type == TrackType::Audio && t.muted != audio.muted {
+                                    t.muted = audio.muted;
+                                    needs_republish = true;
+                                }
+                            }
+                        }
                         published_tracks = Some(tracks.clone());
                         audio.apply_publication(&tracks);
+                        if needs_republish || mute_pub_sent_seq > seq {
+                            let repub_seq = next_pub_seq;
+                            next_pub_seq = next_pub_seq.saturating_add(1);
+                            latest_pub_seq.store(repub_seq, Ordering::Release);
+                            mute_pub_sent_seq = repub_seq;
+                            let _ = mute_pub_tx.send(Some((repub_seq, tracks)));
+                        }
                     }
                 }
                 Some(Ctl::Subscribe {
@@ -3689,7 +3752,13 @@ async fn host_loop(
                     });
                 }
                 Some(Ctl::Mute(m)) => {
+                    let prev_muted = audio.muted;
                     audio.muted = m;
+                    if prev_muted != m {
+                        let mseq = next_pub_seq;
+                        next_pub_seq = next_pub_seq.saturating_add(1);
+                        last_mute_seq = mseq;
+                    }
                     if let Some(ref mut tracks) = published_tracks {
                         let mut changed = false;
                         for t in tracks.iter_mut() {
@@ -3707,6 +3776,7 @@ async fn host_loop(
                             if !joined {
                                 let _ = client.publish(updated).await;
                             } else {
+                                mute_pub_sent_seq = seq;
                                 let _ = mute_pub_tx.send(Some((seq, updated)));
                             }
                         }
@@ -7568,9 +7638,9 @@ mod tests {
                     .rx_tracks
                     .get(&0x1111)
                     .unwrap()
-                    .pending_20ms
-                    .get(&((1u64 << 32) + FRAME_SAMPLES as u64))
-                    .map(|(p, _)| p.ext_seq as u16),
+                    .jitter
+                    .buffered_packet((1u64 << 32) + FRAME_SAMPLES as u64)
+                    .map(|p| p.ext_seq as u16),
                 Some(2),
                 "draining gen=1 packet must not be dropped by paused receiver_id=1 on new SFU"
             );
@@ -8746,6 +8816,65 @@ mod tests {
         };
         assert_eq!(second_pub.len(), 1);
         assert!(!second_pub[0].muted, "unmute must republish muted=false");
+        host.close();
+    }
+
+    #[test]
+    fn mute_toggle_during_explicit_publish_preserves_tracks_and_applies_mute() {
+        let conn = Arc::new(TunnelMockConnector::new("tcp"));
+        let mut srv = conn.push("wss://sfu.example:4433");
+        let host = Host::new_with_connector(test_cfg("wss://sfu.example:4433", Some("jwt")), conn)
+            .unwrap();
+        host.join();
+
+        loop {
+            if let SfuRequest::Attach(_) = wait_req(&mut srv.req_rx) {
+                attach_ok_tunnel(&srv, 9104);
+                break;
+            }
+        }
+        let _att = wait_event(&host, Duration::from_secs(2), |v| v["type"] == "attached");
+
+        // Publish explicit tracks with a distinctive custom SSRC while toggling mute concurrently.
+        let custom_ssrc = 0x55AA_1234u32;
+        let pub_json = format!(
+            r#"[{{"track_id":7,"track_type":"audio","muted":false,"encodings":[{{"codec":"opus","payload_type":111,"clock_rate":48000,"channels":1,"dtx":true}}],"layers":[{{"ssrc":{custom_ssrc}}}]}}]"#
+        );
+        host.publish_json(&pub_json).unwrap();
+        host.set_muted(true);
+
+        // Drain publishes until the server converges on the explicit track with muted=true.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last_tracks = Vec::new();
+        while Instant::now() < deadline {
+            match srv.req_rx.try_recv() {
+                Ok(SfuRequest::Publish(p)) => {
+                    last_tracks = p.tracks;
+                    if last_tracks.len() == 1
+                        && last_tracks[0].track_id == 7
+                        && last_tracks[0]
+                            .layers
+                            .first()
+                            .is_some_and(|l| l.ssrc == custom_ssrc)
+                        && last_tracks[0].muted
+                    {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        assert_eq!(last_tracks.len(), 1);
+        assert_eq!(last_tracks[0].track_id, 7);
+        assert_eq!(last_tracks[0].layers[0].ssrc, custom_ssrc);
+        assert!(
+            last_tracks[0].muted,
+            "concurrent mute toggle must be applied to explicit publish tracks"
+        );
         host.close();
     }
 }

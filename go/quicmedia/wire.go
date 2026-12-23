@@ -133,6 +133,117 @@ func SplitRED(red []byte, pt uint8) [][]byte {
 	return out
 }
 
+// SplitREDInto splits an RFC 2198 RED packet into clean RTP v2 packets oldest-first,
+// writing packet bytes into scratch and packet slices into out[:0].
+// Zero heap allocations when cap(scratch) and cap(out) are sufficient.
+// When pt != 0, every embedded block payload type must match pt (0..127);
+// when pt == 0, each block preserves its embedded payload type.
+// Returns nil if red is malformed or any embedded payload type fails validation.
+func SplitREDInto(scratch []byte, out [][]byte, red []byte, pt uint8) [][]byte {
+	if pt > 0x7f {
+		return nil
+	}
+	body, n, ok := parseRED(red)
+	if !ok {
+		return nil
+	}
+	if pt != 0 {
+		for i := range n {
+			if body[4*i]&0x7f != pt {
+				return nil
+			}
+		}
+		if body[4*n]&0x7f != pt {
+			return nil
+		}
+	}
+	at := 4*n + 1
+	needed := (n + 1) * MinRTP
+	scan := at
+	for i := range n {
+		size := int(binary.BigEndian.Uint32(body[4*i:]) & 0x3ff)
+		needed += size
+		scan += size
+	}
+	needed += len(body) - scan
+	if cap(scratch) < needed {
+		scratch = make([]byte, needed)
+	} else {
+		scratch = scratch[:needed]
+	}
+	if cap(out) < n+1 {
+		out = make([][]byte, 0, n+1)
+	} else {
+		out = out[:0]
+	}
+	baseSeq := binary.BigEndian.Uint16(red[2:])
+	baseTS := binary.BigEndian.Uint32(red[4:])
+	pos := 0
+	block := func(marker uint8, blockPT uint8, back uint16, offset uint32, data []byte) {
+		p := scratch[pos : pos+MinRTP+len(data)]
+		pos += len(p)
+		copy(p, red[:MinRTP])
+		p[0] = 0x80 // clean RTP v2 header without dangling P/X/CC bits
+		p[1] = marker | blockPT
+		binary.BigEndian.PutUint16(p[2:], baseSeq-back)
+		binary.BigEndian.PutUint32(p[4:], baseTS-offset)
+		copy(p[MinRTP:], data)
+		out = append(out, p)
+	}
+	for i := range n {
+		h := binary.BigEndian.Uint32(body[4*i:])
+		size := int(h & 0x3ff)
+		blockPT := body[4*i] & 0x7f
+		block(0, blockPT, uint16(n-i), h>>10&0x3fff, body[at:at+size])
+		at += size
+	}
+	block(red[1]&0x80, body[4*n]&0x7f, 0, 0, body[at:])
+	return out
+}
+
+// ForEachREDBlock validates an RFC 2198 RED packet and invokes fn for each
+// embedded block oldest-first with zero heap allocations.
+// When pt != 0, every embedded block payload type must match pt (0..127).
+// Returns false if red is malformed, pt > 0x7f, or any block PT fails validation.
+func ForEachREDBlock(
+	red []byte,
+	pt uint8,
+	fn func(seq uint16, ts uint32, marker bool, payload []byte, isRecovered bool),
+) bool {
+	if pt > 0x7f {
+		return false
+	}
+	body, n, ok := parseRED(red)
+	if !ok {
+		return false
+	}
+	if pt != 0 {
+		for i := range n {
+			if body[4*i]&0x7f != pt {
+				return false
+			}
+		}
+		if body[4*n]&0x7f != pt {
+			return false
+		}
+	}
+	baseSeq := binary.BigEndian.Uint16(red[2:])
+	baseTS := binary.BigEndian.Uint32(red[4:])
+	at := 4*n + 1
+	for i := range n {
+		h := binary.BigEndian.Uint32(body[4*i:])
+		size := int(h & 0x3ff)
+		if fn != nil {
+			fn(baseSeq-uint16(n-i), baseTS-(h>>10&0x3fff), false, body[at:at+size], true)
+		}
+		at += size
+	}
+	if fn != nil {
+		fn(baseSeq, baseTS, red[1]&0x80 != 0, body[at:], false)
+	}
+	return true
+}
+
 // PackREDInto encodes currPayload with one redundant previous frame using RFC 2198
 // RED into dst (zero-alloc when cap(dst) is sufficient). Returns (nil, false) when
 // inputs violate RFC 2198 14-bit timestamp offset (< 16384), 10-bit length (1..1023),
@@ -315,14 +426,14 @@ func PackRTXInto(
 	return dst, true
 }
 
-// UnpackRTXInto validates an RFC 4588 RTX packet (RTP v2 header and payload >= 2 bytes),
+// UnpackRTXInto validates an RFC 4588 RTX packet (RTP v2 header and payload > 2 bytes),
 // extracts the 2-byte big-endian OSN, and rebuilds a clean primary RTP v2 packet into dst.
 func UnpackRTXInto(dst, pkt []byte, primarySSRC uint32, primaryPT uint8) ([]byte, uint16, bool) {
 	if primaryPT > 0x7f {
 		return nil, 0, false
 	}
 	body, ok := RTPPayload(pkt)
-	if !ok || len(body) < 2 {
+	if !ok || len(body) <= 2 {
 		return nil, 0, false
 	}
 	origSeq := binary.BigEndian.Uint16(body[:2])
@@ -623,6 +734,70 @@ func BuildNACKCompound(senderSSRC, mediaSSRC uint32, seqs []uint16) ([]byte, err
 			Nacks:      pairs,
 		},
 	})
+}
+
+// AppendNACKCompound appends a compound RTCP packet starting with an empty RR
+// followed by an RFC 4585 Generic NACK (PT=205, FMT=1) for seqs into dst.
+// Zero heap allocations when cap(dst) is sufficient and len(seqs) <= 64.
+func AppendNACKCompound(dst []byte, senderSSRC, mediaSSRC uint32, seqs []uint16) []byte {
+	if len(seqs) == 0 {
+		return dst
+	}
+	var usedArr [64]bool
+	var used []bool
+	if len(seqs) <= len(usedArr) {
+		used = usedArr[:len(seqs)]
+	} else {
+		used = make([]bool, len(seqs))
+	}
+
+	start := len(dst)
+	const headerLen = 20 // 8B empty RR + 12B Generic NACK header
+	if cap(dst)-start < headerLen {
+		grown := make([]byte, start+headerLen, max(start+headerLen, start+headerLen+4*len(seqs)))
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+headerLen]
+	}
+	dst[start+0] = 0x80
+	dst[start+1] = 201
+	binary.BigEndian.PutUint16(dst[start+2:start+4], 1)
+	binary.BigEndian.PutUint32(dst[start+4:start+8], senderSSRC)
+
+	nackOff := start + 8
+	dst[nackOff+0] = 0x81
+	dst[nackOff+1] = 205
+	binary.BigEndian.PutUint32(dst[nackOff+4:nackOff+8], senderSSRC)
+	binary.BigEndian.PutUint32(dst[nackOff+8:nackOff+12], mediaSSRC)
+
+	pairCount := 0
+	for i, s := range seqs {
+		if used[i] {
+			continue
+		}
+		used[i] = true
+		var blp uint16
+		for j := i + 1; j < len(seqs); j++ {
+			if used[j] {
+				continue
+			}
+			diff := seqs[j] - s
+			if diff == 0 {
+				used[j] = true
+				continue
+			}
+			if diff >= 1 && diff <= 16 {
+				blp |= uint16(1) << (diff - 1)
+				used[j] = true
+			}
+		}
+		dst = binary.BigEndian.AppendUint16(dst, s)
+		dst = binary.BigEndian.AppendUint16(dst, blp)
+		pairCount++
+	}
+	binary.BigEndian.PutUint16(dst[nackOff+2:nackOff+4], uint16(2+pairCount))
+	return dst
 }
 
 // REDPrimaryPayload returns the primary (last) block of an RFC 2198 RED payload.

@@ -19,6 +19,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -329,6 +331,7 @@ class DeviceAudio @JvmOverloads constructor(
     }
 
     private fun teardownRun(run: RunState?) {
+        var workersAlive = false
         if (run != null) {
             run.token.set(false)
             // Stopping first unblocks a read() or write() the audio threads are stuck in (a
@@ -341,7 +344,8 @@ class DeviceAudio @JvmOverloads constructor(
                 runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
                 run.callbackRegistered = false
             }
-            if (!run.hasLiveWorkers()) {
+            workersAlive = run.hasLiveWorkers()
+            if (!workersAlive) {
                 run.releaseMedia()
             } else {
                 retiredRuns += run
@@ -352,7 +356,9 @@ class DeviceAudio @JvmOverloads constructor(
         nsActive = false
         agcActive = false
         focusLost = false
-        levels.reset()
+        if (!workersAlive) {
+            levels.reset()
+        }
         if (manageAudioFocus) {
             abandonFocus()
             runCatching {
@@ -471,6 +477,11 @@ class DeviceAudio @JvmOverloads constructor(
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val buf = FloatArray(BLOCK)
+            val directClient = io as? PiccoloClient
+            val directBuf = directClient?.let {
+                ByteBuffer.allocateDirect(BLOCK * 4).order(ByteOrder.nativeOrder())
+            }
+            val directFloats = directBuf?.asFloatBuffer()
             while (run.token.get()) {
                 val n = r.read(buf, 0, BLOCK, AudioRecord.READ_BLOCKING)
                 if (n <= 0) {
@@ -488,7 +499,13 @@ class DeviceAudio @JvmOverloads constructor(
                     tap?.process(false, buf, n)
                 }
                 levels.mic(buf, n)
-                io.pushCapture(buf, n)
+                if (directClient != null && directBuf != null && directFloats != null) {
+                    directFloats.position(0)
+                    directFloats.put(buf, 0, n)
+                    directClient.pushCaptureDirect(directBuf, n)
+                } else {
+                    io.pushCapture(buf, n)
+                }
             }
         } finally {
             finishWorker(run)
@@ -499,11 +516,33 @@ class DeviceAudio @JvmOverloads constructor(
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val out = FloatArray(BLOCK)
-            val silence = FloatArray(BLOCK)
+            val directClient = io as? PiccoloClient
+            val directBuf = directClient?.let {
+                ByteBuffer.allocateDirect(BLOCK * 4).order(ByteOrder.nativeOrder())
+            }
+            val directFloats = directBuf?.asFloatBuffer()
+            val silence = if (directClient == null) FloatArray(BLOCK) else FloatArray(0)
+            val silenceDirect = if (directClient != null && !run.captureAvailable) {
+                ByteBuffer.allocateDirect(BLOCK * 4).order(ByteOrder.nativeOrder())
+            } else {
+                null
+            }
             while (run.token.get()) {
                 // No microphone: keep the engine's capture cadence with silence.
-                if (!run.captureAvailable) io.pushCapture(silence, BLOCK)
-                io.pullRender(out, BLOCK)
+                if (!run.captureAvailable) {
+                    if (directClient != null && silenceDirect != null) {
+                        directClient.pushCaptureDirect(silenceDirect, BLOCK)
+                    } else {
+                        io.pushCapture(silence, BLOCK)
+                    }
+                }
+                if (directClient != null && directBuf != null && directFloats != null) {
+                    directClient.pullRenderDirect(directBuf, BLOCK)
+                    directFloats.position(0)
+                    directFloats.get(out, 0, BLOCK)
+                } else {
+                    io.pullRender(out, BLOCK)
+                }
                 tap?.process(true, out, BLOCK)
                 levels.out(out, BLOCK)
                 renderCallbacks++

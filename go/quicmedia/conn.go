@@ -17,6 +17,9 @@ const (
 	ephemQueueCap       = 32
 	statsRefillInterval = time.Second
 	statsBurst          = 4
+	rtcpRatePerSec      = 50
+	rtcpBurst           = 100
+	rtcpRefillStep      = time.Second / rtcpRatePerSec
 	// RFC 9000 MinInitialPacketSize (1200) minus 1B header, 20B max CID, 16B AEAD tag.
 	defaultMinDatagramSize = 1163
 )
@@ -233,6 +236,37 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 	return true
 }
 
+type rtcpGate struct {
+	tokens     int
+	lastRefill time.Time
+}
+
+func newRTCPGate(now time.Time) rtcpGate {
+	return rtcpGate{tokens: rtcpBurst, lastRefill: now}
+}
+
+func (g *rtcpGate) allow(now time.Time) bool {
+	if now.After(g.lastRefill) {
+		elapsed := now.Sub(g.lastRefill)
+		if elapsed >= rtcpBurst*rtcpRefillStep {
+			g.tokens = rtcpBurst
+			g.lastRefill = now
+		} else if add := int(elapsed / rtcpRefillStep); add > 0 {
+			g.tokens = min(rtcpBurst, g.tokens+add)
+			if g.tokens == rtcpBurst {
+				g.lastRefill = now
+			} else {
+				g.lastRefill = g.lastRefill.Add(time.Duration(add) * rtcpRefillStep)
+			}
+		}
+	}
+	if g.tokens <= 0 {
+		return false
+	}
+	g.tokens--
+	return true
+}
+
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
 // FlowEphemeral (3) over one shared *quic.Conn without touching signaling stream 0,
 // or over a single reliable TCP/WSS tunnel via NewTunnelConn.
@@ -254,6 +288,7 @@ type Conn struct {
 	sink        Sink
 	gen         uint32
 	stats       statsGate
+	rtcp        rtcpGate
 	ephemNotify chan struct{}
 	ephemQueue  ephemRing
 	ephemTx     *FlowDatagramSender
@@ -267,13 +302,15 @@ func NewTunnelConn(ctx context.Context, send func(frame []byte) bool) *Conn {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	now := time.Now()
 	tCtx, cancel := context.WithCancel(ctx)
 	return &Conn{
 		tunnelSend: send,
 		ctx:        tCtx,
 		cancel:     cancel,
 		doneCh:     make(chan struct{}),
-		stats:      newStatsGate(time.Now()),
+		stats:      newStatsGate(now),
+		rtcp:       newRTCPGate(now),
 	}
 }
 
@@ -285,6 +322,7 @@ func NewConn(qc *quic.Conn) *Conn {
 	for i := range uint8(outQueueCap) {
 		free <- i
 	}
+	now := time.Now()
 	c := &Conn{
 		qc:          qc,
 		ctx:         ctx,
@@ -292,7 +330,8 @@ func NewConn(qc *quic.Conn) *Conn {
 		free:        free,
 		out:         make(chan uint8, outQueueCap),
 		doneCh:      make(chan struct{}),
-		stats:       newStatsGate(time.Now()),
+		stats:       newStatsGate(now),
+		rtcp:        newRTCPGate(now),
 		ephemNotify: make(chan struct{}, 1),
 		ephemTx:     &FlowDatagramSender{conn: qc, flow: FlowEphemeral, ctx: ctx},
 	}
@@ -617,16 +656,22 @@ func (c *Conn) handleRTP(pkt []byte) {
 }
 
 func (c *Conn) handleRTCP(pkt []byte) {
+	if len(pkt) > MaxRTPDatagram {
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	sink := c.sink
+	if sink == nil || !c.rtcp.allow(now) {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
 	pkts, err := ParseCompound(pkt)
 	if err != nil {
 		return
 	}
-	c.mu.Lock()
-	sink := c.sink
-	c.mu.Unlock()
-	if sink != nil {
-		sink.OnRTCP(pkts)
-	}
+	sink.OnRTCP(pkts)
 }
 
 func (c *Conn) handleEphemeral(pkt []byte) {

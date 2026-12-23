@@ -397,3 +397,160 @@ func TestNackTrackerPerSeqRetryAndOldestFirstWrap(t *testing.T) {
 	dst = nt.CollectInto(dst[:0], t0.Add(time.Second))
 	require.Equal(t, []uint16{65534, 65535, 0, 1}, dst)
 }
+
+func TestUnpackRTXIntoRejectsEmptyPayload(t *testing.T) {
+	var out [MaxRTPDatagram]byte
+	// 12B RTP header + 2B OSN only (empty original payload) must be rejected.
+	emptyRTX := []byte{0x80, RTXPayloadType, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0x00, 0x2a}
+	_, _, ok := UnpackRTXInto(out[:0], emptyRTX, 0x1234, DefaultPayloadType)
+	require.False(t, ok)
+
+	// 12B RTP header + 2B OSN + 1B payload succeeds.
+	validRTX := append(append([]byte(nil), emptyRTX...), 0xaa)
+	unpacked, origSeq, ok := UnpackRTXInto(out[:0], validRTX, 0x1234, DefaultPayloadType)
+	require.True(t, ok)
+	require.Equal(t, uint16(0x2a), origSeq)
+	require.Equal(t, []byte{0xaa}, unpacked[MinRTP:])
+}
+
+func TestSplitREDIntoAndForEachREDBlock(t *testing.T) {
+	var redBuf [MaxRTPDatagram]byte
+	red, ok := PackREDMultiInto(
+		redBuf[:0],
+		REDPayloadType,
+		DefaultPayloadType,
+		true,
+		10,
+		9600,
+		0x1234,
+		[]REDBlock{
+			{TS: 9600 - 1920, Payload: []byte{1, 2}},
+			{TS: 9600 - 960, Payload: []byte{3, 4, 5}},
+		},
+		[]byte{6, 7},
+	)
+	require.True(t, ok)
+
+	want := SplitRED(red, DefaultPayloadType)
+	var scratch [MaxRTPDatagram + 4*MinRTP]byte
+	var out [4][]byte
+	got := SplitREDInto(scratch[:0], out[:0], red, DefaultPayloadType)
+	require.Equal(t, want, got)
+	require.Nil(t, SplitREDInto(scratch[:0], out[:0], red, 96))
+	require.Nil(t, SplitREDInto(scratch[:0], out[:0], red, 200))
+
+	type block struct {
+		seq       uint16
+		ts        uint32
+		marker    bool
+		payload   []byte
+		recovered bool
+	}
+	var blocks []block
+	valid := ForEachREDBlock(red, DefaultPayloadType, func(seq uint16, ts uint32, marker bool, payload []byte, isRecovered bool) {
+		blocks = append(blocks, block{
+			seq: seq, ts: ts, marker: marker, payload: append([]byte(nil), payload...), recovered: isRecovered,
+		})
+	})
+	require.True(t, valid)
+	require.Equal(t, []block{
+		{seq: 8, ts: 9600 - 1920, marker: false, payload: []byte{1, 2}, recovered: true},
+		{seq: 9, ts: 9600 - 960, marker: false, payload: []byte{3, 4, 5}, recovered: true},
+		{seq: 10, ts: 9600, marker: true, payload: []byte{6, 7}, recovered: false},
+	}, blocks)
+	require.False(t, ForEachREDBlock(red, 96, nil))
+}
+
+func TestAppendNACKCompoundMatchesBuild(t *testing.T) {
+	cases := [][]uint16{
+		{10},
+		{10, 11, 13, 26},
+		{65534, 65535, 0, 1, 15, 16, 17, 17},
+	}
+	var buf [256]byte
+	for _, seqs := range cases {
+		want, err := BuildNACKCompound(0xaaa, 0xbbb, seqs)
+		require.NoError(t, err)
+		got := AppendNACKCompound(buf[:0], 0xaaa, 0xbbb, seqs)
+		require.Equal(t, want, got)
+	}
+	require.Empty(t, AppendNACKCompound(buf[:0], 0xaaa, 0xbbb, nil))
+}
+
+func BenchmarkSplitREDInto(b *testing.B) {
+	var redBuf [MaxRTPDatagram]byte
+	red, ok := PackREDMultiInto(
+		redBuf[:0],
+		REDPayloadType,
+		DefaultPayloadType,
+		false,
+		42,
+		9600,
+		0x1234,
+		[]REDBlock{
+			{TS: 9600 - 1920, Payload: []byte{1, 2, 3, 4}},
+			{TS: 9600 - 960, Payload: []byte{5, 6, 7, 8}},
+		},
+		[]byte{9, 10, 11, 12},
+	)
+	if !ok {
+		b.Fatal("PackREDMultiInto failed")
+	}
+	var scratch [MaxRTPDatagram + 4*MinRTP]byte
+	var out [4][]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		res := SplitREDInto(scratch[:0], out[:0], red, DefaultPayloadType)
+		if len(res) != 3 {
+			b.Fatalf("got %d blocks, want 3", len(res))
+		}
+	}
+}
+
+func BenchmarkForEachREDBlock(b *testing.B) {
+	var redBuf [MaxRTPDatagram]byte
+	red, ok := PackREDMultiInto(
+		redBuf[:0],
+		REDPayloadType,
+		DefaultPayloadType,
+		false,
+		42,
+		9600,
+		0x1234,
+		[]REDBlock{
+			{TS: 9600 - 1920, Payload: []byte{1, 2, 3, 4}},
+			{TS: 9600 - 960, Payload: []byte{5, 6, 7, 8}},
+		},
+		[]byte{9, 10, 11, 12},
+	)
+	if !ok {
+		b.Fatal("PackREDMultiInto failed")
+	}
+	count := 0
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !ForEachREDBlock(red, DefaultPayloadType, func(uint16, uint32, bool, []byte, bool) {
+			count++
+		}) {
+			b.Fatal("ForEachREDBlock returned false")
+		}
+	}
+	if count == 0 {
+		b.Fatal("expected blocks")
+	}
+}
+
+func BenchmarkAppendNACKCompound(b *testing.B) {
+	seqs := []uint16{10, 11, 13, 26, 27, 45}
+	var buf [256]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		out := AppendNACKCompound(buf[:0], 0xaaa, 0xbbb, seqs)
+		if len(out) == 0 {
+			b.Fatal("empty NACK compound")
+		}
+	}
+}

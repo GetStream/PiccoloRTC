@@ -150,14 +150,15 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	failTarget := true
 
 	cli := NewClient(ClientConfig{
-		URL:              "sfu-a",
+		URL:              "sfu-a:443",
 		CallCID:          "default:c1",
 		Tokens:           staticToken("jwt-1"),
 		Listener:         lis,
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 10 * time.Millisecond,
 		MaxBackoff:       50 * time.Millisecond,
 		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
-			if target == "sfu-bad" && failTarget {
+			if target == "sfu-bad:443" && failTarget {
 				return nil, nil, ErrUnavailable
 			}
 			c, s := newPipePair()
@@ -171,14 +172,14 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Start Join in background and answer from sfu-a.
+	// Start Join in background and answer from sfu-a:443.
 	joinDone := make(chan error, 1)
 	go func() { joinDone <- cli.Join(ctx) }()
 
 	var srvA *pipeFrameConn
 	require.Eventually(t, func() bool {
 		mu.Lock()
-		srvA = srvConns["sfu-a"]
+		srvA = srvConns["sfu-a:443"]
 		mu.Unlock()
 		return srvA != nil
 	}, 2*time.Second, 5*time.Millisecond)
@@ -207,11 +208,11 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	}})
 	require.Eventually(t, func() bool { return len(cli.Snapshot().Participants) == 2 }, 2*time.Second, 5*time.Millisecond)
 
-	// Migrate to failing target rolls back to StateAttached on sfu-a.
+	// Migrate to failing target rolls back to StateAttached on sfu-a:443.
 	sendEv(t, srvA, &testSfuEvent{Migrate: &piccolopb.Migrate{
-		Url: "sfu-bad", ResumeToken: []byte("res-mig"), DeadlineMs: 1000,
+		Url: "sfu-bad:443", ResumeToken: []byte("res-mig"), DeadlineMs: 1000,
 	}})
-	// CustomEvent still arrives on sfu-a after rollback, proving old link stayed alive!
+	// CustomEvent still arrives on sfu-a:443 after rollback, proving old link stayed alive!
 	sendEv(t, srvA, &testSfuEvent{CustomEvent: &CustomEvent{
 		Name: "after.rollback", Data: []byte("2"),
 	}})
@@ -224,12 +225,12 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	// Migrate to healthy target completes make-before-break handover and closes old link.
 	failTarget = false
 	sendEv(t, srvA, &testSfuEvent{Migrate: &piccolopb.Migrate{
-		Url: "sfu-bad", ResumeToken: []byte("res-mig2"), DeadlineMs: 2000,
+		Url: "sfu-bad:443", ResumeToken: []byte("res-mig2"), DeadlineMs: 2000,
 	}})
 	var srvB *pipeFrameConn
 	require.Eventually(t, func() bool {
 		mu.Lock()
-		srvB = srvConns["sfu-bad"]
+		srvB = srvConns["sfu-bad:443"]
 		mu.Unlock()
 		return srvB != nil
 	}, 2*time.Second, 5*time.Millisecond)
@@ -243,14 +244,14 @@ func TestClientStateMachineMigrateAndReconnect(t *testing.T) {
 	require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_REPLACED, oldClose.GetClose().GetCode())
 
 	// RESUME_EXPIRED triggers TokenProvider refresh + cold Join on the active
-	// post-migration target ("sfu-bad"), not the retired source ("sfu-a").
+	// post-migration target ("sfu-bad:443"), not the retired source ("sfu-a:443").
 	sendEv(t, srvB, &testSfuEvent{Close: &piccolopb.Close{
 		Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED,
 	}})
 	var srvB2 *pipeFrameConn
 	require.Eventually(t, func() bool {
 		mu.Lock()
-		s := srvConns["sfu-bad"]
+		s := srvConns["sfu-bad:443"]
 		mu.Unlock()
 		if s != srvB {
 			srvB2 = s
@@ -479,6 +480,8 @@ func TestDefaultConnectorTargetValidation(t *testing.T) {
 		"example.com:443/path",
 		"example.com:443?q=1",
 		"example.com:443 bad",
+		"user@example.com:443",
+		"user:pass@example.com:443",
 	}
 	for _, tc := range invalid {
 		_, _, _, _, err := parseConnectorTarget(tc, "/signal/v2")
@@ -513,15 +516,19 @@ func TestDefaultConnectorTargetValidation(t *testing.T) {
 	require.Equal(t, "ws://[::1]/signal/v2", wsURL)
 	require.True(t, wsOnly)
 
-	// Migrate URL validation prevents non-ws/wss schemes and TLS downgrade.
+	// Migrate URL validation prevents non-ws/wss schemes, portless targets, userinfo, and TLS downgrade.
 	require.True(t, isValidMigrateURL("wss://a:443", ""))
-	require.True(t, isValidMigrateURL("wss://a:443", "sfu-b"))
+	require.True(t, isValidMigrateURL("wss://a:443", "sfu-b:443"))
+	require.False(t, isValidMigrateURL("wss://a:443", "sfu-b"))
+	require.False(t, isValidMigrateURL("wss://a:443", "user@sfu-b:443"))
 	require.True(t, isValidMigrateURL("wss://a:443", "wss://[::1]:443/signal/v2"))
 	require.True(t, isValidMigrateURL("ws://a:8080/signal/v2", "ws://b:8080/signal/v2"))
 	require.False(t, isValidMigrateURL("wss://a:443", "ws://b:8080/signal/v2"))
 	require.False(t, isValidMigrateURL("a:443", "ws://b:8080/signal/v2"))
 	require.False(t, isValidMigrateURL("wss://a:443", "http://b:8080/signal/v2"))
 	require.False(t, isValidMigrateURL("wss://a:443", "file:///etc/passwd"))
+	_, err = DialWS(context.Background(), "wss://user:pass@example.com/signal/v2", nil)
+	require.ErrorIs(t, err, ErrInvalid)
 }
 
 func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
@@ -560,12 +567,12 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		var lateCli *pipeFrameConn
 
 		cli := NewClient(ClientConfig{
-			URL:      "sfu-a",
+			URL:      "sfu-a:443",
 			Tokens:   staticToken("jwt"),
 			Listener: lis,
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				c, s := newPipePair()
-				if target == "sfu-a" {
+				if target == "sfu-a:443" {
 					srvACh <- s
 					return c, nil, nil
 				}
@@ -592,7 +599,7 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		require.NoError(t, <-joinErr)
 
 		sendEv(t, srvA, &testSfuEvent{Migrate: &piccolopb.Migrate{
-			Url: "sfu-b", ResumeToken: []byte("r2"), DeadlineMs: 2000,
+			Url: "sfu-b:443", ResumeToken: []byte("r2"), DeadlineMs: 2000,
 		}})
 		<-migStarted
 
@@ -1771,4 +1778,52 @@ func TestDialQUICRejectsPeerWithoutDatagrams(t *testing.T) {
 	defer cancel()
 	_, _, err = DialQUIC(ctx, qln.Addr().String(), cliTLS)
 	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestDialQUICHostnameServerNameDefault(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+		// Intentionally no IPAddresses SAN so verification fails if ServerName is empty.
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	srvTLS := &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}},
+		NextProtos:   []string{ALPN},
+		MinVersion:   tls.VersionTLS13,
+	}
+	// Listen on [::] or 127.0.0.1; dial via "localhost:<port>" with empty ServerName.
+	qln, err := quic.ListenAddr("127.0.0.1:0", srvTLS, &quic.Config{EnableDatagrams: true})
+	require.NoError(t, err)
+	defer qln.Close()
+
+	_, port, err := net.SplitHostPort(qln.Addr().String())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go func() {
+		c, aErr := qln.Accept(ctx)
+		if aErr == nil {
+			_, _ = c.AcceptStream(ctx)
+		}
+	}()
+
+	cliTLS := &tls.Config{RootCAs: pool} // empty ServerName
+	cc, qc, err := DialQUIC(ctx, net.JoinHostPort("localhost", port), cliTLS)
+	require.NoError(t, err)
+	defer cc.Close()
+	require.Equal(t, "localhost", qc.ConnectionState().TLS.ServerName)
 }

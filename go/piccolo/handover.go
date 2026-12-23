@@ -102,7 +102,7 @@ func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL s
 		}
 		return net.JoinHostPort(host, port), host, target, scheme == "ws", nil
 	}
-	if strings.ContainsAny(target, " \t\r\n/?#\\") {
+	if strings.ContainsAny(target, " \t\r\n/?#\\@") {
 		return "", "", "", false, fmt.Errorf("%w: invalid target host:port %q", ErrInvalid, target)
 	}
 	h, p, splitErr := net.SplitHostPort(target)
@@ -124,14 +124,8 @@ func isValidMigrateURL(activeURL, migURL string) bool {
 		return true
 	}
 	if !strings.Contains(migURL, "://") {
-		if strings.ContainsAny(migURL, " \t\r\n/?#\\") {
-			return false
-		}
-		if strings.Contains(migURL, ":") {
-			_, _, _, _, err := parseConnectorTarget(migURL, "/signal/v2")
-			return err == nil
-		}
-		return true
+		_, _, _, _, err := parseConnectorTarget(migURL, "/signal/v2")
+		return err == nil
 	}
 	u, err := url.Parse(migURL)
 	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
@@ -443,9 +437,8 @@ func (c *Client) runMigrate(
 		var joinTok []byte
 		var resumeTok []byte
 		if needFresh {
-			// Gate initial cold Join separately from the intentional RESUME_EXPIRED exception.
-			allowFresh := refreshCode == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
-			if !allowFresh || c.cfg.Tokens == nil {
+			// Require allowUnauthFresh so a fresh join JWT is never sent to an untrusted target.
+			if !allowUnauthFresh || c.cfg.Tokens == nil {
 				goto failed
 			}
 			var tokErr error
@@ -482,10 +475,9 @@ func (c *Client) runMigrate(
 			isTerminal = true
 			goto failed
 		case CloseRefreshToken:
-			// On an approved target: RESUME_EXPIRED always falls back to cold Join;
-			// UNAUTHORIZED only sends a fresh JWT if allowUnauthFresh was granted upfront.
-			allowFresh := code == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED || allowUnauthFresh
-			if !allowFresh || c.cfg.Tokens == nil || needFresh {
+			// Require allowUnauthFresh for both RESUME_EXPIRED and UNAUTHORIZED so a
+			// fresh join JWT is never exfiltrated to an untrusted cross-host target.
+			if !allowUnauthFresh || c.cfg.Tokens == nil || needFresh {
 				refreshCode = code
 				goto failed
 			}
@@ -533,7 +525,7 @@ failed:
 	c.mu.Unlock()
 	c.flushTransitions()
 
-	deniedRefresh := refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !allowUnauthFresh
+	deniedRefresh := (refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED || refreshCode == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED) && !allowUnauthFresh
 	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || deniedRefresh || len(resumeTok) == 0, refreshCode, false, allowUnauthFresh, recAttempt)
 	if err == nil || c.isClosedOrLostOwnership(recAttempt) || c.ctx.Err() != nil {
 		return
@@ -801,7 +793,7 @@ func (c *Client) attachWithRetry(
 				aCancel()
 				return closeErr{code: code}
 			case CloseRefreshToken:
-				if code == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED && !targetAllowsUnauth {
+				if !targetAllowsUnauth {
 					aCancel()
 					lastErr = closeErr{code: code}
 					if hasAlt && !useEntry {
@@ -823,11 +815,11 @@ func (c *Client) attachWithRetry(
 				continue
 			}
 		}
-		if needFresh && !targetAllowsUnauth && refreshCode != piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED {
+		if needFresh && !targetAllowsUnauth {
 			// Skip sending a fresh JWT to an unauthorized cross-host migration target;
 			// route directly to the configured entry URL without consuming a retry attempt.
 			aCancel()
-			if refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED {
+			if refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED || refreshCode == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED {
 				lastErr = closeErr{code: refreshCode}
 			} else {
 				lastErr = ErrUnauthorized

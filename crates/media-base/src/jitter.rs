@@ -153,9 +153,6 @@ impl Frames {
     fn first_ts(&self) -> Option<u64> {
         self.0.first().map(|p| p.timestamp)
     }
-    fn last_ts(&self) -> Option<u64> {
-        self.0.last().map(|p| p.timestamp)
-    }
     fn at_or_after(&self, ts: u64) -> Option<&Packet> {
         self.0.get(self.index(ts).unwrap_or_else(|i| i))
     }
@@ -268,15 +265,15 @@ impl JitterBuffer {
         }
     }
 
-    /// Buffered audio ahead of the playout point, in ms, stopping at the first
-    /// contiguous-sequence timestamp jump (DTX/mute boundary).
-    pub fn level_ms(&self) -> u32 {
-        let (start, mut prev_seq, mut prev_ts) = match (self.next_ts, self.buf.first_ts()) {
-            (Some(n), _) => (n, self.last_seq, self.last_played_ts),
-            (None, Some(first)) => (first, None, None),
-            _ => return 0,
+    /// End timestamp of the current talkspurt starting at `start`, stopping at the first
+    /// contiguous-sequence timestamp jump (DTX/mute boundary) or DTX packet.
+    fn talkspurt_end_ts(&self, start: u64) -> Option<u64> {
+        let (mut prev_seq, mut prev_ts) = if self.next_ts.is_some() {
+            (self.last_seq, self.last_played_ts)
+        } else {
+            (None, None)
         };
-        let mut end = start;
+        let mut last_pkt_ts = None;
         for p in &self.buf.0 {
             if p.timestamp < start {
                 continue;
@@ -286,14 +283,37 @@ impl JitterBuffer {
                     break;
                 }
             }
-            end = p.timestamp + FRAME_TS;
+            last_pkt_ts = Some(p.timestamp);
             prev_seq = Some(p.ext_seq);
             prev_ts = Some(p.timestamp);
             if p.dtx {
                 break;
             }
         }
+        last_pkt_ts
+    }
+
+    /// Buffered audio ahead of the playout point, in ms, stopping at the first
+    /// contiguous-sequence timestamp jump (DTX/mute boundary).
+    pub fn level_ms(&self) -> u32 {
+        let start = match (self.next_ts, self.buf.first_ts()) {
+            (Some(n), _) => n,
+            (None, Some(first)) => first,
+            _ => return 0,
+        };
+        let end = self.talkspurt_end_ts(start).map_or(start, |t| t + FRAME_TS);
         (end.saturating_sub(start) / 48) as u32
+    }
+
+    /// Drain all buffered packets in timestamp order without cloning.
+    pub fn drain_packets(&mut self) -> Vec<Packet> {
+        core::mem::take(&mut self.buf.0)
+    }
+
+    /// Look up a buffered packet by unwrapped RTP timestamp.
+    pub fn buffered_packet(&self, ts: u64) -> Option<&Packet> {
+        let i = self.buf.index(ts).ok()?;
+        self.buf.0.get(i)
     }
 
     fn was_played(&self, ts: u64) -> bool {
@@ -435,22 +455,24 @@ impl JitterBuffer {
         } else {
             100
         };
-        if self.next_ts.is_some()
-            && self.level_ms() > self.cfg.max_delay_ms.max(self.floor_ms) + slack
-        {
-            let newest = self.buf.last_ts().unwrap();
-            let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
-            let anchor = self
-                .buf
-                .at_or_after(keep_from)
-                .map_or(newest, |p| p.timestamp);
-            let i = self.buf.index(anchor).unwrap_or_else(|i| i);
-            self.buf.0.drain(..i);
-            self.stats.resyncs += 1;
-            self.plc_run = 0;
-            self.unhold();
-            self.next_ts = Some(anchor);
-            return self.take(anchor);
+        if let Some(next_ts) = self.next_ts {
+            if let Some(newest) = self.talkspurt_end_ts(next_ts) {
+                let level_ms = ((newest + FRAME_TS).saturating_sub(next_ts) / 48) as u32;
+                if level_ms > self.cfg.max_delay_ms.max(self.floor_ms) + slack {
+                    let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
+                    let anchor = self
+                        .buf
+                        .at_or_after(keep_from)
+                        .map_or(newest, |p| p.timestamp);
+                    let i = self.buf.index(anchor).unwrap_or_else(|i| i);
+                    self.buf.0.drain(..i);
+                    self.stats.resyncs += 1;
+                    self.plc_run = 0;
+                    self.unhold();
+                    self.next_ts = Some(anchor);
+                    return self.take(anchor);
+                }
+            }
         }
         let Some(next_ts) = self.next_ts else {
             // Start (or restart after silence) once the target delay has been buffered.
@@ -1310,5 +1332,49 @@ mod tests {
         );
         assert_eq!(jb.stats.trimmed, 1);
         assert_eq!(jb.last_seq, Some(2));
+    }
+
+    #[test]
+    fn hard_resync_stops_at_dtx_talkspurt_boundary() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            min_delay_ms: 20,
+            max_delay_ms: 100,
+            start_delay_ms: 40,
+            ..JitterConfig::default()
+        });
+        // Prime talkspurt 1: frames 0..=11 (240 ms > max_delay_ms 100 + slack 100 = 200 ms).
+        for i in 0..=11u64 {
+            jb.push(pkt(i, i), 0);
+        }
+        assert!(matches!(jb.pop(40), Playout::Frame(p) if p.ext_seq == 0));
+
+        // Append talkspurt 2 after a contiguous-sequence DTX timestamp jump (+1000 ms = 50 frames).
+        let future_ts = 11 + 50;
+        jb.push(pkt(12, future_ts), 10);
+        jb.push(pkt(13, future_ts + 1), 10);
+
+        // Hard resync triggers on talkspurt 1 (220 ms > 200 ms), and MUST re-anchor within
+        // talkspurt 1 instead of wiping it and jumping across the DTX boundary to future_ts.
+        let out = jb.pop(60);
+        match out {
+            Playout::Frame(p) => {
+                assert!(
+                    p.timestamp <= 1_000_000 + 11 * FRAME_TS,
+                    "hard resync jumped across DTX boundary to ts={} (seq={})",
+                    p.timestamp,
+                    p.ext_seq
+                );
+                assert!(p.ext_seq >= 1, "expected resync to advance past frame 0");
+            }
+            other => panic!("expected Frame within talkspurt 1, got {other:?}"),
+        }
+        assert_eq!(jb.stats.resyncs, 1);
+        // Talkspurt 2 packets must still be preserved after the DTX gap.
+        assert!(jb
+            .buffered_packet(1_000_000 + future_ts * FRAME_TS)
+            .is_some());
+        assert!(jb
+            .buffered_packet(1_000_000 + (future_ts + 1) * FRAME_TS)
+            .is_some());
     }
 }

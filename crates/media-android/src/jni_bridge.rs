@@ -5,16 +5,16 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use jni::objects::{JByteArray, JClass, JFloatArray, JString};
+use jni::objects::{JByteArray, JByteBuffer, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 use crate::host::{Host, HostConfig, HostError};
 
-const AUDIO_CHUNK: usize = 4096;
+const AUDIO_CHUNK: usize = 960;
 const STACK_PACKET_CAP: usize = 2048;
 
 /// Reads a Java `byte[]` into a stack buffer for packets `<= STACK_PACKET_CAP` bytes
@@ -44,14 +44,14 @@ fn with_byte_array_bytes<R>(
     Some(f(&bytes))
 }
 
-fn registry() -> &'static Mutex<HashMap<i64, Arc<Host>>> {
-    static R: OnceLock<Mutex<HashMap<i64, Arc<Host>>>> = OnceLock::new();
+fn registry() -> &'static RwLock<HashMap<i64, Arc<Host>>> {
+    static R: OnceLock<RwLock<HashMap<i64, Arc<Host>>>> = OnceLock::new();
     R.get_or_init(Default::default)
 }
 static NEXT: AtomicI64 = AtomicI64::new(1);
 
 fn get(h: jlong) -> Option<Arc<Host>> {
-    registry().lock().ok()?.get(&h).cloned()
+    registry().read().ok()?.get(&h).cloned()
 }
 
 fn guard<T>(dflt: T, f: impl FnOnce() -> T) -> T {
@@ -102,18 +102,31 @@ fn new_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     if env.exception_check().unwrap_or(false) {
         return std::ptr::null_mut();
     }
+    let raw_env = env.get_raw();
+    // SAFETY: `raw_env` is valid for this call.
+    let Some(new_str) = (unsafe { (**raw_env).NewString }) else {
+        return std::ptr::null_mut();
+    };
+    const STACK_UTF16_CAP: usize = 512;
+    if s.len() <= STACK_UTF16_CAP {
+        let mut stack = [0u16; STACK_UTF16_CAP];
+        let mut len = 0usize;
+        for u in s.encode_utf16() {
+            stack[len] = u;
+            len += 1;
+        }
+        let Ok(jlen) = jni::sys::jsize::try_from(len) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `raw_env` is valid and `stack[..len]` holds `len` UTF-16 code units.
+        return unsafe { new_str(raw_env, stack.as_ptr(), jlen) };
+    }
     let units: Vec<u16> = s.encode_utf16().collect();
     let Ok(len) = jni::sys::jsize::try_from(units.len()) else {
         return std::ptr::null_mut();
     };
-    let raw_env = env.get_raw();
     // SAFETY: `raw_env` is valid for this call and `units` holds `len` UTF-16 code units.
-    unsafe {
-        let Some(f) = (**raw_env).NewString else {
-            return std::ptr::null_mut();
-        };
-        f(raw_env, units.as_ptr(), len)
-    }
+    unsafe { new_str(raw_env, units.as_ptr(), len) }
 }
 
 fn throw_if_clear(env: &mut JNIEnv, class: &str, msg: &str) {
@@ -177,7 +190,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
         })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         registry()
-            .lock()
+            .write()
             .map_err(|_| anyhow::anyhow!("registry"))?
             .insert(id, Arc::new(host));
         Ok(id)
@@ -585,6 +598,149 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
     })
 }
 
+fn direct_buffer_f32_slice<'a>(
+    env: &mut JNIEnv,
+    buf: &JByteBuffer,
+    n: jint,
+) -> Option<&'a mut [f32]> {
+    if env.exception_check().unwrap_or(false) {
+        return None;
+    }
+    if buf.is_null() {
+        throw_if_clear(
+            env,
+            "java/lang/IllegalArgumentException",
+            "direct ByteBuffer is null",
+        );
+        return None;
+    }
+    if n < 0 {
+        throw_if_clear(
+            env,
+            "java/lang/IndexOutOfBoundsException",
+            &format!("n={n} must be >= 0"),
+        );
+        return None;
+    }
+    let raw_env = env.get_raw();
+    let jbuf = buf.as_raw();
+    // SAFETY: `raw_env` is valid for this call and `jbuf` is non-null.
+    let (ptr, cap) = unsafe {
+        let Some(addr_fn) = (**raw_env).GetDirectBufferAddress else {
+            throw_if_clear(
+                env,
+                "java/lang/IllegalStateException",
+                "JNI GetDirectBufferAddress unavailable",
+            );
+            return None;
+        };
+        let Some(cap_fn) = (**raw_env).GetDirectBufferCapacity else {
+            throw_if_clear(
+                env,
+                "java/lang/IllegalStateException",
+                "JNI GetDirectBufferCapacity unavailable",
+            );
+            return None;
+        };
+        (addr_fn(raw_env, jbuf), cap_fn(raw_env, jbuf))
+    };
+    if ptr.is_null() || cap < 0 {
+        throw_if_clear(
+            env,
+            "java/lang/IllegalArgumentException",
+            "ByteBuffer must be direct",
+        );
+        return None;
+    }
+    if (ptr as usize) % std::mem::align_of::<f32>() != 0 {
+        throw_if_clear(
+            env,
+            "java/lang/IllegalArgumentException",
+            "direct ByteBuffer must be 4-byte aligned",
+        );
+        return None;
+    }
+    let count = n as usize;
+    let needed = count.checked_mul(std::mem::size_of::<f32>());
+    if needed.is_none_or(|b| b > cap as usize) {
+        throw_if_clear(
+            env,
+            "java/lang/IndexOutOfBoundsException",
+            &format!(
+                "n={n} ({} bytes) out of bounds for direct ByteBuffer capacity={cap}",
+                count.saturating_mul(std::mem::size_of::<f32>())
+            ),
+        );
+        return None;
+    }
+    if count == 0 {
+        return Some(&mut []);
+    }
+    // SAFETY: `ptr` is non-null, 4-byte aligned, points to at least `count * 4` bytes of valid
+    // direct ByteBuffer memory, and caller provides exclusive access for the duration of the call.
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr.cast::<f32>(), count) })
+}
+
+/// Zero-copy capture push from a 4-byte-aligned direct `ByteBuffer` holding `n` native-endian f32 samples.
+#[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCaptureDirect<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    h: jlong,
+    buf: JByteBuffer<'l>,
+    n: jint,
+) -> jint {
+    let r = catch_unwind(AssertUnwindSafe(|| -> jint {
+        let Some(samples) = direct_buffer_f32_slice(&mut env, &buf, n) else {
+            return 0;
+        };
+        let Some(c) = get(h) else { return 0 };
+        let taken = c.push_capture(samples);
+        let skipped = samples.len().saturating_sub(taken);
+        if skipped > 0 {
+            c.note_capture_dropped_samples(skipped as u64);
+        }
+        taken as jint
+    }));
+    r.unwrap_or_else(|_| {
+        throw_if_clear(
+            &mut env,
+            "java/lang/IllegalStateException",
+            "piccolo: panic",
+        );
+        0
+    })
+}
+
+/// Zero-copy render pull into a 4-byte-aligned direct `ByteBuffer` holding `n` native-endian f32 samples.
+#[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRenderDirect<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    h: jlong,
+    buf: JByteBuffer<'l>,
+    n: jint,
+) -> jint {
+    let r = catch_unwind(AssertUnwindSafe(|| -> jint {
+        let Some(samples) = direct_buffer_f32_slice(&mut env, &buf, n) else {
+            return 0;
+        };
+        let Some(c) = get(h) else {
+            samples.fill(0.0);
+            return 0;
+        };
+        c.pull_render(samples) as jint
+    }));
+    r.unwrap_or_else(|_| {
+        throw_if_clear(
+            &mut env,
+            "java/lang/IllegalStateException",
+            "piccolo: panic",
+        );
+        0
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendRtp<'l>(
     env: JNIEnv<'l>,
@@ -703,7 +859,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeDestroy(
     h: jlong,
 ) {
     guard((), || {
-        let c = registry().lock().ok().and_then(|mut r| r.remove(&h));
+        let c = registry().write().ok().and_then(|mut r| r.remove(&h));
         if let Some(c) = c {
             c.close();
         }

@@ -127,7 +127,7 @@ final class AudioEngineTests: XCTestCase {
         var pcm = [Float](repeating: 0, count: AudioEngine.frameSamples)
         XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
         // Remove 960? Instead just advance past 960 via overflow after filling without 960.
-        rx.jitter.removeValue(forKey: frameTS)
+        rx.removeJitterEntry(forKey: frameTS)
 
         for k in 2..<12 {
             rx.insert(extSeq: Int64(k), ts: UInt32(k) * frameTS, payload: opusFrames[k], isRecovered: false, nowMs: UInt64(k * 20))
@@ -1492,8 +1492,7 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertEqual(sink.all().count, 1)
             XCTAssertEqual(countNACKSeqs(sink.all()[0]), AudioEngine.nackMaxBatch)
 
-            // Same tick / < 40 ms elapsed: remaining 9 seqs (17..25) are newly eligible immediately;
-            // repeating before 40 ms once all 25 have been sent once must emit nothing.
+            // Still < 40 ms since first NACK (lastNackMs=1000): must be throttled by nackMinIntervalMs.
             clock.set(1_020)
             audio.handleInboundRTP(InboundRTPPacket(
                 generation: 1, ssrc: ssrc, payloadType: 96,
@@ -1502,11 +1501,23 @@ final class AudioEngineTests: XCTestCase {
                 publisherSessionID: "peer",
                 data: makeRTPBytes(seq: 26, ts: 26 * frameTS, ssrc: ssrc, payload: frames[1])
             ))
-            XCTAssertEqual(sink.all().count, 2)
-            XCTAssertEqual(countNACKSeqs(sink.all()[1]), 9)
+            XCTAssertEqual(sink.all().count, 1, "nackMinIntervalMs=40 must suppress NACKs emitted < 40 ms after lastNackMs")
 
-            // Still < 40 ms for both batches -> must suppress retries.
-            clock.set(1_030)
+            // At +40 ms (1040 ms): both nackMinIntervalMs and nackRetryIntervalMs (40 ms) have elapsed,
+            // so lowest eligible 16 seqs (1..16) are retried (attempt 2).
+            clock.set(1_040)
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: ssrc, payloadType: 96,
+                participantID: 1, trackID: 1, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "peer",
+                data: makeRTPBytes(seq: 26, ts: 26 * frameTS, ssrc: ssrc, payload: frames[1])
+            ))
+            XCTAssertEqual(sink.all().count, 2)
+            XCTAssertEqual(countNACKSeqs(sink.all()[1]), AudioEngine.nackMaxBatch)
+
+            // Still < 40 ms after 1040 -> must suppress retries.
+            clock.set(1_070)
             audio.handleInboundRTP(InboundRTPPacket(
                 generation: 1, ssrc: ssrc, payloadType: 96,
                 participantID: 1, trackID: 1, receiverID: 5, layerIndex: 0,
@@ -1516,18 +1527,16 @@ final class AudioEngineTests: XCTestCase {
             ))
             XCTAssertEqual(sink.all().count, 2)
 
-            // Advance 40 ms per round until all 25 seqs hit maxRetries (3):
-            // 2 more batches of 16 + 9 per retry round -> total 2 + 2*2 = 6 packets.
-            for round in 1...4 {
-                clock.set(1_000 + UInt64(round) * 100)
-                audio.handleInboundRTP(InboundRTPPacket(
-                    generation: 1, ssrc: ssrc, payloadType: 96,
-                    participantID: 1, trackID: 1, receiverID: 5, layerIndex: 0,
-                    trackType: .audio, codec: .opus, isRTX: false, isRED: false,
-                    publisherSessionID: "peer",
-                    data: makeRTPBytes(seq: 26, ts: 26 * frameTS, ssrc: ssrc, payload: frames[1])
-                ))
-                clock.set(1_000 + UInt64(round) * 100 + 1)
+            // Advance >= 40 ms between rounds:
+            // - 1080: seqs 1..16 (attempt 3, count 16)
+            // - 1120: seqs 17..25 (attempt 1, count 9)
+            // - 1160: seqs 17..25 (attempt 2, count 9)
+            // - 1200: seqs 17..25 (attempt 3, count 9)
+            // - 1240+: suppressed (all 25 exhausted maxRetries=3)
+            let expectedCounts = [16, 16, 16, 9, 9, 9]
+            for round in 1...6 {
+                let t = 1_040 + UInt64(round) * 40
+                clock.set(t)
                 audio.handleInboundRTP(InboundRTPPacket(
                     generation: 1, ssrc: ssrc, payloadType: 96,
                     participantID: 1, trackID: 1, receiverID: 5, layerIndex: 0,
@@ -1536,7 +1545,9 @@ final class AudioEngineTests: XCTestCase {
                     data: makeRTPBytes(seq: 26, ts: 26 * frameTS, ssrc: ssrc, payload: frames[1])
                 ))
             }
-            XCTAssertEqual(sink.all().count, 6, "All missing seqs must stop after maxRetries=3")
+            let emitted = sink.all()
+            XCTAssertEqual(emitted.count, 6, "All missing seqs must stop after maxRetries=3")
+            XCTAssertEqual(emitted.map(countNACKSeqs), expectedCounts)
         }
     }
 
@@ -1669,5 +1680,121 @@ final class AudioEngineTests: XCTestCase {
         )
         audio.workQueue.sync { audio.handleInboundRTCP(overPad) }
         XCTAssertTrue(sink.all().isEmpty, "pad > subLen - 4 must be rejected")
+    }
+
+    func testPlayoutToFullDuplexUpgradePreservesReceiversAndResetsUplink() throws {
+        let audio = AudioEngine()
+        audio.managesAudioSession = false
+        defer { audio.stop() }
+        let rx = try makeReceiver()
+
+        audio.workQueue.sync {
+            #if os(iOS)
+            audio.startEngine = { _ in }
+            #endif
+            audio.receivers[1] = rx
+            audio.sendSeq = 42
+            audio.sendTS = 9_600
+            try? audio.startLocked(
+                ssrc: 0x1122_3344,
+                payloadType: AudioEngine.defaultPayloadType,
+                preserveClock: false,
+                preserveReceivers: true,
+                reconfigureSession: false,
+                captureEnabled: false,
+                onRTP: { _ in }
+            )
+            XCTAssertTrue(audio.receivers[1] === rx, "Upgrading with preserveReceivers: true must keep existing ReceiverState")
+            XCTAssertEqual(audio.sendSeq, 0, "Uplink sequence must initialize cleanly when preserveClock is false")
+            XCTAssertEqual(audio.sendTS, 0, "Uplink timestamp must initialize cleanly when preserveClock is false")
+        }
+    }
+
+    func testMalformedREDPacketDoesNotAdvanceSeqOrInsertMissingGaps() throws {
+        final class RTCPSink: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var packets: [Data] = []
+            func append(_ d: Data) {
+                os_unfair_lock_lock(&lock)
+                packets.append(d)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [Data] {
+                os_unfair_lock_lock(&lock)
+                let copy = packets
+                os_unfair_lock_unlock(&lock)
+                return copy
+            }
+        }
+
+        let frames = try encodeSineOpusFrames(count: 2, dtx: false)
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        let rtcpSink = RTCPSink()
+        let primarySSRC: UInt32 = 0x4455_6677
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        audio.workQueue.sync {
+            audio.isQUICTransport = { true }
+            audio.sendRTCP = { rtcpSink.append($0) }
+
+            // Seed valid packet seq 0.
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 96,
+                participantID: 1, trackID: 1, receiverID: 7, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "peer",
+                data: makeRTPBytes(seq: 0, ts: 0, ssrc: primarySSRC, payload: frames[0])
+            ))
+            let rx = audio.receivers[7]!
+            XCTAssertEqual(rx.maxExtSeq, 0)
+            XCTAssertTrue(rx.missingSeqs.isEmpty)
+
+            // Malformed RED packet at seq 5: redundant header claims blockLen=500 but only 1 byte follows.
+            let badREDPayload: [UInt8] = [0x80 | 96, 0x0F, 0x01, 0xF4, 96, 0xAA]
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 63,
+                participantID: 1, trackID: 1, receiverID: 7, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: true,
+                publisherSessionID: "peer",
+                data: makeRTPBytes(pt: 63, seq: 5, ts: 5 * frameTS, ssrc: primarySSRC, payload: badREDPayload)
+            ))
+            XCTAssertEqual(rx.maxExtSeq, 0, "Malformed RED must NOT advance maxExtSeq")
+            XCTAssertTrue(rx.missingSeqs.isEmpty, "Malformed RED must NOT insert missing NACK gaps")
+        }
+        XCTAssertTrue(rtcpSink.all().isEmpty, "Malformed RED must NOT trigger NACKs")
+    }
+
+    func testThreeByteOpusSilenceTreatedAsDTX() throws {
+        let toneFrames = try encodeSineOpusFrames(count: 2, dtx: false)
+        let rx = try makeReceiver()
+        let frameTS = UInt32(AudioEngine.frameSamples)
+        let silence3: [UInt8] = [0xf8, 0xff, 0xfe]
+
+        rx.insert(extSeq: 0, ts: 0, payload: toneFrames[0], isRecovered: false, nowMs: 0)
+        rx.insert(extSeq: 1, ts: frameTS, payload: silence3, isRecovered: false, nowMs: 20)
+
+        var pcm = [Float](repeating: 0, count: AudioEngine.frameSamples)
+        XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        XCTAssertFalse(rx.inSilence)
+        XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        XCTAssertTrue(rx.inSilence, "3-byte Opus silence [0xf8, 0xff, 0xfe] must set inSilence")
+
+        // Subsequent missing frames after 3-byte Opus silence stay cleanly silent with zero underruns/loss.
+        for _ in 0..<5 {
+            XCTAssertFalse(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+        }
+        XCTAssertEqual(rx.underruns, 0)
+        XCTAssertEqual(rx.packetsLost, 0)
+        XCTAssertEqual(rx.concealedMs, 0)
+
+        // Verify non-DTX 3-byte payload does NOT match the exact silence pattern.
+        let nonSilence: [UInt8] = [0xf8, 0x00, 0x01]
+        XCTAssertFalse(nonSilence.withUnsafeBufferPointer {
+            AudioEngine.ReceiverState.isOpusDTXSilence($0.baseAddress!, count: $0.count)
+        })
+        XCTAssertTrue(silence3.withUnsafeBufferPointer {
+            AudioEngine.ReceiverState.isOpusDTXSilence($0.baseAddress!, count: $0.count)
+        })
     }
 }

@@ -748,3 +748,177 @@ func TestMaybeRetireDrainingOnRTPNonBlockingAndRaceFreeWithLeave(t *testing.T) {
 		t.Fatal("background goroutines leaked after Leave()")
 	}
 }
+
+func TestCrossHostResumeExpiredWithoutAllowMigrateNeverSendsJWT(t *testing.T) {
+	t.Run("source_alive_rolls_back", func(t *testing.T) {
+		cA, sA := newPipePair()
+		cB, sB := newPipePair()
+		var tokCalls atomic.Int32
+		var bDials atomic.Int32
+
+		cli := NewClient(ClientConfig{
+			URL: "wss://entry.example/signal/v2",
+			Tokens: funcToken(func(context.Context) ([]byte, error) {
+				return []byte(fmt.Sprintf("jwt-%d", tokCalls.Add(1))), nil
+			}),
+			Listener: NopListener{},
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				switch target {
+				case "wss://entry.example/signal/v2":
+					return cA, nil, nil
+				case "wss://evil-b.example/signal/v2":
+					bDials.Add(1)
+					return cB, nil, nil
+				default:
+					return nil, nil, ErrUnavailable
+				}
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &testSfuEvent{
+				Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+			})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+		require.Equal(t, int32(1), tokCalls.Load())
+
+		sendMockEv(t, sA, &testSfuEvent{
+			Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
+		})
+		reqB := readMockReq(t, sB)
+		require.NotNil(t, reqB.GetAttach().GetResume())
+		sendMockEv(t, sB, &testSfuEvent{
+			Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
+		})
+
+		require.Eventually(t, func() bool {
+			cli.mu.Lock()
+			defer cli.mu.Unlock()
+			return cli.state == StateAttached && cli.migCancel == nil
+		}, 2*time.Second, 5*time.Millisecond)
+		require.Equal(t, int32(1), tokCalls.Load(), "RESUME_EXPIRED on untrusted target must not mint a fresh JWT")
+		require.Equal(t, int32(1), bDials.Load())
+	})
+
+	t.Run("source_dead_redirects_to_entry", func(t *testing.T) {
+		cA, sA := newPipePair()
+		cB, sB := newPipePair()
+		cEntry2, sEntry2 := newPipePair()
+		var entryDials atomic.Int32
+		var bDials atomic.Int32
+		var tokCalls atomic.Int32
+
+		cli := NewClient(ClientConfig{
+			URL: "wss://entry.example/signal/v2",
+			Tokens: funcToken(func(context.Context) ([]byte, error) {
+				return []byte(fmt.Sprintf("jwt-%d", tokCalls.Add(1))), nil
+			}),
+			Listener:         NopListener{},
+			ReconnectBackoff: 5 * time.Millisecond,
+			MaxBackoff:       10 * time.Millisecond,
+			MaxRetries:       1,
+			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+				switch target {
+				case "wss://entry.example/signal/v2":
+					if entryDials.Add(1) == 1 {
+						return cA, nil, nil
+					}
+					return cEntry2, nil, nil
+				case "wss://evil-b.example/signal/v2":
+					bDials.Add(1)
+					return cB, nil, nil
+				default:
+					return nil, nil, ErrUnavailable
+				}
+			}),
+		})
+		defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+		go func() {
+			_ = readMockReq(t, sA)
+			sendMockEv(t, sA, &testSfuEvent{
+				Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+			})
+		}()
+		require.NoError(t, cli.Join(context.Background()))
+
+		sendMockEv(t, sA, &testSfuEvent{
+			Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
+		})
+		_ = readMockReq(t, sB)
+		_ = cA.Close()
+		_ = sA.Close()
+		require.Eventually(t, func() bool {
+			cli.mu.Lock()
+			defer cli.mu.Unlock()
+			return cli.sourceDead
+		}, time.Second, 5*time.Millisecond)
+
+		sendMockEv(t, sB, &testSfuEvent{
+			Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
+		})
+		reqEntry := readMockReq(t, sEntry2)
+		require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken())
+		sendMockEv(t, sEntry2, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "s2", ResumeToken: []byte("r2"), Epoch: 1},
+		})
+		require.Eventually(t, func() bool {
+			return cli.State() == StateAttached && entryDials.Load() == 2
+		}, 2*time.Second, 5*time.Millisecond)
+		require.Equal(t, int32(1), bDials.Load(), "fresh JWT must never be sent to untrusted target after RESUME_EXPIRED")
+	})
+}
+
+func TestGobwasWSRejectsExcessFragmentsAndEmptyContinuation(t *testing.T) {
+	t.Run("empty_non_final_continuation", func(t *testing.T) {
+		cliNet, srvNet := net.Pipe()
+		defer func() { _ = cliNet.Close() }()
+		defer func() { _ = srvNet.Close() }()
+
+		fc := NewGobwasWSConn(cliNet, nil)
+		go func() {
+			_ = ws.WriteFrame(srvNet, ws.Frame{
+				Header:  ws.Header{Fin: false, OpCode: ws.OpBinary, Length: 1},
+				Payload: []byte("a"),
+			})
+			_ = ws.WriteFrame(srvNet, ws.Frame{
+				Header: ws.Header{Fin: false, OpCode: ws.OpContinuation, Length: 0},
+			})
+		}()
+		_, err := fc.ReadFrame(context.Background(), nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "empty non-final")
+	})
+
+	t.Run("too_many_continuations", func(t *testing.T) {
+		cliNet, srvNet := net.Pipe()
+		defer func() { _ = cliNet.Close() }()
+		defer func() { _ = srvNet.Close() }()
+
+		fc := NewGobwasWSConn(cliNet, nil)
+		go func() {
+			_ = ws.WriteFrame(srvNet, ws.Frame{
+				Header:  ws.Header{Fin: false, OpCode: ws.OpBinary, Length: 1},
+				Payload: []byte("a"),
+			})
+			for range maxWSFragments + 1 {
+				if err := ws.WriteFrame(srvNet, ws.Frame{
+					Header:  ws.Header{Fin: false, OpCode: ws.OpContinuation, Length: 1},
+					Payload: []byte("b"),
+				}); err != nil {
+					return
+				}
+			}
+			_ = ws.WriteFrame(srvNet, ws.Frame{
+				Header:  ws.Header{Fin: true, OpCode: ws.OpContinuation, Length: 1},
+				Payload: []byte("c"),
+			})
+		}()
+		_, err := fc.ReadFrame(context.Background(), nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "too many ws fragments")
+	})
+}

@@ -305,11 +305,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
             redPayloadType: AudioEngine.defaultREDPayloadType,
             rtxPayloadType: AudioEngine.defaultRTXPayloadType,
             rtxSSRC: rtxSSRC,
-            isQUIC: { [weak cli] in cli?.capabilities.transport == .quic },
+            isQUIC: { [weak cli] in cli?.cachedIsQUIC() ?? false },
             sendRTCP: { [weak cli] data in _ = cli?.sendRTCP(data) }
         )
         (adapter as? DefaultAudioAdapter)?.engine.maxDatagramSizeProvider = { [weak cli] in
-            cli?.usableMediaDatagramSize() ?? 0
+            cli?.cachedMaxMediaDatagramSize() ?? 0
         }
     }
 

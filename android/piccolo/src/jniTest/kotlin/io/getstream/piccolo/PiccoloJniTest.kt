@@ -974,12 +974,10 @@ object PiccoloJniTest {
 
                 noneCall.audio.setParticipantMuted("s2", true)
                 noneCall.awaitSubscriptionsForTest()
-                checkEq(1, noneCall.subscribeCountForTest, "AutoSubscribePolicy.None updates subscribe on mute")
-                checkEq(
-                    listOf("s3"),
-                    noneCall.lastSubscribedTargetsForTest?.map { it.sessionId },
-                    "AutoSubscribePolicy.None excludes muted participant",
-                )
+                checkEq(0, noneCall.subscribeCountForTest, "AutoSubscribePolicy.None must not synthesize subscribe on mute")
+                checkEq(null, noneCall.lastSubscribedTargetsForTest, "AutoSubscribePolicy.None must leave subscriptions untouched")
+                checkTrue(noneCall.audio.isParticipantMuted("s2"), "local mute flag still set under AutoSubscribePolicy.None")
+                checkEq(setOf("s2"), noneCall.audio.state.mutedParticipants, "mutedParticipants reflects local mute")
             } finally {
                 noneCall.close()
             }
@@ -1225,6 +1223,87 @@ object PiccoloJniTest {
             } finally {
                 call.close()
                 AudioEffectFaults.reset()
+            }
+        }
+
+        // 19. Direct ByteBuffer zero-copy capture/render roundtrip and bounds validation.
+        test("direct_buffer_capture_render_and_bounds") {
+            val client = newClient()
+            try {
+                val direct = ByteBuffer.allocateDirect(480 * 4).order(ByteOrder.nativeOrder())
+                val floats = direct.asFloatBuffer()
+                for (i in 0 until 480) floats.put(i, 0.25f)
+                checkEq(480, client.pushCaptureDirect(direct, 480), "valid pushCaptureDirect")
+                checkEq(0, client.pushCaptureDirect(direct, 0), "zero-length pushCaptureDirect")
+
+                for (i in 0 until 480) floats.put(i, 1.0f)
+                checkEq(0, client.pullRenderDirect(direct, 480), "valid pullRenderDirect before media")
+                checkEq(0.0f, floats.get(0), "pullRenderDirect zeroes output when empty")
+
+                val heap = ByteBuffer.allocate(480 * 4)
+                expectThrows(IllegalArgumentException::class.java, "heap ByteBuffer rejected for capture") {
+                    client.pushCaptureDirect(heap, 480)
+                }
+                expectThrows(IllegalArgumentException::class.java, "heap ByteBuffer rejected for render") {
+                    client.pullRenderDirect(heap, 480)
+                }
+                expectThrows(IndexOutOfBoundsException::class.java, "direct capture n < 0") {
+                    client.pushCaptureDirect(direct, -1)
+                }
+                expectThrows(IndexOutOfBoundsException::class.java, "direct capture n*4 > cap") {
+                    client.pushCaptureDirect(direct, 481)
+                }
+                expectThrows(IndexOutOfBoundsException::class.java, "direct render n < 0") {
+                    client.pullRenderDirect(direct, -1)
+                }
+                expectThrows(IndexOutOfBoundsException::class.java, "direct render n*4 > cap") {
+                    client.pullRenderDirect(direct, 481)
+                }
+            } finally {
+                client.close()
+            }
+        }
+
+        // 20. PiccoloCall clears pending subscriptions on RECONNECTING and shuts down subExecutor on Closed.
+        test("call_reconnecting_clears_pending_and_closed_shuts_down_executor") {
+            val mockDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override val levels: AudioLevels? = null
+                override fun start() = true
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:sub-lifecycle",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }),
+                ),
+            )
+            try {
+                call.handleEvent(
+                    CallEvent.Attached(
+                        sessionId = "sess-self",
+                        selfParticipantId = 1,
+                        epoch = 1,
+                        startedAtUnix = 0,
+                        e2eeEnabled = false,
+                        generation = 1,
+                        url = "wss://sfu.example:4433",
+                        transport = "quic",
+                        mediaCapable = true,
+                        rawJson = "{}",
+                    ),
+                )
+                call.handleEvent(CallEvent.StateChanged("attached", "reconnecting", "{}"))
+                checkEq(ConnectionState.RECONNECTING, call.connection, "connection is RECONNECTING")
+                call.handleEvent(CallEvent.Closed("leave", "{}"))
+                checkEq(ConnectionState.CLOSED, call.connection, "connection is CLOSED")
+                call.awaitSubscriptionsForTest()
+            } finally {
+                call.close()
             }
         }
 

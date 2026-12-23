@@ -521,6 +521,14 @@ impl SignalEngine {
         self.primary.as_ref().map(|l| l.transport)
     }
 
+    /// Return the active attached, media-capable primary `link_id` without allocating.
+    pub fn active_media_link_id(&self) -> Option<u32> {
+        self.primary
+            .as_ref()
+            .filter(|p| p.attached && p.transport.media_capable())
+            .map(|p| p.id)
+    }
+
     pub fn media_capable(&self) -> bool {
         self.primary
             .as_ref()
@@ -578,6 +586,11 @@ impl SignalEngine {
     /// Zero-allocation draining iterator over queued [`EngineEvent`] entries.
     pub fn drain_events_iter(&mut self) -> alloc::collections::vec_deque::Drain<'_, EngineEvent> {
         self.events.drain(..)
+    }
+
+    /// Peek the byte length of the next queued inbound tunneled media frame without popping it.
+    pub fn peek_tunneled_datagram_len(&self) -> Option<usize> {
+        self.inbound_tunneled.front().map(|(_, pkt)| pkt.len())
     }
 
     /// Pop one queued inbound tunneled media frame (`FLOW_RTP`, `FLOW_RTCP`, or `FLOW_STATS`)

@@ -43,6 +43,8 @@ const (
 	controlFrameWindow          = time.Second
 	maxWSControlPayloadBytes    = 125 // RFC 6455 §5.5 control frame payload limit.
 	maxWSHandshakeBytes         = 16 * 1024
+	maxWSFragments              = 64
+	tcpFrameReadTimeout         = 5 * time.Second
 	writeTimeout                = 2 * time.Second
 )
 
@@ -375,15 +377,63 @@ func (c *tcpFrameConn) Transport() string    { return "tcp" }
 func (c *tcpFrameConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
-	if ctx.Done() == nil {
-		return ReadVarintFrame(c.r, dst)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return WithReadDeadline(
-		ctx,
-		c.conn.SetReadDeadline,
-		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
-		func() ([]byte, error) { return ReadVarintFrame(c.r, dst) },
-	)
+	var dlMu sync.Mutex
+	canceled := false
+	done := false
+	setFrameDL := false
+	var ctxDL time.Time
+	hadCtxDL := false
+	if d, ok := ctx.Deadline(); ok {
+		ctxDL = d
+		hadCtxDL = true
+		_ = c.conn.SetReadDeadline(ctxDL)
+	}
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			dlMu.Lock()
+			canceled = true
+			if !done {
+				_ = c.conn.SetReadDeadline(time.Unix(1, 0))
+			}
+			dlMu.Unlock()
+		})
+	}
+	b, err := func() ([]byte, error) {
+		if _, pErr := c.r.Peek(1); pErr != nil {
+			return nil, pErr
+		}
+		dlMu.Lock()
+		if !canceled {
+			dl := time.Now().Add(tcpFrameReadTimeout)
+			if hadCtxDL && ctxDL.Before(dl) {
+				dl = ctxDL
+			}
+			_ = c.conn.SetReadDeadline(dl)
+			setFrameDL = true
+		}
+		dlMu.Unlock()
+		return ReadVarintFrame(c.r, dst)
+	}()
+	stopped := stop == nil || stop()
+	dlMu.Lock()
+	done = true
+	if err == nil || hadCtxDL || !stopped || setFrameDL {
+		_ = c.conn.SetReadDeadline(time.Time{})
+	}
+	dlMu.Unlock()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if hadCtxDL && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(ctxDL) {
+			return nil, context.DeadlineExceeded
+		}
+	}
+	return b, err
 }
 
 func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
@@ -502,6 +552,7 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				OnIntermediate:  controlHandler,
 			}
 			inFrag := false
+			fragCount := 0
 			var buf []byte
 			total := 0
 			for {
@@ -519,8 +570,8 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 					}
 					continue
 				}
-				ctrlCount = 0
 				if !inFrag {
+					ctrlCount = 0
 					if hdr.OpCode != ws.OpBinary {
 						return nil, fmt.Errorf("piccolo: unexpected ws opcode %d (fin=%v)", hdr.OpCode, hdr.Fin)
 					}
@@ -552,6 +603,16 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				}
 				if hdr.OpCode != ws.OpContinuation {
 					return nil, fmt.Errorf("piccolo: unexpected ws opcode %d during fragmentation (fin=%v)", hdr.OpCode, hdr.Fin)
+				}
+				if hdr.Length == 0 && !hdr.Fin {
+					return nil, fmt.Errorf("piccolo: empty non-final ws continuation frame")
+				}
+				fragCount++
+				if fragCount > maxWSFragments {
+					return nil, fmt.Errorf("piccolo: too many ws fragments (%d)", fragCount)
+				}
+				if hdr.Length > 0 {
+					ctrlCount = 0
 				}
 				if hdr.Length < 0 || hdr.Length > MaxMessageBytes-int64(total) {
 					return nil, fmt.Errorf("piccolo: invalid ws frame length %d", int64(total)+hdr.Length)
@@ -736,12 +797,12 @@ func dialQUICHappyEyeballs(
 		conn *quic.Conn
 		tr   *quic.Transport
 		pc   net.PacketConn
-		err  error
 	}
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	defer dialCancel()
 	var won atomic.Bool
-	resCh := make(chan dialResult, len(targets))
+	winCh := make(chan dialResult, 1)
+	errCh := make(chan error, len(targets))
 
 	start := func(target net.UDPAddr) {
 		go func() {
@@ -754,7 +815,7 @@ func dialQUICHappyEyeballs(
 			}
 			pc, err := net.ListenUDP(network, laddr)
 			if err != nil {
-				resCh <- dialResult{err: err}
+				errCh <- err
 				return
 			}
 			tr := &quic.Transport{Conn: pc}
@@ -762,7 +823,7 @@ func dialQUICHappyEyeballs(
 			if err != nil {
 				_ = tr.Close()
 				_ = pc.Close()
-				resCh <- dialResult{err: err}
+				errCh <- err
 				return
 			}
 			if !won.CompareAndSwap(false, true) {
@@ -771,7 +832,7 @@ func dialQUICHappyEyeballs(
 				_ = pc.Close()
 				return
 			}
-			resCh <- dialResult{conn: conn, tr: tr, pc: pc}
+			winCh <- dialResult{conn: conn, tr: tr, pc: pc}
 		}()
 	}
 
@@ -814,13 +875,12 @@ func dialQUICHappyEyeballs(
 	launchNext()
 	for inFlight > 0 || nextIdx < len(targets) {
 		select {
-		case res := <-resCh:
+		case res := <-winCh:
+			return res.conn, res.tr, res.pc, nil
+		case err := <-errCh:
 			inFlight--
-			if res.err == nil {
-				return res.conn, res.tr, res.pc, nil
-			}
 			if firstErr == nil {
-				firstErr = res.err
+				firstErr = err
 			}
 			if nextIdx < len(targets) {
 				launchNext()
@@ -833,12 +893,10 @@ func dialQUICHappyEyeballs(
 			if won.CompareAndSwap(false, true) {
 				return nil, nil, nil, ctx.Err()
 			}
-			res := <-resCh
-			if res.err == nil {
-				_ = res.conn.CloseWithError(0, "canceled")
-				_ = res.tr.Close()
-				_ = res.pc.Close()
-			}
+			res := <-winCh
+			_ = res.conn.CloseWithError(0, "canceled")
+			_ = res.tr.Close()
+			_ = res.pc.Close()
 			return nil, nil, nil, ctx.Err()
 		}
 	}
@@ -874,8 +932,12 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 		if len(targets) == 0 {
 			return nil, nil, fmt.Errorf("%w: no addresses for %q", ErrUnavailable, host)
 		}
+		tc := CloneTLS(tlsCfg, ALPN)
+		if tc.ServerName == "" {
+			tc.ServerName = host
+		}
 		var err error
-		conn, tr, pc, err = dialQUICHappyEyeballs(ctx, targets, tlsCfg, qCfg)
+		conn, tr, pc, err = dialQUICHappyEyeballs(ctx, targets, tc, qCfg)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -974,7 +1036,7 @@ func (b *boundedHandshakeConn) liftLimit() {
 // bounding the HTTP upgrade response to maxWSHandshakeBytes before lifting the limit.
 func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn, error) {
 	u, err := url.Parse(urlStr)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.User != nil {
 		return nil, fmt.Errorf("%w: invalid ws URL %q", ErrInvalid, urlStr)
 	}
 	scheme := strings.ToLower(u.Scheme)

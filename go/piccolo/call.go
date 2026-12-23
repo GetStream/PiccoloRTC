@@ -392,10 +392,29 @@ func (a *AudioController) OnAudio(fn func(InboundAudioPacket)) (unsubscribe func
 		return func() {}
 	}
 	c := a.call
-	id := addSub(&c.mu, &c.nextSubID, &c.audioSubs, fn)
+	c.mu.Lock()
+	c.nextSubID++
+	id := c.nextSubID
+	next := make([]subEntry[func(InboundAudioPacket)], len(c.audioSubs)+1)
+	copy(next, c.audioSubs)
+	next[len(c.audioSubs)] = subEntry[func(InboundAudioPacket)]{id: id, fn: fn}
+	c.audioSubs = next
+	c.mu.Unlock()
 	return func() {
 		c.mu.Lock()
-		c.audioSubs = removeSub(c.audioSubs, id)
+		for i, s := range c.audioSubs {
+			if s.id == id {
+				if len(c.audioSubs) == 1 {
+					c.audioSubs = nil
+				} else {
+					next := make([]subEntry[func(InboundAudioPacket)], len(c.audioSubs)-1)
+					copy(next, c.audioSubs[:i])
+					copy(next[i:], c.audioSubs[i+1:])
+					c.audioSubs = next
+				}
+				break
+			}
+		}
 		c.mu.Unlock()
 	}
 }
@@ -1092,35 +1111,11 @@ func (c *Call) resolvePrimaryForRoute(route ResolvedMediaRoute) (primarySSRC uin
 			primarySSRC = it.SSRC
 		}
 	}
-	if p, ok := c.client.store.Participant(route.ParticipantID); ok {
-		for _, tr := range p.Tracks {
-			if tr == nil || tr.TrackId != route.TrackID {
-				continue
-			}
-			if primarySSRC == 0 && len(tr.Layers) > 0 {
-				idx := int(route.LayerIndex)
-				if idx >= len(tr.Layers) || tr.Layers[idx] == nil {
-					idx = 0
-				}
-				if tr.Layers[idx] != nil {
-					primarySSRC = tr.Layers[idx].Ssrc
-				}
-			}
-			for _, enc := range tr.Encodings {
-				if enc == nil {
-					continue
-				}
-				if enc.PayloadType != 0 && (enc.Codec == route.Codec || primaryPT == 0) {
-					primaryPT = uint8(enc.PayloadType & 0x7f)
-					if enc.Codec == route.Codec {
-						break
-					}
-				}
-			}
-			break
-		}
+	storeSSRC, storePT := c.client.store.resolveTrackPrimaryRoute(route.ParticipantID, route.TrackID, route.LayerIndex, route.Codec)
+	if primarySSRC == 0 {
+		primarySSRC = storeSSRC
 	}
-	return primarySSRC, primaryPT
+	return primarySSRC, storePT
 }
 
 func (c *Call) handleRTP(raw []byte) {
@@ -1165,7 +1160,9 @@ func (c *Call) handleRTP(raw []byte) {
 		if primarySSRC == 0 {
 			primarySSRC = ssrc
 		}
-		split := quicmedia.SplitRED(raw, primaryPT)
+		var redScratch [quicmedia.MaxRTPDatagram + 4*quicmedia.MinRTP]byte
+		var splitBuf [4][]byte
+		split := quicmedia.SplitREDInto(redScratch[:0], splitBuf[:0], raw, primaryPT)
 		if len(split) == 0 {
 			return
 		}
@@ -1215,7 +1212,8 @@ func (c *Call) handleRTP(raw []byte) {
 			}
 			c.mu.Unlock()
 			if len(missing) > 0 {
-				if compound, err := quicmedia.BuildNACKCompound(c.audio.SSRC, primarySSRC, missing); err == nil && len(compound) > 0 {
+				var nackBuf [20 + 4*quicmedia.DefaultNackMaxPerBurst]byte
+				if compound := quicmedia.AppendNACKCompound(nackBuf[:0], c.audio.SSRC, primarySSRC, missing); len(compound) > 0 {
 					c.client.SendRTCP(compound)
 				}
 			}
@@ -1249,21 +1247,13 @@ func (c *Call) deliverAudioRTPWithNack(
 	isRecovered bool,
 	skipNack bool,
 ) {
-	var part *ParticipantView
+	sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
 	var key dedupKey
-	var sessionID string
-	if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
-		part = &p
-		sessionID = p.SessionID
-		if sessionID != "" {
-			key = dedupKey{sessionID: sessionID, trackID: route.TrackID}
-		} else {
-			key = dedupKey{participantID: route.ParticipantID, trackID: route.TrackID}
-		}
+	if sessionID != "" {
+		key = dedupKey{sessionID: sessionID, trackID: route.TrackID}
 	} else {
 		key = dedupKey{participantID: route.ParticipantID, trackID: route.TrackID}
 	}
-	sourceEpoch := c.client.store.Epoch()
 	isQUIC := c.client.Transport() == "quic"
 	var missingBuf [quicmedia.DefaultNackMaxPerBurst]uint16
 	var missing []uint16
@@ -1362,15 +1352,15 @@ func (c *Call) deliverAudioRTPWithNack(
 			}
 		}
 	}
-	_ = sourceEpoch
 	var subs []subEntry[func(InboundAudioPacket)]
-	if !c.outputMuted && len(c.audioSubs) > 0 {
-		subs = slices.Clone(c.audioSubs)
+	if !c.outputMuted {
+		subs = c.audioSubs
 	}
 	c.mu.Unlock()
 
 	if len(missing) > 0 {
-		if compound, err := quicmedia.BuildNACKCompound(c.audio.SSRC, primarySSRC, missing); err == nil && len(compound) > 0 {
+		var nackBuf [20 + 4*quicmedia.DefaultNackMaxPerBurst]byte
+		if compound := quicmedia.AppendNACKCompound(nackBuf[:0], c.audio.SSRC, primarySSRC, missing); len(compound) > 0 {
 			c.client.SendRTCP(compound)
 		}
 	}
@@ -1378,6 +1368,10 @@ func (c *Call) deliverAudioRTPWithNack(
 	c.rxPackets.Add(1)
 	if len(subs) == 0 {
 		return
+	}
+	var part *ParticipantView
+	if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
+		part = &p
 	}
 	rawCopy := bytes.Clone(raw)
 	payloadCopy, _ := quicmedia.RTPPayload(rawCopy)

@@ -1,5 +1,6 @@
 import XCTest
 import Network
+import PiccoloTransportBridge
 @testable import PiccoloRTC
 
 private final class LockedBox<T>: @unchecked Sendable {
@@ -396,5 +397,40 @@ final class PiccoloTransportTests: XCTestCase {
         }
         wait(for: [exp], timeout: 2.0)
         XCTAssertNotNil(gotErr.value, "sendUniStream must report failure via completion instead of silently succeeding")
+    }
+
+    func testFloatRingUnderflowOverflowAndWrapAroundResistance() throws {
+        let ring = try XCTUnwrap(PiccoloFloatRingCreate(8))
+        defer { PiccoloFloatRingDestroy(ring) }
+
+        var out = [Float](repeating: -1, count: 16)
+        // Empty read must return 0 without underflowing or modifying destination.
+        XCTAssertEqual(PiccoloFloatRingAvailable(ring), 0)
+        XCTAssertEqual(PiccoloFloatRingRead(ring, &out, 8), 0)
+        XCTAssertEqual(out[0], -1)
+
+        // Fill capacity (8) and confirm overflow increments without corrupting data.
+        let full: [Float] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        XCTAssertEqual(PiccoloFloatRingWrite(ring, full, full.count, 1), 8)
+        XCTAssertEqual(PiccoloFloatRingAvailable(ring), 8)
+        XCTAssertEqual(PiccoloFloatRingTakeOverflowCount(ring), 1)
+        XCTAssertEqual(PiccoloFloatRingWrite(ring, full, 1, 1), 0)
+        XCTAssertEqual(PiccoloFloatRingTakeOverflowCount(ring), 1)
+
+        // Read 5, write 5 (forces wrap-around), read all 8 and verify exact FIFO order.
+        XCTAssertEqual(PiccoloFloatRingRead(ring, &out, 5), 5)
+        XCTAssertEqual(Array(out[0..<5]), [1, 2, 3, 4, 5])
+        let wrap: [Float] = [9, 10, 11, 12, 13]
+        XCTAssertEqual(PiccoloFloatRingWrite(ring, wrap, wrap.count, 1), 5)
+        XCTAssertEqual(PiccoloFloatRingRead(ring, &out, 16), 8)
+        XCTAssertEqual(Array(out[0..<8]), [6, 7, 8, 9, 10, 11, 12, 13])
+        XCTAssertEqual(PiccoloFloatRingRead(ring, &out, 4), 0)
+
+        // Reset restores empty state cleanly.
+        XCTAssertEqual(PiccoloFloatRingWrite(ring, wrap, 3, 1), 3)
+        PiccoloFloatRingReset(ring)
+        XCTAssertEqual(PiccoloFloatRingAvailable(ring), 0)
+        XCTAssertEqual(PiccoloFloatRingRead(ring, &out, 4), 0)
+        XCTAssertEqual(PiccoloFloatRingTakeOverflowCount(ring), 0)
     }
 }

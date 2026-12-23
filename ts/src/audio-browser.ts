@@ -14,6 +14,14 @@ const MIC_TAP_WORKLET = `class PcmTap extends AudioWorkletProcessor{process(i){c
 
 const REORDER_BUFFER_FRAMES = 3;
 const MAX_TS_JUMP = 240_000;
+const REORDER_FLUSH_MS = 50;
+
+function isOpusDtx(payload: Uint8Array): boolean {
+  return (
+    payload.length <= 2 ||
+    (payload.length === 3 && payload[0] === 0xf8 && payload[1] === 0xff && payload[2] === 0xfe)
+  );
+}
 
 interface ReorderItem {
   ts: number;
@@ -30,6 +38,7 @@ interface RxStream {
   hasDecoded: boolean;
   lastDecodedTs: number;
   reorder: ReorderItem[];
+  flushTimer?: ReturnType<typeof setTimeout>;
   pendingDtx: boolean;
   nextPlayTime: number;
   decErrors: number;
@@ -302,11 +311,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
     const payload = frame.packet.payload;
     const ts = frame.packet.timestamp >>> 0;
 
-    if (payload.length <= 2) {
-      while (st.reorder.length > 0) {
-        const next = st.reorder.shift()!;
-        this.decodeOrdered(st, next.ts, next.payload);
-      }
+    if (isOpusDtx(payload)) {
+      this.flushReorder(st);
       st.pendingDtx = true;
       if (!st.decoder || st.decoder.state !== "configured" || (st.decoder.decodeQueueSize ?? 0) === 0) {
         st.worklet?.port.postMessage({ type: "dtx" });
@@ -319,11 +325,13 @@ export class BrowserAudioAdapter implements AudioAdapter {
       const behind = (ts - st.lastDecodedTs) | 0;
       if (behind <= 0 && behind >= -MAX_TS_JUMP) return;
       if (Math.abs(behind) > MAX_TS_JUMP) {
+        this.clearFlushTimer(st);
         st.reorder.length = 0;
         st.hasDecoded = false;
         st.hasAnchor = false;
       }
     } else if (st.reorder.length > 0 && Math.abs((ts - st.reorder[0]!.ts) | 0) > MAX_TS_JUMP) {
+      this.clearFlushTimer(st);
       st.reorder.length = 0;
     }
 
@@ -340,6 +348,27 @@ export class BrowserAudioAdapter implements AudioAdapter {
     st.reorder.splice(insertAt, 0, { ts, payload: payload.slice() });
 
     while (st.reorder.length > REORDER_BUFFER_FRAMES) {
+      const next = st.reorder.shift()!;
+      this.decodeOrdered(st, next.ts, next.payload);
+    }
+
+    this.clearFlushTimer(st);
+    if (st.reorder.length > 0) {
+      st.flushTimer = setTimeout(() => this.flushReorder(st), REORDER_FLUSH_MS);
+    }
+  }
+
+  private clearFlushTimer(st: RxStream): void {
+    if (st.flushTimer !== undefined) {
+      clearTimeout(st.flushTimer);
+      st.flushTimer = undefined;
+    }
+  }
+
+  private flushReorder(st: RxStream): void {
+    this.clearFlushTimer(st);
+    if (this.streams.get(st.ssrc) !== st) return;
+    while (st.reorder.length > 0) {
       const next = st.reorder.shift()!;
       this.decodeOrdered(st, next.ts, next.payload);
     }
@@ -701,6 +730,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
   }
 
   private dispose(st: RxStream): void {
+    this.clearFlushTimer(st);
+    st.reorder.length = 0;
     if (st.level > 0) {
       st.level = 0;
       st.smoothedRms = 0;

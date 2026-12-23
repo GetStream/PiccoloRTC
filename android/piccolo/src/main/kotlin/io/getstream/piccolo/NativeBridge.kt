@@ -1,5 +1,7 @@
 package io.getstream.piccolo
 
+import java.nio.ByteBuffer
+
 /** JNI surface of libpiccolo.so for Signal v2 (`crates/media-android/src/jni_bridge.rs`). Poll-only. */
 internal object NativeBridge {
     init {
@@ -31,6 +33,8 @@ internal object NativeBridge {
     external fun nativeMediaCapable(h: Long): Boolean
     external fun nativePushCapture(h: Long, pcm: FloatArray, n: Int): Int
     external fun nativePullRender(h: Long, out: FloatArray, n: Int): Int
+    external fun nativePushCaptureDirect(h: Long, buf: ByteBuffer, n: Int): Int
+    external fun nativePullRenderDirect(h: Long, buf: ByteBuffer, n: Int): Int
     external fun nativeSendRtp(h: Long, pkt: ByteArray): Boolean
     external fun nativeSendRtcp(h: Long, pkt: ByteArray): Boolean
     external fun nativeResolveSsrcMediaJson(h: Long, ssrc: Int, payloadType: Int): String?

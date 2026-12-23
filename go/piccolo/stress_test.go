@@ -936,9 +936,12 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 		cB2, sB2 := newPipePair()
 		var bIdx atomic.Int32
 		var tokCalls atomic.Int32
-		// Explicitly AllowMigrate == nil: RESUME_EXPIRED must still cold-Join on SFU-B!
+		// Approved target via AllowMigrate: RESUME_EXPIRED falls back to cold Join on SFU-B.
 		cli := NewClient(ClientConfig{
 			URL: "wss://sfu-a.example/signal/v2",
+			AllowMigrate: func(target string) bool {
+				return target == "wss://sfu-b.example/signal/v2"
+			},
 			Tokens: funcToken(func(context.Context) ([]byte, error) {
 				return []byte(fmt.Sprintf("jwt-%d", tokCalls.Add(1))), nil
 			}),

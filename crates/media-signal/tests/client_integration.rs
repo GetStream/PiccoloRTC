@@ -2356,12 +2356,11 @@ async fn migrate_cross_sfu_resume_expired_falls_back_to_cold_join_and_sends_leav
 
     let tokens = Arc::new(FixedTokens::new("jwt"));
     let listener = Arc::new(RecordingListener::default());
-    // migrate_policy is explicitly None; approved non-downgrade target MUST still
-    // fall back to cold Join on ResumeExpired.
+    // Explicit migrate_policy approves the cross-host target so ResumeExpired falls back to cold Join.
     let mut cfg = ClientConfig::new("sfu-a:443", "default:call-resexp", conn);
     cfg.tokens = Some(tokens.clone());
     cfg.listener = Some(listener.clone());
-    cfg.migrate_policy = None;
+    cfg.migrate_policy = Some(Arc::new(|target| target == "wss://sfu-b.example/signal/v2"));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -2426,6 +2425,147 @@ async fn migrate_cross_sfu_resume_expired_falls_back_to_cold_join_and_sends_leav
             code: CloseCode::Leave
         })
     ));
+    assert_eq!(tokens.calls.load(Ordering::Acquire), 2);
+    client.leave(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn migrate_cross_host_resume_expired_without_policy_never_sends_fresh_jwt() {
+    let conn = Arc::new(ScriptedConnector::new());
+    let mut sfu_a = conn.push_link("sfu-a:443");
+    let mut sfu_b_resume = conn.push_link("wss://untrusted.example/signal/v2");
+
+    let tokens = Arc::new(FixedTokens::new("jwt"));
+    let listener = Arc::new(RecordingListener::default());
+    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-resexp-untrusted", conn);
+    cfg.tokens = Some(tokens.clone());
+    cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = None;
+    let client = Client::new(cfg);
+
+    let join_task = tokio::spawn({
+        let c = client.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        sfu_a.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    sfu_a.send_event(&SfuEvent::Attached(Attached {
+        session_id: "sess-a".into(),
+        resume_token: b"r-a".to_vec(),
+        self_participant_id: 1,
+        epoch: 1,
+        ..Default::default()
+    }));
+    join_task.await.unwrap().unwrap();
+    assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
+
+    // Cross-host Migrate with migrate_policy = None: ResumeExpired MUST NOT invoke
+    // the token provider or send a fresh Join JWT to the untrusted host.
+    sfu_a.send_event(&SfuEvent::Migrate(Migrate {
+        url: "wss://untrusted.example/signal/v2".into(),
+        resume_token: b"mig-expired".to_vec(),
+        deadline_ms: 2000,
+        reason: GoAwayReason::Rebalance,
+    }));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), sfu_b_resume.req_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Resume(_)))
+    ));
+    sfu_b_resume.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::ResumeExpired,
+    }));
+
+    wait_for("rolled back to Attached on sfu-a", || {
+        client.state() == ClientState::Attached
+    })
+    .await;
+    assert_eq!(
+        tokens.calls.load(Ordering::Acquire),
+        1,
+        "token provider must NOT be called for untrusted cross-host target on ResumeExpired"
+    );
+    client.leave(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn migrate_cross_host_resume_expired_source_lost_falls_back_to_entrypoint() {
+    let conn = Arc::new(ScriptedConnector::new());
+    let mut sfu_a = conn.push_link("sfu-a:443");
+    let mut sfu_b_resume = conn.push_link("wss://untrusted.example/signal/v2");
+    let mut entry_rejoin = conn.push_link("sfu-a:443");
+
+    let tokens = Arc::new(FixedTokens::new("jwt"));
+    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-resexp-untrusted-drop", conn);
+    cfg.tokens = Some(tokens.clone());
+    cfg.migrate_policy = None;
+    cfg.reconnect_backoff = Duration::from_millis(10);
+    let client = Client::new(cfg);
+
+    let join_task = tokio::spawn({
+        let c = client.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        sfu_a.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    sfu_a.send_event(&SfuEvent::Attached(Attached {
+        session_id: "sess-a".into(),
+        resume_token: b"r-a".to_vec(),
+        self_participant_id: 1,
+        epoch: 1,
+        ..Default::default()
+    }));
+    join_task.await.unwrap().unwrap();
+    assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
+
+    sfu_a.send_event(&SfuEvent::Migrate(Migrate {
+        url: "wss://untrusted.example/signal/v2".into(),
+        resume_token: b"mig-expired".to_vec(),
+        deadline_ms: 2000,
+        reason: GoAwayReason::Rebalance,
+    }));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), sfu_b_resume.req_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Resume(_)))
+    ));
+    // Source link drops while migrating; untrusted target rejects with ResumeExpired.
+    sfu_a.drop_link();
+    sfu_b_resume.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::ResumeExpired,
+    }));
+
+    // Reconnect must go straight back to cfg.url ("sfu-a:443") with a fresh Join JWT.
+    match tokio::time::timeout(Duration::from_secs(2), entry_rejoin.req_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        SfuRequest::Attach(a) => match a.mode {
+            Some(AttachMode::Join(j)) => assert_eq!(j.token, b"jwt-2"),
+            other => panic!("expected fresh Join on entrypoint, got {other:?}"),
+        },
+        other => panic!("expected Attach on entrypoint, got {other:?}"),
+    }
+    entry_rejoin.send_event(&SfuEvent::Attached(Attached {
+        session_id: "sess-a2".into(),
+        resume_token: b"r-a2".to_vec(),
+        self_participant_id: 1,
+        epoch: 1,
+        ..Default::default()
+    }));
+    wait_for("reconnected to entrypoint", || {
+        client.state() == ClientState::Attached
+    })
+    .await;
     assert_eq!(tokens.calls.load(Ordering::Acquire), 2);
     client.leave(None).await.unwrap();
 }

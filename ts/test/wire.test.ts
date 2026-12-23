@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import tls from "node:tls";
 import { describe, it } from "node:test";
+import { PiccoloError } from "../src/errors.ts";
+import { NodeConnector } from "../src/transports/node-tcp.ts";
+import { TransportMode } from "../src/types.ts";
 import {
   decodeCustomEvent,
   decodeFlow,
@@ -167,5 +176,87 @@ describe("wire framing", () => {
     fifth[5] = 1;
     fifth[6] = FRAME_SERVER_EVENT;
     assert.throws(() => capAsm.push(fifth));
+  });
+
+  it("rate-limits inbound WebSocket Ping/Pong frames to 16/s and closes on excess", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "piccolo-ws-rl-"));
+    const keyPath = join(dir, "key.pem");
+    const certPath = join(dir, "cert.pem");
+    execFileSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+      "-keyout", keyPath, "-out", certPath,
+      "-days", "1", "-subj", "/CN=localhost",
+      "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    ], { stdio: "ignore" });
+    const key = readFileSync(keyPath);
+    const cert = readFileSync(certPath);
+
+    const serverFrame = (opcode: number, payload: Uint8Array = new Uint8Array(0)) =>
+      Buffer.concat([Buffer.from([0x80 | opcode, payload.length]), Buffer.from(payload)]);
+
+    let serverSock: tls.TLSSocket | undefined;
+    const server = tls.createServer({ key, cert, minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"] }, (sock) => {
+      serverSock = sock;
+      let buf = Buffer.alloc(0);
+      const onUpgrade = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        sock.removeListener("data", onUpgrade);
+        const hdr = buf.subarray(0, end).toString("latin1");
+        const m = /sec-websocket-key:\s*(.+)/i.exec(hdr);
+        const accept = createHash("sha1")
+          .update((m?.[1] ?? "").trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+          .digest("base64");
+        sock.write(
+          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+        );
+      };
+      sock.on("data", onUpgrade);
+    });
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as { port: number };
+      const conn = new NodeConnector({ transportMode: TransportMode.Ws, ca: cert, serverName: "localhost" });
+      const link = await conn.connect(`wss://127.0.0.1:${port}/signal/v2`, new AbortController().signal);
+      let closeErr: Error | undefined;
+      const closed = new Promise<void>((resolve) => {
+        link.onClose = (err) => {
+          closeErr = err;
+          resolve();
+        };
+      });
+
+      // Wait briefly for serverSock to be assigned from TLS handshake callback.
+      const deadline = Date.now() + 2_000;
+      while (!serverSock && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(serverSock);
+
+      // 16 mixed Ping/Pong frames within 1s must be allowed.
+      const batch16 = Buffer.concat([
+        ...Array.from({ length: 8 }, () => serverFrame(0x9)),
+        ...Array.from({ length: 8 }, () => serverFrame(0xa)),
+      ]);
+      serverSock.write(batch16);
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal(closeErr, undefined, "16 Ping/Pong frames in 1s must not trigger close");
+
+      // 17th control frame (Pong) within the same 1s window must close with protocol error.
+      serverSock.write(serverFrame(0xa));
+      await Promise.race([
+        closed,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("expected link close")), 2_000)),
+      ]);
+      assert.ok(closeErr instanceof PiccoloError);
+      assert.equal(closeErr.code, "protocol");
+      assert.match(closeErr.message, /rate limit/i);
+    } finally {
+      serverSock?.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

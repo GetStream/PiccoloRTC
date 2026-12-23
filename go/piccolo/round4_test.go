@@ -646,6 +646,9 @@ func TestRound4ResumeExpiredAfterSourceLossStillColdJoins(t *testing.T) {
 
 	cli := NewClient(ClientConfig{
 		URL: "wss://entry.example/signal/v2",
+		AllowMigrate: func(target string) bool {
+			return target == "wss://sfu-b.example/signal/v2"
+		},
 		Tokens: funcToken(func(context.Context) ([]byte, error) {
 			return []byte(fmt.Sprintf("jwt-%d", tokCalls.Add(1))), nil
 		}),
@@ -699,7 +702,7 @@ func TestRound4ResumeExpiredAfterSourceLossStillColdJoins(t *testing.T) {
 		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
 	})
 	reqB2 := readMockReq(t, sB2)
-	require.NotEmpty(t, reqB2.GetAttach().GetJoin().GetToken(), "RESUME_EXPIRED must still cold-join even when AllowMigrate is nil")
+	require.NotEmpty(t, reqB2.GetAttach().GetJoin().GetToken(), "RESUME_EXPIRED must cold-join on an approved target")
 	sendMockEv(t, sB2, &testSfuEvent{
 		Attached: &piccolopb.Attached{SessionId: "s2", ResumeToken: []byte("rb2"), Epoch: 1},
 	})

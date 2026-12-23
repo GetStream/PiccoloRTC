@@ -53,7 +53,9 @@ final class PiccoloTransportManager: @unchecked Sendable {
         var usableDatagramSize: Int = 0
         var pendingMediaWrites: Int = 0
         var signalQueue: [Data] = []
+        var signalHead: Int = 0
         var mediaQueue: [Data] = []
+        var mediaHead: Int = 0
         var sendInFlight = false
         var waitingTimer: DispatchWorkItem?
         var datagramWaitingTimer: DispatchWorkItem?
@@ -84,16 +86,20 @@ final class PiccoloTransportManager: @unchecked Sendable {
         guard let link = links[linkID], !link.closed else { return 0 }
         switch link.transport {
         case .quic:
-            if link.connected && link.datagramResolved,
-               let qMeta = link.datagramConnection?.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
-                let live = max(0, qMeta.usableDatagramFrameSize)
-                if live > 0 {
-                    link.usableDatagramSize = live
-                }
-            }
             return link.usableDatagramSize
         case .tcp, .ws:
             return (link.connected && link.connection != nil) ? Self.maxTunneledMediaFrame : 0
+        }
+    }
+
+    private func refreshQUICDatagramSize(link: LinkHandle) {
+        guard link.transport == .quic,
+              let qMeta = link.datagramConnection?.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata else {
+            return
+        }
+        let live = max(0, qMeta.usableDatagramFrameSize)
+        if live > 0 {
+            link.usableDatagramSize = live
         }
     }
 
@@ -224,11 +230,31 @@ final class PiccoloTransportManager: @unchecked Sendable {
         guard !link.closed, !link.sendInFlight, let conn = link.connection else { return }
         let isMedia: Bool
         let payload: Data
-        if !link.signalQueue.isEmpty {
-            payload = link.signalQueue.removeFirst()
+        if link.signalHead < link.signalQueue.count {
+            let idx = link.signalHead
+            payload = link.signalQueue[idx]
+            link.signalQueue[idx] = Data()
+            link.signalHead = idx + 1
+            if link.signalHead == link.signalQueue.count {
+                link.signalQueue.removeAll(keepingCapacity: true)
+                link.signalHead = 0
+            } else if link.signalHead >= 64 && link.signalHead * 2 >= link.signalQueue.count {
+                link.signalQueue.removeFirst(link.signalHead)
+                link.signalHead = 0
+            }
             isMedia = false
-        } else if !link.mediaQueue.isEmpty {
-            payload = link.mediaQueue.removeFirst()
+        } else if link.mediaHead < link.mediaQueue.count {
+            let idx = link.mediaHead
+            payload = link.mediaQueue[idx]
+            link.mediaQueue[idx] = Data()
+            link.mediaHead = idx + 1
+            if link.mediaHead == link.mediaQueue.count {
+                link.mediaQueue.removeAll(keepingCapacity: true)
+                link.mediaHead = 0
+            } else if link.mediaHead >= 64 && link.mediaHead * 2 >= link.mediaQueue.count {
+                link.mediaQueue.removeFirst(link.mediaHead)
+                link.mediaHead = 0
+            }
             isMedia = true
         } else {
             return
@@ -285,6 +311,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
                 link.pendingMediaWrites = max(0, link.pendingMediaWrites - 1)
                 guard let self, let error else { return }
                 guard self.links[link.id] === link, !link.closed else { return }
+                self.refreshQUICDatagramSize(link: link)
                 self.onDatagramError?(link.id, .transportFailed(error.localizedDescription))
             })
             return .accepted
@@ -560,6 +587,9 @@ final class PiccoloTransportManager: @unchecked Sendable {
                     guard self.links[link.id] === link, !link.closed else { return }
                     guard link.streamReady, link.datagramResolved, !link.connected else { return }
                     link.connected = true
+                    if link.transport == .quic {
+                        self.refreshQUICDatagramSize(link: link)
+                    }
                     self.onConnected?(link.id)
                     if self.links[link.id] === link, !link.closed {
                         self.receiveStream(link, conn: stream)
@@ -668,6 +698,9 @@ final class PiccoloTransportManager: @unchecked Sendable {
                 }
                 if !link.connected {
                     link.connected = true
+                    if link.transport == .quic {
+                        self.refreshQUICDatagramSize(link: link)
+                    }
                     self.onConnected?(link.id)
                     if self.links[link.id] === link, !link.closed {
                         self.receiveStream(link, conn: conn)
@@ -700,6 +733,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         let params = NWParameters(tls: tls, tcp: tcpOpts)
         let ws = NWProtocolWebSocket.Options(.version13)
         ws.autoReplyPing = true
+        ws.maximumMessageSize = 65_536
         params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         let conn = NWConnection(to: .url(url), using: params)
         link.connection = conn
@@ -711,6 +745,9 @@ final class PiccoloTransportManager: @unchecked Sendable {
                 self.cancelWaitingTimer(link)
                 if !link.connected {
                     link.connected = true
+                    if link.transport == .quic {
+                        self.refreshQUICDatagramSize(link: link)
+                    }
                     self.onConnected?(link.id)
                     if self.links[link.id] === link, !link.closed {
                         self.receiveWS(link, conn: conn)
@@ -858,9 +895,13 @@ final class PiccoloTransportManager: @unchecked Sendable {
         link.datagramWaitingTimer = nil
         link.unviableTimer?.cancel()
         link.unviableTimer = nil
-        let pendingSignals = link.signalQueue
+        let pendingSignals = link.signalHead < link.signalQueue.count
+            ? Array(link.signalQueue[link.signalHead...])
+            : []
         link.signalQueue.removeAll()
+        link.signalHead = 0
         link.mediaQueue.removeAll()
+        link.mediaHead = 0
 
         let unis = Array(link.uniStreams.values)
         link.uniStreams.removeAll()

@@ -1204,3 +1204,31 @@ func TestCallQST1PacketsLostRecoveryAndImmutableSourceEpoch(t *testing.T) {
 	require.Equal(t, uint32(1), r2.Tracks[0].PacketsRecovered)
 	require.Equal(t, epoch1, r2.Tracks[0].SourceEpoch)
 }
+
+func TestCallStateStoreZeroAllocHelpers(t *testing.T) {
+	store := NewCallStateStore()
+	committed, _ := store.Apply(&piccolopb.CallState{
+		Epoch: 1, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 7, UserId: "alice", SessionId: "sess-alice",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 3, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: 111,
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: 0xdeadbeef}},
+			}}},
+		}},
+	})
+	require.True(t, committed)
+	require.Equal(t, "sess-alice", store.ParticipantSessionID(7))
+	require.Equal(t, "", store.ParticipantSessionID(999))
+	require.Equal(t, "", store.ParticipantSessionID(0))
+	ssrc, pt := store.ResolveTrackPrimary(7, 3)
+	require.Equal(t, uint32(0xdeadbeef), ssrc)
+	require.Equal(t, uint8(111), pt)
+	ssrc, pt = store.ResolveTrackPrimary(7, 99)
+	require.Zero(t, ssrc)
+	require.Zero(t, pt)
+}

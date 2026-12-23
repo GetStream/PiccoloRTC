@@ -305,6 +305,22 @@ describe("CallStateStore & policy", () => {
     assert.equal(sameHost("sfu-a.local:443", "wss://SFU-A.LOCAL:8443/signal/v2"), true);
     assert.throws(() => parseConnectorTarget("wss://user:pass@sfu.example.com/signal/v2"));
     assert.throws(() => parseConnectorTarget("http://sfu.example.com"));
+    for (const bad of [
+      "sfu.example.com?foo=1:443",
+      "sfu.example.com#frag:443",
+      "sfu.example.com\\path:443",
+      "sfu.example.com%2f:443",
+      "bad_host.example.com:443",
+      "..:443",
+      ".example.com:443",
+      "a..b.example.com:443",
+      "::1:443",
+      "[::1:443",
+      "::1]:443",
+      "[not-ipv6]:443",
+    ]) {
+      assert.throws(() => parseConnectorTarget(bad), `expected reject for "${bad}"`);
+    }
 
     assert.equal(isValidMigrateUrl("sfu-a.example.com:443", "ws://sfu-b.example.com/signal/v2"), false);
     assert.equal(isValidMigrateUrl("wss://sfu-a.example.com/signal/v2", "ws://evil.test/signal/v2"), false);
@@ -418,5 +434,69 @@ describe("CallStateStore & policy", () => {
     const rebound = tracker.reconcileAfterCommit(store, false);
     assert.ok(rebound);
     assert.equal(rebound[0]?.trackId, 2);
+  });
+
+  it("preserves new-epoch inboundTracks arriving between chunk 0 and chunk 1", () => {
+    const store = new CallStateStore();
+    assert.equal(
+      store.apply({
+        epoch: 10,
+        version: 1,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 1, backstage: false, userId: "alice", sessionId: "sa" }],
+      }).outcome,
+      "committed",
+    );
+    store.applyInboundTracks(10, {
+      isSnapshot: true,
+      tracks: [{ receiverId: 1, participantId: 1, trackId: 1, paused: false, ssrc: 0x1001, rtxSsrc: 0 }],
+      removedReceiverIds: [],
+    });
+
+    // Chunk 0 of new epoch 20 arrives.
+    assert.equal(
+      store.apply({
+        epoch: 20,
+        version: 1,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: true,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 2, backstage: false, userId: "bob", sessionId: "sb" }],
+      }).outcome,
+      "incomplete",
+    );
+
+    // SessionUpdate(inboundTracks) for epoch 20 arrives between chunk 0 and chunk 1.
+    store.applyInboundTracks(20, {
+      isSnapshot: true,
+      tracks: [{ receiverId: 7, participantId: 2, trackId: 3, paused: false, ssrc: 0x2007, rtxSsrc: 0 }],
+      removedReceiverIds: [],
+    });
+
+    // Chunk 1 commits epoch 20 and must NOT wipe epoch 20 inbound tracks.
+    const done = store.apply({
+      epoch: 20,
+      version: 1,
+      isSnapshot: true,
+      chunkIndex: 1,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [],
+      participants: [{ participantId: 3, backstage: false, userId: "carol", sessionId: "sc" }],
+    });
+    assert.equal(done.outcome, "committed");
+    assert.equal(done.epochChanged, true);
+    assert.equal(store.epoch, 20);
+    assert.deepEqual(store.inboundTracks(), [
+      { receiverId: 7, participantId: 2, trackId: 3, paused: false, ssrc: 0x2007, rtxSsrc: 0 },
+    ]);
+    assert.equal(store.resolveSSRC(0x2007)?.receiverId, 7);
+    assert.equal(store.resolveSSRC(0x1001), undefined);
   });
 });

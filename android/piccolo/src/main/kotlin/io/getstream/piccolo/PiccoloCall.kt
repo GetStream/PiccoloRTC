@@ -409,8 +409,6 @@ class PiccoloAudioController internal constructor(
 
     fun isParticipantMuted(sessionId: String): Boolean = sessionId in mutedParticipants
 
-    internal fun hasMutedParticipants(): Boolean = mutedParticipants.isNotEmpty()
-
     internal fun updateRoute(route: AudioRoute) {
         val changed = lastReportedRoute != route
         lastReportedRoute = route
@@ -703,26 +701,15 @@ class PiccoloCall @JvmOverloads constructor(
         }
     }
 
-    private fun computeDesiredSubscriptions(): Pair<List<SubscriptionTarget>, Boolean> {
+    private fun computeDesiredSubscriptions(): List<SubscriptionTarget> {
         val currentParts = participants
         val selfId = selfParticipantId
         val selfSid = sessionId
         val policy = config.autoSubscribe
         if (policy == AutoSubscribePolicy.None) {
-            if (!audio.hasMutedParticipants()) {
-                return emptyList<SubscriptionTarget>() to false
-            }
-            val desired = currentParts.filter { p ->
-                p.sessionId.isNotEmpty() &&
-                    !(selfId != 0 && p.participantId == selfId) &&
-                    !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
-                    !audio.isParticipantMuted(p.sessionId)
-            }.map { p ->
-                SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
-            }.sortedBy { it.sessionId }
-            return desired to true
+            return emptyList()
         }
-        val desired = currentParts.filter { p ->
+        return currentParts.filter { p ->
             p.sessionId.isNotEmpty() &&
                 !(selfId != 0 && p.participantId == selfId) &&
                 !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
@@ -731,23 +718,26 @@ class PiccoloCall @JvmOverloads constructor(
         }.map { p ->
             SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
         }.sortedBy { it.sessionId }
-        return desired to false
     }
 
     private fun reconcileSubscriptions() {
+        if (config.autoSubscribe == AutoSubscribePolicy.None) return
         if (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER) return
         val (targets, gen) = synchronized(subLock) {
             if (subExecutor.isShutdown) return
-            val (desired, forceWhenEmpty) = computeDesiredSubscriptions()
+            val desired = computeDesiredSubscriptions()
             val baseline = pendingSubscribedTargets ?: lastSubscribedTargetsForTest
             if (desired == baseline) return
-            if (desired.isEmpty() && baseline == null && !forceWhenEmpty) return
+            if (desired.isEmpty() && baseline == null) return
             pendingSubscribedTargets = desired
             desired to subGen.incrementAndGet()
         }
         runCatching {
             subExecutor.execute {
                 if (subGen.get() != gen || (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER)) {
+                    synchronized(subLock) {
+                        if (subGen.get() == gen) pendingSubscribedTargets = null
+                    }
                     return@execute
                 }
                 val ok = runCatching { client.subscribe(targets) }
@@ -780,6 +770,12 @@ class PiccoloCall @JvmOverloads constructor(
                 val from = ConnectionState.parse(ev.from)
                 val to = ConnectionState.parse(ev.to)
                 connection = to
+                if (to == ConnectionState.RECONNECTING) {
+                    synchronized(subLock) {
+                        subGen.incrementAndGet()
+                        pendingSubscribedTargets = null
+                    }
+                }
                 stateListeners.forEach { it(from, to) }
                 notifyState()
             }
@@ -827,6 +823,7 @@ class PiccoloCall @JvmOverloads constructor(
                     pendingSubscribedTargets = null
                     lastSubscribedTargetsForTest = null
                 }
+                subExecutor.shutdownNow()
                 watcher?.stop()
                 audio.resetOnClosed(notify = false)
                 if (prev != ConnectionState.CLOSED) stateListeners.forEach { it(prev, ConnectionState.CLOSED) }

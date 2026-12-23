@@ -1738,4 +1738,106 @@ describe("PiccoloCall", () => {
       g.EncodedAudioChunk = savedChunk;
     }
   });
+
+  it("recognizes 3-byte Opus silence DTX and flushes trailing frames on 50ms timer", async (t) => {
+    const g = globalThis as Record<string, unknown>;
+    const savedDecoder = g.AudioDecoder;
+    const savedEncoder = g.AudioEncoder;
+    const savedChunk = g.EncodedAudioChunk;
+    const decodedPayloads: number[] = [];
+    const workletMessages: unknown[] = [];
+
+    class FakeAudioDecoder {
+      state = "configured";
+      decodeQueueSize = 0;
+      configure() {}
+      decode(chunk: { data: Uint8Array }) {
+        decodedPayloads.push(chunk.data[0]!);
+      }
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeAudioEncoder {
+      state = "configured";
+      configure() {}
+      encode() {}
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeEncodedAudioChunk {
+      data: Uint8Array;
+      constructor(init: { data: Uint8Array }) {
+        this.data = init.data;
+      }
+    }
+    g.AudioDecoder = FakeAudioDecoder;
+    g.AudioEncoder = FakeAudioEncoder;
+    g.EncodedAudioChunk = FakeEncodedAudioChunk;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    try {
+      const adapter = new BrowserAudioAdapter();
+      const internal = adapter as unknown as {
+        ctx?: AudioContext;
+        gain?: GainNode;
+        streams: Map<number, { worklet?: { port: { postMessage(msg: unknown): void } } }>;
+      };
+      internal.ctx = { state: "running", sampleRate: 48_000, close: async () => {} } as unknown as AudioContext;
+      internal.gain = {} as unknown as GainNode;
+
+      const makeFrame = (ts: number, payload: Uint8Array) => ({
+        route: { participantId: 1, trackId: 1, receiverId: 1, layerIndex: 0, isRtx: false, isRed: false, trackType: TrackType.Audio, codec: CodecId.Opus, payloadType: 111 },
+        participant: undefined,
+        packet: {
+          version: 2,
+          padding: false,
+          extension: false,
+          marker: false,
+          payloadType: 111,
+          sequenceNumber: ts / 960,
+          timestamp: ts,
+          ssrc: 0x3333,
+          csrcs: [],
+          payload,
+        },
+        raw: new Uint8Array(0),
+      });
+
+      // 1. Canonical 3-byte Opus silence [0xf8, 0xff, 0xfe] is DTX; non-silence 3-byte payload is not.
+      adapter.decode(makeFrame(0, new Uint8Array([0xf8, 0x01, 0x02, 0x03])));
+      const st = internal.streams.get(0x3333)!;
+      st.worklet = { port: { postMessage: (msg: unknown) => workletMessages.push(msg) } };
+      adapter.decode(makeFrame(960, new Uint8Array([0xf8, 0x01, 0x02])));
+      assert.deepEqual(decodedPayloads, [], "non-silence 3-byte frame must not flush as DTX");
+      assert.deepEqual(workletMessages, []);
+      adapter.decode(makeFrame(1920, new Uint8Array([0xf8, 0xff, 0xfe])));
+      assert.deepEqual(decodedPayloads, [0xf8, 0xf8]);
+      assert.deepEqual(workletMessages, [{ type: "dtx" }]);
+
+      // 2. Trailing 1-3 frames without DTX flush after 50ms; next packet resets timer.
+      decodedPayloads.length = 0;
+      adapter.decode(makeFrame(2880, new Uint8Array([10, 11, 12, 13])));
+      t.mock.timers.tick(35);
+      assert.deepEqual(decodedPayloads, []);
+      adapter.decode(makeFrame(3840, new Uint8Array([20, 21, 22, 23])));
+      t.mock.timers.tick(35);
+      assert.deepEqual(decodedPayloads, [], "next packet arrival must reset the 50ms flush timer");
+      t.mock.timers.tick(15);
+      assert.deepEqual(decodedPayloads, [10, 20]);
+
+      // 3. reset() clears the pending flush timer so discarded frames never decode.
+      decodedPayloads.length = 0;
+      adapter.decode(makeFrame(4800, new Uint8Array([30, 31, 32, 33])));
+      adapter.reset();
+      t.mock.timers.tick(100);
+      assert.deepEqual(decodedPayloads, []);
+      adapter.close();
+    } finally {
+      g.AudioDecoder = savedDecoder;
+      g.AudioEncoder = savedEncoder;
+      g.EncodedAudioChunk = savedChunk;
+    }
+  });
 });

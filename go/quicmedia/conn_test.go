@@ -489,3 +489,35 @@ func TestMaxDatagramSize(t *testing.T) {
 	maxPkt[1] = DefaultPayloadType
 	require.True(t, tc.SendRTP(maxPkt))
 }
+
+func TestConnRejectsOversizedRTCPAndRateLimits(t *testing.T) {
+	c := NewTunnelConn(context.Background(), func([]byte) bool { return true })
+	t.Cleanup(c.Close)
+
+	sink := &recordingSink{}
+	c.SetSink(sink, 1)
+
+	rr, err := rtcp.Marshal([]rtcp.Packet{&rtcp.ReceiverReport{SSRC: 0x42}})
+	require.NoError(t, err)
+
+	// Oversized RTCP (> MaxRTPDatagram) must be rejected before parsing/delivery.
+	oversized := make([]byte, MaxRTPDatagram+1)
+	copy(oversized, rr)
+	c.HandleDatagram(AppendFlowDatagram(nil, FlowRTCP, oversized))
+	sink.mu.Lock()
+	require.Empty(t, sink.rtcps)
+	sink.mu.Unlock()
+
+	// Per-connection RTCP token bucket allows at most rtcpBurst (100) back-to-back.
+	for range rtcpBurst + 20 {
+		c.HandleDatagram(AppendFlowDatagram(nil, FlowRTCP, rr))
+	}
+	sink.mu.Lock()
+	require.Len(t, sink.rtcps, rtcpBurst)
+	sink.mu.Unlock()
+
+	// Nil sink drops RTCP before parsing/rate-limiting without panic.
+	cNil := NewTunnelConn(context.Background(), func([]byte) bool { return true })
+	t.Cleanup(cNil.Close)
+	cNil.HandleDatagram(AppendFlowDatagram(nil, FlowRTCP, rr))
+}

@@ -46,7 +46,7 @@ export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): P
     };
   }
 
-  if (/\s/.test(target) || target.includes("@") || target.includes("/")) {
+  if (/[\s@/\\?#]/.test(target)) {
     throw new PiccoloError("invalid_argument", `invalid target "${target}"`);
   }
   const bracketEnd = target.lastIndexOf("]");
@@ -59,14 +59,26 @@ export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): P
   if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65_535) {
     throw new PiccoloError("invalid_argument", `invalid target port in "${target}"`);
   }
-  const host = hostRaw.startsWith("[") && hostRaw.endsWith("]")
-    ? hostRaw.slice(1, -1)
-    : hostRaw;
+  const isBracketed = hostRaw.startsWith("[") && hostRaw.endsWith("]");
+  const host = isBracketed ? hostRaw.slice(1, -1) : hostRaw;
   if (!host) throw new PiccoloError("invalid_argument", `empty host in "${target}"`);
+  if (isBracketed) {
+    if (!/^[0-9a-fA-F:.]+$/.test(host)) {
+      throw new PiccoloError("invalid_argument", `invalid IPv6 host in "${target}"`);
+    }
+  } else if (!/^[a-zA-Z0-9.-]+$/.test(host) || host.startsWith(".") || host.includes("..")) {
+    throw new PiccoloError("invalid_argument", `invalid host in "${target}"`);
+  }
+  const wsUrl = `wss://${target}${defaultWsPath}`;
+  try {
+    new URL(wsUrl);
+  } catch {
+    throw new PiccoloError("invalid_argument", `invalid target "${target}"`);
+  }
   return {
     hostPort: target,
     host,
-    wsUrl: `wss://${target}${defaultWsPath}`,
+    wsUrl,
     wsOnly: false,
   };
 }

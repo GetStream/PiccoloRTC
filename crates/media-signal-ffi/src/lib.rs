@@ -325,10 +325,31 @@ unsafe fn opt_slice<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {
     if len == 0 {
         return Some(&[]);
     }
-    if p.is_null() {
+    if p.is_null() || !p.is_aligned() {
+        return None;
+    }
+    if len
+        .checked_mul(core::mem::size_of::<T>())
+        .is_none_or(|b| b > isize::MAX as usize)
+    {
         return None;
     }
     Some(unsafe { core::slice::from_raw_parts(p, len) })
+}
+
+fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_start = a.addr();
+    let b_start = b.addr();
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
 }
 
 fn write_str_out(s: &str, buf: *mut c_char, cap: usize) -> usize {
@@ -772,11 +793,10 @@ pub unsafe extern "C" fn qa_signal_active_link_id(h: *const QASignal) -> u32 {
     let Some(h) = (unsafe { h.as_ref() }) else {
         return 0;
     };
-    let Some(eng) = h.eng.as_ref() else {
-        return 0;
-    };
-    let mut scratch = Vec::with_capacity(2);
-    eng.encode_rtp_into(&[0], &mut scratch).unwrap_or(0)
+    h.eng
+        .as_ref()
+        .and_then(SignalEngine::active_media_link_id)
+        .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -1007,12 +1027,15 @@ pub unsafe extern "C" fn qa_signal_poll_tunneled_media(
     let Some(eng) = h.eng.as_mut() else {
         return 0;
     };
+    let Some(len) = eng.peek_tunneled_datagram_len() else {
+        return 0;
+    };
+    if buf.is_null() || cap < len {
+        return 0;
+    }
     let Some((link_id, pkt)) = eng.pop_tunneled_datagram() else {
         return 0;
     };
-    if buf.is_null() || cap < pkt.len() {
-        return 0;
-    }
     if !out_link_id.is_null() {
         unsafe { core::ptr::write(out_link_id, link_id) };
     }
@@ -1164,13 +1187,17 @@ pub unsafe extern "C" fn qa_signal_send_stats(
     let Some(eng) = h.eng.as_mut() else {
         return false;
     };
-    let converted: Vec<TrackRxStats> = raw_tracks.iter().map(to_rx_stats).collect();
+    let mut converted = [TrackRxStats::default(); media_protocol::MAX_STATS_TRACKS];
+    for (dst, src) in converted.iter_mut().zip(raw_tracks.iter()) {
+        *dst = to_rx_stats(src);
+    }
+    let converted = &converted[..raw_tracks.len()];
     let ah =
         unsafe { health.as_ref() }.map_or_else(AudioHealthStats::default, |x| AudioHealthStats {
             max_glitch_ms: x.max_glitch_ms,
             uplink_drops: x.uplink_drops,
         });
-    let ok = eng.send_stats(seq, is_final, &converted, ah).is_ok();
+    let ok = eng.send_stats(seq, is_final, converted, ah).is_ok();
     h.sync_queues();
     ok
 }
@@ -1369,7 +1396,7 @@ pub unsafe extern "C" fn qa_signal_poll_event(
         return 0;
     };
     let len = ev.len();
-    if len >= cap {
+    if buf.is_null() || len >= cap {
         return len;
     }
     write_str_out(ev, buf, cap);
@@ -1419,7 +1446,10 @@ pub unsafe extern "C" fn qa_signal_pack_rtp(
     let Some(p) = (unsafe { opt_slice(payload, payload_len) }) else {
         return 0;
     };
-    if out.is_null() {
+    if out.is_null() || out_cap > isize::MAX as usize {
+        return 0;
+    }
+    if ranges_overlap(p.as_ptr(), p.len(), out as *const u8, out_cap) {
         return 0;
     }
     let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
@@ -1492,7 +1522,12 @@ pub unsafe extern "C" fn qa_signal_pack_red(
     }) else {
         return 0;
     };
-    if out.is_null() {
+    if out.is_null() || out_cap > isize::MAX as usize {
+        return 0;
+    }
+    if ranges_overlap(prim.as_ptr(), prim.len(), out as *const u8, out_cap)
+        || ranges_overlap(prv.as_ptr(), prv.len(), out as *const u8, out_cap)
+    {
         return 0;
     }
     let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
@@ -1579,14 +1614,18 @@ pub unsafe extern "C" fn qa_signal_encode_qst1(
     if raw_tracks.len() > media_protocol::MAX_STATS_TRACKS || out.is_null() {
         return 0;
     }
-    let converted: Vec<TrackRxStats> = raw_tracks.iter().map(to_rx_stats).collect();
+    let mut converted = [TrackRxStats::default(); media_protocol::MAX_STATS_TRACKS];
+    for (dst, src) in converted.iter_mut().zip(raw_tracks.iter()) {
+        *dst = to_rx_stats(src);
+    }
+    let converted = &converted[..raw_tracks.len()];
     let ah =
         unsafe { health.as_ref() }.map_or_else(AudioHealthStats::default, |x| AudioHealthStats {
             max_glitch_ms: x.max_glitch_ms,
             uplink_drops: x.uplink_drops,
         });
     let mut tmp = Vec::with_capacity(64 + converted.len() * 32);
-    if encode_stats_report(seq, is_final, &converted, ah, &mut tmp).is_err() {
+    if encode_stats_report(seq, is_final, converted, ah, &mut tmp).is_err() {
         return 0;
     }
     if tmp.len() > out_cap {
@@ -1645,4 +1684,295 @@ pub unsafe extern "C" fn qa_signal_decode_qst1(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::ffi::CString;
+    use alloc::vec;
+
+    #[test]
+    fn opt_slice_rejects_misaligned_and_oversized() {
+        let backing = [0u32; 4];
+        let base = backing.as_ptr().cast::<u8>();
+        let misaligned = unsafe { base.add(1) }.cast::<u32>();
+        assert!(unsafe { opt_slice(misaligned, 1) }.is_none());
+        assert!(unsafe { opt_slice(backing.as_ptr(), usize::MAX / 2) }.is_none());
+        // Zero length returns empty slice regardless of pointer value.
+        assert_eq!(unsafe { opt_slice(misaligned, 0) }, Some(&[][..]));
+    }
+
+    #[test]
+    fn pack_rtp_and_red_reject_overlap_and_oversized_cap() {
+        let mut buf = [0xAAu8; 64];
+        // Direct overlap: payload inside out.
+        let n = unsafe {
+            qa_signal_pack_rtp(
+                111,
+                false,
+                1,
+                960,
+                0x1234,
+                buf[8..].as_ptr(),
+                8,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(n, 0);
+
+        // Oversized out_cap (> isize::MAX).
+        let payload = [1u8, 2, 3, 4];
+        let n = unsafe {
+            qa_signal_pack_rtp(
+                111,
+                false,
+                1,
+                960,
+                0x1234,
+                payload.as_ptr(),
+                payload.len(),
+                buf.as_mut_ptr(),
+                (isize::MAX as usize) + 1,
+            )
+        };
+        assert_eq!(n, 0);
+
+        // RED overlap with primary.
+        let prev = [5u8, 6, 7, 8];
+        let n = unsafe {
+            qa_signal_pack_red(
+                63,
+                2,
+                1920,
+                0x1234,
+                111,
+                false,
+                buf[4..].as_ptr(),
+                4,
+                111,
+                960,
+                prev.as_ptr(),
+                prev.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(n, 0);
+
+        // RED overlap with prev.
+        let n = unsafe {
+            qa_signal_pack_red(
+                63,
+                2,
+                1920,
+                0x1234,
+                111,
+                false,
+                payload.as_ptr(),
+                payload.len(),
+                111,
+                960,
+                buf[10..].as_ptr(),
+                4,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(n, 0);
+
+        // RED oversized out_cap.
+        let n = unsafe {
+            qa_signal_pack_red(
+                63,
+                2,
+                1920,
+                0x1234,
+                111,
+                false,
+                payload.as_ptr(),
+                payload.len(),
+                111,
+                960,
+                prev.as_ptr(),
+                prev.len(),
+                buf.as_mut_ptr(),
+                (isize::MAX as usize) + 1,
+            )
+        };
+        assert_eq!(n, 0);
+
+        // Non-overlapping calls succeed.
+        let rtp_n = unsafe {
+            qa_signal_pack_rtp(
+                111,
+                false,
+                1,
+                960,
+                0x1234,
+                payload.as_ptr(),
+                payload.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(rtp_n, 16);
+    }
+
+    #[test]
+    fn null_and_undersized_poll_probes_preserve_queued_frames_and_events() {
+        let cfg = QASignalConfig {
+            struct_size: core::mem::size_of::<QASignalConfig>() as u32,
+            transport_mode: 3, // WS
+            include_metadata: false,
+            e2ee: false,
+            allow_cross_host_migrate: false,
+            has_token_provider: false,
+            wants_state_snapshots: true,
+            wants_state_deltas: true,
+            _pad: [0; 2],
+            reconnect_backoff_ms: 100,
+            max_backoff_ms: 1000,
+            max_retries: 0,
+            attach_timeout_ms: 1000,
+            token_timeout_ms: 1000,
+            _pad2: 0,
+            codecs: core::ptr::null(),
+            codecs_len: 0,
+        };
+        let h = unsafe { qa_signal_new(&cfg) };
+        let url = CString::new("wss://sfu.example:443").unwrap();
+        let cid = CString::new("default:probe").unwrap();
+        let tok = b"jwt";
+        assert_eq!(
+            unsafe {
+                qa_signal_join(
+                    h,
+                    url.as_ptr(),
+                    cid.as_ptr(),
+                    tok.as_ptr(),
+                    tok.len(),
+                    core::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        let mut cmd = core::mem::MaybeUninit::<QASignalCommand>::uninit();
+        let mut link_id = 0u32;
+        while unsafe { qa_signal_poll_command(h, cmd.as_mut_ptr()) } != QA_SIGNAL_CMD_NONE {
+            let c = unsafe { cmd.assume_init_ref() };
+            if c.kind == QA_SIGNAL_CMD_DIAL {
+                link_id = c.link_id;
+            }
+        }
+        unsafe { qa_signal_on_link_connected(h, link_id, 5) };
+        while unsafe { qa_signal_poll_command(h, cmd.as_mut_ptr()) } != QA_SIGNAL_CMD_NONE {}
+        // Drain prior state_changed events so Attached is at the front of event_queue.
+        let mut drain_buf = [0 as c_char; 512];
+        while unsafe { qa_signal_poll_event(h, drain_buf.as_mut_ptr(), drain_buf.len()) } > 0 {}
+
+        // Feed Attached event.
+        let mut raw = Vec::new();
+        media_signal::proto::SfuEvent::Attached(media_signal::proto::Attached {
+            session_id: "s-probe".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            ..Default::default()
+        })
+        .encode_frame_into(&mut raw)
+        .unwrap();
+        unsafe { qa_signal_on_ws_message(h, link_id, raw.as_ptr(), raw.len(), 10) };
+
+        // Null-buffer probe with large cap must NOT pop or drop the event.
+        let ev_len = unsafe { qa_signal_poll_event(h, core::ptr::null_mut(), usize::MAX) };
+        assert!(ev_len > 0);
+        // Undersized probe must NOT pop or drop the event.
+        let mut tiny_ev = [0 as c_char; 4];
+        assert_eq!(
+            unsafe { qa_signal_poll_event(h, tiny_ev.as_mut_ptr(), tiny_ev.len()) },
+            ev_len
+        );
+        // Properly sized buffer receives the exact event (state_changed connecting -> attached).
+        let mut ev_buf = vec![0 as c_char; ev_len + 1];
+        assert_eq!(
+            unsafe { qa_signal_poll_event(h, ev_buf.as_mut_ptr(), ev_buf.len()) },
+            ev_len
+        );
+        let ev_str = unsafe { CStr::from_ptr(ev_buf.as_ptr()) }.to_str().unwrap();
+        assert!(
+            ev_str.contains("\"type\":\"state_changed\"") && ev_str.contains("\"to\":\"attached\""),
+            "{ev_str}"
+        );
+        // Next event is the attached event.
+        let att_len = unsafe { qa_signal_poll_event(h, core::ptr::null_mut(), usize::MAX) };
+        assert!(att_len > 0);
+        let mut att_buf = vec![0 as c_char; att_len + 1];
+        assert_eq!(
+            unsafe { qa_signal_poll_event(h, att_buf.as_mut_ptr(), att_buf.len()) },
+            att_len
+        );
+        let att_str = unsafe { CStr::from_ptr(att_buf.as_ptr()) }.to_str().unwrap();
+        assert!(att_str.contains("\"type\":\"attached\""), "{att_str}");
+
+        // Feed tunneled RTP datagram on FLOW_RTP (0).
+        let mut frame = [0u8; 17];
+        frame[0] = 0; // FLOW_RTP
+        frame[1] = 0x80;
+        frame[2] = 111;
+        unsafe { qa_signal_on_ws_message(h, link_id, frame.as_ptr(), frame.len(), 15) };
+
+        // Null-buffer and undersized probes must return 0 AND preserve the frame.
+        let mut out_link = 99u32;
+        assert_eq!(
+            unsafe { qa_signal_poll_tunneled_media(h, &mut out_link, core::ptr::null_mut(), 1500) },
+            0
+        );
+        assert_eq!(out_link, 99);
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            unsafe {
+                qa_signal_poll_tunneled_media(h, &mut out_link, tiny.as_mut_ptr(), tiny.len())
+            },
+            0
+        );
+        assert_eq!(out_link, 99);
+        let mut full = [0u8; 64];
+        assert_eq!(
+            unsafe {
+                qa_signal_poll_tunneled_media(h, &mut out_link, full.as_mut_ptr(), full.len())
+            },
+            frame.len()
+        );
+        assert_eq!(out_link, link_id);
+        assert_eq!(&full[..frame.len()], &frame);
+
+        // active_media_link_id matches attached link_id without allocating.
+        assert_eq!(unsafe { qa_signal_active_link_id(h) }, link_id);
+
+        // Stack-buffered QST1 encode/send_stats work for valid track count.
+        let track = QASignalTrackRxStats {
+            track_id: 1,
+            source_epoch: 1,
+            played_ms: 100,
+            concealed_ms: 0,
+            underruns: 0,
+            buffer_ms: 40,
+            packets_lost: 0,
+            packets_recovered: 0,
+        };
+        let health = QASignalAudioHealthStats {
+            max_glitch_ms: 0,
+            uplink_drops: 0,
+        };
+        let mut qst = [0u8; 128];
+        let qlen = unsafe {
+            qa_signal_encode_qst1(1, false, &track, 1, &health, qst.as_mut_ptr(), qst.len())
+        };
+        assert!(qlen > 0);
+        assert!(unsafe { qa_signal_send_stats(h, 1, false, &track, 1, &health) });
+
+        unsafe { qa_signal_free(h) };
+    }
 }

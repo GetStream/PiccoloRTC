@@ -243,9 +243,11 @@ export class CallStateStore {
 
     if (epochChanged) {
       this.clearCallState();
-      this.inboundById.clear();
+      if (this.inboundEpoch !== seq.epoch) {
+        this.inboundById.clear();
+        this.inboundEpoch = seq.epoch;
+      }
       this.epoch = seq.epoch;
-      this.inboundEpoch = seq.epoch;
     }
 
     if (seq.isSnapshot) {

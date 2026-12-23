@@ -594,6 +594,60 @@ func (s *CallStateStore) Participant(id uint32) (ParticipantView, bool) {
 	return cloneParticipantView(p), true
 }
 
+// ParticipantSessionID returns the participant's SessionID without cloning tracks or metadata.
+func (s *CallStateStore) ParticipantSessionID(participantID uint32) string {
+	if participantID == 0 {
+		return ""
+	}
+	s.mu.RLock()
+	sid := s.byID[participantID].SessionID
+	s.mu.RUnlock()
+	return sid
+}
+
+// ResolveTrackPrimary returns the primary SSRC and payload type for the given
+// (participantID, trackID) without cloning tracks or metadata.
+func (s *CallStateStore) ResolveTrackPrimary(participantID, trackID uint32) (primarySSRC uint32, primaryPT uint8) {
+	return s.resolveTrackPrimaryRoute(participantID, trackID, 0, piccolopb.CodecId_CODEC_ID_UNSPECIFIED)
+}
+
+func (s *CallStateStore) resolveTrackPrimaryRoute(participantID, trackID, layerIndex uint32, codec piccolopb.CodecId) (primarySSRC uint32, primaryPT uint8) {
+	if participantID == 0 || trackID == 0 {
+		return 0, 0
+	}
+	s.mu.RLock()
+	if p, ok := s.byID[participantID]; ok {
+		for _, tr := range p.Tracks {
+			if tr == nil || tr.TrackId != trackID {
+				continue
+			}
+			if len(tr.Layers) > 0 {
+				idx := int(layerIndex)
+				if idx >= len(tr.Layers) || tr.Layers[idx] == nil {
+					idx = 0
+				}
+				if tr.Layers[idx] != nil {
+					primarySSRC = tr.Layers[idx].Ssrc
+				}
+			}
+			for _, enc := range tr.Encodings {
+				if enc == nil {
+					continue
+				}
+				if enc.PayloadType != 0 && (enc.Codec == codec || primaryPT == 0) {
+					primaryPT = uint8(enc.PayloadType & 0x7f)
+					if enc.Codec == codec {
+						break
+					}
+				}
+			}
+			break
+		}
+	}
+	s.mu.RUnlock()
+	return primarySSRC, primaryPT
+}
+
 // ParticipantBySession looks up a participant by SFU sessionID in O(1).
 func (s *CallStateStore) ParticipantBySession(sessionID string) (ParticipantView, bool) {
 	if sessionID == "" {

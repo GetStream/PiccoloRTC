@@ -1,4 +1,5 @@
 import Foundation
+import os
 import QuicAudioSignalCore
 
 /// High-level, Swift 6 strict-concurrency-clean iOS Signal v2 + QUIC media client
@@ -45,6 +46,44 @@ public final class PiccoloClient: @unchecked Sendable {
         var drainingLinkID: UInt32 = 0
         var activeGeneration: UInt32 = 0
 
+        struct TransportSnapshot: Sendable {
+            var transport: TransportKind?
+            var mediaCapable: Bool
+            var maxMediaDatagramSize: Int
+        }
+
+        private var transportSnapshotLock = os_unfair_lock()
+        private var _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
+
+        func cachedTransportSnapshot() -> TransportSnapshot {
+            os_unfair_lock_lock(&transportSnapshotLock)
+            let snap = _transportSnapshot
+            os_unfair_lock_unlock(&transportSnapshotLock)
+            return snap
+        }
+
+        func updateTransportSnapshot() {
+            let snap: TransportSnapshot
+            if closed {
+                snap = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
+            } else {
+                let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
+                let engineMediaCap = qa_signal_media_capable(handle)
+                let usable = (engineMediaCap && activeLinkID != 0)
+                    ? transport.usableDatagramSize(for: activeLinkID)
+                    : 0
+                let maxMedia = tr == .quic ? max(0, usable - 1) : usable
+                snap = TransportSnapshot(
+                    transport: tr,
+                    mediaCapable: engineMediaCap && usable > 0,
+                    maxMediaDatagramSize: maxMedia
+                )
+            }
+            os_unfair_lock_lock(&transportSnapshotLock)
+            _transportSnapshot = snap
+            os_unfair_lock_unlock(&transportSnapshotLock)
+        }
+
         func resolvePublisherSession(_ participantID: UInt32, generation: UInt32) -> String {
             if generation != 0, activeGeneration != 0, generation < activeGeneration {
                 return drainingSessionByPID[participantID] ?? sessionByPID[participantID] ?? ""
@@ -76,6 +115,9 @@ public final class PiccoloClient: @unchecked Sendable {
         func shutdownTerminal() {
             guard !closed else { return }
             closed = true
+            os_unfair_lock_lock(&transportSnapshotLock)
+            _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
+            os_unfair_lock_unlock(&transportSnapshotLock)
             tickTimer?.cancel()
             tickTimer = nil
             transport.stopAll()
@@ -126,31 +168,34 @@ public final class PiccoloClient: @unchecked Sendable {
                 while !closed {
                     let kind = qa_signal_poll_command(handle, &cmd)
                     if kind == Int32(QA_SIGNAL_CMD_NONE.rawValue) { break }
-                    let payload: Data = (cmd.data != nil && cmd.len > 0)
-                        ? Data(bytes: cmd.data!, count: cmd.len)
-                        : Data()
+                    let ownedPayload: () -> Data = {
+                        (cmd.data != nil && cmd.len > 0)
+                            ? Data(bytes: cmd.data!, count: cmd.len)
+                            : Data()
+                    }
 
                     switch kind {
                     case Int32(QA_SIGNAL_CMD_DIAL.rawValue):
-                        if let urlStr = String(data: payload, encoding: .utf8),
+                        if let ptr = cmd.data, cmd.len > 0,
+                           let urlStr = String(bytes: UnsafeBufferPointer(start: ptr, count: cmd.len), encoding: .utf8),
                            let tr = TransportKind(rawTransport: cmd.transport) {
                             transport.dial(linkID: cmd.link_id, urlString: urlStr, transport: tr)
                         }
                     case Int32(QA_SIGNAL_CMD_SEND_STREAM.rawValue):
-                        let result = transport.sendStream(linkID: cmd.link_id, data: payload)
+                        let result = transport.sendStream(linkID: cmd.link_id, data: ownedPayload())
                         if case let .dropped(err) = result, let cb = callbacks.onDatagramDropped {
                             callbackQueue.async { cb(err) }
                         }
                     case Int32(QA_SIGNAL_CMD_SEND_UNI_STREAM.rawValue):
                         let cb = pendingUniCompletion
                         pendingUniCompletion = nil
-                        transport.sendUniStream(linkID: cmd.link_id, data: payload, completion: cb)
+                        transport.sendUniStream(linkID: cmd.link_id, data: ownedPayload(), completion: cb)
                     case Int32(QA_SIGNAL_CMD_CUSTOM_EVENT.rawValue):
-                        if let ev = CallEvent.decodeCustomEvent(bytes: payload) {
+                        if let ev = CallEvent.decodeCustomEvent(bytes: ownedPayload()) {
                             coalescedCustom.append(ev)
                         }
                     case Int32(QA_SIGNAL_CMD_SEND_DATAGRAM.rawValue):
-                        let result = transport.sendDatagram(linkID: cmd.link_id, data: payload)
+                        let result = transport.sendDatagram(linkID: cmd.link_id, data: ownedPayload())
                         if case let .dropped(err) = result, let cb = callbacks.onDatagramDropped {
                             callbackQueue.async { cb(err) }
                         }
@@ -161,8 +206,17 @@ public final class PiccoloClient: @unchecked Sendable {
                             drainingLinkID = 0
                         }
                         transport.closeLink(linkID: cmd.link_id)
+                        if cmd.link_id == activeLinkID {
+                            updateTransportSnapshot()
+                        }
                     case Int32(QA_SIGNAL_CMD_REQUEST_TOKEN.rawValue):
-                        let reason = String(data: payload, encoding: .utf8) ?? "join"
+                        let reason: String
+                        if let ptr = cmd.data, cmd.len > 0,
+                           let s = String(bytes: UnsafeBufferPointer(start: ptr, count: cmd.len), encoding: .utf8) {
+                            reason = s
+                        } else {
+                            reason = "join"
+                        }
                         requestToken(reqID: cmd.req_id, reason: reason, engineQueue: engineQueue)
                     case Int32(QA_SIGNAL_CMD_INBOUND_RTP.rawValue):
                         if let cb = callbacks.onInboundRTP {
@@ -179,13 +233,14 @@ public final class PiccoloClient: @unchecked Sendable {
                                 isRTX: cmd.is_rtx,
                                 isRED: cmd.is_red,
                                 publisherSessionID: resolvePublisherSession(cmd.participant_id, generation: cmd.generation),
-                                data: payload
+                                data: ownedPayload()
                             )
                             callbackQueue.async { cb(pkt) }
                         }
                     case Int32(QA_SIGNAL_CMD_INBOUND_RTCP.rawValue):
                         if let cb = callbacks.onInboundRTCP {
-                            callbackQueue.async { cb(payload) }
+                            let data = ownedPayload()
+                            callbackQueue.async { cb(data) }
                         }
                     default:
                         break
@@ -216,10 +271,12 @@ public final class PiccoloClient: @unchecked Sendable {
                             }
                             activeLinkID = nextActiveID
                             activeGeneration = info.generation
+                            updateTransportSnapshot()
                         }
                         if case let .stateChanged(_, to) = ev, to == .reconnecting {
                             drainingLinkID = 0
                             drainingSessionByPID.removeAll(keepingCapacity: true)
+                            updateTransportSnapshot()
                         }
                         if case let .callState(cs) = ev {
                             sessionByPID.removeAll(keepingCapacity: true)
@@ -230,7 +287,6 @@ public final class PiccoloClient: @unchecked Sendable {
                         if case let .attached(info) = ev, requireMediaCapable {
                             let activeGen = qa_signal_generation(handle)
                             if activeGen != 0, activeGen == info.generation {
-                                let activeLinkID = qa_signal_active_link_id(handle)
                                 let usable = activeLinkID != 0 ? transport.usableDatagramSize(for: activeLinkID) : 0
                                 if !info.mediaCapable || usable <= 0 {
                                     emitEvent(.error(
@@ -250,6 +306,9 @@ public final class PiccoloClient: @unchecked Sendable {
                             activeLinkID = 0
                             drainingLinkID = 0
                             activeGeneration = 0
+                            os_unfair_lock_lock(&transportSnapshotLock)
+                            _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
+                            os_unfair_lock_unlock(&transportSnapshotLock)
                             for custom in coalescedCustom {
                                 emitEvent(custom)
                             }
@@ -271,7 +330,12 @@ public final class PiccoloClient: @unchecked Sendable {
             } while drainPending && !closed
         }
 
-        func classifyAndDispatchDatagram(linkID: UInt32, base: UnsafePointer<UInt8>, count: Int) -> Bool {
+        func classifyAndDispatchDatagram(
+            linkID: UInt32,
+            base: UnsafePointer<UInt8>,
+            count: Int,
+            sourceData: Data? = nil
+        ) -> Bool {
             var dgRes = QASignalDatagramResult(
                 kind: 0,
                 link_id: 0,
@@ -299,7 +363,18 @@ public final class PiccoloClient: @unchecked Sendable {
             switch kind {
             case Int32(QA_SIGNAL_DG_RTP.rawValue):
                 if let cb = callbacks.onInboundRTP, let ptr = dgRes.payload, dgRes.payload_len > 0 {
-                    let pktBytes = Data(bytes: ptr, count: dgRes.payload_len)
+                    let pktBytes: Data
+                    if let sourceData {
+                        let offset = base.distance(to: ptr)
+                        if offset >= 0 && offset + dgRes.payload_len <= sourceData.count {
+                            let start = sourceData.startIndex + offset
+                            pktBytes = sourceData[start..<(start + dgRes.payload_len)]
+                        } else {
+                            pktBytes = Data(bytes: ptr, count: dgRes.payload_len)
+                        }
+                    } else {
+                        pktBytes = Data(bytes: ptr, count: dgRes.payload_len)
+                    }
                     let pkt = InboundRTPPacket(
                         generation: dgRes.generation,
                         ssrc: dgRes.ssrc,
@@ -320,7 +395,18 @@ public final class PiccoloClient: @unchecked Sendable {
                 return false
             case Int32(QA_SIGNAL_DG_RTCP.rawValue):
                 if let cb = callbacks.onInboundRTCP, let ptr = dgRes.payload, dgRes.payload_len > 0 {
-                    let rtcpBytes = Data(bytes: ptr, count: dgRes.payload_len)
+                    let rtcpBytes: Data
+                    if let sourceData {
+                        let offset = base.distance(to: ptr)
+                        if offset >= 0 && offset + dgRes.payload_len <= sourceData.count {
+                            let start = sourceData.startIndex + offset
+                            rtcpBytes = sourceData[start..<(start + dgRes.payload_len)]
+                        } else {
+                            rtcpBytes = Data(bytes: ptr, count: dgRes.payload_len)
+                        }
+                    } else {
+                        rtcpBytes = Data(bytes: ptr, count: dgRes.payload_len)
+                    }
                     callbackQueue.async { cb(rtcpBytes) }
                 }
                 return false
@@ -433,11 +519,13 @@ public final class PiccoloClient: @unchecked Sendable {
             guard let core, !core.closed else { return }
             qa_signal_on_link_connected(core.handle, linkID, core.nowMs())
             core.drain(engineQueue: eq)
+            core.updateTransportSnapshot()
         }
         transport.onClosed = { [weak core] linkID, code in
             guard let core, !core.closed else { return }
             qa_signal_on_link_failed(core.handle, linkID, code.rawValue, core.nowMs())
             core.drain(engineQueue: eq)
+            core.updateTransportSnapshot()
         }
         transport.onStreamBytes = { [weak core] linkID, data in
             guard let core, !core.closed else { return }
@@ -465,7 +553,7 @@ public final class PiccoloClient: @unchecked Sendable {
                 guard first <= 0x03 else { return }
                 let needsDrain = data.withUnsafeBytes { raw -> Bool in
                     guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
-                    return core.classifyAndDispatchDatagram(linkID: linkID, base: base, count: raw.count)
+                    return core.classifyAndDispatchDatagram(linkID: linkID, base: base, count: raw.count, sourceData: data)
                 }
                 if needsDrain {
                     core.drain(engineQueue: eq)
@@ -480,19 +568,20 @@ public final class PiccoloClient: @unchecked Sendable {
             core.drain(engineQueue: eq)
         }
         // Zero-copy datagram classification directly into caller's Data buffer.
-        // Payload bytes are copied strictly inside `withUnsafeBytes`.
         transport.onDatagram = { [weak core] linkID, data in
             guard let core, !core.closed else { return }
             let needsDrain = data.withUnsafeBytes { raw -> Bool in
                 guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
-                return core.classifyAndDispatchDatagram(linkID: linkID, base: base, count: raw.count)
+                return core.classifyAndDispatchDatagram(linkID: linkID, base: base, count: raw.count, sourceData: data)
             }
             if needsDrain {
                 core.drain(engineQueue: eq)
             }
         }
         transport.onDatagramError = { [weak core] _, err in
-            guard let core, !core.closed, let cb = core.callbacks.onDatagramDropped else { return }
+            guard let core, !core.closed else { return }
+            core.updateTransportSnapshot()
+            guard let cb = core.callbacks.onDatagramDropped else { return }
             core.callbackQueue.async { cb(err) }
         }
         transport.onNetworkChanged = { [weak core] in
@@ -759,7 +848,7 @@ public final class PiccoloClient: @unchecked Sendable {
         if requireDatagrams && tr != .quic {
             return .mediaUnavailable(transport: tr)
         }
-        let activeLinkID = qa_signal_active_link_id(core.handle)
+        let activeLinkID = core.activeLinkID
         let usable = activeLinkID != 0 ? core.transport.usableDatagramSize(for: activeLinkID) : 0
         guard usable > 0 else {
             return .mediaUnavailable(transport: tr)
@@ -940,6 +1029,15 @@ public final class PiccoloClient: @unchecked Sendable {
             guard !core.closed else { return 0 }
             return qa_signal_generation(core.handle)
         }
+    }
+
+    func cachedIsQUIC() -> Bool {
+        core.cachedTransportSnapshot().transport == .quic
+    }
+
+    func cachedMaxMediaDatagramSize() -> Int {
+        let snap = core.cachedTransportSnapshot()
+        return snap.mediaCapable ? snap.maxMediaDatagramSize : 0
     }
 
     func usableMediaDatagramSize() -> Int {
