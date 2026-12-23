@@ -7,9 +7,9 @@ on:
 
 jobs:
   rust:
-    runs-on: { group: github-private-amd64 }
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
           components: rustfmt, clippy
@@ -22,9 +22,9 @@ jobs:
       - run: cargo test -p media-base --features tsm
 
   miri:
-    runs-on: { group: github-private-amd64 }
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
@@ -32,11 +32,11 @@ jobs:
       - run: MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p media-protocol
 
   android-jni:
-    runs-on: { group: github-private-amd64 }
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.92.0
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -50,9 +50,9 @@ jobs:
       - run: ./tools/test-android-jni.sh
 
   ios-and-sanitizers:
-    runs-on: { group: scaleway-macos }
+    runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
       - name: Run C11 pedantic, ASan/UBSan, and TSan suite
@@ -91,24 +91,25 @@ jobs:
             OTHER_CFLAGS="-Wall -Wextra -Werror"
 
   typescript:
-    runs-on: { group: github-private-amd64 }
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ts
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - run: npm test
 
   go:
-    runs-on: { group: github-private-amd64 }
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.27.x"
+          cache-dependency-path: go/go.sum
       - name: Lint and test Go SDK
         working-directory: go
         run: |
