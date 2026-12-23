@@ -156,6 +156,9 @@ private fun toJsonObject(fields: Map<String, Any?>): JSONObject = JSONObject().a
 interface PiccoloAudioDriver {
     var inputMuted: Boolean
     var outputMuted: Boolean
+    var echoCancellation: Boolean
+        get() = true
+        set(_) {}
     var preferredRoute: AudioRoute
         get() = AudioRoute.SPEAKER
         set(_) {}
@@ -169,6 +172,7 @@ interface PiccoloAudioDriver {
 
     fun setInputDevice(id: String?) {}
     fun setOutputDevice(id: String?) {}
+    fun setProcessor(processor: ((FloatArray, Int) -> Unit)?) {}
     fun start(): Boolean
     fun stop()
 }
@@ -202,6 +206,10 @@ class DeviceAudioDriver @JvmOverloads constructor(
         get() = deviceAudio.outputMuted
         set(value) { deviceAudio.outputMuted = value }
 
+    override var echoCancellation: Boolean
+        get() = deviceAudio.echoCancellation
+        set(value) { deviceAudio.echoCancellation = value }
+
     override var preferredRoute: AudioRoute
         get() = deviceAudio.preferredRoute
         set(value) { deviceAudio.preferredRoute = value }
@@ -220,6 +228,11 @@ class DeviceAudioDriver @JvmOverloads constructor(
 
     override fun setInputDevice(id: String?) = deviceAudio.setInputDevice(id)
     override fun setOutputDevice(id: String?) = deviceAudio.setOutputDevice(id)
+    override fun setProcessor(processor: ((FloatArray, Int) -> Unit)?) {
+        deviceAudio.tap = processor?.let { fn ->
+            AudioTap { render, pcm, n -> if (!render) fn(pcm, n) }
+        }
+    }
     override fun start(): Boolean = deviceAudio.start()
     override fun stop() = deviceAudio.stop()
 }
@@ -232,6 +245,7 @@ data class PiccoloAudioConfig(
     val startOutputMuted: Boolean = false,
     val defaultRoute: AudioRoute = AudioRoute.SPEAKER,
     val voiceProcessing: Boolean = true,
+    val echoCancellation: Boolean = true,
     val manageAudioFocus: Boolean = true,
     val driverFactory: ((AudioIO) -> PiccoloAudioDriver)? = null,
 )
@@ -295,6 +309,8 @@ class PiccoloAudioController internal constructor(
         private set
     @Volatile var isOutputMuted: Boolean = config.startOutputMuted
         private set
+    @Volatile var isEchoCancellationEnabled: Boolean = config.echoCancellation
+        private set
     @Volatile var preferredRoute: AudioRoute = config.defaultRoute
         private set
     @Volatile private var lastReportedRoute: AudioRoute = config.defaultRoute
@@ -331,6 +347,7 @@ class PiccoloAudioController internal constructor(
             driver?.preferredRoute = config.defaultRoute
         }
         driver?.inputMuted = config.startMuted
+        driver?.echoCancellation = config.echoCancellation
         client.setMuted(config.startMuted)
     }
 
@@ -341,6 +358,15 @@ class PiccoloAudioController internal constructor(
         driver?.inputMuted = effectiveMuted
         client.setMuted(effectiveMuted)
         if (changed) onStateChange?.invoke()
+    }
+
+    fun setEchoCancellation(enabled: Boolean) {
+        isEchoCancellationEnabled = enabled
+        driver?.echoCancellation = enabled
+    }
+
+    fun setProcessor(processor: ((FloatArray, Int) -> Unit)?) {
+        driver?.setProcessor(processor)
     }
 
     fun setOutputMuted(muted: Boolean) {

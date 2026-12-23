@@ -1131,6 +1131,65 @@ object PiccoloJniTest {
             }
         }
 
+        // 18. Built-in hardware AEC toggle (DeviceAudio) and setProcessor capture-only tap wrapping.
+        test("echo_cancellation_and_capture_processor") {
+            AudioEffectFaults.reset()
+            val am = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:aec-proc",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(echoCancellation = true),
+                ),
+                context = Context(am),
+            )
+            try {
+                val devDriver = call.audio.driver as DeviceAudioDriver
+                checkTrue(call.audio.isEchoCancellationEnabled, "AEC starts enabled by default")
+                checkTrue(devDriver.deviceAudio.echoCancellation, "DeviceAudio AEC starts enabled")
+
+                checkTrue(devDriver.deviceAudio.start(), "DeviceAudio starts with hardware AEC")
+                checkTrue(devDriver.deviceAudio.aecActive, "hardware AEC active after start")
+
+                call.audio.setEchoCancellation(false)
+                checkTrue(!call.audio.isEchoCancellationEnabled, "setEchoCancellation(false) updates flag")
+                checkTrue(!devDriver.deviceAudio.aecActive, "hardware AEC disabled live without restart")
+
+                call.audio.setEchoCancellation(true)
+                checkTrue(call.audio.isEchoCancellationEnabled, "setEchoCancellation(true) updates flag")
+                checkTrue(devDriver.deviceAudio.aecActive, "hardware AEC re-enabled live without restart")
+                devDriver.deviceAudio.stop()
+
+                var captureCalls = 0
+                call.audio.setProcessor { pcm, n ->
+                    captureCalls++
+                    for (i in 0 until n) pcm[i] = pcm[i] * 2f
+                }
+                val tap = devDriver.deviceAudio.tap
+                checkTrue(tap != null, "setProcessor installs DeviceAudio.tap")
+
+                val captureBuf = floatArrayOf(0.25f, -0.5f)
+                tap!!.process(render = false, pcm = captureBuf, n = captureBuf.size)
+                checkEq(1, captureCalls, "capture frame invokes processor")
+                checkEq(0.5f, captureBuf[0], "capture frame sample 0 processed")
+                checkEq(-1.0f, captureBuf[1], "capture frame sample 1 processed")
+
+                val renderBuf = floatArrayOf(0.25f, -0.5f)
+                tap.process(render = true, pcm = renderBuf, n = renderBuf.size)
+                checkEq(1, captureCalls, "render frame skips processor")
+                checkEq(0.25f, renderBuf[0], "render frame sample 0 untouched")
+                checkEq(-0.5f, renderBuf[1], "render frame sample 1 untouched")
+
+                call.audio.setProcessor(null)
+                checkEq(null, devDriver.deviceAudio.tap, "setProcessor(null) clears DeviceAudio.tap")
+            } finally {
+                call.close()
+                AudioEffectFaults.reset()
+            }
+        }
+
         println("ALL $passed ANDROID JNI TESTS PASSED")
     }
 }

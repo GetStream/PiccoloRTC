@@ -675,15 +675,15 @@ describe("PiccoloClient & PiccoloPeer", () => {
       };
     });
     let closed = false;
-    {
-      await using peer = new PiccoloPeer({
-        url: "sfu.test:443",
-        callCid: "c",
-        connector,
-        tokens: () => "t",
-        statsIntervalMs: 0,
-        audioSsrc: 0x5566,
-      });
+    const peer = new PiccoloPeer({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      statsIntervalMs: 0,
+      audioSsrc: 0x5566,
+    });
+    try {
       peer.on("closed", () => {
         closed = true;
       });
@@ -707,6 +707,8 @@ describe("PiccoloClient & PiccoloPeer", () => {
       assert.equal(mutedTrack, 1);
       assert.equal(peer.isMuted, true);
       assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 2])), false);
+    } finally {
+      await peer[Symbol.asyncDispose]();
     }
     assert.equal(closed, true);
   });

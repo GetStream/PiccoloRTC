@@ -42,6 +42,9 @@ private final class RouteLevelsMockAdapter: PiccoloAudioAdapter, @unchecked Send
     var inputDeviceHistory: [String?] = []
     var outputDeviceHistory: [String?] = []
     var routeHistory: [AudioRoute] = []
+    var echoCancellationHistory: [Bool] = []
+    var processorSetCount = 0
+    var lastProcessorIsNil = true
 
     func setMuted(_ muted: Bool) {}
     func setDTX(_ enabled: Bool) {}
@@ -49,6 +52,11 @@ private final class RouteLevelsMockAdapter: PiccoloAudioAdapter, @unchecked Send
     func setInputDevice(_ id: String?) { inputDeviceHistory.append(id) }
     func setOutputDevice(_ id: String?) { outputDeviceHistory.append(id) }
     func setRoute(_ route: AudioRoute) { routeHistory.append(route) }
+    func setEchoCancellation(_ enabled: Bool) { echoCancellationHistory.append(enabled) }
+    func setProcessor(_ processor: AudioEngine.AudioProcessor?) {
+        processorSetCount += 1
+        lastProcessorIsNil = processor == nil
+    }
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {}
     func stop() {}
     func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
@@ -523,6 +531,114 @@ final class PiccoloCallTests: XCTestCase {
 
         adapter.engine.onRouteChange?()
         wait(for: [exp], timeout: 1.0)
+    }
+
+    func testEchoCancellationForwardsToAdapter() throws {
+        let defaultMock = RouteLevelsMockAdapter()
+        let defaultCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: defaultMock
+        )
+        XCTAssertTrue(defaultCall.audio.isEchoCancellationEnabled)
+        XCTAssertEqual(defaultMock.echoCancellationHistory, [true])
+
+        defaultCall.audio.setEchoCancellation(false)
+        XCTAssertFalse(defaultCall.audio.isEchoCancellationEnabled)
+        defaultCall.audio.setEchoCancellation(true)
+        XCTAssertTrue(defaultCall.audio.isEchoCancellationEnabled)
+        XCTAssertEqual(defaultMock.echoCancellationHistory, [true, false, true])
+
+        let disabledMock = RouteLevelsMockAdapter()
+        let disabledCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(echoCancellation: false),
+                watchNetwork: false
+            ),
+            audio: disabledMock
+        )
+        XCTAssertFalse(disabledCall.audio.isEchoCancellationEnabled)
+        XCTAssertEqual(disabledMock.echoCancellationHistory, [false])
+    }
+
+    func testSetProcessorForwardsToAdapterAndRunsBeforeEncode() throws {
+        // 1. Call controller forwards set/clear to adapter.
+        let mock = RouteLevelsMockAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: mock
+        )
+        call.audio.setProcessor { _ in }
+        XCTAssertEqual(mock.processorSetCount, 1)
+        XCTAssertFalse(mock.lastProcessorIsNil)
+        call.audio.setProcessor(nil)
+        XCTAssertEqual(mock.processorSetCount, 2)
+        XCTAssertTrue(mock.lastProcessorIsNil)
+
+        // 2. AudioEngine invokes processor on workQueue with 960 samples before RMS and Opus encode.
+        final class ProcessorProbe: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var callCount = 0
+            var sampleCount = 0
+            var ranOnWorkQueue = false
+            var rtpCount = 0
+            func record(count: Int, onQueue: Bool) {
+                os_unfair_lock_lock(&lock)
+                callCount += 1
+                sampleCount = count
+                ranOnWorkQueue = onQueue
+                os_unfair_lock_unlock(&lock)
+            }
+            func recordRTP() {
+                os_unfair_lock_lock(&lock)
+                rtpCount += 1
+                os_unfair_lock_unlock(&lock)
+            }
+        }
+
+        let engine = AudioEngine()
+        defer { engine.stop() }
+        let enc = try XCTUnwrap(AudioEngine.makeOpusEncoder())
+        let probe = ProcessorProbe()
+        let qKey = DispatchSpecificKey<Bool>()
+        engine.workQueue.setSpecific(key: qKey, value: true)
+        engine.workQueue.sync {
+            engine.encoder = enc
+            engine.onRTP = { _ in probe.recordRTP() }
+            engine.encodeScratch = [Float](repeating: 0.5, count: AudioEngine.frameSamples)
+        }
+
+        engine.setProcessor { buf in
+            probe.record(count: buf.count, onQueue: DispatchQueue.getSpecific(key: qKey) == true)
+            for i in 0..<buf.count { buf[i] = 0.0 }
+        }
+        engine.workQueue.sync {
+            engine.encodeFrame()
+        }
+        XCTAssertEqual(probe.callCount, 1)
+        XCTAssertEqual(probe.sampleCount, AudioEngine.frameSamples)
+        XCTAssertTrue(probe.ranOnWorkQueue)
+        XCTAssertEqual(probe.rtpCount, 1)
+        XCTAssertEqual(engine.levels.tx, 0.0, accuracy: 0.0001)
+
+        // Clearing with nil skips processor and preserves raw input RMS (~0.5).
+        engine.setProcessor(nil)
+        engine.workQueue.sync {
+            engine.encodeScratch = [Float](repeating: 0.5, count: AudioEngine.frameSamples)
+            engine.encodeFrame()
+        }
+        XCTAssertEqual(probe.callCount, 1)
+        XCTAssertEqual(probe.rtpCount, 2)
+        XCTAssertEqual(engine.levels.tx, 0.5, accuracy: 0.001)
     }
 
     func testZeroArgJoinThrowsInvalidArgumentWhenURLOrCallCIDMissing() async throws {

@@ -76,6 +76,18 @@ class DeviceAudio @JvmOverloads constructor(
     @Volatile var inputMuted = false
     /** Playout writes silence without interrupting jitter buffering or QST1 stats. */
     @Volatile var outputMuted = false
+    @Volatile private var _echoCancellation: Boolean = voiceProcessing
+    /** Enables or disables the platform hardware [AcousticEchoCanceler] when supported. */
+    var echoCancellation: Boolean
+        get() = _echoCancellation
+        set(v) {
+            _echoCancellation = v
+            val aec = currentRun?.aec ?: return
+            runCatching {
+                aec.enabled = v
+                aecActive = aec.enabled
+            }
+        }
     var onEvent: ((String, Map<String, Any?>) -> Unit)? = null
     val levels = AudioLevels()
 
@@ -175,6 +187,7 @@ class DeviceAudio @JvmOverloads constructor(
         val released: AtomicBoolean = AtomicBoolean(false),
         var record: AudioRecord? = null,
         var track: AudioTrack? = null,
+        var aec: AcousticEchoCanceler? = null,
         val effects: MutableList<android.media.audiofx.AudioEffect> = mutableListOf(),
         var captureThread: Thread? = null,
         var renderThread: Thread? = null,
@@ -188,6 +201,7 @@ class DeviceAudio @JvmOverloads constructor(
             if (!released.compareAndSet(false, true)) return
             effects.forEach { runCatching { it.release() } }
             effects.clear()
+            aec = null
             runCatching { record?.release() }
             runCatching { track?.release() }
             record = null
@@ -416,7 +430,8 @@ class DeviceAudio @JvmOverloads constructor(
         if (AcousticEchoCanceler.isAvailable()) {
             AcousticEchoCanceler.create(session)?.let {
                 run.effects += it
-                it.enabled = true
+                run.aec = it
+                it.enabled = _echoCancellation
                 aecActive = it.enabled
             }
         }

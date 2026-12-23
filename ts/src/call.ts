@@ -56,6 +56,9 @@ export interface AudioDevice {
   readonly route: AudioRoute;
 }
 
+export type AudioProcessorFn = (pcm: Float32Array, sampleRate: number) => void;
+export type AudioProcessor = AudioProcessorFn | AudioNode;
+
 export interface AudioAdapter {
   readonly supported: boolean;
   unlock(outputMuted?: boolean): void;
@@ -64,6 +67,8 @@ export interface AudioAdapter {
   listOutputDevices?(): Promise<AudioDevice[]>;
   setInputDevice?(deviceId: string | null): Promise<void>;
   setOutputDevice?(deviceId: string | null): Promise<void>;
+  setEchoCancellation?(enabled: boolean): Promise<void>;
+  setProcessor?(processor: AudioProcessor | null): void;
   decode(frame: InboundAudioFrame): void;
   startMic(
     onOpus: (bytes: Uint8Array) => void,
@@ -128,6 +133,8 @@ export interface PiccoloCallAudioConfig {
   adapter?: AudioAdapter;
   /** Default local output mute state (default `false`). */
   outputMuted?: boolean;
+  /** Enable built-in browser echo cancellation (default `true`). */
+  echoCancellation?: boolean;
   /** Enable Opus DTX when publishing audio (default `true`). */
   dtx?: boolean;
   /** Optional audio publish options forwarded to `peer.publishAudio`. */
@@ -192,6 +199,7 @@ export class PiccoloAudioController {
   private _micEnabled = false;
   private _sourceEnabled = false;
   private _outputMuted: boolean;
+  private _echoCancellation: boolean;
   private _inputDeviceId: string | null = null;
   private _outputDeviceId: string | null = null;
   private _published = false;
@@ -223,6 +231,10 @@ export class PiccoloAudioController {
     this.onChange = onChange;
     this.adapter = config.adapter;
     this._outputMuted = config.outputMuted ?? false;
+    this._echoCancellation = config.echoCancellation ?? true;
+    if (config.echoCancellation !== undefined) {
+      void this.adapter?.setEchoCancellation?.(this._echoCancellation);
+    }
 
     if (this.adapter?.onLevels) {
       this.unsubAudioLevels = this.adapter.onLevels((levels) => {
@@ -339,6 +351,10 @@ export class PiccoloAudioController {
     return this._outputMuted;
   }
 
+  get echoCancellation(): boolean {
+    return this._echoCancellation;
+  }
+
   get inputDeviceId(): string | null {
     return this._inputDeviceId;
   }
@@ -446,6 +462,15 @@ export class PiccoloAudioController {
 
   isParticipantMuted(sessionId: string): boolean {
     return this.mutedParticipants.has(sessionId);
+  }
+
+  async setEchoCancellation(enabled: boolean): Promise<void> {
+    this._echoCancellation = enabled;
+    await this.adapter?.setEchoCancellation?.(enabled);
+  }
+
+  setProcessor(processor: AudioProcessor | null): void {
+    this.adapter?.setProcessor?.(processor);
   }
 
   async setSource(source: AudioSource | null): Promise<void> {

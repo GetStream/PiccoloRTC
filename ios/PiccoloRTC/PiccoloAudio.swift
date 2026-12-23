@@ -33,6 +33,7 @@ public final class AudioEngine: @unchecked Sendable {
     public static let maxReceivers: Int = 16
     public static let defaultBitrateBps: Int32 = 24_000
     public static let defaultLossHintPercent: Int32 = 10
+    public typealias AudioProcessor = @Sendable (UnsafeMutableBufferPointer<Float>) -> Void
 
     // Preallocated single-producer / single-consumer float ring buffer backed by
     // C11 _Atomic acquire/release indices in PiccoloTransportBridge (zero locks, zero allocs).
@@ -383,15 +384,16 @@ public final class AudioEngine: @unchecked Sendable {
         try engine.start()
     }
     #endif
-    private var encoder: OpaquePointer?
+    var encoder: OpaquePointer?
     private var bitrateBps: Int32 = defaultBitrateBps
     private var dtxEnabled = true
+    private var echoCancellation = true
     private var lossHintPercent: Int32 = defaultLossHintPercent
     private var resampler: AVAudioConverter?
     private var inputHWFormat: AVAudioFormat?
     private var captureReadScratch = [Float](repeating: 0, count: 4_800)
     private var frameFIFO = [Float]()
-    private var encodeScratch = [Float](repeating: 0, count: frameSamples)
+    var encodeScratch = [Float](repeating: 0, count: frameSamples)
     private var opusOutScratch = [UInt8](repeating: 0, count: maxOpusFrameBytes)
     private var rtpOutScratch = [UInt8](repeating: 0, count: 12 + maxOpusFrameBytes)
     private var mixAccum = [Float](repeating: 0, count: frameSamples)
@@ -404,7 +406,8 @@ public final class AudioEngine: @unchecked Sendable {
     private var sendTS: UInt32 = 0
     private var uplinkDrops: UInt32 = 0
     private var maxGlitchMs: UInt32 = 0
-    private var onRTP: (@Sendable (Data) -> Void)?
+    var onRTP: (@Sendable (Data) -> Void)?
+    private var captureProcessor: AudioProcessor?
     private var observerTokens: [NSObjectProtocol] = []
 
     /// When `true`, `AudioEngine` activates and configures `AVAudioSession` on `start()`
@@ -637,6 +640,26 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
+    /// Enables or disables platform voice processing (AEC/NS/AGC).
+    /// Restarts the audio engine in place if already running on iOS.
+    public func setEchoCancellation(_ enabled: Bool) {
+        workQueue.async {
+            guard self.echoCancellation != enabled else { return }
+            self.echoCancellation = enabled
+            #if os(iOS)
+            if self.started {
+                self.restartLocked(reconfigureSession: false)
+            }
+            #endif
+        }
+    }
+
+    /// Sets or clears an optional in-place capture processor run on `workQueue` (off CoreAudio's RT thread)
+    /// before RMS metering and Opus encoding.
+    public func setProcessor(_ processor: AudioProcessor?) {
+        workQueue.async { self.captureProcessor = processor }
+    }
+
     /// Transactional startup. On failure, rolls back every partially initialized resource
     /// so a subsequent `start()` can succeed cleanly.
     public func start(
@@ -714,11 +737,11 @@ public final class AudioEngine: @unchecked Sendable {
 
         let input = engine.inputNode
         #if os(iOS)
-        if !input.isVoiceProcessingEnabled {
+        if input.isVoiceProcessingEnabled != echoCancellation {
             #if targetEnvironment(simulator)
-            try? input.setVoiceProcessingEnabled(true)
+            try? input.setVoiceProcessingEnabled(echoCancellation)
             #else
-            try input.setVoiceProcessingEnabled(true)
+            try input.setVoiceProcessingEnabled(echoCancellation)
             #endif
         }
         #endif
@@ -1102,7 +1125,7 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    private func encodeFrame() {
+    func encodeFrame() {
         // Always advance the RTP media clock continuously even during mute or encode failures.
         let seq = sendSeq
         let ts = sendTS
@@ -1111,6 +1134,10 @@ public final class AudioEngine: @unchecked Sendable {
         guard !muted, let enc = encoder, let cb = onRTP else {
             updateLevels(tx: 0)
             return
+        }
+
+        if let proc = captureProcessor {
+            encodeScratch.withUnsafeMutableBufferPointer { proc($0) }
         }
 
         let txRMS = encodeScratch.withUnsafeBufferPointer { Self.computeRMS($0) }

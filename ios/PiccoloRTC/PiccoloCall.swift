@@ -14,6 +14,8 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func setInputDevice(_ id: String?)
     func setOutputDevice(_ id: String?)
     func setRoute(_ route: AudioRoute)
+    func setEchoCancellation(_ enabled: Bool)
+    func setProcessor(_ processor: AudioEngine.AudioProcessor?)
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws
     func stop()
     func enqueueInboundRTP(_ pkt: InboundRTPPacket)
@@ -28,6 +30,8 @@ public extension PiccoloAudioAdapter {
     var outputDevices: [AudioDevice] { [] }
     func setInputDevice(_ id: String?) {}
     func setOutputDevice(_ id: String?) {}
+    func setEchoCancellation(_ enabled: Bool) {}
+    func setProcessor(_ processor: AudioEngine.AudioProcessor?) {}
     func dropReceiver(sessionID: String) {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
@@ -52,6 +56,8 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func setInputDevice(_ id: String?) { engine.setInputDevice(id) }
     public func setOutputDevice(_ id: String?) { engine.setOutputDevice(id) }
     public func setRoute(_ route: AudioRoute) { engine.setRoute(route) }
+    public func setEchoCancellation(_ enabled: Bool) { engine.setEchoCancellation(enabled) }
+    public func setProcessor(_ processor: AudioEngine.AudioProcessor?) { engine.setProcessor(processor) }
     public func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
         try engine.start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
     }
@@ -180,6 +186,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var _canPublish = false
     private var _isMuted: Bool
     private var _isOutputMuted: Bool
+    private var _isEchoCancellationEnabled: Bool
     private var _isRunning = false
     private var _isPublished = false
     private var _playedMs: UInt32 = 0
@@ -201,8 +208,10 @@ public final class PiccoloAudioController: @unchecked Sendable {
         self.onStateChange = onStateChange
         self._isMuted = config.startMuted
         self._isOutputMuted = config.startOutputMuted
+        self._isEchoCancellationEnabled = config.echoCancellation
 
         adapter.setDTX(config.dtx)
+        adapter.setEchoCancellation(config.echoCancellation)
         adapter.setMuted(true)
         adapter.setOutputMuted(config.startOutputMuted)
     }
@@ -210,6 +219,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     public var canPublish: Bool { withLock { _canPublish } }
     public var isMuted: Bool { withLock { _isMuted } }
     public var isOutputMuted: Bool { withLock { _isOutputMuted } }
+    public var isEchoCancellationEnabled: Bool { withLock { _isEchoCancellationEnabled } }
     public var route: AudioRoute { adapter.currentRoute }
     public var levels: AudioLevels { adapter.levels }
     public var inputDevices: [AudioDevice] { adapter.inputDevices }
@@ -273,6 +283,15 @@ public final class PiccoloAudioController: @unchecked Sendable {
     public func setRoute(_ route: AudioRoute) {
         adapter.setRoute(route)
         onStateChange()
+    }
+
+    public func setEchoCancellation(_ enabled: Bool) {
+        withLock { _isEchoCancellationEnabled = enabled }
+        adapter.setEchoCancellation(enabled)
+    }
+
+    public func setProcessor(_ processor: AudioEngine.AudioProcessor?) {
+        adapter.setProcessor(processor)
     }
 
     public func setParticipantMuted(sessionID: String, muted: Bool) {
@@ -463,6 +482,7 @@ public final class PiccoloCall: @unchecked Sendable {
         public var dtx: Bool
         public var startMuted: Bool
         public var startOutputMuted: Bool
+        public var echoCancellation: Bool
         public var autoPublishWhenGranted: Bool
         public var managesAudioSession: Bool
 
@@ -472,6 +492,7 @@ public final class PiccoloCall: @unchecked Sendable {
             dtx: Bool = true,
             startMuted: Bool = false,
             startOutputMuted: Bool = false,
+            echoCancellation: Bool = true,
             autoPublishWhenGranted: Bool = true,
             managesAudioSession: Bool = true
         ) {
@@ -480,6 +501,7 @@ public final class PiccoloCall: @unchecked Sendable {
             self.dtx = dtx
             self.startMuted = startMuted
             self.startOutputMuted = startOutputMuted
+            self.echoCancellation = echoCancellation
             self.autoPublishWhenGranted = autoPublishWhenGranted
             self.managesAudioSession = managesAudioSession
         }

@@ -15,6 +15,34 @@ use jni::JNIEnv;
 use crate::host::{Host, HostConfig, HostError};
 
 const AUDIO_CHUNK: usize = 4096;
+const STACK_PACKET_CAP: usize = 2048;
+
+/// Reads a Java `byte[]` into a stack buffer for packets `<= STACK_PACKET_CAP` bytes
+/// (zero heap allocations on the RTP/RTCP/ephemeral hot path), falling back to a heap
+/// `Vec<u8>` only for larger arrays.
+fn with_byte_array_bytes<R>(
+    env: &JNIEnv,
+    arr: &JByteArray,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let raw_len = env.get_array_length(arr).ok()?;
+    if raw_len < 0 {
+        return None;
+    }
+    let len = raw_len as usize;
+    if len == 0 {
+        return Some(f(&[]));
+    }
+    if len <= STACK_PACKET_CAP {
+        let mut stack = [0i8; STACK_PACKET_CAP];
+        env.get_byte_array_region(arr, 0, &mut stack[..len]).ok()?;
+        // SAFETY: `i8` and `u8` have identical size and alignment (1), and `stack[..len]` is initialized.
+        let bytes = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), len) };
+        return Some(f(bytes));
+    }
+    let bytes = env.convert_byte_array(arr).ok()?;
+    Some(f(&bytes))
+}
 
 fn registry() -> &'static Mutex<HashMap<i64, Arc<Host>>> {
     static R: OnceLock<Mutex<HashMap<i64, Arc<Host>>>> = OnceLock::new();
@@ -352,14 +380,10 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendUnreliab
         if data_len < 0 || data_len as usize > media_signal::MAX_UNRELIABLE_CUSTOM_EVENT_DATA {
             return Err(HostError::InvalidArgument("invalid custom event".into()).into());
         }
-        let bytes = env
-            .convert_byte_array(&data)
-            .map_err(|e| HostError::InvalidArgument(format!("invalid data: {e}")))?;
-        Ok(if c.send_unreliable_event(&name, &bytes)? {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        })
+        let sent =
+            with_byte_array_bytes(&env, &data, |bytes| c.send_unreliable_event(&name, bytes))
+                .ok_or_else(|| HostError::InvalidArgument("invalid data".into()))??;
+        Ok(if sent { JNI_TRUE } else { JNI_FALSE })
     }));
     match r {
         Ok(Ok(ok)) => ok,
@@ -571,10 +595,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendRtp<'l>(
         let Some(c) = get(h) else {
             return JNI_FALSE;
         };
-        let Ok(bytes) = env.convert_byte_array(&pkt) else {
-            return JNI_FALSE;
-        };
-        if c.send_rtp(&bytes) {
+        if with_byte_array_bytes(&env, &pkt, |bytes| c.send_rtp(bytes)).unwrap_or(false) {
             JNI_TRUE
         } else {
             JNI_FALSE
@@ -596,10 +617,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendRtcp<'l>
         let Some(c) = get(h) else {
             return JNI_FALSE;
         };
-        let Ok(bytes) = env.convert_byte_array(&pkt) else {
-            return JNI_FALSE;
-        };
-        if c.send_rtcp(&bytes) {
+        if with_byte_array_bytes(&env, &pkt, |bytes| c.send_rtcp(bytes)).unwrap_or(false) {
             JNI_TRUE
         } else {
             JNI_FALSE

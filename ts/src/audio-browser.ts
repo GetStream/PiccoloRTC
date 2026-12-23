@@ -3,6 +3,7 @@ import type {
   AudioAdapterStats,
   AudioDevice,
   AudioLevels,
+  AudioProcessor,
   AudioRoute,
   AudioSource,
 } from "./call.ts";
@@ -103,6 +104,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private micTapLoaded = false;
   private streams = new Map<number, RxStream>();
   private outputMuted = false;
+  private echoCancellation = true;
   private inputDeviceId: string | null = null;
   private outputDeviceId: string | null = null;
   private smoothedRms = 0;
@@ -118,6 +120,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private micNode?: AudioNode;
   private micEncoder?: AudioEncoder;
   private micGen = 0;
+  private captureProcessor: AudioProcessor | null = null;
+  private processorNode?: AudioNode;
 
   private sourceTimer?: ReturnType<typeof setInterval>;
   private sourceEncoder?: AudioEncoder;
@@ -212,7 +216,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     let nextSource: MediaStreamAudioSourceNode | undefined;
     try {
       nextSource = ctx.createMediaStreamSource(nextStream);
-      nextSource.connect(tapNode);
+      nextSource.connect(this.processorNode ?? tapNode);
     } catch (err) {
       try {
         nextSource?.disconnect();
@@ -238,6 +242,32 @@ export class BrowserAudioAdapter implements AudioAdapter {
       await (this.ctx as SinkAudioContext).setSinkId?.(deviceId ?? "");
     }
     this.outputDeviceId = deviceId;
+  }
+
+  async setEchoCancellation(enabled: boolean): Promise<void> {
+    this.echoCancellation = enabled;
+    for (const track of this.micStream?.getAudioTracks() ?? []) {
+      if (typeof track.applyConstraints === "function") {
+        await track.applyConstraints({ echoCancellation: enabled });
+      }
+    }
+  }
+
+  setProcessor(processor: AudioProcessor | null): void {
+    this.captureProcessor = processor;
+    if (!this.micSource || !this.micNode) return;
+    try {
+      this.processorNode?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    try {
+      this.micSource.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.processorNode = undefined;
+    this.connectMicGraph(this.micSource, this.micNode);
   }
 
   decode(frame: InboundAudioFrame): void {
@@ -303,6 +333,9 @@ export class BrowserAudioAdapter implements AudioAdapter {
           this.setTxLevel(0);
           return;
         }
+        if (typeof this.captureProcessor === "function") {
+          this.captureProcessor(s, sr);
+        }
         this.setTxLevel(rmsPct(s));
         this.encodePcm(this.micEncoder, s, sr, tsUs);
         tsUs += Math.round((s.length / sr) * 1_000_000);
@@ -323,12 +356,12 @@ export class BrowserAudioAdapter implements AudioAdapter {
         }
         const n = new AudioWorkletNode(ctx, "pcm-tap");
         n.port.onmessage = (e: MessageEvent<Float32Array>) => enc(e.data, ctx.sampleRate);
-        this.micSource.connect(n);
+        this.connectMicGraph(this.micSource, n);
         this.micNode = n;
       } else {
         const n = ctx.createScriptProcessor(1024, 1, 1);
         n.onaudioprocess = (e) => enc(e.inputBuffer.getChannelData(0), e.inputBuffer.sampleRate);
-        this.micSource.connect(n);
+        this.connectMicGraph(this.micSource, n);
         n.connect(ctx.destination);
         this.micNode = n;
       }
@@ -348,6 +381,12 @@ export class BrowserAudioAdapter implements AudioAdapter {
         (this.micNode as ScriptProcessorNode).onaudioprocess = null;
       }
     }
+    try {
+      this.processorNode?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    this.processorNode = undefined;
     this.micSource?.disconnect();
     this.micNode?.disconnect();
     this.micSource = this.micNode = undefined;
@@ -379,6 +418,9 @@ export class BrowserAudioAdapter implements AudioAdapter {
         return;
       }
       source.nextFrame(pcm);
+      if (typeof this.captureProcessor === "function") {
+        this.captureProcessor(pcm, source.sampleRate);
+      }
       this.setTxLevel(rmsPct(pcm));
       this.encodePcm(this.sourceEncoder, pcm, source.sampleRate, this.sourceTsUs);
       this.sourceTsUs += Math.round((pcm.length / source.sampleRate) * 1_000_000);
@@ -427,6 +469,16 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.ctx = undefined;
   }
 
+  private connectMicGraph(source: AudioNode, tap: AudioNode): void {
+    if (this.captureProcessor !== null && typeof this.captureProcessor !== "function") {
+      this.processorNode = this.captureProcessor;
+      source.connect(this.processorNode);
+      this.processorNode.connect(tap);
+    } else {
+      source.connect(tap);
+    }
+  }
+
   private createOpusEncoder(
     sampleRate: number,
     onOpus: (bytes: Uint8Array) => void,
@@ -462,7 +514,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
 
   private micConstraints(deviceId: string | null): MediaTrackConstraints {
     return {
-      echoCancellation: true,
+      echoCancellation: this.echoCancellation,
       noiseSuppression: true,
       autoGainControl: true,
       ...(deviceId ? { deviceId: { exact: deviceId } } : {}),

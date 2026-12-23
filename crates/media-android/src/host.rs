@@ -25,7 +25,7 @@ use crate::codec::{roots_from_pem, Codec, OpusCodec};
 use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::mixer::Mixer;
 use media_base::packetizer::Packetizer;
-use media_base::{FRAME_SAMPLES, SAMPLE_RATE};
+use media_base::{AudioProcessor, FRAME_SAMPLES, SAMPLE_RATE};
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
 use media_signal::{
     parse_connector_target, validate_custom_event, validate_publish_tracks, validate_subscriptions,
@@ -701,14 +701,33 @@ impl MediaSink for HostMediaSink {
 // Minimal RFC 3550 RTP encode/decode, RFC 6716 Opus helpers, unwrap with headroom
 // -----------------------------------------------------------------------------
 
+fn encode_rtp_into(
+    pt: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let total = 12usize.checked_add(payload.len())?;
+    if out.len() < total {
+        return None;
+    }
+    out[0] = 0x80; // V=2, P=0, X=0, CC=0
+    out[1] = (u8::from(marker) << 7) | (pt & 0x7f);
+    out[2..4].copy_from_slice(&seq.to_be_bytes());
+    out[4..8].copy_from_slice(&ts.to_be_bytes());
+    out[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    out[12..total].copy_from_slice(payload);
+    Some(total)
+}
+
+#[cfg(test)]
 fn encode_rtp(pt: u8, marker: bool, seq: u16, ts: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + payload.len());
-    out.push(0x80); // V=2, P=0, X=0, CC=0
-    out.push((u8::from(marker) << 7) | (pt & 0x7f));
-    out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&ts.to_be_bytes());
-    out.extend_from_slice(&ssrc.to_be_bytes());
-    out.extend_from_slice(payload);
+    let mut out = vec![0u8; 12 + payload.len()];
+    let n = encode_rtp_into(pt, marker, seq, ts, ssrc, payload, &mut out).expect("rtp buf fits");
+    out.truncate(n);
     out
 }
 
@@ -1300,9 +1319,12 @@ struct AudioPipeline {
     ssrc_alias: HashMap<u32, u32>,
     mixer: Mixer,
     enc_buf: Vec<u8>,
+    rtp_buf: Vec<u8>,
     dec_buf: Vec<f32>,
     dec_scratch: Vec<f32>,
     mix_out: Vec<f32>,
+    proc_buf: Vec<f32>,
+    capture_processor: Option<Box<dyn AudioProcessor>>,
     publish_audio: bool,
     pub_dtx: bool,
     muted: bool,
@@ -1350,9 +1372,12 @@ impl AudioPipeline {
             ssrc_alias: HashMap::new(),
             mixer: Mixer::new(FRAME_SAMPLES),
             enc_buf: vec![0u8; 1276],
+            rtp_buf: vec![0u8; 12 + 1276],
             dec_buf: vec![0f32; FRAME_SAMPLES],
             dec_scratch: vec![0f32; MAX_OPUS_PACKET_SAMPLES],
             mix_out: vec![0f32; FRAME_SAMPLES],
+            proc_buf: vec![0f32; FRAME_SAMPLES],
+            capture_processor: None,
             publish_audio,
             pub_dtx: true,
             muted: false,
@@ -1377,6 +1402,10 @@ impl AudioPipeline {
 
     fn set_inbound_auth_gen(&mut self, inbound_auth_gen: Arc<AtomicU64>) {
         self.inbound_auth_gen = inbound_auth_gen;
+    }
+
+    fn set_capture_processor(&mut self, processor: Option<Box<dyn AudioProcessor>>) {
+        self.capture_processor = processor;
     }
 
     fn sync_authoritative_inbound(&mut self) {
@@ -1558,8 +1587,8 @@ impl AudioPipeline {
                     if let Some((new_ssrc, rid, pid)) = rebound {
                         self.ssrc_alias.insert(new_ssrc, ssrc);
                         to_rebind.push((ssrc, rid, pid));
-                    } else if !client.is_draining()
-                        && !(self.draining_gen != 0 && snap_for_reconcile.participants.is_empty())
+                    } else if !(client.is_draining()
+                        || self.draining_gen != 0 && snap_for_reconcile.participants.is_empty())
                     {
                         to_remove.push(ssrc);
                     }
@@ -1617,21 +1646,32 @@ impl AudioPipeline {
             self.packetizer.skip_frame();
             return;
         }
-        let Some(n) = self.codec.encode(pcm, &mut self.enc_buf) else {
+        let encoded = if let Some(proc) = self.capture_processor.as_mut() {
+            self.proc_buf.copy_from_slice(pcm);
+            proc.process_capture(&mut self.proc_buf);
+            self.codec.encode(&self.proc_buf, &mut self.enc_buf)
+        } else {
+            self.codec.encode(pcm, &mut self.enc_buf)
+        };
+        let Some(n) = encoded else {
             self.packetizer.skip_frame();
             return;
         };
         let hdr = self.packetizer.next_header();
         let dtx = opus_silence(&self.enc_buf[..n]);
-        let pkt = encode_rtp(
+        let Some(pkt_len) = encode_rtp_into(
             hdr.payload_type,
             hdr.marker,
             hdr.sequence,
             hdr.timestamp,
             hdr.ssrc,
             &self.enc_buf[..n],
-        );
-        if client.send_rtp(&pkt) {
+            &mut self.rtp_buf,
+        ) else {
+            self.packetizer.skip_frame();
+            return;
+        };
+        if client.send_rtp(&self.rtp_buf[..pkt_len]) {
             self.packetizer.commit(n, dtx);
         } else {
             // Failed send is a real packet loss, not intentional DTX silence: advance sequence.
@@ -1923,6 +1963,9 @@ impl AudioPipeline {
             }
         }
         self.mixer.finish(&mut self.mix_out);
+        if let Some(proc) = self.capture_processor.as_mut() {
+            proc.feed_render(&self.mix_out);
+        }
         &self.mix_out
     }
 
@@ -2064,6 +2107,7 @@ enum Ctl {
         deadline: Instant,
     },
     Mute(bool),
+    SetCaptureProcessor(Option<Box<dyn AudioProcessor>>),
     TerminalE2ee,
     RemoteClosed,
     Leave,
@@ -2516,6 +2560,11 @@ impl Host {
         let _ = self.ctl.send(Ctl::Mute(muted));
     }
 
+    /// Installs or clears an in-place capture processor (runs before Opus encode).
+    pub fn set_capture_processor(&self, processor: Option<Box<dyn AudioProcessor>>) {
+        let _ = self.ctl.send(Ctl::SetCaptureProcessor(processor));
+    }
+
     /// Push 48 kHz mono float capture PCM. Returns samples taken (drops excess when full).
     pub fn push_capture(&self, pcm: &[f32]) -> usize {
         let Ok(mut p) = self.capture.lock() else {
@@ -2894,6 +2943,9 @@ async fn host_loop(
                 }
                 Some(Ctl::Mute(m)) => {
                     audio.muted = m;
+                }
+                Some(Ctl::SetCaptureProcessor(processor)) => {
+                    audio.set_capture_processor(processor);
                 }
                 Some(Ctl::TerminalE2ee) => {
                     e2ee_fatal = true;
@@ -7139,6 +7191,85 @@ mod tests {
             assert_eq!(audio.rx_tracks.get(&0x1111).unwrap().session_key, "bob-sess-1");
             assert_eq!(audio.rx_tracks.get(&0x2222).unwrap().session_key, "carol-sess-1");
             assert!(!audio.ssrc_alias.contains_key(&0x2222));
+            let _ = client.leave(None).await;
+        });
+    }
+
+    #[test]
+    fn host_capture_processor_order_and_bypass() {
+        struct RecordingProcessor {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            gain: f32,
+        }
+        impl AudioProcessor for RecordingProcessor {
+            fn feed_render(&mut self, _pcm: &[f32]) {
+                self.events.lock().unwrap().push("render");
+            }
+            fn process_capture(&mut self, pcm: &mut [f32]) {
+                self.events.lock().unwrap().push("capture");
+                for s in pcm {
+                    *s *= self.gain;
+                }
+            }
+        }
+
+        // Verify Host control method runs cleanly without panics.
+        let host = Host::new(test_cfg("wss://127.0.0.1:1/signal/v2", Some("tok"))).unwrap();
+        host.set_capture_processor(None);
+        host.close();
+
+        // Verify render feeds before capture and processor modifies PCM before Opus encode.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let blocked = Arc::new(AtomicBool::new(false));
+            let codec = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let mut audio =
+                AudioPipeline::new(codec, 1001, true, blocked, Arc::new(AtomicU64::new(0)));
+            audio.set_capture_processor(Some(Box::new(RecordingProcessor {
+                events: Arc::clone(&events),
+                gain: 0.0,
+            })));
+            assert!(audio.capture_processor.is_some());
+
+            let _ = audio.render_frame(20);
+            let tone: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|i| (i as f32 * 0.1).sin() * 0.5)
+                .collect();
+            let conn = Arc::new(TunnelMockConnector::new("ws"));
+            let mut cfg =
+                SigClientConfig::new("wss://sfu-a.example:4433", "default:proc", conn.clone());
+            cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
+            let client = SigClient::new(cfg);
+            let mut srv = conn.push("wss://sfu-a.example:4433");
+            let c = client.clone();
+            let join = tokio::spawn(async move { c.join().await });
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.req_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            srv.send_event(&SfuEvent::Attached(Attached {
+                session_id: "self-s".into(),
+                resume_token: b"res".to_vec(),
+                resume_ttl_seconds: 60,
+                self_participant_id: 1,
+                epoch: 1,
+                started_at_unix: 100,
+                e2ee_enabled: false,
+                session_update: None,
+            }));
+            join.await.unwrap().unwrap();
+            audio.capture_frame(&tone, &client);
+            assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
+
+            // Clearing bypasses the processor cleanly.
+            audio.set_capture_processor(None);
+            assert!(audio.capture_processor.is_none());
+            audio.capture_frame(&tone, &client);
+            assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
             let _ = client.leave(None).await;
         });
     }

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { BrowserAudioAdapter } from "../src/audio-browser.ts";
 import {
   normalizeAuth,
   PiccoloCall,
   type AudioAdapter,
   type AudioDevice,
   type AudioLevels,
+  type AudioProcessor,
   type AudioSource,
   type PiccoloCallState,
 } from "../src/call.ts";
@@ -38,6 +40,8 @@ class MockAudioAdapter implements AudioAdapter {
   outputDeviceList: AudioDevice[] = [];
   inputDevices: Array<string | null> = [];
   outputDevices: Array<string | null> = [];
+  echoCancellationValues: boolean[] = [];
+  processors: Array<AudioProcessor | null> = [];
   failNextInputDevice = false;
   failNextOutputDevice = false;
   mockStats = { playedMs: 640, underruns: 1, bufferMs: 40 };
@@ -73,6 +77,12 @@ class MockAudioAdapter implements AudioAdapter {
       throw new Error("output device unavailable");
     }
     this.outputDevices.push(deviceId);
+  }
+  async setEchoCancellation(enabled: boolean): Promise<void> {
+    this.echoCancellationValues.push(enabled);
+  }
+  setProcessor(processor: AudioProcessor | null): void {
+    this.processors.push(processor);
   }
   decode(frame: InboundAudioFrame): void {
     this.decoded++;
@@ -1108,5 +1118,123 @@ describe("PiccoloCall", () => {
 
     unsub();
     call.close();
+  });
+
+  it("toggles built-in echoCancellation and applies live track constraints", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const defaultCall = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:aec-default",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+    assert.equal(defaultCall.audio.echoCancellation, true);
+    await defaultCall.audio.setEchoCancellation(false);
+    assert.equal(defaultCall.audio.echoCancellation, false);
+    await defaultCall.audio.setEchoCancellation(true);
+    assert.equal(defaultCall.audio.echoCancellation, true);
+    assert.deepEqual(audio.echoCancellationValues, [false, true]);
+    defaultCall.close();
+
+    const disabledAudio = new MockAudioAdapter();
+    const disabledCall = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:aec-disabled",
+      connector: { connect: async () => new FakeLink() },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: disabledAudio, echoCancellation: false },
+    });
+    assert.equal(disabledCall.audio.echoCancellation, false);
+    assert.deepEqual(disabledAudio.echoCancellationValues, [false]);
+    disabledCall.close();
+
+    const applied: MediaTrackConstraints[] = [];
+    const fakeTrack = {
+      async applyConstraints(c: MediaTrackConstraints) {
+        applied.push(c);
+      },
+      stop() {},
+    } as unknown as MediaStreamTrack;
+    const browserAdapter = new BrowserAudioAdapter();
+    (browserAdapter as unknown as { micStream?: MediaStream }).micStream = {
+      getAudioTracks: () => [fakeTrack],
+      getTracks: () => [fakeTrack],
+    } as unknown as MediaStream;
+
+    await browserAdapter.setEchoCancellation(false);
+    await browserAdapter.setEchoCancellation(true);
+    assert.deepEqual(applied, [{ echoCancellation: false }, { echoCancellation: true }]);
+    browserAdapter.close();
+  });
+
+  it("forwards setProcessor to AudioAdapter and hot-rewires BrowserAudioAdapter WebAudio graph", () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:proc",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+
+    const fn: AudioProcessor = (pcm) => {
+      pcm.fill(0);
+    };
+    call.audio.setProcessor(fn);
+    call.audio.setProcessor(null);
+    assert.deepEqual(audio.processors, [fn, null]);
+    call.close();
+
+    // Verify BrowserAudioAdapter.setProcessor hot-rewires micSource -> node -> micNode and back.
+    const events: string[] = [];
+    const makeNode = (name: string) =>
+      ({
+        connect(target: { __name?: string }) {
+          events.push(`${name}->${target.__name}`);
+          return target;
+        },
+        disconnect() {
+          events.push(`disconnect:${name}`);
+        },
+        __name: name,
+      }) as unknown as AudioNode;
+
+    const adapter = new BrowserAudioAdapter();
+    const micSource = makeNode("micSource");
+    const micNode = makeNode("micNode");
+    const procNode = makeNode("procNode");
+
+    const internal = adapter as unknown as {
+      micSource?: AudioNode;
+      micNode?: AudioNode;
+      processorNode?: AudioNode;
+    };
+    internal.micSource = micSource;
+    internal.micNode = micNode;
+
+    adapter.setProcessor(procNode);
+    assert.deepEqual(events, [
+      "disconnect:micSource",
+      "micSource->procNode",
+      "procNode->micNode",
+    ]);
+    assert.equal(internal.processorNode, procNode);
+
+    events.length = 0;
+    adapter.setProcessor(null);
+    assert.deepEqual(events, [
+      "disconnect:procNode",
+      "disconnect:micSource",
+      "micSource->micNode",
+    ]);
+    assert.equal(internal.processorNode, undefined);
+
+    adapter.close();
   });
 });
