@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 
 	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 )

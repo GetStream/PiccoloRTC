@@ -4,7 +4,6 @@ go 1.27.4
 
 require (
 	github.com/GetStream/PiccoloRTC/go v0.0.0
-	github.com/GetStream/protocol v1.50.1-0.20261222185301-d0ed70f4342a
 	github.com/gobwas/ws v1.4.0
 	github.com/pion/rtcp v1.2.20
 	github.com/quic-go/quic-go v0.67.0

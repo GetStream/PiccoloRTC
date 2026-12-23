@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 	"github.com/pion/rtcp"
 	"google.golang.org/protobuf/proto"
 

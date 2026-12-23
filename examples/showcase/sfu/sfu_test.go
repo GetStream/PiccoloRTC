@@ -16,7 +16,7 @@ import (
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
 	"github.com/GetStream/PiccoloRTC/go/quicmedia"
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )

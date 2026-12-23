@@ -5,7 +5,7 @@ import (
 	"slices"
 	"sync"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 	"google.golang.org/protobuf/proto"
 )
 

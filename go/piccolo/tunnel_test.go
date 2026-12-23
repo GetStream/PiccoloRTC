@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/pion/rtcp"

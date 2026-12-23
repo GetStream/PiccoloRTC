@@ -1913,7 +1913,9 @@ mod tests {
             unsafe { qa_signal_poll_event(h, att_buf.as_mut_ptr(), att_buf.len()) },
             att_len
         );
-        let att_str = unsafe { CStr::from_ptr(att_buf.as_ptr()) }.to_str().unwrap();
+        let att_str = unsafe { CStr::from_ptr(att_buf.as_ptr()) }
+            .to_str()
+            .unwrap();
         assert!(att_str.contains("\"type\":\"attached\""), "{att_str}");
 
         // Feed tunneled RTP datagram on FLOW_RTP (0).

@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 )
 
 // Test-only decoded views of the 1-byte typed wire frames.

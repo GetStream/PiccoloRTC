@@ -1,5 +1,3 @@
-github.com/GetStream/protocol v1.50.1-0.20261222185301-d0ed70f4342a h1:B4ZjkIqv2Y5TDKPd+IKmUl8hc3T7W4oWKrK4LjG0ENc=
-github.com/GetStream/protocol v1.50.1-0.20261222185301-d0ed70f4342a/go.mod h1:jZALur2IoWnpcLnFzLtnFomgItt4SBHj+U1TjPYC114=
 github.com/gobwas/httphead v0.1.0 h1:exrUm0f4YX0L7EBwZHuCF4GDp8aJfVeBrlLQrs6NqWU=
 github.com/gobwas/httphead v0.1.0/go.mod h1:O/RXo79gxV8G+RqlR/otEwx4Q36zl9rqC5u12GKvMCM=
 github.com/gobwas/pool v0.2.1 h1:xfeeEhW7pwmX8nuLVlqbzVc7udMDrwetjEv+TZIz1og=

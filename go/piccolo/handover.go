@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 	"github.com/quic-go/quic-go"
 
 	"github.com/GetStream/PiccoloRTC/go/quicmedia"

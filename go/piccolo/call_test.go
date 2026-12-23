@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolopb"
 	"github.com/pion/rtcp"
 	"github.com/stretchr/testify/require"
 
