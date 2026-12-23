@@ -103,7 +103,7 @@ func (s *callTestServer) nextReq(t *testing.T) *testSfuRequest {
 	}
 }
 
-func (s *callTestServer) acceptJoin(t *testing.T, epoch uint32, inbound ...*piccolopb.InboundTrack) *piccolopb.Attach {
+func (s *callTestServer) acceptJoin(t *testing.T, epoch uint32, grants *piccolopb.CallGrants, inbound ...*piccolopb.InboundTrack) *piccolopb.Attach {
 	t.Helper()
 	att := s.nextReq(t).GetAttach()
 	require.NotNil(t, att)
@@ -116,9 +116,27 @@ func (s *callTestServer) acceptJoin(t *testing.T, epoch uint32, inbound ...*picc
 		ResumeToken:       []byte("res-1"),
 		SelfParticipantId: 1,
 		Epoch:             epoch,
-		SessionUpdate:     &piccolopb.SessionUpdate{InboundTracks: it},
+		SessionUpdate: &piccolopb.SessionUpdate{
+			Grants:        grants,
+			InboundTracks: it,
+		},
 	}})
 	return att
+}
+
+func makeAudioRTP(ssrc uint32, seq uint16, ts uint32, marker bool, body []byte) []byte {
+	p := make([]byte, 12+len(body))
+	p[0] = 0x80
+	pt := byte(quicmedia.DefaultPayloadType)
+	if marker {
+		pt |= 0x80
+	}
+	p[1] = pt
+	binary.BigEndian.PutUint16(p[2:4], seq)
+	binary.BigEndian.PutUint32(p[4:8], ts)
+	binary.BigEndian.PutUint32(p[8:12], ssrc)
+	copy(p[12:], body)
+	return p
 }
 
 func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
@@ -134,16 +152,25 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 		}),
 	})
 
+	var stateMu sync.Mutex
+	var states []CallState
+	unsubState := call.OnState(func(st CallState) {
+		stateMu.Lock()
+		states = append(states, st)
+		stateMu.Unlock()
+	})
+	defer unsubState()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// WriteOpus before Join/Publish returns false.
-	require.False(t, call.WriteOpus([]byte{0xaa, 0xbb}, 0))
+	require.Equal(t, StateIdle, call.Connection())
+	require.False(t, call.Audio.WriteOpus([]byte{0xaa, 0xbb}, 0))
 
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
 
-	att := srv.acceptJoin(t, 10)
+	att := srv.acceptJoin(t, 10, &piccolopb.CallGrants{CanPublishAudio: true, CanPublishVideo: false})
 	require.Equal(t, []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS}, att.Codecs)
 
 	pub := srv.nextReq(t).GetPublish()
@@ -164,11 +191,24 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 	require.NotZero(t, ssrc)
 
 	require.NoError(t, <-joinErr)
-	require.Equal(t, StateAttached, call.Client().State())
+	require.Equal(t, StateAttached, call.Connection())
+
+	snap := call.State()
+	require.Equal(t, StateAttached, snap.Connection)
+	require.Equal(t, "self-sess", snap.SessionID)
+	require.Equal(t, uint32(1), snap.SelfParticipantID)
+	require.Equal(t, uint32(1), snap.Generation)
+	require.NotNil(t, snap.Grants)
+	require.True(t, snap.Grants.CanPublishAudio)
+	require.False(t, snap.Grants.CanPublishVideo)
+	require.True(t, snap.Audio.CanPublish)
+	require.True(t, snap.Audio.Published)
+	require.False(t, snap.Audio.Muted)
+	require.True(t, call.Audio.CanPublish())
 
 	// Two Opus packets: default 960 sample increment and explicit 480.
-	require.True(t, call.WriteOpus([]byte{0x01, 0x02, 0x03}, 0))
-	require.True(t, call.WriteOpus([]byte{0x04, 0x05}, 480))
+	require.True(t, call.Audio.WriteOpus([]byte{0x01, 0x02, 0x03}, 0))
+	require.True(t, call.Audio.WriteOpus([]byte{0x04, 0x05}, 480))
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -186,21 +226,22 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 	require.Equal(t, uint32(960), binary.BigEndian.Uint32(p1[4:8]))
 	require.Equal(t, []byte{0x04, 0x05}, p1[12:])
 
-	// Mute republishes Muted=true and suppresses WriteOpus.
-	require.NoError(t, call.SetMuted(ctx, true))
-	require.True(t, call.Muted())
+	// Mute republishes Muted=true, updates AudioState, and suppresses WriteOpus.
+	require.NoError(t, call.Audio.SetMuted(ctx, true))
+	require.True(t, call.Audio.Muted())
+	require.True(t, call.Audio.State().Muted)
 	mutePub := srv.nextReq(t).GetPublish()
 	require.NotNil(t, mutePub)
 	require.True(t, mutePub.Tracks[0].Muted)
-	require.False(t, call.WriteOpus([]byte{0x06}, 0))
+	require.False(t, call.Audio.WriteOpus([]byte{0x06}, 0))
 
 	// Unmute republishes Muted=false and resumes WriteOpus with next timestamp.
-	require.NoError(t, call.SetMuted(ctx, false))
-	require.False(t, call.Muted())
+	require.NoError(t, call.Audio.SetMuted(ctx, false))
+	require.False(t, call.Audio.Muted())
 	unmutePub := srv.nextReq(t).GetPublish()
 	require.NotNil(t, unmutePub)
 	require.False(t, unmutePub.Tracks[0].Muted)
-	require.True(t, call.WriteOpus([]byte{0x07}, 0))
+	require.True(t, call.Audio.WriteOpus([]byte{0x07}, 0))
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -212,10 +253,55 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 	require.Equal(t, uint16(2), binary.BigEndian.Uint16(p2[2:4]))
 	require.Equal(t, uint32(960+480), binary.BigEndian.Uint32(p2[4:8]))
 
+	// Revoking CanPublishAudio via SessionUpdate propagates to State/AudioState.
+	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{
+		Grants: &piccolopb.CallGrants{CanPublishAudio: false, CanPublishVideo: true},
+	}})
+	require.Eventually(t, func() bool {
+		st := call.State()
+		return st.Grants != nil && !st.Grants.CanPublishAudio && st.Grants.CanPublishVideo && !st.Audio.CanPublish
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Mutating returned Grants snapshot does not corrupt internal state.
+	mut := call.State()
+	mut.Grants.CanPublishAudio = true
+	require.False(t, call.Audio.CanPublish())
+	require.False(t, call.State().Grants.CanPublishAudio)
+
 	require.NoError(t, call.Leave(ctx))
+	require.Equal(t, StateClosed, call.Connection())
+
+	// OnClosed clears session/self/grants/published state.
+	closedSnap := call.State()
+	require.Equal(t, StateClosed, closedSnap.Connection)
+	require.Empty(t, closedSnap.SessionID)
+	require.Zero(t, closedSnap.SelfParticipantID)
+	require.Nil(t, closedSnap.Grants)
+	require.False(t, closedSnap.Audio.Published)
+	require.False(t, closedSnap.Audio.CanPublish)
+
+	stateMu.Lock()
+	require.NotEmpty(t, states)
+	require.Equal(t, StateClosed, states[len(states)-1].Connection)
+	var sawConnecting, sawAttached, sawMuted bool
+	for _, s := range states {
+		if s.Connection == StateConnecting {
+			sawConnecting = true
+		}
+		if s.Connection == StateAttached {
+			sawAttached = true
+		}
+		if s.Audio.Muted {
+			sawMuted = true
+		}
+	}
+	stateMu.Unlock()
+	require.True(t, sawConnecting)
+	require.True(t, sawAttached)
+	require.True(t, sawMuted)
 }
 
-func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
+func TestCallOnAudioParsesDedupMutesAndPrunes(t *testing.T) {
 	cliFC, cliMC, srv := newCallTestServer(t)
 	call := NewCall(CallConfig{
 		URL:           "wss://sfu.example/signal/v2",
@@ -229,7 +315,7 @@ func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
 
 	var mu sync.Mutex
 	var got []InboundAudioPacket
-	unsub := call.OnAudio(func(p InboundAudioPacket) {
+	unsub := call.Audio.OnAudio(func(p InboundAudioPacket) {
 		mu.Lock()
 		got = append(got, p)
 		mu.Unlock()
@@ -240,55 +326,52 @@ func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
 	defer cancel()
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
-	srv.acceptJoin(t, 10, &piccolopb.InboundTrack{
-		ReceiverId: 1, ParticipantId: 2, TrackId: 7, Ssrc: 0x2222,
-	})
+	srv.acceptJoin(t, 10, nil,
+		&piccolopb.InboundTrack{ReceiverId: 1, ParticipantId: 2, TrackId: 7, Ssrc: 0x2222},
+		&piccolopb.InboundTrack{ReceiverId: 2, ParticipantId: 3, TrackId: 8, Ssrc: 0x3333},
+	)
 	require.NoError(t, <-joinErr)
 
-	// Publish CallState with bob (session "bob-s1") and verify OnParticipants + dedup key pruning.
-	partCh := make(chan []ParticipantView, 2)
+	partCh := make(chan []ParticipantView, 4)
 	unsubPart := call.OnParticipants(func(ps []ParticipantView) { partCh <- ps })
 	defer unsubPart()
 
 	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
 		Epoch: 10, Version: 1, IsSnapshot: true,
-		Participants: []*piccolopb.Participant{{
-			ParticipantId: 2,
-			SessionId:     "bob-s1",
-			UserId:        "bob",
-			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
-				TrackId:   7,
-				TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
-			}}},
-		}},
+		Participants: []*piccolopb.Participant{
+			{
+				ParticipantId: 2,
+				SessionId:     "bob-s1",
+				UserId:        "bob",
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+					TrackId:   7,
+					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				}}},
+			},
+			{
+				ParticipantId: 3,
+				SessionId:     "carol-s1",
+				UserId:        "carol",
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+					TrackId:   8,
+					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				}}},
+			},
+		},
 	}})
 	select {
 	case ps := <-partCh:
-		require.Len(t, ps, 1)
-		require.Equal(t, "bob", ps[0].UserID)
+		require.Len(t, ps, 2)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for participants callback")
 	}
-	require.Len(t, call.Participants(), 1)
+	require.Len(t, call.Participants(), 2)
+	require.Len(t, call.State().Participants, 2)
 
-	makeAudio := func(seq uint16, ts uint32, marker bool, body []byte) []byte {
-		p := make([]byte, 12+len(body))
-		p[0] = 0x80
-		pt := byte(quicmedia.DefaultPayloadType)
-		if marker {
-			pt |= 0x80
-		}
-		p[1] = pt
-		binary.BigEndian.PutUint16(p[2:4], seq)
-		binary.BigEndian.PutUint32(p[4:8], ts)
-		binary.BigEndian.PutUint32(p[8:12], 0x2222)
-		copy(p[12:], body)
-		return p
-	}
-
-	require.True(t, srv.mc.SendRTP(makeAudio(10, 9600, true, []byte{0xf1, 0xf2})))
-	require.True(t, srv.mc.SendRTP(makeAudio(10, 9600, true, []byte{0xf1, 0xf2}))) // duplicate
-	require.True(t, srv.mc.SendRTP(makeAudio(11, 10560, false, []byte{0xf3})))
+	// Basic parse + dedup.
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 10, 9600, true, []byte{0xf1, 0xf2})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 10, 9600, true, []byte{0xf1, 0xf2}))) // duplicate
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 11, 10560, false, []byte{0xf3})))
 
 	require.Eventually(t, func() bool {
 		st := call.Stats()
@@ -310,6 +393,52 @@ func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
 	require.False(t, got[1].Marker)
 	mu.Unlock()
 
+	// Local participant mute: muted bob is dropped while carol passes through.
+	call.Audio.SetParticipantMuted("bob-s1", true)
+	require.True(t, call.Audio.IsParticipantMuted("bob-s1"))
+	require.False(t, call.Audio.IsParticipantMuted("carol-s1"))
+	mp := call.Audio.State().MutedParticipants
+	require.Equal(t, []string{"bob-s1"}, mp)
+	mp[0] = "tampered"
+	require.Equal(t, []string{"bob-s1"}, call.Audio.State().MutedParticipants)
+
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 12, 11520, false, []byte{0xaa})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x3333, 1, 960, false, []byte{0xbb})))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 3
+	}, 2*time.Second, 5*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, "carol-s1", got[2].Participant.SessionID)
+	require.Equal(t, []byte{0xbb}, got[2].Payload)
+	mu.Unlock()
+	require.Equal(t, uint64(3), call.Stats().RxPackets)
+
+	// Output mute suppresses OnAudio callbacks for everyone, then unmuting resumes delivery.
+	call.Audio.SetOutputMuted(true)
+	require.True(t, call.Audio.OutputMuted())
+	require.True(t, call.Audio.State().OutputMuted)
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x3333, 2, 1920, false, []byte{0xcc})))
+	require.Eventually(t, func() bool {
+		return call.Stats().RxPackets == 4
+	}, 2*time.Second, 5*time.Millisecond)
+	mu.Lock()
+	require.Len(t, got, 3)
+	mu.Unlock()
+
+	call.Audio.SetOutputMuted(false)
+	require.False(t, call.Audio.OutputMuted())
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x3333, 3, 2880, false, []byte{0xdd})))
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(got) == 4
+	}, 2*time.Second, 5*time.Millisecond)
+	mu.Lock()
+	require.Equal(t, []byte{0xdd}, got[3].Payload)
+	mu.Unlock()
+
 	// Verify dedup entry exists and is pruned when bob leaves.
 	call.mu.Lock()
 	_, hasBob := call.dedup[dedupKey{sessionID: "bob-s1", trackID: 7}]
@@ -317,7 +446,7 @@ func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
 	require.True(t, hasBob)
 
 	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
-		Epoch: 10, Version: 2, RemovedParticipantIds: []uint32{2},
+		Epoch: 10, Version: 2, RemovedParticipantIds: []uint32{2, 3},
 	}})
 	require.Eventually(t, func() bool {
 		call.mu.Lock()
@@ -326,6 +455,7 @@ func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 
 	require.NoError(t, call.Leave(ctx))
+	require.Empty(t, call.Audio.State().MutedParticipants)
 }
 
 func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
@@ -344,7 +474,7 @@ func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
 	defer cancel()
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
-	srv.acceptJoin(t, 10)
+	srv.acceptJoin(t, 10, nil)
 	require.NoError(t, <-joinErr)
 
 	// Send handles nil, string, []byte, and JSON struct.
@@ -405,7 +535,6 @@ func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
 
 	unsub()
 	sendEv(t, srv.fc, &testSfuEvent{CustomEvent: &CustomEvent{Name: "chat", Data: []byte("two")}})
-	// Sync with a subsequent event on a second subscriber to avoid relying on a sleep.
 	synced := make(chan struct{})
 	call.OnEvent("sync", func([]byte) { close(synced) })
 	sendEv(t, srv.fc, &testSfuEvent{CustomEvent: &CustomEvent{Name: "sync"}})
@@ -426,7 +555,6 @@ func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	require.NoError(t, call.Leave(ctx))
-	// Second Leave is idempotent.
 	require.NoError(t, call.Leave(ctx))
 
 	require.Eventually(t, func() bool {

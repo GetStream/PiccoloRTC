@@ -162,6 +162,71 @@ public struct AudioDevice: Sendable, Equatable, Identifiable {
     }
 }
 
+public struct AudioState: Sendable, Equatable {
+    public let canPublish: Bool
+    public let isMuted: Bool
+    public let isOutputMuted: Bool
+    public let route: AudioRoute
+    public let inputDevices: [AudioDevice]
+    public let outputDevices: [AudioDevice]
+    public let levels: AudioLevels
+    public let mutedParticipants: Set<String>
+
+    public init(
+        canPublish: Bool,
+        isMuted: Bool,
+        isOutputMuted: Bool,
+        route: AudioRoute,
+        inputDevices: [AudioDevice],
+        outputDevices: [AudioDevice],
+        levels: AudioLevels,
+        mutedParticipants: Set<String>
+    ) {
+        self.canPublish = canPublish
+        self.isMuted = isMuted
+        self.isOutputMuted = isOutputMuted
+        self.route = route
+        self.inputDevices = inputDevices
+        self.outputDevices = outputDevices
+        self.levels = levels
+        self.mutedParticipants = mutedParticipants
+    }
+}
+
+public struct PiccoloCallState: Sendable, Equatable {
+    public let connection: ConnectionState
+    public let transport: TransportKind?
+    public let sessionID: String
+    public let selfParticipantID: UInt32
+    public let generation: UInt32
+    public let participants: [Participant]
+    public let grants: CallGrants?
+    public let stats: CallStats
+    public let audio: AudioState
+
+    public init(
+        connection: ConnectionState,
+        transport: TransportKind?,
+        sessionID: String,
+        selfParticipantID: UInt32,
+        generation: UInt32,
+        participants: [Participant],
+        grants: CallGrants?,
+        stats: CallStats,
+        audio: AudioState
+    ) {
+        self.connection = connection
+        self.transport = transport
+        self.sessionID = sessionID
+        self.selfParticipantID = selfParticipantID
+        self.generation = generation
+        self.participants = participants
+        self.grants = grants
+        self.stats = stats
+        self.audio = audio
+    }
+}
+
 public struct AudioLevels: Sendable, Equatable {
     public let rx: Float
     public let tx: Float

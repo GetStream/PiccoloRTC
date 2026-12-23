@@ -84,6 +84,33 @@ export interface AudioAdapter {
   close(): void;
 }
 
+export interface AudioState {
+  readonly supported: boolean;
+  readonly canPublish: boolean;
+  readonly micEnabled: boolean;
+  readonly sourceEnabled: boolean;
+  readonly muted: boolean;
+  readonly outputMuted: boolean;
+  readonly inputDeviceId: string | null;
+  readonly outputDeviceId: string | null;
+  readonly levels: AudioLevels;
+  readonly participantLevels: ReadonlyMap<string, number>;
+  readonly speakingParticipants: readonly string[];
+  readonly mutedParticipants: ReadonlySet<string>;
+}
+
+export interface PiccoloCallState {
+  readonly connection: ClientState;
+  readonly transport: TransportKind | undefined;
+  readonly sessionId: string;
+  readonly selfParticipantId: number;
+  readonly generation: number;
+  readonly participants: readonly ParticipantView[];
+  readonly grants: CallGrants | undefined;
+  readonly stats: CallStatsSnapshot;
+  readonly audio: AudioState;
+}
+
 export interface NetworkWatcherLike {
   start(): void;
   stop(): void;
@@ -160,6 +187,7 @@ export class PiccoloAudioController {
   private readonly peer: PiccoloPeer;
   private readonly cfg: PiccoloCallAudioConfig;
   private readonly onLocalError: ((error: Error) => void) | undefined;
+  private readonly onChange: (() => void) | undefined;
   private _micEnabled = false;
   private _sourceEnabled = false;
   private _outputMuted: boolean;
@@ -167,6 +195,8 @@ export class PiccoloAudioController {
   private _outputDeviceId: string | null = null;
   private _published = false;
   private _rxPackets = 0;
+  private _levels: AudioLevels = { rx: 0, tx: 0 };
+  private _stateCache: AudioState | undefined;
   private readonly mutedParticipants = new Set<string>();
   private readonly ssrcToSession = new Map<number, string>();
   private readonly _participantLevels = new Map<string, number>();
@@ -182,15 +212,21 @@ export class PiccoloAudioController {
     peer: PiccoloPeer,
     config: PiccoloCallAudioConfig,
     onLocalError?: (error: Error) => void,
+    onChange?: () => void,
   ) {
     this.peer = peer;
     this.cfg = config;
     this.onLocalError = onLocalError;
+    this.onChange = onChange;
     this.adapter = config.adapter;
     this._outputMuted = config.outputMuted ?? false;
 
     if (this.adapter?.onLevels) {
       this.unsubAudioLevels = this.adapter.onLevels((levels) => {
+        if (levels.rx !== this._levels.rx || levels.tx !== this._levels.tx) {
+          this._levels = { rx: levels.rx, tx: levels.tx };
+          this.emitChange();
+        }
         for (const fn of this.levelListeners) fn(levels);
       });
     }
@@ -200,9 +236,10 @@ export class PiccoloAudioController {
         const sid = this.ssrcToSession.get(ssrc >>> 0);
         if (!sid || this.mutedParticipants.has(sid)) return;
         if (level <= 0) {
-          this._participantLevels.delete(sid);
-        } else {
+          if (this._participantLevels.delete(sid)) this.emitChange();
+        } else if (this._participantLevels.get(sid) !== level) {
           this._participantLevels.set(sid, level);
+          this.emitChange();
         }
       });
     }
@@ -233,13 +270,40 @@ export class PiccoloAudioController {
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
       if (!g.canPublishAudio && (this._micEnabled || this._sourceEnabled)) {
-        this.stopLocal();
+        this.stopLocalState();
       }
+      this.invalidate();
     });
 
     this.unsubClosed = this.peer.on("closed", () => {
-      this.stopLocal();
+      this.stopLocalState();
+      this.invalidate();
     });
+  }
+
+  get state(): AudioState {
+    if (!this._stateCache) {
+      const participantLevels = new Map(this._participantLevels);
+      const speakingParticipants: string[] = [];
+      for (const [sid, level] of participantLevels) {
+        if (level > 5) speakingParticipants.push(sid);
+      }
+      this._stateCache = Object.freeze({
+        supported: this.supported,
+        canPublish: Boolean(this.peer.grants?.canPublishAudio),
+        micEnabled: this._micEnabled,
+        sourceEnabled: this._sourceEnabled,
+        muted: this.peer.isMuted,
+        outputMuted: this._outputMuted,
+        inputDeviceId: this._inputDeviceId,
+        outputDeviceId: this._outputDeviceId,
+        levels: Object.freeze({ rx: this._levels.rx, tx: this._levels.tx }),
+        participantLevels,
+        speakingParticipants: Object.freeze(speakingParticipants),
+        mutedParticipants: new Set(this.mutedParticipants),
+      });
+    }
+    return this._stateCache;
   }
 
   get supported(): boolean {
@@ -311,7 +375,9 @@ export class PiccoloAudioController {
   async setMic(enabled: boolean): Promise<void> {
     if (!enabled) {
       this.adapter?.stopMic();
+      const changed = this._micEnabled;
       this._micEnabled = false;
+      if (changed) this.emitChange();
       await this.maybeUnpublish();
       return;
     }
@@ -319,13 +385,17 @@ export class PiccoloAudioController {
   }
 
   async setMuted(muted: boolean): Promise<void> {
+    const prev = this.peer.isMuted;
     await this.peer.setMuted(muted);
+    if (prev !== this.peer.isMuted) this.emitChange();
   }
 
   setOutputMuted(muted: boolean): void {
+    const changed = this._outputMuted !== muted;
     this._outputMuted = muted;
     this.adapter?.unlock(muted);
     this.adapter?.setOutputMuted(muted);
+    if (changed) this.emitChange();
   }
 
   async listInputDevices(): Promise<AudioDevice[]> {
@@ -340,22 +410,28 @@ export class PiccoloAudioController {
     if (this.adapter?.setInputDevice) {
       await this.adapter.setInputDevice(deviceId);
     }
+    const changed = this._inputDeviceId !== deviceId;
     this._inputDeviceId = deviceId;
+    if (changed) this.emitChange();
   }
 
   async setOutputDevice(deviceId: string | null): Promise<void> {
     if (this.adapter?.setOutputDevice) {
       await this.adapter.setOutputDevice(deviceId);
     }
+    const changed = this._outputDeviceId !== deviceId;
     this._outputDeviceId = deviceId;
+    if (changed) this.emitChange();
   }
 
   setParticipantMuted(sessionId: string, muted: boolean): void {
     if (muted) {
+      const added = !this.mutedParticipants.has(sessionId);
       this.mutedParticipants.add(sessionId);
-      this._participantLevels.delete(sessionId);
+      const cleared = this._participantLevels.delete(sessionId);
+      if (added || cleared) this.emitChange();
     } else {
-      this.mutedParticipants.delete(sessionId);
+      if (this.mutedParticipants.delete(sessionId)) this.emitChange();
     }
   }
 
@@ -366,7 +442,9 @@ export class PiccoloAudioController {
   async setSource(source: AudioSource | null): Promise<void> {
     if (!source) {
       this.adapter?.stopSource();
+      const changed = this._sourceEnabled;
       this._sourceEnabled = false;
+      if (changed) this.emitChange();
       await this.maybeUnpublish();
       return;
     }
@@ -382,10 +460,16 @@ export class PiccoloAudioController {
     this.adapter.unlock(this._outputMuted);
     if (kind === "mic") {
       this.adapter.stopSource();
-      this._sourceEnabled = false;
+      if (this._sourceEnabled) {
+        this._sourceEnabled = false;
+        this.emitChange();
+      }
     } else {
       this.adapter.stopMic();
-      this._micEnabled = false;
+      if (this._micEnabled) {
+        this._micEnabled = false;
+        this.emitChange();
+      }
     }
     await this.ensurePublished();
     const onOpus = (frame: Uint8Array) => {
@@ -405,6 +489,7 @@ export class PiccoloAudioController {
         await this.adapter.startSource(source!, onOpus, isMuted, onError);
         this._sourceEnabled = true;
       }
+      this.emitChange();
     } catch (err) {
       if (kind === "mic") {
         this.adapter.stopMic();
@@ -413,6 +498,7 @@ export class PiccoloAudioController {
         this.adapter.stopSource();
         this._sourceEnabled = false;
       }
+      this.emitChange();
       await this.maybeUnpublish().catch(() => {});
       throw err;
     }
@@ -429,30 +515,32 @@ export class PiccoloAudioController {
   }
 
   /** @internal */
+  invalidate(): void {
+    this._stateCache = undefined;
+  }
+
+  /** @internal */
   prepareJoin(): void {
     this._rxPackets = 0;
     this.ssrcToSession.clear();
+    const changed = this._participantLevels.size > 0 || this._levels.rx !== 0 || this._levels.tx !== 0;
     this._participantLevels.clear();
+    this._levels = { rx: 0, tx: 0 };
     this.adapter?.unlock(this._outputMuted);
     this.adapter?.setOutputMuted(this._outputMuted);
     this.adapter?.reset();
+    if (changed) this.emitChange();
+    else this.invalidate();
   }
 
   /** @internal */
   stopLocal(): void {
-    this.adapter?.stopMic();
-    this.adapter?.stopSource();
-    this.adapter?.reset();
-    this.ssrcToSession.clear();
-    this._participantLevels.clear();
-    this._micEnabled = false;
-    this._sourceEnabled = false;
-    this._published = false;
+    if (this.stopLocalState()) this.emitChange();
   }
 
   /** @internal */
   dispose(): void {
-    this.stopLocal();
+    this.stopLocalState();
     this.unsubAudioLevels?.();
     this.unsubAudioLevels = undefined;
     this.unsubParticipantLevel?.();
@@ -463,7 +551,33 @@ export class PiccoloAudioController {
     this.mutedParticipants.clear();
     this.levelListeners.clear();
     this.frameListeners.clear();
+    this.invalidate();
     this.adapter?.close();
+  }
+
+  private emitChange(): void {
+    this._stateCache = undefined;
+    this.onChange?.();
+  }
+
+  private stopLocalState(): boolean {
+    this.adapter?.stopMic();
+    this.adapter?.stopSource();
+    this.adapter?.reset();
+    const changed =
+      this._micEnabled ||
+      this._sourceEnabled ||
+      this._participantLevels.size > 0 ||
+      this._levels.rx !== 0 ||
+      this._levels.tx !== 0;
+    this.ssrcToSession.clear();
+    this._participantLevels.clear();
+    this._levels = { rx: 0, tx: 0 };
+    this._micEnabled = false;
+    this._sourceEnabled = false;
+    this._published = false;
+    if (changed) this.invalidate();
+    return changed;
   }
 
   private async ensurePublished(): Promise<void> {
@@ -515,9 +629,14 @@ export class PiccoloCall {
   private readonly watcherFactory?: (client: PiccoloClient) => NetworkWatcherLike;
   private watcher?: NetworkWatcherLike;
   private _transport: TransportKind | undefined;
+  private _stateCache: PiccoloCallState | undefined;
+  private readonly stateListeners = new Set<(state: PiccoloCallState) => void>();
   private readonly errorListeners = new Set<(ev: { type: "error"; error: Error }) => void>();
   private readonly customHandlers = new Map<string, Set<(payload: unknown, raw: Uint8Array, reliable: boolean) => void>>();
+  private readonly unsubStateChanged: () => void;
   private readonly unsubAttached: () => void;
+  private readonly unsubStateUpdated: () => void;
+  private readonly unsubSessionUpdate: () => void;
   private readonly unsubCustomEvent: () => void;
   private readonly unsubClosed: () => void;
 
@@ -527,18 +646,38 @@ export class PiccoloCall {
       ...peerCfg,
       tokens: normalizeAuth(auth),
     });
-    this.audio = new PiccoloAudioController(this.peer, audio ?? {}, (error) => {
-      const ev = { type: "error" as const, error };
-      for (const fn of this.errorListeners) fn(ev);
-    });
+    this.audio = new PiccoloAudioController(
+      this.peer,
+      audio ?? {},
+      (error) => {
+        const ev = { type: "error" as const, error };
+        for (const fn of this.errorListeners) fn(ev);
+      },
+      () => this.notifyState(),
+    );
 
     if (networkWatcher) {
       this.watcherFactory =
         typeof networkWatcher === "function" ? networkWatcher : () => networkWatcher;
     }
 
+    this.unsubStateChanged = this.peer.on("state_changed", () => {
+      this.notifyState();
+    });
+
     this.unsubAttached = this.peer.on("attached", (ev) => {
       this._transport = ev.info.transport;
+      this.audio.invalidate();
+      this.notifyState();
+    });
+
+    this.unsubStateUpdated = this.peer.on("state_updated", () => {
+      this.notifyState();
+    });
+
+    this.unsubSessionUpdate = this.peer.on("session_update", () => {
+      this.audio.invalidate();
+      this.notifyState();
     });
 
     this.unsubCustomEvent = this.peer.on("custom_event", (ev) => {
@@ -551,6 +690,8 @@ export class PiccoloCall {
     this.unsubClosed = this.peer.on("closed", () => {
       this.watcher?.stop();
       this.watcher = undefined;
+      this.audio.invalidate();
+      this.notifyState();
     });
   }
 
@@ -558,8 +699,39 @@ export class PiccoloCall {
     return this.peer.client;
   }
 
-  get state() {
+  get connection(): ClientState {
     return this.peer.state;
+  }
+
+  get state(): PiccoloCallState {
+    if (!this._stateCache) {
+      this._stateCache = Object.freeze({
+        connection: this.peer.state,
+        transport: this._transport,
+        sessionId: this.peer.sessionId,
+        selfParticipantId: this.peer.selfParticipantId,
+        generation: this.peer.generation,
+        participants: this.peer.snapshot().participants,
+        grants: this.peer.grants ? Object.freeze({ ...this.peer.grants }) : undefined,
+        stats: Object.freeze(this.stats),
+        audio: this.audio.state,
+      });
+    }
+    return this._stateCache;
+  }
+
+  subscribe(listener: (state: PiccoloCallState) => void): () => void {
+    this.stateListeners.add(listener);
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private notifyState(): void {
+    this._stateCache = undefined;
+    if (this.stateListeners.size === 0) return;
+    const next = this.state;
+    for (const fn of this.stateListeners) fn(next);
   }
 
   get sessionId(): string {
@@ -698,11 +870,15 @@ export class PiccoloCall {
   close(): void {
     this.watcher?.stop();
     this.watcher = undefined;
+    this.unsubStateChanged();
     this.unsubAttached();
+    this.unsubStateUpdated();
+    this.unsubSessionUpdate();
     this.unsubCustomEvent();
     this.unsubClosed();
     this.customHandlers.clear();
     this.errorListeners.clear();
+    this.stateListeners.clear();
     this.audio.dispose();
     this.peer.close();
   }

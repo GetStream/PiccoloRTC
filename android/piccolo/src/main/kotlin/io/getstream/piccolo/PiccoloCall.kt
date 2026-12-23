@@ -7,6 +7,48 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
+/** Typed Signal v2 connection lifecycle state. */
+enum class ConnectionState {
+    IDLE,
+    CONNECTING,
+    ATTACHED,
+    HANDOVER,
+    RECONNECTING,
+    CLOSED,
+    ;
+
+    companion object {
+        @JvmStatic
+        fun parse(raw: String): ConnectionState = when (raw.lowercase()) {
+            "idle" -> IDLE
+            "connecting" -> CONNECTING
+            "attached" -> ATTACHED
+            "handover" -> HANDOVER
+            "reconnecting" -> RECONNECTING
+            "closed", "closing" -> CLOSED
+            else -> IDLE
+        }
+    }
+}
+
+/** Active media transport protocol. */
+enum class TransportKind {
+    QUIC,
+    TCP,
+    WS,
+    ;
+
+    companion object {
+        @JvmStatic
+        fun parseOrNull(raw: String): TransportKind? = when (raw.lowercase()) {
+            "quic" -> QUIC
+            "tcp" -> TCP
+            "ws", "wss" -> WS
+            else -> null
+        }
+    }
+}
+
 /** Qualitative connection status reported in [CallStats]. */
 enum class ConnectionQuality {
     EXCELLENT,
@@ -18,10 +60,35 @@ enum class ConnectionQuality {
 
 /** Snapshot of call state, active transport, generation, and connection quality. */
 data class CallStats(
-    val state: String,
-    val transport: String,
+    val state: ConnectionState,
+    val transport: TransportKind?,
     val generation: Int,
     val quality: ConnectionQuality,
+)
+
+/** Immutable snapshot of [PiccoloAudioController] state. */
+data class AudioState(
+    val canPublish: Boolean,
+    val isMuted: Boolean,
+    val isOutputMuted: Boolean,
+    val route: AudioRoute,
+    val inputDevices: List<AudioDevice>,
+    val outputDevices: List<AudioDevice>,
+    val levels: AudioLevels?,
+    val mutedParticipants: Set<String>,
+)
+
+/** Immutable snapshot of [PiccoloCall] state. */
+data class PiccoloCallState(
+    val connection: ConnectionState,
+    val transport: TransportKind?,
+    val sessionId: String,
+    val selfParticipantId: Int,
+    val generation: Int,
+    val participants: List<Participant>,
+    val grants: CallGrants?,
+    val stats: CallStats,
+    val audio: AudioState,
 )
 
 /** Policy governing which remote participants [PiccoloCall] auto-subscribes to. */
@@ -242,6 +309,7 @@ class PiccoloAudioController internal constructor(
     private val config: PiccoloAudioConfig,
     val driver: PiccoloAudioDriver?,
     private val onParticipantMuteChanged: (() -> Unit)? = null,
+    private val onStateChange: (() -> Unit)? = null,
 ) {
     private val mutedParticipants: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
@@ -267,6 +335,18 @@ class PiccoloAudioController internal constructor(
     val levels: AudioLevels?
         get() = driver?.levels
 
+    val state: AudioState
+        get() = AudioState(
+            canPublish = canPublish,
+            isMuted = isMuted,
+            isOutputMuted = isOutputMuted,
+            route = route,
+            inputDevices = inputDevices,
+            outputDevices = outputDevices,
+            levels = levels,
+            mutedParticipants = mutedParticipants.toSet(),
+        )
+
     init {
         driver?.outputMuted = config.startOutputMuted
         driver?.preferredRoute = config.defaultRoute
@@ -278,37 +358,47 @@ class PiccoloAudioController internal constructor(
         isMuted = muted
         driver?.inputMuted = muted || !canPublish
         client.setMuted(muted)
+        onStateChange?.invoke()
     }
 
     fun setOutputMuted(muted: Boolean) {
         isOutputMuted = muted
         driver?.outputMuted = muted
+        onStateChange?.invoke()
     }
 
     fun setInputDevice(id: String?) {
         driver?.setInputDevice(id)
+        onStateChange?.invoke()
     }
 
     fun setOutputDevice(id: String?) {
         driver?.setOutputDevice(id)
         driver?.route?.let { lastReportedRoute = it }
+        onStateChange?.invoke()
     }
 
     fun setRoute(route: AudioRoute) {
         preferredRoute = route
         lastReportedRoute = route
         driver?.preferredRoute = route
+        onStateChange?.invoke()
     }
 
     fun setParticipantMuted(sessionId: String, muted: Boolean) {
         val changed = if (muted) mutedParticipants.add(sessionId) else mutedParticipants.remove(sessionId)
-        if (changed) onParticipantMuteChanged?.invoke()
+        if (changed) {
+            onParticipantMuteChanged?.invoke()
+            onStateChange?.invoke()
+        }
     }
 
     fun isParticipantMuted(sessionId: String): Boolean = sessionId in mutedParticipants
 
     internal fun updateRoute(route: AudioRoute) {
+        val changed = lastReportedRoute != route
         lastReportedRoute = route
+        if (changed) onStateChange?.invoke()
     }
 
     internal fun start(): Boolean = driver?.start() ?: true
@@ -317,17 +407,21 @@ class PiccoloAudioController internal constructor(
         driver?.stop()
     }
 
-    internal fun resetOnClosed() {
+    internal fun resetOnClosed(notify: Boolean = true) {
         canPublish = false
         mutedParticipants.clear()
         driver?.inputMuted = true
         driver?.stop()
+        if (notify) onStateChange?.invoke()
     }
 
-    internal fun applyGrants(grants: CallGrants) {
+    internal fun applyGrants(grants: CallGrants): Boolean {
+        val changed = canPublish != grants.canPublishAudio
         canPublish = grants.canPublishAudio
         driver?.inputMuted = isMuted || !canPublish
         if (!canPublish) client.setMuted(true)
+        if (changed) onStateChange?.invoke()
+        return changed
     }
 
     internal fun applyRemoteMute(mute: RemoteMute) {
@@ -335,6 +429,7 @@ class PiccoloAudioController internal constructor(
             isMuted = true
             driver?.inputMuted = true
             client.setMuted(true)
+            onStateChange?.invoke()
         }
     }
 }
@@ -374,6 +469,7 @@ class PiccoloCall @JvmOverloads constructor(
                 DeviceAudioDriver(it, client, config.audio.voiceProcessing, config.audio.manageAudioFocus)
             },
         onParticipantMuteChanged = { reconcileSubscriptions() },
+        onStateChange = { notifyState() },
     )
 
     private val watcher: NetworkWatcher? = if (config.watchNetwork && context != null) {
@@ -384,14 +480,15 @@ class PiccoloCall @JvmOverloads constructor(
 
     private val callListeners = CopyOnWriteArrayList<(CallEvent) -> Unit>()
     private val participantListeners = CopyOnWriteArrayList<(List<Participant>) -> Unit>()
-    private val stateListeners = CopyOnWriteArrayList<(String, String) -> Unit>()
+    private val stateListeners = CopyOnWriteArrayList<(ConnectionState, ConnectionState) -> Unit>()
+    private val fullStateListeners = CopyOnWriteArrayList<(PiccoloCallState) -> Unit>()
     private val errorListeners = CopyOnWriteArrayList<(CallEvent.Error) -> Unit>()
     private val pendingJoins = CopyOnWriteArrayList<CompletableFuture<CallEvent.Attached>>()
     private val eventHandlers = HashMap<String, CopyOnWriteArrayList<(ByteArray) -> Unit>>()
     private val eventLock = Any()
     private val subLock = Any()
 
-    @Volatile var state: String = "idle"
+    @Volatile var connection: ConnectionState = ConnectionState.IDLE
         private set
     @Volatile var sessionId: String = ""
         private set
@@ -399,9 +496,11 @@ class PiccoloCall @JvmOverloads constructor(
         private set
     @Volatile var generation: Int = 0
         private set
-    @Volatile var transport: String = ""
+    @Volatile var transport: TransportKind? = null
         private set
     @Volatile var participants: List<Participant> = emptyList()
+        private set
+    @Volatile var grants: CallGrants? = null
         private set
 
     internal var lastSubscribedTargetsForTest: List<SubscriptionTarget>? = null
@@ -411,15 +510,41 @@ class PiccoloCall @JvmOverloads constructor(
 
     val stats: CallStats
         get() {
-            val quality = when {
-                state == "attached" && transport.isNotEmpty() -> ConnectionQuality.GOOD
-                else -> ConnectionQuality.UNKNOWN
+            val conn = connection
+            val trans = transport
+            val quality = if (conn == ConnectionState.ATTACHED && trans != null) {
+                ConnectionQuality.GOOD
+            } else {
+                ConnectionQuality.UNKNOWN
             }
             return CallStats(
-                state = state,
-                transport = transport,
+                state = conn,
+                transport = trans,
                 generation = generation,
                 quality = quality,
+            )
+        }
+
+    val state: PiccoloCallState
+        get() {
+            val conn = connection
+            val trans = transport
+            val gen = generation
+            val quality = if (conn == ConnectionState.ATTACHED && trans != null) {
+                ConnectionQuality.GOOD
+            } else {
+                ConnectionQuality.UNKNOWN
+            }
+            return PiccoloCallState(
+                connection = conn,
+                transport = trans,
+                sessionId = sessionId,
+                selfParticipantId = selfParticipantId,
+                generation = gen,
+                participants = participants,
+                grants = grants,
+                stats = CallStats(state = conn, transport = trans, generation = gen, quality = quality),
+                audio = audio.state,
             )
         }
 
@@ -452,7 +577,7 @@ class PiccoloCall @JvmOverloads constructor(
 
     @JvmOverloads
     fun send(name: String, data: ByteArray = ByteArray(0), reliable: Boolean = true): Boolean {
-        if (state == "closed") return false
+        if (connection == ConnectionState.CLOSED) return false
         if (reliable) {
             client.sendEvent(name, data)
             return true
@@ -478,7 +603,12 @@ class PiccoloCall @JvmOverloads constructor(
         return { participantListeners.remove(handler) }
     }
 
-    fun onStateChanged(handler: (String, String) -> Unit): () -> Unit {
+    fun onState(handler: (PiccoloCallState) -> Unit): () -> Unit {
+        fullStateListeners += handler
+        return { fullStateListeners.remove(handler) }
+    }
+
+    fun onStateChanged(handler: (ConnectionState, ConnectionState) -> Unit): () -> Unit {
         stateListeners += handler
         return { stateListeners.remove(handler) }
     }
@@ -538,8 +668,14 @@ class PiccoloCall @JvmOverloads constructor(
         snapshot.forEach { it.completeExceptionally(cause) }
     }
 
+    private fun notifyState() {
+        if (fullStateListeners.isEmpty()) return
+        val snapshot = state
+        fullStateListeners.forEach { it(snapshot) }
+    }
+
     private fun reconcileSubscriptions() {
-        if (state == "closed") return
+        if (connection == ConnectionState.CLOSED) return
         val targets = synchronized(subLock) {
             val currentParts = participants
             val selfId = selfParticipantId
@@ -583,17 +719,21 @@ class PiccoloCall @JvmOverloads constructor(
     internal fun handleEvent(ev: CallEvent) {
         when (ev) {
             is CallEvent.StateChanged -> {
-                state = ev.to
-                stateListeners.forEach { it(ev.from, ev.to) }
+                val from = ConnectionState.parse(ev.from)
+                val to = ConnectionState.parse(ev.to)
+                connection = to
+                stateListeners.forEach { it(from, to) }
+                notifyState()
             }
             is CallEvent.Attached -> {
-                val prev = state
-                state = "attached"
+                val prev = connection
+                connection = ConnectionState.ATTACHED
                 sessionId = ev.sessionId
                 selfParticipantId = ev.selfParticipantId
                 generation = ev.generation
-                transport = ev.transport
-                if (prev != "attached") stateListeners.forEach { it(prev, "attached") }
+                transport = TransportKind.parseOrNull(ev.transport)
+                if (prev != ConnectionState.ATTACHED) stateListeners.forEach { it(prev, ConnectionState.ATTACHED) }
+                notifyState()
                 completePendingJoins(ev)
                 if (participants.isNotEmpty()) reconcileSubscriptions()
             }
@@ -601,25 +741,34 @@ class PiccoloCall @JvmOverloads constructor(
                 val parts = ev.state.participants
                 participants = parts
                 participantListeners.forEach { it(parts) }
+                notifyState()
                 reconcileSubscriptions()
             }
-            is CallEvent.GrantsChanged -> audio.applyGrants(ev.grants)
+            is CallEvent.GrantsChanged -> {
+                grants = ev.grants
+                if (!audio.applyGrants(ev.grants)) {
+                    notifyState()
+                }
+            }
             is CallEvent.RemoteMuted -> audio.applyRemoteMute(ev.mute)
             is CallEvent.CustomEvent -> {
                 val list = synchronized(eventLock) { eventHandlers[ev.name] }
                 list?.forEach { it(ev.data) }
             }
             is CallEvent.Closed -> {
-                val prev = state
-                state = "closed"
+                val prev = connection
+                connection = ConnectionState.CLOSED
                 sessionId = ""
                 selfParticipantId = 0
+                transport = null
                 participants = emptyList()
+                grants = null
                 synchronized(subLock) { lastSubscribedTargetsForTest = null }
                 watcher?.stop()
-                audio.resetOnClosed()
-                if (prev != "closed") stateListeners.forEach { it(prev, "closed") }
+                audio.resetOnClosed(notify = false)
+                if (prev != ConnectionState.CLOSED) stateListeners.forEach { it(prev, ConnectionState.CLOSED) }
                 participantListeners.forEach { it(emptyList()) }
+                notifyState()
                 failPendingJoins(IllegalStateException("call closed before attach: ${ev.code}"))
             }
             is CallEvent.Error -> {

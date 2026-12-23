@@ -7,6 +7,7 @@ import {
   type AudioDevice,
   type AudioLevels,
   type AudioSource,
+  type PiccoloCallState,
 } from "../src/call.ts";
 import { encodeEvent } from "../src/proto.ts";
 import { decodeStatsReport } from "../src/qst1.ts";
@@ -780,5 +781,142 @@ describe("PiccoloCall", () => {
     call.close();
     assert.equal(call.stats.state, "closed");
     assert.equal(call.stats.quality, "unknown");
+  });
+
+  it("exposes referentially stable call.state / audio.state, call.connection, and notifies subscribe()", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:state",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+
+    const seen: PiccoloCallState[] = [];
+    const unsub = call.subscribe((s) => seen.push(s));
+
+    // Initial state & referential stability when unchanged.
+    assert.equal(call.connection, "idle");
+    const s0 = call.state;
+    assert.equal(s0, call.state);
+    assert.equal(s0.audio, call.audio.state);
+    assert.equal(s0.connection, "idle");
+    assert.equal(s0.audio.canPublish, false);
+    assert.equal(s0.audio.outputMuted, false);
+    assert.equal(s0.audio.inputDeviceId, null);
+    assert.equal(s0.audio.outputDeviceId, null);
+    assert.deepEqual(s0.audio.levels, { rx: 0, tx: 0 });
+    assert.equal(s0.audio.participantLevels.size, 0);
+    assert.deepEqual(s0.audio.speakingParticipants, []);
+    assert.equal(s0.audio.mutedParticipants.size, 0);
+
+    // Join fires state_changed / attached notifications.
+    await call.join();
+    assert.equal(call.connection, "attached");
+    const sAfterJoin = call.state;
+    assert.notEqual(sAfterJoin, s0);
+    assert.equal(sAfterJoin, call.state);
+    assert.equal(sAfterJoin.connection, "attached");
+    assert.equal(sAfterJoin.transport, TransportKind.Ws);
+    assert.equal(sAfterJoin.sessionId, "sess-call-1");
+    assert.equal(sAfterJoin.selfParticipantId, 7);
+    assert.equal(sAfterJoin.generation, 1);
+    assert.equal(sAfterJoin.audio.canPublish, true);
+    assert.ok(seen.length >= 2);
+    assert.equal(seen.at(-1), sAfterJoin);
+
+    // Participants update via state_updated.
+    const countBeforeState = seen.length;
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 2,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 1, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            { participantId: 1, backstage: false, userId: "aria", sessionId: "aria-sess", tracks: [] },
+          ],
+        },
+      }),
+    );
+    assert.equal(seen.length, countBeforeState + 1);
+    assert.equal(call.state.participants.length, 1);
+    assert.equal(call.state.participants[0]?.sessionId, "aria-sess");
+
+    // Grants update via session_update.
+    const countBeforeGrants = seen.length;
+    link.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          grants: { canPublishAudio: false, canPublishVideo: false, canScreenshare: false },
+          remoteMutes: [],
+        },
+      }),
+    );
+    assert.equal(seen.length, countBeforeGrants + 1);
+    assert.equal(call.state.grants?.canPublishAudio, false);
+    assert.equal(call.state.audio.canPublish, false);
+
+    // Local mute (call.audio.setMuted) notifies and invalidates state; redundant call does not.
+    const countBeforeMute = seen.length;
+    await call.audio.setMuted(true);
+    assert.equal(seen.length, countBeforeMute + 1);
+    assert.equal(call.state.audio.muted, true);
+    const sMuted = call.state;
+    await call.audio.setMuted(true);
+    assert.equal(seen.length, countBeforeMute + 1);
+    assert.equal(call.state, sMuted);
+
+    // Output mute notifies; redundant call preserves reference.
+    call.audio.setOutputMuted(true);
+    assert.equal(seen.length, countBeforeMute + 2);
+    assert.equal(call.state.audio.outputMuted, true);
+    const sOutMuted = call.state;
+    call.audio.setOutputMuted(true);
+    assert.equal(call.state, sOutMuted);
+
+    // Device selection notifies; redundant call preserves reference.
+    await call.audio.setInputDevice("mic-x");
+    assert.equal(call.state.audio.inputDeviceId, "mic-x");
+    await call.audio.setOutputDevice("spk-y");
+    assert.equal(call.state.audio.outputDeviceId, "spk-y");
+    const countAfterDevs = seen.length;
+    const sAfterDevs = call.state;
+    await call.audio.setInputDevice("mic-x");
+    await call.audio.setOutputDevice("spk-y");
+    assert.equal(seen.length, countAfterDevs);
+    assert.equal(call.state, sAfterDevs);
+
+    // Per-participant local mute notifies and updates mutedParticipants set immutably.
+    call.audio.setParticipantMuted("aria-sess", true);
+    assert.equal(seen.length, countAfterDevs + 1);
+    assert.equal(call.state.audio.mutedParticipants.has("aria-sess"), true);
+    assert.equal(sAfterDevs.audio.mutedParticipants.has("aria-sess"), false);
+
+    // Leave triggers closed notification.
+    const countBeforeLeave = seen.length;
+    await call.leave();
+    assert.ok(seen.length > countBeforeLeave);
+    assert.equal(call.connection, "closed");
+    assert.equal(call.state.connection, "closed");
+    assert.equal(seen.at(-1)?.connection, "closed");
+
+    // Unsubscribe stops further callbacks.
+    const countAfterLeave = seen.length;
+    unsub();
+    call.audio.setOutputMuted(false);
+    assert.equal(seen.length, countAfterLeave);
+
+    call.close();
   });
 });

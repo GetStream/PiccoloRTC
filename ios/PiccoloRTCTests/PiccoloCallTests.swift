@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import PiccoloRTC
 import XCTest
 
@@ -65,6 +66,40 @@ private func nextEvent(from stream: AsyncStream<CallEvent>, timeout: Duration = 
         let first = await group.next() ?? nil
         group.cancelAll()
         return first
+    }
+}
+
+private func nextState(from stream: AsyncStream<PiccoloCallState>, timeout: Duration = .seconds(1)) async -> PiccoloCallState? {
+    await withTaskGroup(of: PiccoloCallState?.self) { group in
+        group.addTask {
+            var it = stream.makeAsyncIterator()
+            return await it.next()
+        }
+        group.addTask {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first
+    }
+}
+
+private final class StateRecorder: @unchecked Sendable {
+    private var lock = os_unfair_lock()
+    private var items: [PiccoloCallState] = []
+
+    func append(_ s: PiccoloCallState) {
+        os_unfair_lock_lock(&lock)
+        items.append(s)
+        os_unfair_lock_unlock(&lock)
+    }
+
+    func all() -> [PiccoloCallState] {
+        os_unfair_lock_lock(&lock)
+        let copy = items
+        os_unfair_lock_unlock(&lock)
+        return copy
     }
 }
 
@@ -500,5 +535,99 @@ final class PiccoloCallTests: XCTestCase {
 
         await call.handle(.closed(code: .leave, reason: "done"))
         XCTAssertNil(call.stats.transport)
+    }
+
+    func testUnifiedStateObserversAndStreamUpdates() async throws {
+        let adapter = RouteLevelsMockAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.requestRecordPermission = { true }
+
+        XCTAssertEqual(call.connection, .idle)
+        XCTAssertEqual(call.state.connection, .idle)
+        XCTAssertNil(call.state.transport)
+        XCTAssertNil(call.state.grants)
+        XCTAssertEqual(call.state.audio.route, .bluetooth)
+        XCTAssertEqual(call.state.audio.levels, AudioLevels(rx: 0.4, tx: 0.7))
+        XCTAssertFalse(call.state.audio.canPublish)
+        XCTAssertFalse(call.state.audio.isMuted)
+        XCTAssertFalse(call.state.audio.isOutputMuted)
+        XCTAssertTrue(call.state.audio.mutedParticipants.isEmpty)
+
+        let recorded = StateRecorder()
+        let unsub = call.onState { recorded.append($0) }
+
+        // 1. Attach updates transport, sessionID, selfParticipantID, and emits to stream + observer.
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "sess-1",
+            selfParticipantID: 10,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        let attachedState = await nextState(from: call.states)
+        XCTAssertEqual(attachedState?.transport, .quic)
+        XCTAssertEqual(attachedState?.sessionID, "sess-1")
+        XCTAssertEqual(attachedState?.selfParticipantID, 10)
+
+        // 2. CallState updates participants.
+        let peer = makeParticipant(id: 20, sessionID: "sess-peer")
+        await call.handle(.callState(CallState(
+            epoch: 1,
+            version: 1,
+            truncated: false,
+            total: 1,
+            anonymous: 0,
+            pins: [],
+            participants: [peer]
+        )))
+        XCTAssertEqual(call.state.participants, [peer])
+
+        // 3. Grants update grants and audio.canPublish coherently in a single snapshot.
+        let grants = CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)
+        await call.handle(.grantsChanged(grants))
+        XCTAssertEqual(call.state.grants, grants)
+        XCTAssertTrue(call.state.audio.canPublish)
+
+        // 4. Mute, outputMuted, route, and participant mute updates.
+        await call.audio.setMuted(true)
+        XCTAssertTrue(call.state.audio.isMuted)
+        call.audio.setOutputMuted(true)
+        XCTAssertTrue(call.state.audio.isOutputMuted)
+        call.audio.setRoute(.wired)
+        XCTAssertEqual(adapter.routeHistory.last, .wired)
+        call.audio.setParticipantMuted(sessionID: "sess-peer", muted: true)
+        XCTAssertEqual(call.state.audio.mutedParticipants, ["sess-peer"])
+
+        let beforeUnsub = recorded.all()
+        XCTAssertTrue(beforeUnsub.contains { $0.sessionID == "sess-1" && $0.transport == .quic })
+        XCTAssertTrue(beforeUnsub.contains { $0.participants == [peer] })
+        XCTAssertTrue(beforeUnsub.contains { $0.grants == grants && $0.audio.canPublish })
+        XCTAssertTrue(beforeUnsub.contains { $0.audio.isMuted })
+        XCTAssertTrue(beforeUnsub.contains { $0.audio.isOutputMuted })
+        XCTAssertTrue(beforeUnsub.contains { $0.audio.mutedParticipants == ["sess-peer"] })
+
+        // 5. Unsubscribe stops observer callbacks; .closed resets state and still emits to stream.
+        unsub()
+        let countAfterUnsub = recorded.all().count
+        await call.handle(.closed(code: .leave, reason: "bye"))
+        XCTAssertEqual(recorded.all().count, countAfterUnsub)
+        XCTAssertEqual(call.state.sessionID, "")
+        XCTAssertNil(call.state.transport)
+        XCTAssertNil(call.state.grants)
+        XCTAssertTrue(call.state.participants.isEmpty)
+        XCTAssertFalse(call.state.audio.canPublish)
+        XCTAssertTrue(call.state.audio.mutedParticipants.isEmpty)
     }
 }

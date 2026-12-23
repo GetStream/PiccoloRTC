@@ -548,7 +548,7 @@ object PiccoloJniTest {
 
             checkEq("s1", call.sessionId, "attached session_id")
             checkEq(3, call.generation, "attached generation")
-            checkEq("quic", call.transport, "attached transport")
+            checkEq(TransportKind.QUIC, call.transport, "attached transport")
             checkTrue(call.audio.canPublish && !mockDriver.inputMuted, "grant unmutes input")
             checkEq("hello android", gotChat.get(), "onJsonEvent dispatched")
             checkEq(1, chatCount.get(), "chat received once")
@@ -582,9 +582,11 @@ object PiccoloJniTest {
             // Terminal Closed clears stale session identity and publish grant.
             call.client.dispatchEvent(h, gen, """{"type":"closed","code":"kicked"}""")
             Looper.getMainLooper().drainAll()
-            checkEq("closed", call.state, "closed state")
+            checkEq(ConnectionState.CLOSED, call.connection, "closed connection")
+            checkEq(ConnectionState.CLOSED, call.state.connection, "closed state snapshot connection")
             checkEq("", call.sessionId, "sessionId cleared on closed")
             checkEq(0, call.selfParticipantId, "selfParticipantId cleared on closed")
+            checkEq(null, call.grants, "grants cleared on closed")
             checkTrue(!call.audio.canPublish && mockDriver.inputMuted, "canPublish cleared on closed")
             checkTrue(!call.send("ping"), "send returns false when closed")
 
@@ -939,8 +941,21 @@ object PiccoloJniTest {
             }
         }
 
-        // 17. joinAsync(), onParticipants, onStateChanged, onError, and call.stats.
+        // 17. joinAsync(), unified state (onState, PiccoloCallState, AudioState), listeners, and call.stats.
         test("join_async_listeners_and_stats") {
+            checkEq(ConnectionState.IDLE, ConnectionState.parse("idle"), "parse idle")
+            checkEq(ConnectionState.CONNECTING, ConnectionState.parse("connecting"), "parse connecting")
+            checkEq(ConnectionState.ATTACHED, ConnectionState.parse("attached"), "parse attached")
+            checkEq(ConnectionState.HANDOVER, ConnectionState.parse("handover"), "parse handover")
+            checkEq(ConnectionState.RECONNECTING, ConnectionState.parse("reconnecting"), "parse reconnecting")
+            checkEq(ConnectionState.CLOSED, ConnectionState.parse("closed"), "parse closed")
+            checkEq(ConnectionState.CLOSED, ConnectionState.parse("closing"), "parse closing")
+            checkEq(TransportKind.QUIC, TransportKind.parseOrNull("quic"), "parse quic")
+            checkEq(TransportKind.TCP, TransportKind.parseOrNull("tcp"), "parse tcp")
+            checkEq(TransportKind.WS, TransportKind.parseOrNull("ws"), "parse ws")
+            checkEq(TransportKind.WS, TransportKind.parseOrNull("wss"), "parse wss")
+            checkEq(null, TransportKind.parseOrNull("unknown"), "parse unknown transport")
+
             val mockDriver = object : PiccoloAudioDriver {
                 override var inputMuted = false
                 override var outputMuted = false
@@ -960,15 +975,25 @@ object PiccoloJniTest {
             )
             try {
                 checkEq(
-                    CallStats(state = "idle", transport = "", generation = 0, quality = ConnectionQuality.UNKNOWN),
+                    CallStats(
+                        state = ConnectionState.IDLE,
+                        transport = null,
+                        generation = 0,
+                        quality = ConnectionQuality.UNKNOWN,
+                    ),
                     call.stats,
                     "initial stats before attach",
                 )
+                checkEq(ConnectionState.IDLE, call.connection, "initial connection is IDLE")
+                checkEq(ConnectionState.IDLE, call.state.connection, "initial state.connection is IDLE")
+                checkEq(null, call.state.grants, "initial grants null")
 
-                val transitions = mutableListOf<Pair<String, String>>()
+                val transitions = mutableListOf<Pair<ConnectionState, ConnectionState>>()
+                val stateSnapshots = mutableListOf<PiccoloCallState>()
                 val partUpdates = mutableListOf<List<Participant>>()
                 val errors = mutableListOf<CallEvent.Error>()
                 val unsubState = call.onStateChanged { from, to -> transitions += from to to }
+                val unsubFullState = call.onState { stateSnapshots += it }
                 val unsubParts = call.onParticipants { partUpdates += it }
                 val unsubErr = call.onError { errors += it }
 
@@ -991,26 +1016,71 @@ object PiccoloJniTest {
                 call.handleEvent(attachedEv)
                 checkEq(attachedEv, attachedFuture.get(1, TimeUnit.SECONDS), "joinAsync completes with Attached")
                 checkEq(
-                    CallStats(state = "attached", transport = "quic", generation = 2, quality = ConnectionQuality.GOOD),
+                    CallStats(
+                        state = ConnectionState.ATTACHED,
+                        transport = TransportKind.QUIC,
+                        generation = 2,
+                        quality = ConnectionQuality.GOOD,
+                    ),
                     call.stats,
                     "stats reflect attached state",
                 )
-                checkEq(listOf("idle" to "connecting", "connecting" to "attached"), transitions, "onStateChanged fired")
+                checkEq(
+                    listOf(
+                        ConnectionState.IDLE to ConnectionState.CONNECTING,
+                        ConnectionState.CONNECTING to ConnectionState.ATTACHED,
+                    ),
+                    transitions,
+                    "onStateChanged fired with typed ConnectionState",
+                )
 
                 val remote = Participant(9, false, "u9", "s9", emptyList(), null)
                 call.handleEvent(CallEvent.StateUpdated(CallState(1, 2, false, 1, 0, emptyList(), listOf(remote))))
                 checkEq(1, partUpdates.size, "onParticipants fired")
                 checkEq(listOf(remote), partUpdates[0], "onParticipants delivered participants")
 
+                // Grants change updates both call.grants and call.audio.state.canPublish in one snapshot.
+                val countBeforeGrants = stateSnapshots.size
+                val granted = CallGrants(canPublishAudio = true, canPublishVideo = false, canScreenshare = false)
+                call.handleEvent(CallEvent.GrantsChanged(granted))
+                checkEq(countBeforeGrants + 1, stateSnapshots.size, "GrantsChanged emits single unified state snapshot")
+                checkEq(granted, call.state.grants, "state.grants updated")
+                checkTrue(call.state.audio.canPublish, "audio.state.canPublish updated in snapshot")
+
+                // Audio state mutations notify onState with immutable AudioState snapshots.
+                call.audio.setMuted(true)
+                checkTrue(stateSnapshots.last().audio.isMuted, "setMuted notified onState")
+                call.audio.setOutputMuted(true)
+                checkTrue(stateSnapshots.last().audio.isOutputMuted, "setOutputMuted notified onState")
+                call.audio.setRoute(AudioRoute.EARPIECE)
+                checkEq(AudioRoute.EARPIECE, stateSnapshots.last().audio.route, "setRoute notified onState")
+                call.audio.setParticipantMuted("s9", true)
+                checkEq(setOf("s9"), stateSnapshots.last().audio.mutedParticipants, "setParticipantMuted notified onState")
+                // Earlier snapshot remains immutable.
+                checkTrue(!stateSnapshots.first().audio.isMuted, "earlier snapshot unaffected by later mute")
+                checkTrue(stateSnapshots.first().audio.mutedParticipants.isEmpty(), "earlier mutedParticipants unaffected")
+
                 val errEv = CallEvent.Error("rate_limited", "slow down", "{}")
                 call.handleEvent(errEv)
                 checkEq(listOf(errEv), errors, "onError delivered CallEvent.Error")
 
+                // Closed clears grants, participants, transport, and mutedParticipants and notifies onState.
+                call.handleEvent(CallEvent.Closed("leave", "{}"))
+                val closedSnap = stateSnapshots.last()
+                checkEq(ConnectionState.CLOSED, closedSnap.connection, "closed snapshot connection")
+                checkEq(null, closedSnap.transport, "closed snapshot transport cleared")
+                checkEq(null, closedSnap.grants, "closed snapshot grants cleared")
+                checkTrue(closedSnap.participants.isEmpty(), "closed snapshot participants cleared")
+                checkTrue(closedSnap.audio.mutedParticipants.isEmpty(), "closed snapshot mutedParticipants cleared")
+
+                val countBeforeUnsub = stateSnapshots.size
                 unsubState()
+                unsubFullState()
                 unsubParts()
                 unsubErr()
                 call.handleEvent(CallEvent.StateChanged("attached", "reconnecting", "{}"))
-                checkEq(2, transitions.size, "unsubscribed onStateChanged not called")
+                checkEq(3, transitions.size, "unsubscribed onStateChanged not called")
+                checkEq(countBeforeUnsub, stateSnapshots.size, "unsubscribed onState not called")
             } finally {
                 call.close()
             }
