@@ -598,11 +598,11 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
     })
 }
 
-fn direct_buffer_f32_slice<'a>(
+fn direct_buffer_f32_ptr(
     env: &mut JNIEnv,
     buf: &JByteBuffer,
     n: jint,
-) -> Option<&'a mut [f32]> {
+) -> Option<(*mut f32, usize)> {
     if env.exception_check().unwrap_or(false) {
         return None;
     }
@@ -673,12 +673,7 @@ fn direct_buffer_f32_slice<'a>(
         );
         return None;
     }
-    if count == 0 {
-        return Some(&mut []);
-    }
-    // SAFETY: `ptr` is non-null, 4-byte aligned, points to at least `count * 4` bytes of valid
-    // direct ByteBuffer memory, and caller provides exclusive access for the duration of the call.
-    Some(unsafe { std::slice::from_raw_parts_mut(ptr.cast::<f32>(), count) })
+    Some((ptr.cast::<f32>(), count))
 }
 
 /// Zero-copy capture push from a 4-byte-aligned direct `ByteBuffer` holding `n` native-endian f32 samples.
@@ -691,16 +686,18 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCaptureD
     n: jint,
 ) -> jint {
     let r = catch_unwind(AssertUnwindSafe(|| -> jint {
-        let Some(samples) = direct_buffer_f32_slice(&mut env, &buf, n) else {
+        let Some((ptr, count)) = direct_buffer_f32_ptr(&mut env, &buf, n) else {
             return 0;
         };
         let Some(c) = get(h) else { return 0 };
-        let taken = c.push_capture(samples);
-        let skipped = samples.len().saturating_sub(taken);
-        if skipped > 0 {
-            c.note_capture_dropped_samples(skipped as u64);
-        }
-        taken as jint
+        let samples: &[f32] = if count == 0 {
+            &[]
+        } else {
+            // SAFETY: `direct_buffer_f32_ptr` validated `ptr` is non-null, 4-byte aligned,
+            // and covers at least `count * 4` bytes of readable direct ByteBuffer memory.
+            unsafe { std::slice::from_raw_parts(ptr.cast_const(), count) }
+        };
+        c.push_capture(samples) as jint
     }));
     r.unwrap_or_else(|_| {
         throw_if_clear(
@@ -722,8 +719,15 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRenderDi
     n: jint,
 ) -> jint {
     let r = catch_unwind(AssertUnwindSafe(|| -> jint {
-        let Some(samples) = direct_buffer_f32_slice(&mut env, &buf, n) else {
+        let Some((ptr, count)) = direct_buffer_f32_ptr(&mut env, &buf, n) else {
             return 0;
+        };
+        let samples: &mut [f32] = if count == 0 {
+            &mut []
+        } else {
+            // SAFETY: `direct_buffer_f32_ptr` validated `ptr` is non-null, 4-byte aligned,
+            // and covers at least `count * 4` bytes; caller provides exclusive write access.
+            unsafe { std::slice::from_raw_parts_mut(ptr, count) }
         };
         let Some(c) = get(h) else {
             samples.fill(0.0);
@@ -802,6 +806,19 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeResolveSsrcM
             .map(|c| c.resolve_ssrc_media_json(ssrc as u32, pt))
             .unwrap_or_else(|| "null".into());
         new_jstring(&mut env, &s)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCaptureDroppedSamples(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+) -> jlong {
+    guard(0, || {
+        get(h)
+            .map(|c| c.capture_dropped_samples() as jlong)
+            .unwrap_or(0)
     })
 }
 

@@ -997,6 +997,13 @@ public final class AudioEngine: @unchecked Sendable {
         return (snap.tracks, snap.health)
     }
 
+    /// Synchronously flushes the QST1 stats snapshot on `workQueue` so final stats do not lag.
+    public func flushStatsSnapshot() {
+        onWorkQueue {
+            self.publishStatsSnapshot(force: true)
+        }
+    }
+
     // MARK: - workQueue-confined lifecycle
 
     func startLocked(

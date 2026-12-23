@@ -32,6 +32,7 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func handleInboundRTCP(_ data: Data)
     func dropReceiver(sessionID: String)
     func qst1Snapshot() -> ([RxStats], AudioHealth)
+    func flushStatsSnapshot()
 }
 
 public extension PiccoloAudioAdapter {
@@ -54,6 +55,7 @@ public extension PiccoloAudioAdapter {
     ) {}
     func handleInboundRTCP(_ data: Data) {}
     func dropReceiver(sessionID: String) {}
+    func flushStatsSnapshot() {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
     }
@@ -122,6 +124,7 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func handleInboundRTCP(_ data: Data) { engine.enqueueInboundRTCP(data) }
     public func dropReceiver(sessionID: String) { engine.dropReceiver(sessionID: sessionID) }
     public func qst1Snapshot() -> ([RxStats], AudioHealth) { engine.qst1Snapshot() }
+    public func flushStatsSnapshot() { engine.flushStatsSnapshot() }
 }
 
 /// Sendable JSON value for structured `PiccoloAuth.json` payloads.
@@ -959,6 +962,7 @@ public final class PiccoloCall: @unchecked Sendable {
                 _qst1Seq &+= 1
                 return _qst1Seq
             }
+            audio.adapter.flushStatsSnapshot()
             let (tracks, health) = audio.adapter.qst1Snapshot()
             _ = client.sendStats(seq: seq, isFinal: true, tracks: tracks, health: health)
         }

@@ -525,6 +525,8 @@ public struct InboundRTPPacket: Sendable, Equatable {
     public let isRTX: Bool
     public let isRED: Bool
     public let publisherSessionID: String
+    /// Raw RTP packet bytes. May be a `Data` slice with a non-zero `startIndex`;
+    /// index relative to `data.startIndex` or read via `withUnsafeBytes`.
     public let data: Data
 
     public init(
@@ -851,6 +853,8 @@ public enum CallEvent: Sendable, Equatable {
 public struct ClientCallbacks: Sendable {
     public var onEvent: (@Sendable (CallEvent) -> Void)?
     public var onInboundRTP: (@Sendable (InboundRTPPacket) -> Void)?
+    /// Invoked with raw inbound RTCP bytes. May be a `Data` slice with a non-zero `startIndex`;
+    /// index relative to `data.startIndex` or read via `withUnsafeBytes`.
     public var onInboundRTCP: (@Sendable (Data) -> Void)?
     public var onDatagramDropped: (@Sendable (PiccoloError) -> Void)?
     /// Async JWT provider invoked with `(reason, completion)`.

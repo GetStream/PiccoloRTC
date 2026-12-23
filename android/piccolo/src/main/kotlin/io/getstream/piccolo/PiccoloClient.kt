@@ -859,10 +859,15 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         return if (h != 0L) NativeBridge.nativePushCaptureDirect(h, buf, n) else 0
     }
 
+    internal fun captureDroppedSamplesForTest(): Long {
+        val h = handle
+        return if (h != 0L) NativeBridge.nativeCaptureDroppedSamples(h) else 0L
+    }
+
     internal fun pullRenderDirect(buf: ByteBuffer, n: Int): Int {
         val h = handle
         if (h == 0L) {
-            val limit = minOf(n * 4, buf.capacity())
+            val limit = minOf(n * 4, buf.capacity()) and -4
             for (i in 0 until limit step 4) buf.putFloat(i, 0f)
             return 0
         }

@@ -463,6 +463,7 @@ impl JitterBuffer {
                     let anchor = self
                         .buf
                         .at_or_after(keep_from)
+                        .filter(|p| p.timestamp <= newest)
                         .map_or(newest, |p| p.timestamp);
                     let i = self.buf.index(anchor).unwrap_or_else(|i| i);
                     self.buf.0.drain(..i);

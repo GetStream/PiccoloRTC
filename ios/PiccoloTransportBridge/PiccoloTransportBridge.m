@@ -229,9 +229,9 @@ size_t PiccoloFloatRingRead(PiccoloFloatRing *ring, float *dst, size_t count) {
     if (ring == NULL || dst == NULL || count == 0) {
         return 0;
     }
-    uint64_t r = atomic_load_explicit(&ring->read_idx, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
-    if (w <= r) {
+    if (w <= r || (w - r) > ring->capacity) {
         return 0;
     }
     uint64_t avail = w - r;

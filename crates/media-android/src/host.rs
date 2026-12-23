@@ -3361,6 +3361,11 @@ impl Host {
         }
     }
 
+    /// Total capture samples dropped before entering the encode pipeline.
+    pub fn capture_dropped_samples(&self) -> u64 {
+        self.capture_dropped_samples.load(Ordering::Relaxed)
+    }
+
     /// Pull 48 kHz mono float playout PCM. Fills `out` (zeroing any unfilled tail).
     pub fn pull_render(&self, out: &mut [f32]) -> usize {
         let n = match self.render.lock() {
