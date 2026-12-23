@@ -34,26 +34,95 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func qst1Snapshot() -> ([RxStats], AudioHealth) { engine.qst1Snapshot() }
 }
 
+/// Sendable JSON value for structured `PiccoloAuth.json` payloads.
+public enum PiccoloJSON: Sendable, Equatable, Encodable {
+    case null
+    case bool(Bool)
+    case int(Int)
+    case double(Double)
+    case string(String)
+    case array([PiccoloJSON])
+    case object([String: PiccoloJSON])
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null: try container.encodeNil()
+        case let .bool(v): try container.encode(v)
+        case let .int(v): try container.encode(v)
+        case let .double(v): try container.encode(v)
+        case let .string(v): try container.encode(v)
+        case let .array(v): try container.encode(v)
+        case let .object(v): try container.encode(v)
+        }
+    }
+}
+
+extension PiccoloJSON: ExpressibleByNilLiteral {
+    public init(nilLiteral: ()) { self = .null }
+}
+
+extension PiccoloJSON: ExpressibleByBooleanLiteral {
+    public init(booleanLiteral value: Bool) { self = .bool(value) }
+}
+
+extension PiccoloJSON: ExpressibleByIntegerLiteral {
+    public init(integerLiteral value: Int) { self = .int(value) }
+}
+
+extension PiccoloJSON: ExpressibleByFloatLiteral {
+    public init(floatLiteral value: Double) { self = .double(value) }
+}
+
+extension PiccoloJSON: ExpressibleByStringLiteral {
+    public init(stringLiteral value: String) { self = .string(value) }
+}
+
+extension PiccoloJSON: ExpressibleByArrayLiteral {
+    public init(arrayLiteral elements: PiccoloJSON...) { self = .array(elements) }
+}
+
+extension PiccoloJSON: ExpressibleByDictionaryLiteral {
+    public init(dictionaryLiteral elements: (String, PiccoloJSON)...) {
+        self = .object(Dictionary(uniqueKeysWithValues: elements))
+    }
+}
+
 /// Simplified auth configuration for `PiccoloCall`.
 public enum PiccoloAuth: Sendable {
     case token(Data)
-    case json([String: String])
-    case custom(@Sendable (_ reason: String) async throws -> Data?)
+    case json([String: PiccoloJSON])
+    case provider(@Sendable (_ reason: String) async throws -> Data?)
+
+    /// Convenience for UTF-8 token strings (e.g. JWTs).
+    public static func token(_ token: String) -> PiccoloAuth {
+        .token(Data(token.utf8))
+    }
+
+    /// Convenience for async token-string refresh providers.
+    public static func provider(
+        _ fetch: @escaping @Sendable (_ reason: String) async throws -> String?
+    ) -> PiccoloAuth {
+        .provider { reason in try await fetch(reason).map { Data($0.utf8) } }
+    }
+
+    /// Encodes any `Encodable` auth payload as JSON.
+    public static func encodable<T: Encodable>(
+        _ value: T,
+        encoder: JSONEncoder = JSONEncoder()
+    ) throws -> PiccoloAuth {
+        .token(try encoder.encode(value))
+    }
 
     func resolve(reason: String) async -> Data? {
         switch self {
         case let .token(data):
             return data
         case let .json(dict):
-            return try? JSONSerialization.data(withJSONObject: dict)
-        case let .custom(provider):
-            return try? await provider(reason)
+            return try? JSONEncoder().encode(dict)
+        case let .provider(fetch):
+            return try? await fetch(reason)
         }
-    }
-
-    /// Encodes a dictionary with arbitrary JSON-serializable values into `.token(Data)`.
-    public static func identity(_ object: [String: Any]) throws -> PiccoloAuth {
-        .token(try JSONSerialization.data(withJSONObject: object))
     }
 }
 
@@ -441,7 +510,7 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     @discardableResult
-    public func onEvent<T: Decodable>(
+    public func onEvent<T: Decodable & Sendable>(
         _ name: String,
         as type: T.Type,
         decoder: JSONDecoder = JSONDecoder(),

@@ -11,12 +11,22 @@ sealed class PiccoloAuth {
 
     data class Json(val fields: Map<String, Any?>) : PiccoloAuth()
 
-    data class Dynamic(val provider: () -> String) : PiccoloAuth()
+    data class Provider(val fetch: () -> String) : PiccoloAuth()
+
+    companion object {
+        @JvmStatic fun token(token: String): PiccoloAuth = Token(token)
+
+        @JvmStatic fun json(fields: Map<String, Any?>): PiccoloAuth = Json(fields)
+
+        fun json(vararg fields: Pair<String, Any?>): PiccoloAuth = Json(linkedMapOf(*fields))
+
+        @JvmStatic fun provider(fetch: () -> String): PiccoloAuth = Provider(fetch)
+    }
 
     internal fun resolveInitial(): String? = when (this) {
         is Token -> token
         is Json -> toJsonObject(fields).toString()
-        is Dynamic -> runCatching { provider() }.getOrNull()
+        is Provider -> runCatching { fetch() }.getOrNull()
     }
 
     internal fun toProvider(): (() -> String)? = when (this) {
@@ -26,7 +36,7 @@ sealed class PiccoloAuth {
             val fn: () -> String = { encoded }
             fn
         }
-        is Dynamic -> provider
+        is Provider -> fetch
     }
 }
 

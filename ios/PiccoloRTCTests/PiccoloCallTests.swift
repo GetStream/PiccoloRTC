@@ -36,16 +36,47 @@ private struct ChatPayload: Codable, Sendable, Equatable {
 }
 
 final class PiccoloCallTests: XCTestCase {
-    func testAuthEncodesJSONAndCustomProvider() async throws {
-        let jsonAuth = try PiccoloAuth.identity(["user_id": "alice", "roles": ["speaker"]])
+    func testAuthEncodesTokenJSONProviderAndEncodable() async throws {
+        let stringToken = PiccoloAuth.token("raw-jwt")
+        let stringData = await stringToken.resolve(reason: "join")
+        XCTAssertEqual(String(data: try XCTUnwrap(stringData), encoding: .utf8), "raw-jwt")
+
+        let rawToken = PiccoloAuth.token(Data("byte-jwt".utf8))
+        let rawData = await rawToken.resolve(reason: "join")
+        XCTAssertEqual(String(data: try XCTUnwrap(rawData), encoding: .utf8), "byte-jwt")
+
+        let jsonAuth: PiccoloAuth = .json([
+            "user_id": "alice",
+            "roles": ["speaker"],
+            "level": 2,
+            "pro": true,
+            "note": nil,
+        ])
         let resolved = await jsonAuth.resolve(reason: "join")
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(resolved)) as? [String: Any])
         XCTAssertEqual(obj["user_id"] as? String, "alice")
         XCTAssertEqual(obj["roles"] as? [String], ["speaker"])
+        XCTAssertEqual(obj["level"] as? Int, 2)
+        XCTAssertEqual(obj["pro"] as? Bool, true)
+        XCTAssertTrue(obj["note"] is NSNull)
 
-        let custom = PiccoloAuth.custom { reason in Data("tok-\(reason)".utf8) }
-        let customData = await custom.resolve(reason: "refresh")
-        XCTAssertEqual(String(data: try XCTUnwrap(customData), encoding: .utf8), "tok-refresh")
+        let stringProvider = PiccoloAuth.provider { reason in "str-\(reason)" }
+        let stringProviderData = await stringProvider.resolve(reason: "refresh")
+        XCTAssertEqual(String(data: try XCTUnwrap(stringProviderData), encoding: .utf8), "str-refresh")
+
+        let dataProvider = PiccoloAuth.provider { reason in Data("bin-\(reason)".utf8) }
+        let dataProviderData = await dataProvider.resolve(reason: "refresh")
+        XCTAssertEqual(String(data: try XCTUnwrap(dataProviderData), encoding: .utf8), "bin-refresh")
+
+        struct CustomPayload: Encodable {
+            let user_id: String
+            let roles: [String]
+        }
+        let encodableAuth = try PiccoloAuth.encodable(CustomPayload(user_id: "bob", roles: ["listener"]))
+        let encData = await encodableAuth.resolve(reason: "join")
+        let encObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(encData)) as? [String: Any])
+        XCTAssertEqual(encObj["user_id"] as? String, "bob")
+        XCTAssertEqual(encObj["roles"] as? [String], ["listener"])
     }
 
     func testCallAudioControllerControlsAndEscapeHatch() async throws {

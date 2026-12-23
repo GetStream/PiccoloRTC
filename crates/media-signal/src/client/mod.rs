@@ -789,11 +789,7 @@ impl ClientInner {
             let mut st = lock_mu(&self.mu);
             if st.state == ClientState::Closed {
                 Inner::Stale
-            } else if st
-                .draining
-                .as_ref()
-                .is_some_and(|d| d.lnk.id == link_id)
-            {
+            } else if st.draining.as_ref().is_some_and(|d| d.lnk.id == link_id) {
                 if let Some(d) = st.draining.take() {
                     if let Some(t) = d.timer {
                         t.abort();
@@ -1328,10 +1324,7 @@ impl ClientInner {
             } else {
                 CloseCode::Leave
             };
-            let overlap = self
-                .cfg
-                .handover_overlap
-                .min(Duration::from_millis(500));
+            let overlap = self.cfg.handover_overlap.min(Duration::from_millis(500));
             let use_overlap = handover.is_some()
                 && !overlap.is_zero()
                 && retire_code == CloseCode::Replaced
@@ -1996,9 +1989,7 @@ impl ClientMediaBridge {
             if is_primary && allow_draining {
                 if let Some(d) = st.draining.as_mut() {
                     d.new_rtp_seen = d.new_rtp_seen.saturating_add(1);
-                    if d.new_rtp_seen >= 3
-                        && d.started_at.elapsed() >= Duration::from_millis(40)
-                    {
+                    if d.new_rtp_seen >= 3 && d.started_at.elapsed() >= Duration::from_millis(40) {
                         retire_id = Some(d.lnk.id);
                     }
                 }

@@ -72,7 +72,11 @@ fn eval_clean_lan() {
     let mut jb = JitterBuffer::new(JitterConfig::default());
     let mut arr: Vec<_> = (0..500u64)
         .map(|i| {
-            let p = if i == 499 { end_dtx(pkt(i, i)) } else { pkt(i, i) };
+            let p = if i == 499 {
+                end_dtx(pkt(i, i))
+            } else {
+                pkt(i, i)
+            };
             (p, i * 20)
         })
         .collect();
@@ -88,15 +92,16 @@ fn eval_clean_lan() {
     );
     assert_eq!(jb.target_ms(), 20);
     assert_eq!(played.len(), 500);
-    assert_eq!(
-        (jb.stats.lost, jb.stats.late, jb.stats.resyncs),
-        (0, 0, 0)
-    );
+    assert_eq!((jb.stats.lost, jb.stats.late, jb.stats.resyncs), (0, 0, 0));
 }
 
 #[test]
 fn eval_cellular_jitter_storm_and_smooth_decay() {
-    for seed in [0xA1B2_C3D4_E5F6_0718u64, 0x1234_5678_9ABC_DEF0, 0xFEED_FACE_CAFE_BABE] {
+    for seed in [
+        0xA1B2_C3D4_E5F6_0718u64,
+        0x1234_5678_9ABC_DEF0,
+        0xFEED_FACE_CAFE_BABE,
+    ] {
         let mut rng = Rng(seed);
         let cfg = JitterConfig {
             max_delay_ms: 160,
@@ -147,10 +152,7 @@ fn eval_cellular_jitter_storm_and_smooth_decay() {
         );
         assert!(peak_target >= 80, "seed {seed:#x}: peak {peak_target}ms");
         assert!(loss_pct < 5.0, "seed {seed:#x}: loss {loss_pct:.2}%");
-        assert!(
-            max_drop <= 20,
-            "seed {seed:#x}: cliff drop {max_drop}ms"
-        );
+        assert!(max_drop <= 20, "seed {seed:#x}: cliff drop {max_drop}ms");
         assert!(
             jb.target_ms() <= 40,
             "seed {seed:#x}: did not decay back, final {}ms",
@@ -169,7 +171,11 @@ fn eval_reordering_vs_rare_outliers() {
     let mut arr = Vec::new();
     for i in 0..500u64 {
         let delay = if i > 0 && i % 12 == 0 { 40 } else { 0 };
-        let p = if i == 499 { end_dtx(pkt(i, i)) } else { pkt(i, i) };
+        let p = if i == 499 {
+            end_dtx(pkt(i, i))
+        } else {
+            pkt(i, i)
+        };
         arr.push((p, i * 20 + delay));
     }
     let (avg_freq, _, _, played_freq) = run_trace(&mut jb_freq, &mut arr, 520);
@@ -215,7 +221,11 @@ fn eval_clock_skew_plus_and_minus_300ppm() {
             let media_ms = i as i64 * 20;
             let drift_ms = (media_ms * skew_ppm) / 1_000_000;
             let arrival_ms = (1_000 + media_ms + drift_ms) as u64;
-            let p = if i == 2_999 { end_dtx(pkt(i, i)) } else { pkt(i, i) };
+            let p = if i == 2_999 {
+                end_dtx(pkt(i, i))
+            } else {
+                pkt(i, i)
+            };
             arr.push((p, arrival_ms));
         }
         let (avg, _, level, _) = run_trace(&mut jb, &mut arr, 3_070);
@@ -232,7 +242,10 @@ fn eval_clock_skew_plus_and_minus_300ppm() {
         assert!(level <= 100, "skew {skew_ppm} level {level}ms");
         // Over 60 s at ±300 ppm, physical drift is 18 ms (~1 frame), well within [0, 5].
         let drift_events = jb.stats.trimmed + jb.stats.late_grows;
-        assert!(drift_events <= 5, "skew {skew_ppm} drift_events={drift_events}");
+        assert!(
+            drift_events <= 5,
+            "skew {skew_ppm} drift_events={drift_events}"
+        );
     }
 }
 
@@ -279,8 +292,15 @@ fn eval_gilbert_elliott_burst_loss() {
         jb.stats.lost,
         jb.stats.silence
     );
-    assert!(saw_single_gap_next, "expected Lost with next packet for FEC/DRED");
-    assert_eq!(jb.target_ms(), 20, "packet loss must not inflate jitter target");
+    assert!(
+        saw_single_gap_next,
+        "expected Lost with next packet for FEC/DRED"
+    );
+    assert_eq!(
+        jb.target_ms(),
+        20,
+        "packet loss must not inflate jitter target"
+    );
     assert!(jb.stats.frames >= 800 - dropped - 2);
 }
 
@@ -303,7 +323,11 @@ fn eval_hitless_handover_overlap_and_rtt_shift() {
                 arr.push((pkt(i, i), (base + rtt_shift) as u64));
             }
             if i >= 150 {
-                let p = if i == 299 { end_dtx(pkt(i, i)) } else { pkt(i, i) };
+                let p = if i == 299 {
+                    end_dtx(pkt(i, i))
+                } else {
+                    pkt(i, i)
+                };
                 arr.push((p, (base + rtt_shift) as u64));
             }
         }
@@ -357,7 +381,10 @@ fn eval_plc_merge_reduces_click_energy() {
             .map(|i| {
                 let t = i as f32 / 48_000.0;
                 (1..=5)
-                    .map(|h| 0.25 / h as f32 * sin_approx(2.0 * core::f32::consts::PI * f0 * h as f32 * t))
+                    .map(|h| {
+                        0.25 / h as f32
+                            * sin_approx(2.0 * core::f32::consts::PI * f0 * h as f32 * t)
+                    })
                     .sum()
             })
             .collect()
@@ -387,7 +414,8 @@ fn eval_plc_merge_reduces_click_energy() {
             naive_energy += s * s;
         }
         let ref_energy: f32 = prev.iter().map(|v| v * v).sum::<f32>() / MERGE_OVERLAP as f32;
-        naive_min_rms = naive_min_rms.min((naive_energy / MERGE_OVERLAP as f32 / ref_energy).sqrt());
+        naive_min_rms =
+            naive_min_rms.min((naive_energy / MERGE_OVERLAP as f32 / ref_energy).sqrt());
 
         out.clear();
         let _lag = merge(&prev, &decoded, &mut out);

@@ -17,7 +17,6 @@ interface StatusResp {
   continuity?: { prewarms_completed: number; migrations_completed: number; uplink_dups_deduped: number };
 }
 type LogCat = "lifecycle" | "state" | "events" | "errors";
-type RoleMode = "speaker" | "listener";
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const dec = new TextDecoder();
@@ -43,7 +42,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 const stateDot = $("state-dot"), connPill = $("conn-pill"), continuityPill = $("continuity-pill");
-const nameInput = $<HTMLInputElement>("name-input"), joinBtn = $<HTMLButtonElement>("join-btn");
+const nameInput = $<HTMLInputElement>("name-input"), listenOnlyBtn = $<HTMLButtonElement>("listen-only-btn"), joinBtn = $<HTMLButtonElement>("join-btn");
 const speakerBtn = $<HTMLButtonElement>("speaker-btn"), micBtn = $<HTMLButtonElement>("mic-btn");
 const micLabel = $("mic-label"), txDot = $("tx-dot"), toneBtn = $<HTMLButtonElement>("tone-btn");
 const muteBtn = $<HTMLButtonElement>("mute-btn"), netSwitchBtn = $<HTMLButtonElement>("net-switch-btn");
@@ -56,7 +55,7 @@ const timeline = $("timeline"), logCount = $("log-count");
 nameInput.value = `Web #${tabId}`;
 
 let call: PiccoloCall | undefined, status: StatusResp | undefined;
-let uiState = "idle", roleMode: RoleMode = "speaker", speakerOn = true, micPending = false;
+let uiState = "idle", listenOnly = false, speakerOn = true, micPending = false;
 let logTotal = 0, activeFilter = "all", txPct = 0, unloaded = false;
 const openMenus = new Set<string>();
 const liveTelemetry = new Map<number, { is_speaking: boolean; audio_level: number; conn_quality: number }>();
@@ -97,7 +96,9 @@ function syncUI(): void {
   joinBtn.textContent = on ? "Leave" : "Join Call";
   joinBtn.className = on ? "danger" : "primary";
   nameInput.disabled = on;
-  document.querySelectorAll<HTMLButtonElement>(".role-btn").forEach((b) => { b.disabled = on; b.classList.toggle("active", b.dataset.role === roleMode); });
+  listenOnlyBtn.disabled = on;
+  listenOnlyBtn.classList.toggle("active", listenOnly);
+  listenOnlyBtn.setAttribute("aria-pressed", String(listenOnly));
 
   speakerBtn.classList.toggle("active", speakerOn);
   speakerBtn.setAttribute("aria-pressed", String(speakerOn));
@@ -248,7 +249,7 @@ async function joinCall(): Promise<void> {
     url: firstWss,
     transformUrl: bridgeUrl,
     callCid: status?.call_cid ?? "default:piccolo-showcase",
-    auth: { user_id: `web-${tabId}`, name: displayName, ...(roleMode === "speaker" ? { roles: ["speaker"] } : {}) },
+    auth: { user_id: `web-${tabId}`, name: displayName, ...(listenOnly ? { roles: ["listener"] } : {}) },
     audio: { speaker: speakerOn, dtx: true },
   });
   call = cur;
@@ -310,9 +311,9 @@ async function joinCall(): Promise<void> {
   }
 }
 
-document.querySelectorAll<HTMLButtonElement>(".role-btn").forEach((b) => b.addEventListener("click", () => {
-  if (!active()) { roleMode = b.dataset.role === "listener" ? "listener" : "speaker"; syncUI(); }
-}));
+listenOnlyBtn.addEventListener("click", () => {
+  if (!active()) { listenOnly = !listenOnly; syncUI(); }
+});
 document.addEventListener("click", (e) => { if (!(e.target instanceof Element) || !e.target.closest(".p-menu")) closeAllMenus(); });
 joinBtn.addEventListener("click", () => {
   if (active()) { const old = resetLocal("idle"); log("lifecycle", "leave", "Left call"); if (old) void old.leave().then(() => old.close()).finally(() => void refreshStatus()); }

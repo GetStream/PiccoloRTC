@@ -211,7 +211,11 @@ fn set_sink_slot(slot: &Arc<Mutex<SinkSlot>>, sink: Option<Arc<dyn MediaSink>>, 
             }
             VecDeque::new()
         };
-        (core::mem::replace(&mut guard.sink, sink), buffered_uni, deliver_to)
+        (
+            core::mem::replace(&mut guard.sink, sink),
+            buffered_uni,
+            deliver_to,
+        )
     };
     drop(prev);
     if let Some(s) = deliver_to {

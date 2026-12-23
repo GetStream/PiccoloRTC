@@ -49,14 +49,12 @@ struct ContentView: View {
             TextField("Display name", text: $vm.displayName)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
-            Picker("Role", selection: $vm.roleMode) {
-                ForEach(RoleChoice.allCases) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented)
             Picker("Transport", selection: $vm.transportMode) {
                 ForEach(TransportChoice.allCases) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
+            Toggle("Join listen-only (test Raise Hand)", isOn: $vm.listenOnly)
+                .font(.caption)
             Button {
                 Task { await vm.joinCall() }
             } label: {

@@ -292,7 +292,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 		sessionID: sid, participantID: h.nextParticipantID, userID: userID, name: name,
 		roles: roles, custom: custom, joinedAtOffset: joinedOffset,
 		nodeID: node.id, transport: ac.transport, generation: att.Generation,
-		canPublishAudio: userID == "aria" || slices.Contains(roles, "host") || slices.Contains(roles, "speaker"), inbound: make(map[uint32]*piccolopb.InboundTrack), conn: ac,
+		canPublishAudio: !slices.Contains(roles, "listener"), inbound: make(map[uint32]*piccolopb.InboundTrack), conn: ac,
 	}
 	sess.resumeToken = h.issueResumeToken(sid)
 	h.sessions[sid] = sess

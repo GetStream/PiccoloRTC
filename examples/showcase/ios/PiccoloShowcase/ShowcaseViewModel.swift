@@ -9,7 +9,7 @@ import SwiftUI
 final class ShowcaseViewModel {
     var controlURL = "http://127.0.0.1:14545"
     var displayName = "iOS Showcase"
-    var roleMode: RoleChoice = .speaker
+    var listenOnly = false
     var transportMode: TransportChoice = .auto
     var migrateVia: TransportChoice = .quic
 
@@ -143,15 +143,15 @@ final class ShowcaseViewModel {
         let first = nodes.first { $0.id == "sfu-a" } ?? nodes.first
         let target = (transportMode == .wss ? first?.wssUrl : first?.addr)?.nonEmpty ?? first?.wssUrl ?? "127.0.0.1:14543"
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "iOS Showcase"
-        var identity: [String: Any] = ["user_id": "ios-user", "name": name]
-        if roleMode == .speaker { identity["roles"] = ["speaker"] }
+        var identity: [String: PiccoloJSON] = ["user_id": "ios-user", "name": .string(name)]
+        if listenOnly { identity["roles"] = ["listener"] }
         do {
             let c = try PiccoloCall(config: .init(
                 options: ClientOptions(
                     transportMode: transportMode.sdkMode, includeMetadata: true, e2ee: false,
                     allowCrossHostMigrate: true, codecs: [.opus], requireMediaCapable: false, pinnedAnchor: cert
                 ),
-                auth: try .identity(identity),
+                auth: .json(identity),
                 audio: .init(dtx: true, startMuted: false, speakerEnabled: isSpeakerOn),
                 autoSubscribe: .all,
                 statsInterval: .seconds(1),

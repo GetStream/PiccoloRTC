@@ -102,8 +102,8 @@ class DeviceAudio @JvmOverloads constructor(
     private val retiredRuns = mutableListOf<RunState>()
     private var previousMode = AudioManager.MODE_NORMAL
     private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = routeChanged()
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = routeChanged()
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = routeChanged()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = routeChanged()
     }
 
     companion object {

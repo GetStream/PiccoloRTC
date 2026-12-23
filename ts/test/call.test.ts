@@ -231,12 +231,16 @@ class FakeLink implements TransportLink {
 }
 
 describe("PiccoloCall", () => {
-  it("encodes auth JSON objects, strings, and callbacks", async () => {
+  it("encodes auth JSON objects, strings, bytes, and async providers", async () => {
     const ac = new AbortController();
     const objBytes = await normalizeAuth({ user_id: "u1", roles: ["speaker"] })(ac.signal);
     assert.deepEqual(JSON.parse(new TextDecoder().decode(objBytes)), { user_id: "u1", roles: ["speaker"] });
     assert.equal(await normalizeAuth("jwt-token")(ac.signal), "jwt-token");
-    assert.equal(await normalizeAuth(() => "dyn")(ac.signal), "dyn");
+    const raw = new Uint8Array([1, 2, 3]);
+    assert.equal(await normalizeAuth(raw)(ac.signal), raw);
+    assert.equal(await normalizeAuth(async () => "dyn")(ac.signal), "dyn");
+    const dynObjBytes = await normalizeAuth(async () => ({ user_id: "u2", roles: ["listener"] }))(ac.signal);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(dynObjBytes)), { user_id: "u2", roles: ["listener"] });
   });
 
   it("applies transformUrl in WebSocketConnector for initial and migrate targets", async () => {

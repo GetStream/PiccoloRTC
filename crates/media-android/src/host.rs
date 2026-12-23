@@ -6618,9 +6618,16 @@ mod tests {
                     i as u64 * 20,
                 );
             }
-            assert_eq!(audio.rx_tracks.len(), 1, "must keep single logical track decoder");
+            assert_eq!(
+                audio.rx_tracks.len(),
+                1,
+                "must keep single logical track decoder"
+            );
             let tr = audio.rx_tracks.get(&0x1111).unwrap();
-            assert_eq!(tr.source_epoch, epoch_before, "source_epoch must remain unchanged across hitless handover");
+            assert_eq!(
+                tr.source_epoch, epoch_before,
+                "source_epoch must remain unchanged across hitless handover"
+            );
 
             // Interleave a late gen=1 draining packet AFTER sfu-b snapshot replaced sfu-a:
             // decoder must survive and active binding metadata must not rewind to pid=2.
@@ -6641,8 +6648,14 @@ mod tests {
             assert_eq!(audio.rx_tracks.len(), 1);
             let tr_after = audio.rx_tracks.get(&0x1111).unwrap();
             assert_eq!(tr_after.source_epoch, epoch_before);
-            assert_eq!(tr_after.participant_id, 9, "late draining packet must not rewind participant_id");
-            assert_eq!(tr_after.receiver_id, 42, "late draining packet must not rewind receiver_id");
+            assert_eq!(
+                tr_after.participant_id, 9,
+                "late draining packet must not rewind participant_id"
+            );
+            assert_eq!(
+                tr_after.receiver_id, 42,
+                "late draining packet must not rewind receiver_id"
+            );
 
             for tick in 0u64..6 {
                 let _ = audio.render_frame(40 + tick * 20);
@@ -6656,7 +6669,8 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_resets_decoder_on_different_session_same_track_id_and_draining_ignores_new_pause() {
+    fn reconcile_resets_decoder_on_different_session_same_track_id_and_draining_ignores_new_pause()
+    {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -6668,7 +6682,8 @@ mod tests {
             let mut audio =
                 AudioPipeline::new(dec, 1001, true, blocked, Arc::new(AtomicU64::new(0)));
             let conn = Arc::new(TunnelMockConnector::new("ws"));
-            let mut cfg = SigClientConfig::new("wss://sfu-a.example:4433", "default:rebind", conn.clone());
+            let mut cfg =
+                SigClientConfig::new("wss://sfu-a.example:4433", "default:rebind", conn.clone());
             cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
             cfg.handover_overlap = Duration::from_millis(400);
             let client = SigClient::new(cfg);
@@ -6704,7 +6719,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                ..Default::default()
             }));
             srv1.send_event(&SfuEvent::CallState(CallState {
                 epoch: 1,
@@ -6741,7 +6755,10 @@ mod tests {
             join.await.unwrap().unwrap();
             let dl = Instant::now() + Duration::from_secs(2);
             while client.snapshot().participants.len() != 1 {
-                assert!(Instant::now() < dl, "timed out waiting for initial snapshot");
+                assert!(
+                    Instant::now() < dl,
+                    "timed out waiting for initial snapshot"
+                );
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
 
@@ -6801,7 +6818,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                ..Default::default()
             }));
             let dl = Instant::now() + Duration::from_secs(2);
             while client.generation() != 2 {
@@ -6955,7 +6971,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                ..Default::default()
             }));
             srv1.send_event(&SfuEvent::CallState(CallState {
                 epoch: 1,
@@ -7051,7 +7066,6 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                ..Default::default()
             }));
             let dl = Instant::now() + Duration::from_secs(2);
             while client.generation() != 2 {

@@ -238,12 +238,19 @@ func (p *testPeer) lastRTPPacket() []byte {
 }
 
 func joinTestPeer(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTransport string) *testPeer {
+	return joinTestPeerWithRoles(t, env, userID, name, nodeID, preferTransport, nil)
+}
+
+func joinTestPeerWithRoles(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTransport string, roles []string) *testPeer {
 	t.Helper()
-	tok, _ := json.Marshal(map[string]any{
+	identity := map[string]any{
 		"user_id": userID,
 		"name":    name,
-		"roles":   []string{"participant"},
-	})
+	}
+	if len(roles) > 0 {
+		identity["roles"] = roles
+	}
+	tok, _ := json.Marshal(identity)
 	conn := &hintedConnector{tlsCfg: env.ca.ClientTLSConfig("localhost")}
 	conn.SetPreferred(preferTransport)
 	peer := &testPeer{connector: conn}
@@ -523,12 +530,12 @@ func TestShowcaseModeration(t *testing.T) {
 
 func TestShowcasePermissionsQualityEventsAndQST1(t *testing.T) {
 	env := startShowcaseEnv(t)
-	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+	alice := joinTestPeerWithRoles(t, env, "alice", "Alice", "sfu-a", "quic", []string{"listener"})
 
-	// Non-aria peer starts with can_publish_audio = false.
+	// Explicit listener peer starts with can_publish_audio = false.
 	s, ok := findSession(env.getStatus(t), alice.sessionID())
 	if !ok || s.CanPublishAudio {
-		t.Fatalf("expected non-aria peer to start with can_publish_audio=false, got %+v", s)
+		t.Fatalf("expected listener peer to start with can_publish_audio=false, got %+v", s)
 	}
 
 	// 1. Permission request -> pending_permissions -> approve -> can_publish_audio=true + permission.granted.
@@ -566,8 +573,8 @@ func TestShowcasePermissionsQualityEventsAndQST1(t *testing.T) {
 		return granted && evOK
 	})
 
-	// 1b. Permission deny flow on a second peer.
-	bob := joinTestPeer(t, env, "bob", "Bob", "sfu-b", "tcp")
+	// 1b. Permission deny flow on a second listener peer.
+	bob := joinTestPeerWithRoles(t, env, "bob", "Bob", "sfu-b", "tcp", []string{"listener"})
 	if err := bob.client.SendEvent(ctx, "permission.request", []byte(`{"reason":"Test deny"}`)); err != nil {
 		t.Fatalf("bob SendEvent permission.request: %v", err)
 	}

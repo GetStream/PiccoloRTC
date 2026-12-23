@@ -1190,11 +1190,10 @@ impl SignalEngine {
         }
         // Process frames one by one so a later decode error never discards earlier valid events.
         loop {
-            let is_attached_media = self
-                .primary
-                .as_ref()
-                .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams())
-                || self
+            let is_attached_media =
+                self.primary.as_ref().is_some_and(|p| {
+                    p.id == link_id && p.attached && !p.transport.uses_datagrams()
+                }) || self
                     .draining
                     .as_ref()
                     .is_some_and(|d| d.link.id == link_id && !d.link.transport.uses_datagrams());
@@ -4449,9 +4448,9 @@ mod tests {
             .all(|c| !matches!(c, EngineCommand::CloseLink { .. })));
         eng.poll_timers(90);
         let cmds = eng.drain_commands();
-        assert!(cmds.iter().any(
-            |c| matches!(c, EngineCommand::SendStream { link_id, .. } if *link_id == p_id)
-        ));
+        assert!(cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::SendStream { link_id, .. } if *link_id == p_id)));
         assert!(cmds
             .iter()
             .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
@@ -4546,10 +4545,14 @@ mod tests {
         let _ = eng.drain_commands();
 
         // Draining route MUST resolve custom PT 105, RED PT 106, and ScreenShareAudio.
-        let r_prim = eng.resolve_ssrc_media(0x3333, 105).expect("custom PT must resolve");
+        let r_prim = eng
+            .resolve_ssrc_media(0x3333, 105)
+            .expect("custom PT must resolve");
         assert_eq!(r_prim.track_type, TrackType::ScreenShareAudio);
         assert!(!r_prim.is_red);
-        let r_red = eng.resolve_ssrc_media(0x3333, 106).expect("RED PT must resolve");
+        let r_red = eng
+            .resolve_ssrc_media(0x3333, 106)
+            .expect("RED PT must resolve");
         assert_eq!(r_red.track_type, TrackType::ScreenShareAudio);
         assert!(r_red.is_red);
 

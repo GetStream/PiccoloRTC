@@ -490,12 +490,12 @@ object PiccoloJniTest {
 
         // 13. PiccoloCall high-level wrapper: auth encoding, speaker mute/route, grants, remote mute, JSON events.
         test("piccolo_call_wrapper_and_audio_driver") {
-            val jsonAuth = PiccoloAuth.Json(mapOf("user_id" to "droid", "roles" to listOf("speaker")))
+            val jsonAuth = PiccoloAuth.json("user_id" to "droid", "roles" to listOf("speaker"))
             val parsedAuth = org.json.JSONObject(jsonAuth.resolveInitial()!!)
             checkEq("droid", parsedAuth.optString("user_id"), "auth user_id")
             checkEq("speaker", parsedAuth.optJSONArray("roles")?.optString(0), "auth role")
-            checkEq("dyn-tok", PiccoloAuth.Dynamic { "dyn-tok" }.resolveInitial(), "dynamic auth")
-            checkEq("raw-tok", PiccoloAuth.Token("raw-tok").resolveInitial(), "token auth")
+            checkEq("dyn-tok", PiccoloAuth.provider { "dyn-tok" }.resolveInitial(), "provider auth")
+            checkEq("raw-tok", PiccoloAuth.token("raw-tok").resolveInitial(), "token auth")
 
             var started = 0
             var stopped = 0

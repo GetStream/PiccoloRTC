@@ -58,11 +58,9 @@ export interface NetworkWatcherLike {
   stop(): void;
 }
 
-export type AuthInput =
-  | string
-  | Uint8Array
-  | Record<string, unknown>
-  | TokenProvider;
+export type AuthValue = string | Uint8Array | Record<string, unknown>;
+export type AuthProvider = (signal: AbortSignal) => AuthValue | Promise<AuthValue>;
+export type AuthInput = AuthValue | AuthProvider;
 
 export type CustomEventPayload = Uint8Array | string | object;
 
@@ -92,10 +90,16 @@ export interface PiccoloCallConfig extends Omit<PiccoloPeerConfig, "tokens"> {
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder();
 
+function encodeAuthValue(value: AuthValue): string | Uint8Array {
+  if (typeof value === "string" || value instanceof Uint8Array) return value;
+  return textEnc.encode(JSON.stringify(value));
+}
+
 export function normalizeAuth(auth: AuthInput): TokenProvider {
-  if (typeof auth === "function") return auth;
-  if (typeof auth === "string" || auth instanceof Uint8Array) return () => auth;
-  const encoded = textEnc.encode(JSON.stringify(auth));
+  if (typeof auth === "function") {
+    return async (signal) => encodeAuthValue(await auth(signal));
+  }
+  const encoded = encodeAuthValue(auth);
   return () => encoded;
 }
 

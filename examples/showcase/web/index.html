@@ -16,10 +16,7 @@
       </div>
       <div class="join-bar">
         <input id="name-input" type="text" placeholder="Display name" aria-label="Display name" />
-        <div class="segmented" id="role-toggle" role="group" aria-label="Join role">
-          <button class="role-btn active" data-role="speaker" type="button">Speaker</button>
-          <button class="role-btn" data-role="listener" type="button">Listener</button>
-        </div>
+        <button id="listen-only-btn" class="dock-btn" type="button" aria-pressed="false" title="Join without mic publish grant to test Raise Hand / Approve">Listen-only</button>
         <button id="join-btn" class="primary" type="button">Join Call</button>
       </div>
     </header>
@@ -77,7 +74,7 @@
             <span class="pill aria mono" id="reaction-echo" hidden></span>
           </div>
           <div id="chat-feed" class="chat-feed" aria-live="polite">
-            <div class="empty">Join as Speaker to talk, or chat with Aria &amp; iOS.</div>
+            <div class="empty">Join to talk, listen, or chat with Aria &amp; iOS.</div>
           </div>
           <form id="chat-form" class="chat-form">
             <input id="chat-input" type="text" placeholder="Message Aria &amp; peers…" aria-label="Message Aria" disabled />
