@@ -23,9 +23,10 @@ const (
 
 	MinRTP             = 12
 	MaxRTPDatagram     = 1400
-	DefaultPayloadType = 96
+	DefaultPayloadType = 111
 	REDPayloadType     = 63
-	RTXPayloadType     = 97
+	RTXPayloadType     = 112
+	DefaultOpusFmtp    = "minptime=10;useinbandfec=1"
 
 	StatsVersion        = 1
 	StatsFlagFinal      = 1 << 0
@@ -174,6 +175,84 @@ func PackREDInto(
 	dst[MinRTP+4] = primaryPT
 	n := copy(dst[MinRTP+5:], prevPayload)
 	copy(dst[MinRTP+5+n:], currPayload)
+	return dst, true
+}
+
+// REDBlock holds one previous primary frame for PackREDMultiInto.
+type REDBlock struct {
+	TS      uint32
+	Payload []byte
+}
+
+// PackREDMultiInto encodes currPayload with up to 3 consecutive redundant previous frames
+// (ordered oldest-first: n-k .. n-1) using RFC 2198 RED into dst (zero-alloc when cap(dst)
+// is sufficient). Drops any oldest prefix that violates RFC 2198 14-bit timestamp offset
+// (< 16384), 10-bit length (1..1023), or MaxRTPDatagram.
+func PackREDMultiInto(
+	dst []byte,
+	redPT, primaryPT uint8,
+	marker bool,
+	seq uint16,
+	ts, ssrc uint32,
+	prev []REDBlock,
+	currPayload []byte,
+) ([]byte, bool) {
+	if redPT > 0x7f || primaryPT > 0x7f || len(currPayload) == 0 {
+		return nil, false
+	}
+	const maxRedundant = 3
+	start := 0
+	if len(prev) > maxRedundant {
+		start = len(prev) - maxRedundant
+	}
+	for i := start; i < len(prev); i++ {
+		if len(prev[i].Payload) == 0 || len(prev[i].Payload) > 1023 || (ts-prev[i].TS) >= 16384 {
+			start = i + 1
+		}
+	}
+	chosen := prev[start:]
+	var total int
+	for {
+		dataLen := 0
+		for _, b := range chosen {
+			dataLen += len(b.Payload)
+		}
+		total = MinRTP + 4*len(chosen) + 1 + dataLen + len(currPayload)
+		if total <= MaxRTPDatagram {
+			break
+		}
+		if len(chosen) == 0 {
+			return nil, false
+		}
+		chosen = chosen[1:]
+	}
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	dst[0] = 0x80
+	if marker {
+		dst[1] = 0x80 | redPT
+	} else {
+		dst[1] = redPT
+	}
+	binary.BigEndian.PutUint16(dst[2:4], seq)
+	binary.BigEndian.PutUint32(dst[4:8], ts)
+	binary.BigEndian.PutUint32(dst[8:12], ssrc)
+	pos := MinRTP
+	for _, b := range chosen {
+		offset := ts - b.TS
+		hdr := (uint32(0x80|primaryPT) << 24) | ((offset & 0x3fff) << 10) | uint32(len(b.Payload)&0x3ff)
+		binary.BigEndian.PutUint32(dst[pos:pos+4], hdr)
+		pos += 4
+	}
+	dst[pos] = primaryPT
+	pos++
+	for _, b := range chosen {
+		pos += copy(dst[pos:], b.Payload)
+	}
+	copy(dst[pos:], currPayload)
 	return dst, true
 }
 

@@ -352,7 +352,7 @@ public struct TrackSpec: Sendable, Equatable {
         muted: Bool = false,
         paused: Bool = false,
         codec: CodecId = .opus,
-        payloadType: UInt32 = 96,
+        payloadType: UInt32 = UInt32(AudioEngine.defaultPayloadType),
         rtxPayloadType: UInt32 = 0,
         redPayloadType: UInt32 = 0,
         clockRate: UInt32 = 48_000,
@@ -360,7 +360,7 @@ public struct TrackSpec: Sendable, Equatable {
         dtx: Bool = false,
         ssrc: UInt32 = 0,
         rtxSSRC: UInt32 = 0,
-        fmtp: String? = "minptime=10",
+        fmtp: String? = AudioEngine.defaultOpusFmtp,
         rid: String? = nil
     ) {
         self.trackID = trackID

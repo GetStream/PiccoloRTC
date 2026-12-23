@@ -1,6 +1,6 @@
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
 import {
-  packRedPacket,
+  packRedMultiPacket,
   packRtxPacket,
   parseNacks,
   parseRtpPacket,
@@ -13,6 +13,7 @@ import {
   CodecId,
   DEFAULT_OPUS_CHANNELS,
   DEFAULT_OPUS_CLOCK_RATE,
+  DEFAULT_OPUS_FMTP,
   DEFAULT_OPUS_PAYLOAD_TYPE,
   TrackType,
   type AttachedInfo,
@@ -51,9 +52,9 @@ export interface PublishAudioOptions {
   muted?: boolean;
   payloadType?: number;
   ssrc?: number;
-  /** Enable RFC 2198 RED PT 63 (1 redundant frame) over WebTransport/QUIC (default `true`). */
+  /** Enable RFC 2198 RED PT 63 (2 redundant frames, matching WebRTC) over WebTransport/QUIC (default `true`). */
   red?: boolean;
-  /** Enable separate-SSRC RFC 4588 RTX PT 97 retransmission (default `true`). */
+  /** Enable separate-SSRC RFC 4588 RTX PT 112 retransmission (default `true`). */
   rtx?: boolean;
   redPayloadType?: number;
   rtxPayloadType?: number;
@@ -99,7 +100,8 @@ export class PiccoloPeer {
   private rtxSsrc = 0;
   private rtxSeq = 0;
   private readonly rtxHistory = new RtxHistory();
-  private prevOpus: { ts: number; payload: Uint8Array } | undefined;
+  private prev2Opus: { seq: number; ts: number; payload: Uint8Array } | undefined;
+  private prev1Opus: { seq: number; ts: number; payload: Uint8Array } | undefined;
   private _grants: CallGrants | undefined;
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   private statsSeq = 0;
@@ -246,7 +248,8 @@ export class PiccoloPeer {
     if (ssrc !== this.packetizer.ssrc || pt !== this.packetizer.payloadType) {
       this.packetizer = new RtpAudioPacketizer({ ssrc, payloadType: pt });
       this.rtxHistory.clear();
-      this.prevOpus = undefined;
+      this.prev2Opus = undefined;
+      this.prev1Opus = undefined;
     }
     const red = options?.red ?? true;
     const rtx = options?.rtx ?? true;
@@ -283,6 +286,7 @@ export class PiccoloPeer {
           rtxPayloadType: rtxPt,
           clockRate: this.clockRate,
           channels: this.channels,
+          fmtp: DEFAULT_OPUS_FMTP,
           ...(options?.dtx !== undefined ? { dtx: options.dtx } : {}),
         },
       ],
@@ -296,14 +300,16 @@ export class PiccoloPeer {
   async unpublishAudio(): Promise<void> {
     this.publishedTrack = undefined;
     this.rtxHistory.clear();
-    this.prevOpus = undefined;
+    this.prev2Opus = undefined;
+    this.prev1Opus = undefined;
     await this.client.publish([]);
   }
 
   async setMuted(muted: boolean): Promise<void> {
     this.muted = muted;
     if (muted) {
-      this.prevOpus = undefined;
+      this.prev2Opus = undefined;
+      this.prev1Opus = undefined;
     }
     if (this.publishedTrack) {
       this.publishedTrack = { ...this.publishedTrack, muted };
@@ -320,23 +326,39 @@ export class PiccoloPeer {
     this.rtxHistory.store(seq, ts, marker, opusPayload);
 
     let outPkt = primaryPkt;
-    if (this.redEnabled && this.client.usesDatagrams && this.prevOpus) {
-      const redPkt = packRedPacket({
-        redPt: this.redPayloadType || RED_PAYLOAD_TYPE,
-        primaryPt: this.packetizer.payloadType,
-        marker,
-        seq,
-        ts,
-        ssrc: this.packetizer.ssrc,
-        prevTs: this.prevOpus.ts,
-        prevPayload: this.prevOpus.payload,
-        currPayload: opusPayload,
-      });
-      if (redPkt) {
-        outPkt = redPkt;
+    if (this.redEnabled && this.client.usesDatagrams && this.prev1Opus) {
+      if (seq === ((this.prev1Opus.seq + 1) & 0xffff)) {
+        const prev: Array<{ ts: number; payload: Uint8Array }> = [];
+        if (this.prev2Opus && this.prev1Opus.seq === ((this.prev2Opus.seq + 1) & 0xffff)) {
+          prev.push({ ts: this.prev2Opus.ts, payload: this.prev2Opus.payload });
+        }
+        prev.push({ ts: this.prev1Opus.ts, payload: this.prev1Opus.payload });
+        const redPkt = packRedMultiPacket({
+          redPt: this.redPayloadType || RED_PAYLOAD_TYPE,
+          primaryPt: this.packetizer.payloadType,
+          marker,
+          seq,
+          ts,
+          ssrc: this.packetizer.ssrc,
+          prev,
+          currPayload: opusPayload,
+        });
+        if (redPkt) {
+          outPkt = redPkt;
+        }
       }
     }
-    this.prevOpus = opusPayload.length > 0 ? { ts, payload: opusPayload.slice() } : undefined;
+    if (opusPayload.length > 0) {
+      if (this.prev1Opus && seq === ((this.prev1Opus.seq + 1) & 0xffff)) {
+        this.prev2Opus = this.prev1Opus;
+      } else {
+        this.prev2Opus = undefined;
+      }
+      this.prev1Opus = { seq, ts, payload: opusPayload.slice() };
+    } else {
+      this.prev2Opus = undefined;
+      this.prev1Opus = undefined;
+    }
 
     const ok = this.client.sendRTP(outPkt);
     if (!ok) this.health.uplinkDrops++;
@@ -345,6 +367,10 @@ export class PiccoloPeer {
 
   recordRxStats(stats: TrackRxStats): void {
     this.rxStats.set(stats.trackId, { ...stats });
+  }
+
+  removeRxStats(trackId: number): void {
+    this.rxStats.delete(trackId);
   }
 
   recordAudioHealth(health: Partial<AudioHealthStats>): void {
@@ -410,7 +436,8 @@ export class PiccoloPeer {
     }
     this.seqDedup.clear();
     this.rtxHistory.clear();
-    this.prevOpus = undefined;
+    this.prev2Opus = undefined;
+    this.prev1Opus = undefined;
     await this.client.leave(finalReport);
   }
 
@@ -418,7 +445,8 @@ export class PiccoloPeer {
     this.stopStatsLoop();
     this.seqDedup.clear();
     this.rtxHistory.clear();
-    this.prevOpus = undefined;
+    this.prev2Opus = undefined;
+    this.prev1Opus = undefined;
     this.client.close();
   }
 

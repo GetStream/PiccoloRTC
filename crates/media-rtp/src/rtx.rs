@@ -39,8 +39,24 @@ pub struct RedBlocks<'a> {
     pub header: RtpHeader,
     /// Most recent redundant block (`n-1`), if present.
     pub redundant: Option<RedBlock<'a>>,
+    /// All parsed redundant blocks ordered oldest-first (`n-count .. n-1`).
+    pub redundant_blocks: [Option<RedBlock<'a>>; RED_MAX_REDUNDANT_BLOCKS],
+    /// Number of valid entries at the front of `redundant_blocks`.
+    pub redundant_count: usize,
     /// Primary block (`n`).
     pub primary: RedBlock<'a>,
+}
+
+impl<'a> RedBlocks<'a> {
+    /// Yields `(seq_back_offset, block)` ordered oldest-first:
+    /// e.g. for 2 redundant blocks, yields `(2, n-2)` then `(1, n-1)`.
+    pub fn redundant_blocks(&self) -> impl Iterator<Item = (u16, RedBlock<'a>)> + '_ {
+        let count = self.redundant_count;
+        self.redundant_blocks[..count]
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, b)| b.map(|blk| ((count - i) as u16, blk)))
+    }
 }
 
 /// Serialize an RFC 4588 RTX packet (`[12B RTP header][2B BE OSN][orig_payload]`) into `out`.
@@ -150,11 +166,85 @@ pub fn pack_red_into(
     Some(total)
 }
 
+/// Serialize an RFC 2198 RED packet carrying up to `RED_MAX_REDUNDANT_BLOCKS`
+/// consecutive redundant frames ordered oldest-first (`(ts_{n-k}, p_{n-k}), ..., (ts_{n-1}, p_{n-1})`)
+/// followed by primary `curr`.
+///
+/// If an older prefix violates the 14-bit timestamp offset (`< 16384`), 10-bit length
+/// (`1..=1023`), or `out.len()`, the oldest offending prefix is dropped so newer
+/// consecutive redundant frames are still preserved.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_red_multi_into(
+    red_pt: u8,
+    primary_pt: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    prev: &[(u32, &[u8])],
+    curr: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if red_pt > 0x7f || primary_pt > 0x7f || curr.is_empty() {
+        return None;
+    }
+    // Keep at most the most recent RED_MAX_REDUNDANT_BLOCKS consecutive frames.
+    let mut start = prev.len().saturating_sub(RED_MAX_REDUNDANT_BLOCKS);
+    // Drop any frame (and everything older than it) that violates RFC 2198 bounds so
+    // the remaining tail stays strictly consecutive immediately before `seq`.
+    for (i, &(pts, payload)) in prev[start..].iter().enumerate() {
+        let offset = ts.wrapping_sub(pts);
+        if payload.is_empty() || payload.len() > RED_MAX_BLOCK_LEN || offset >= RED_MAX_TS_OFFSET {
+            start = start + i + 1;
+        }
+    }
+    let mut chosen = &prev[start..];
+    let total = loop {
+        let red_hdr_len = 4 * chosen.len() + 1;
+        let red_data_len: usize = chosen.iter().map(|(_, p)| p.len()).sum();
+        let needed = RTP_FIXED_HEADER_LEN
+            .checked_add(red_hdr_len)
+            .and_then(|v| v.checked_add(red_data_len))
+            .and_then(|v| v.checked_add(curr.len()));
+        match needed {
+            Some(n) if n <= out.len() => break n,
+            _ if !chosen.is_empty() => chosen = &chosen[1..],
+            _ => return None,
+        }
+    };
+
+    out[0] = RTP_VERSION << 6;
+    out[1] = (u8::from(marker) << 7) | red_pt;
+    out[2..4].copy_from_slice(&seq.to_be_bytes());
+    out[4..8].copy_from_slice(&ts.to_be_bytes());
+    out[8..12].copy_from_slice(&ssrc.to_be_bytes());
+
+    let mut pos = RTP_FIXED_HEADER_LEN;
+    for &(pts, payload) in chosen {
+        let offset = ts.wrapping_sub(pts);
+        let len = payload.len();
+        out[pos] = 0x80 | primary_pt;
+        out[pos + 1] = (offset >> 6) as u8;
+        out[pos + 2] = (((offset & 0x3f) as u8) << 2) | ((len >> 8) as u8 & 0x03);
+        out[pos + 3] = (len & 0xff) as u8;
+        pos += 4;
+    }
+    out[pos] = primary_pt;
+    pos += 1;
+    for &(_, payload) in chosen {
+        let end = pos + payload.len();
+        out[pos..end].copy_from_slice(payload);
+        pos = end;
+    }
+    out[pos..total].copy_from_slice(curr);
+    Some(total)
+}
+
 /// Parse an RFC 2198 RED packet supporting 0..=3 redundant blocks.
 ///
-/// When more than one redundant block is present (ordered oldest-first per RFC 2198),
-/// older blocks are skipped and the most recent redundant block is returned alongside the
-/// primary block. Rejects truncated packets, >3 redundant blocks, or empty block payloads.
+/// Returns all redundant blocks ordered oldest-first in `redundant_blocks[..redundant_count]`,
+/// and also populates `redundant` with the most recent redundant block (`n-1`).
+/// Rejects truncated packets, >3 redundant blocks, or empty block payloads.
 pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
     let parsed = RtpPacket::parse(pkt).ok()?;
     let body = parsed.payload;
@@ -196,17 +286,20 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
 
     let mut data_pos = hdr_pos;
     let mut redundant = None;
+    let mut redundant_blocks = [None; RED_MAX_REDUNDANT_BLOCKS];
     for (i, &(pt, ts_offset, block_len)) in hdrs[..red_count].iter().enumerate() {
         let end = data_pos.checked_add(block_len)?;
         if end > body.len() {
             return None;
         }
+        let blk = RedBlock {
+            payload_type: pt,
+            ts_offset,
+            payload: &body[data_pos..end],
+        };
+        redundant_blocks[i] = Some(blk);
         if i + 1 == red_count {
-            redundant = Some(RedBlock {
-                payload_type: pt,
-                ts_offset,
-                payload: &body[data_pos..end],
-            });
+            redundant = Some(blk);
         }
         data_pos = end;
     }
@@ -219,6 +312,8 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
     Some(RedBlocks {
         header: parsed.header,
         redundant,
+        redundant_blocks,
+        redundant_count: red_count,
         primary: RedBlock {
             payload_type: primary_pt,
             ts_offset: 0,
@@ -648,6 +743,37 @@ mod tests {
         build(&hdr, &body, &mut wire).unwrap();
 
         let blocks = unpack_red(&wire).unwrap();
+        assert_eq!(blocks.redundant_count, 3);
+        let all: Vec<_> = blocks.redundant_blocks().collect();
+        assert_eq!(
+            all,
+            vec![
+                (
+                    3,
+                    RedBlock {
+                        payload_type: 111,
+                        ts_offset: 2880,
+                        payload: &[1, 1],
+                    }
+                ),
+                (
+                    2,
+                    RedBlock {
+                        payload_type: 111,
+                        ts_offset: 1920,
+                        payload: &[2, 2, 2],
+                    }
+                ),
+                (
+                    1,
+                    RedBlock {
+                        payload_type: 111,
+                        ts_offset: 960,
+                        payload: &[3, 3, 3, 3],
+                    }
+                ),
+            ]
+        );
         assert_eq!(
             blocks.redundant,
             Some(RedBlock {
@@ -689,6 +815,110 @@ mod tests {
         assert!(pack_red_into(63, 111, false, 1, 960, 1, 0, b"a", &[], &mut ok_buf).is_none());
         assert!(pack_red_into(128, 111, false, 1, 960, 1, 0, b"a", b"b", &mut ok_buf).is_none());
         assert!(pack_red_into(63, 128, false, 1, 960, 1, 0, b"a", b"b", &mut ok_buf).is_none());
+    }
+
+    #[test]
+    fn red_multi_pack_unpack_roundtrip_and_fallback() {
+        let mut buf = [0u8; 2048];
+        let p2 = [0x11u8; 20];
+        let p1 = [0x22u8; 24];
+        let curr = [0x33u8; 28];
+
+        // Full 2-block RED (n-2, n-1, n).
+        let n = pack_red_multi_into(
+            63,
+            111,
+            true,
+            12,
+            2880,
+            0xabcd,
+            &[(960, &p2), (1920, &p1)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(n, 12 + 9 + p2.len() + p1.len() + curr.len());
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.header.payload_type, 63);
+        assert_eq!(blocks.redundant_count, 2);
+        let all: Vec<_> = blocks.redundant_blocks().collect();
+        assert_eq!(
+            all[0],
+            (
+                2,
+                RedBlock {
+                    payload_type: 111,
+                    ts_offset: 1920,
+                    payload: &p2
+                }
+            )
+        );
+        assert_eq!(
+            all[1],
+            (
+                1,
+                RedBlock {
+                    payload_type: 111,
+                    ts_offset: 960,
+                    payload: &p1
+                }
+            )
+        );
+        assert_eq!(blocks.primary.payload, &curr);
+
+        // Oldest block exceeds 14-bit offset -> drops n-2, keeps consecutive n-1.
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            12,
+            20_000,
+            0xabcd,
+            &[(20_000 - 16_384, &p2), (20_000 - 960, &p1)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.redundant_count, 1);
+        assert_eq!(blocks.redundant.unwrap().payload, &p1);
+        assert_eq!(blocks.primary.payload, &curr);
+
+        // Oldest block exceeds 1023 B -> drops n-2, keeps consecutive n-1.
+        let huge = vec![0x77u8; 1024];
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            12,
+            2880,
+            0xabcd,
+            &[(960, &huge), (1920, &p1)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.redundant_count, 1);
+        assert_eq!(blocks.redundant.unwrap().payload, &p1);
+
+        // Small output buffer drops oldest block(s) to still fit primary.
+        let mut tight = [0u8; 12 + 5 + 24 + 28];
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            12,
+            2880,
+            0xabcd,
+            &[(960, &p2), (1920, &p1)],
+            &curr,
+            &mut tight,
+        )
+        .unwrap();
+        let blocks = unpack_red(&tight[..n]).unwrap();
+        assert_eq!(blocks.redundant_count, 1);
+        assert_eq!(blocks.redundant.unwrap().payload, &p1);
     }
 
     #[test]

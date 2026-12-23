@@ -93,6 +93,7 @@ export interface AudioAdapter {
   ): Promise<void>;
   stopSource(): void;
   stats(): AudioAdapterStats;
+  trackStats?(ssrc: number): AudioAdapterStats | undefined;
   onLevels?(handler: (levels: AudioLevels) => void): () => void;
   onParticipantLevel?(handler: (ssrc: number, level: number) => void): () => void;
   reset(): void;
@@ -146,9 +147,9 @@ export interface PiccoloCallAudioConfig {
   echoCancellation?: boolean;
   /** Enable Opus DTX when publishing audio (default `true`). */
   dtx?: boolean;
-  /** Enable RFC 2198 RED PT 63 (1 redundant frame) over WebTransport/QUIC (default `true`). */
+  /** Enable RFC 2198 RED PT 63 (2 redundant frames, matching WebRTC) over WebTransport/QUIC (default `true`). */
   red?: boolean;
-  /** Enable separate-SSRC RFC 4588 RTX PT 97 retransmission (default `true`). */
+  /** Enable separate-SSRC RFC 4588 RTX PT 112 retransmission (default `true`). */
   rtx?: boolean;
   /** Optional audio publish options forwarded to `peer.publishAudio`. */
   publishOptions?: PublishAudioOptions;
@@ -219,6 +220,7 @@ export class PiccoloAudioController {
   private _rxPackets = 0;
   private _packetsRecovered = 0;
   private _rxDuplicatesDropped = 0;
+  private nextSourceEpoch = 1;
   private _levels: AudioLevels = { rx: 0, tx: 0 };
   private _stateCache: AudioState | undefined;
   private lastStatsNotifyAt = 0;
@@ -226,6 +228,20 @@ export class PiccoloAudioController {
   private readonly mutedParticipants = new Set<string>();
   private readonly ssrcToSession = new Map<number, string>();
   private readonly rxSeqDedup = new Map<string, { maxSeq: number; hi: number; lo: number }>();
+  private readonly rxTrackStats = new Map<
+    number,
+    {
+      trackId: number;
+      sourceEpoch: number;
+      ssrc: number;
+      sessionId: string;
+      packetsReceived: number;
+      packetsRecovered: number;
+      hasSeq: boolean;
+      baseExtSeq: number;
+      maxExtSeq: number;
+    }
+  >();
   private readonly nackTrackers = new Map<number, NackTracker>();
   private readonly _participantLevels = new Map<string, number>();
   private readonly levelListeners = new Set<(levels: AudioLevels) => void>();
@@ -313,7 +329,7 @@ export class PiccoloAudioController {
           packet,
           raw: unwrapped.rtp,
         };
-        this.deliverAudioFrame(recovered, primarySsrc);
+        this.deliverAudioFrame(recovered, primarySsrc, true);
         return;
       }
 
@@ -322,15 +338,23 @@ export class PiccoloAudioController {
         const blocks = unpackRedPacket(frame.raw, primaryPt || undefined);
         if (!blocks) return;
         const ssrc = (primarySsrc || frame.packet.ssrc) >>> 0;
+        // Record primary seq first, then mark redundant blocks received before emitting NACKs,
+        // so single/double-frame drops already recovered by RED never emit wasted RTX requests.
+        const primaryBlock = blocks.find((b) => !b.isRecovered);
+        let tracker: NackTracker | undefined;
+        if (this.peer.client.usesDatagrams && ssrc !== 0) {
+          tracker = this.getOrCreateNackTracker(ssrc);
+          if (primaryBlock) {
+            // Advance maxSeq without emitting NACK yet by marking recovered blocks first via helper.
+            this.recordRedNack(tracker, ssrc, primaryBlock.seq, blocks);
+          }
+        }
         for (const block of blocks) {
           if (!this.allowRxSeq(logicalKey, block.seq)) {
             continue;
           }
           if (block.isRecovered) {
             this._packetsRecovered++;
-          }
-          if (this.peer.client.usesDatagrams) {
-            this.trackInboundGap(ssrc, block.seq);
           }
           const marker = !block.isRecovered && frame.packet.marker;
           const rtp = encodeRtpPacket({
@@ -353,7 +377,7 @@ export class PiccoloAudioController {
             packet,
             raw: rtp,
           };
-          this.deliverAudioFrame(outFrame, ssrc);
+          this.deliverAudioFrame(outFrame, ssrc, block.isRecovered);
         }
         return;
       }
@@ -366,7 +390,7 @@ export class PiccoloAudioController {
       if (this.peer.client.usesDatagrams) {
         this.trackInboundGap(ssrc, frame.packet.sequenceNumber);
       }
-      this.deliverAudioFrame(frame, ssrc);
+      this.deliverAudioFrame(frame, ssrc, false);
     });
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
@@ -659,6 +683,12 @@ export class PiccoloAudioController {
         this.rxSeqDedup.delete(k);
       }
     }
+    for (const [trackId, st] of this.rxTrackStats.entries()) {
+      if (st.sessionId && !activeSessions.has(st.sessionId)) {
+        this.rxTrackStats.delete(trackId);
+        this.peer.removeRxStats(trackId);
+      }
+    }
     if (changed) this.invalidate();
   }
 
@@ -671,6 +701,7 @@ export class PiccoloAudioController {
     this._rxDuplicatesDropped = 0;
     this.ssrcToSession.clear();
     this.rxSeqDedup.clear();
+    this.rxTrackStats.clear();
     this.nackTrackers.clear();
     const changed = this._participantLevels.size > 0 || this._levels.rx !== 0 || this._levels.tx !== 0;
     this._participantLevels.clear();
@@ -747,6 +778,7 @@ export class PiccoloAudioController {
       this._levels.tx !== 0;
     this.ssrcToSession.clear();
     this.rxSeqDedup.clear();
+    this.rxTrackStats.clear();
     this.nackTrackers.clear();
     this._packetsRecovered = 0;
     this._rxDuplicatesDropped = 0;
@@ -755,6 +787,12 @@ export class PiccoloAudioController {
     this._micEnabled = false;
     this._sourceEnabled = false;
     this._published = false;
+    for (const [trackId, st] of this.rxTrackStats.entries()) {
+      if (st.sessionId && !activeSessions.has(st.sessionId)) {
+        this.rxTrackStats.delete(trackId);
+        this.peer.removeRxStats(trackId);
+      }
+    }
     if (changed) this.invalidate();
     return changed;
   }
@@ -785,31 +823,115 @@ export class PiccoloAudioController {
     return { primarySsrc, primaryPt };
   }
 
-  private deliverAudioFrame(frame: InboundAudioFrame, primarySsrc: number): void {
+  private deliverAudioFrame(
+    frame: InboundAudioFrame,
+    primarySsrc: number,
+    isRecovered: boolean,
+  ): void {
     const sid = frame.participant?.sessionId;
     this._rxPackets++;
+    const ssrc = primarySsrc >>> 0;
     if (sid) {
-      this.ssrcToSession.set(primarySsrc >>> 0, sid);
+      this.ssrcToSession.set(ssrc, sid);
     }
-    const s = this.adapter?.stats();
+    const trackId = frame.route.receiverId || frame.route.trackId || 1;
+    let st = this.rxTrackStats.get(trackId);
+    if (!st) {
+      if (this.rxTrackStats.size >= 64) {
+        const oldest = this.rxTrackStats.keys().next().value;
+        if (oldest !== undefined) {
+          this.rxTrackStats.delete(oldest);
+          this.peer.removeRxStats(oldest);
+        }
+      }
+      st = {
+        trackId,
+        sourceEpoch: this.nextSourceEpoch++,
+        ssrc,
+        sessionId: sid ?? "",
+        packetsReceived: 0,
+        packetsRecovered: 0,
+        hasSeq: false,
+        baseExtSeq: 0,
+        maxExtSeq: 0,
+      };
+      this.rxTrackStats.set(trackId, st);
+    } else if (sid && !st.sessionId) {
+      st.sessionId = sid;
+    }
+    st.ssrc = ssrc;
+    const seq = frame.packet.sequenceNumber & 0xffff;
+    if (!st.hasSeq) {
+      st.hasSeq = true;
+      st.baseExtSeq = seq;
+      st.maxExtSeq = seq;
+      st.packetsReceived = 1;
+      st.packetsRecovered = isRecovered ? 1 : 0;
+    } else {
+      const curLow = st.maxExtSeq & 0xffff;
+      let delta = (seq - curLow) | 0;
+      if (delta > 32767) delta -= 65536;
+      else if (delta < -32768) delta += 65536;
+      if (delta > 3000 || delta < -3000) {
+        st.baseExtSeq = seq;
+        st.maxExtSeq = seq;
+        st.packetsReceived = 1;
+        st.packetsRecovered = isRecovered ? 1 : 0;
+      } else {
+        const ext = st.maxExtSeq + delta;
+        if (ext > st.maxExtSeq) st.maxExtSeq = ext;
+        if (ext < st.baseExtSeq) st.baseExtSeq = ext;
+        st.packetsReceived++;
+        if (isRecovered) st.packetsRecovered++;
+      }
+    }
+    const expected = st.maxExtSeq - st.baseExtSeq + 1;
+    const packetsLost = Math.max(0, expected - st.packetsReceived);
+    const hasPerTrackStats = typeof this.adapter?.trackStats === "function";
+    if (!hasPerTrackStats && this.rxTrackStats.size === 2) {
+      // Second speaker appeared on an adapter without per-SSRC trackStats():
+      // switch prior speaker away from aggregate stats() so speakers stay independent.
+      for (const prev of this.rxTrackStats.values()) {
+        if (prev.trackId !== st.trackId) {
+          const prevExp = prev.maxExtSeq - prev.baseExtSeq + 1;
+          this.peer.recordRxStats({
+            trackId: prev.trackId,
+            sourceEpoch: prev.sourceEpoch,
+            playedMs: prev.packetsReceived * 20,
+            concealedMs: 0,
+            underruns: 0,
+            bufferMs: 60,
+            packetsLost: Math.max(0, prevExp - prev.packetsReceived),
+            packetsRecovered: prev.packetsRecovered,
+          });
+        }
+      }
+    }
+    const s = hasPerTrackStats
+      ? this.adapter!.trackStats!(ssrc)
+      : this.rxTrackStats.size === 1
+        ? this.adapter?.stats()
+        : undefined;
+    const playedMs = s ? s.playedMs : st.packetsReceived * 20;
+    const underruns = s?.underruns ?? 0;
+    const bufferMs = s?.bufferMs ?? 60;
+    const concealedMs = Math.min(playedMs, underruns * 3);
     this.peer.recordRxStats({
-      trackId: frame.route.receiverId || frame.route.trackId || 1,
-      sourceEpoch: this.peer.generation || 1,
-      playedMs: s?.playedMs || this._rxPackets * 20,
-      concealedMs: 0,
-      underruns: s?.underruns ?? 0,
-      bufferMs: s?.bufferMs ?? 60,
-      packetsLost: 0,
-      packetsRecovered: this._packetsRecovered,
+      trackId: st.trackId,
+      sourceEpoch: st.sourceEpoch,
+      playedMs,
+      concealedMs,
+      underruns,
+      bufferMs,
+      packetsLost,
+      packetsRecovered: st.packetsRecovered,
     });
     this.adapter?.decode(frame);
     this.scheduleStatsNotify();
     for (const fn of this.frameListeners) fn(frame);
   }
 
-  private trackInboundGap(primarySsrc: number, seq: number): void {
-    const ssrc = primarySsrc >>> 0;
-    if (ssrc === 0) return;
+  private getOrCreateNackTracker(ssrc: number): NackTracker {
     let tracker = this.nackTrackers.get(ssrc);
     if (!tracker) {
       if (this.nackTrackers.size >= 64) {
@@ -819,6 +941,40 @@ export class PiccoloAudioController {
       tracker = new NackTracker();
       this.nackTrackers.set(ssrc, tracker);
     }
+    return tracker;
+  }
+
+  private recordRedNack(
+    tracker: NackTracker,
+    ssrc: number,
+    primarySeq: number,
+    blocks: readonly { seq: number; isRecovered: boolean }[],
+  ): void {
+    const recoveredSet = new Set<number>();
+    for (const b of blocks) {
+      if (b.isRecovered) recoveredSet.add(b.seq & 0xffff);
+    }
+    const missing = tracker.record(primarySeq).filter((s) => {
+      if (recoveredSet.has(s & 0xffff)) {
+        tracker.markReceived(s);
+        return false;
+      }
+      return true;
+    });
+    for (const r of recoveredSet) {
+      tracker.markReceived(r);
+    }
+    if (missing.length === 0) return;
+    const compound = encodeNackCompound(this.peer.audioSsrc, ssrc, missing);
+    if (compound.length > 0) {
+      this.peer.client.sendRTCP(compound);
+    }
+  }
+
+  private trackInboundGap(primarySsrc: number, seq: number): void {
+    const ssrc = primarySsrc >>> 0;
+    if (ssrc === 0) return;
+    const tracker = this.getOrCreateNackTracker(ssrc);
     const missing = tracker.record(seq);
     if (missing.length === 0) return;
     const compound = encodeNackCompound(this.peer.audioSsrc, ssrc, missing);

@@ -31,12 +31,17 @@ public final class AudioEngine: @unchecked Sendable {
     public static let frameSamples: Int = 960
     public static let maxOpusFrameBytes: Int = 1_275
     public static let maxReceivers: Int = 16
-    public static let defaultBitrateBps: Int32 = 24_000
+    public static let defaultBitrateBps: Int32 = 32_000
     public static let defaultLossHintPercent: Int32 = 10
+    public static let maxLossHintPercent: Int32 = 50
+    public static let defaultPayloadType: UInt8 = 111
     public static let defaultREDPayloadType: UInt8 = 63
-    public static let defaultRTXPayloadType: UInt8 = 97
+    public static let defaultRTXPayloadType: UInt8 = 112
+    public static let defaultOpusFmtp: String = "minptime=10;useinbandfec=1"
     static let maxREDPrevBytes: Int = 1_023
     static let maxREDTimestampOffset: UInt32 = 16_384
+    static let maxREDDatagramBytes: Int = 1_400
+    static let maxREDRedundantBlocks: Int = 3
     static let rtxHistorySize: Int = 64
     static let rtxHeaderBytes: Int = 2
     static let nackMinIntervalMs: UInt64 = 30
@@ -95,8 +100,9 @@ public final class AudioEngine: @unchecked Sendable {
         let receiverID: UInt32
         var participantID: UInt32
         var ssrc: UInt32
-        var trackID: UInt32
-        var sourceEpoch: UInt32
+        let trackID: UInt32
+        let sourceEpoch: UInt32
+        var lastGeneration: UInt32
         var sessionKey: String = ""
         var decoder: OpaquePointer?
         let pcmScratch: UnsafeMutablePointer<Float>
@@ -126,12 +132,13 @@ public final class AudioEngine: @unchecked Sendable {
         static let maxConsecutiveMisses = 15            // 300 ms starvation -> rebuffer
         static let resyncThresholdSamples: Int32 = 48_000 // 1 s drift/jump -> resync
 
-        init?(receiverID: UInt32, participantID: UInt32, ssrc: UInt32, trackID: UInt32, sourceEpoch: UInt32) {
+        init?(receiverID: UInt32, participantID: UInt32, ssrc: UInt32, trackID: UInt32, sourceEpoch: UInt32, generation: UInt32 = 0) {
             self.receiverID = receiverID
             self.participantID = participantID
             self.ssrc = ssrc
             self.trackID = trackID
             self.sourceEpoch = sourceEpoch
+            self.lastGeneration = generation
             self.pcmScratch = .allocate(capacity: AudioEngine.frameSamples)
             self.pcmScratch.initialize(repeating: 0, count: AudioEngine.frameSamples)
             guard let dec = qa_opus_decoder_create(Int32(AudioEngine.sampleRate), 1) else {
@@ -267,7 +274,6 @@ public final class AudioEngine: @unchecked Sendable {
                earliest.extSeq == lastSeq + 1
             {
                 dst.initialize(repeating: 0, count: AudioEngine.frameSamples)
-                playedMs &+= 20
                 consecutiveMisses = 0
                 currentGlitchMs = 0
                 return false
@@ -414,14 +420,22 @@ public final class AudioEngine: @unchecked Sendable {
     private var frameFIFO = [Float]()
     var encodeScratch = [Float](repeating: 0, count: frameSamples)
     private var opusOutScratch = [UInt8](repeating: 0, count: maxOpusFrameBytes)
-    private var rtpOutScratch = [UInt8](repeating: 0, count: 12 + 5 + maxREDPrevBytes + maxOpusFrameBytes)
+    private var rtpOutScratch = [UInt8](repeating: 0, count: maxREDDatagramBytes)
     private var rtxOutScratch = [UInt8](repeating: 0, count: 12 + rtxHeaderBytes + maxOpusFrameBytes)
     private var mixAccum = [Float](repeating: 0, count: frameSamples)
     var receivers: [UInt32: ReceiverState] = [:]
     private var receiverAlias: [UInt32: UInt32] = [:]
+    private var nextSourceEpoch: UInt32 = 1
+
+    private func allocSourceEpoch() -> UInt32 {
+        let e = nextSourceEpoch
+        nextSourceEpoch = nextSourceEpoch &+ 1
+        if nextSourceEpoch == 0 { nextSourceEpoch = 1 }
+        return e
+    }
 
     var sendSSRC: UInt32 = 0
-    var sendPT: UInt8 = 96
+    var sendPT: UInt8 = defaultPayloadType
     var sendSeq: UInt16 = 0
     var sendTS: UInt32 = 0
     var redEnabled: Bool = true
@@ -433,9 +447,8 @@ public final class AudioEngine: @unchecked Sendable {
     var isQUICTransport: @Sendable () -> Bool = { false }
     var sendRTCP: (@Sendable (Data) -> Void)?
     private var txRing = Array(repeating: TxPacket(), count: rtxHistorySize)
-    private var hasPrevTx = false
-    private var prevTxTS: UInt32 = 0
-    private var prevTxPayload: [UInt8] = []
+    private var prev2Tx: (seq: UInt16, ts: UInt32, payload: [UInt8])?
+    private var prev1Tx: (seq: UInt16, ts: UInt32, payload: [UInt8])?
     private var uplinkDrops: UInt32 = 0
     private var maxGlitchMs: UInt32 = 0
     var onRTP: (@Sendable (Data) -> Void)?
@@ -716,7 +729,7 @@ public final class AudioEngine: @unchecked Sendable {
     /// so a subsequent `start()` can succeed cleanly.
     public func start(
         ssrc: UInt32,
-        payloadType: UInt8 = 96,
+        payloadType: UInt8 = AudioEngine.defaultPayloadType,
         onRTP: @escaping @Sendable (Data) -> Void
     ) throws {
         guard payloadType <= 127 else {
@@ -824,9 +837,8 @@ public final class AudioEngine: @unchecked Sendable {
             self.sendSeq = 0
             self.sendTS = 0
             self.rtxSeq = 0
-            self.hasPrevTx = false
-            self.prevTxTS = 0
-            self.prevTxPayload.removeAll(keepingCapacity: true)
+            self.prev2Tx = nil
+            self.prev1Tx = nil
             for i in 0..<self.txRing.count {
                 self.txRing[i] = TxPacket()
             }
@@ -958,9 +970,8 @@ public final class AudioEngine: @unchecked Sendable {
         if !preserveReceivers {
             receivers.removeAll(keepingCapacity: true)
             receiverAlias.removeAll(keepingCapacity: true)
-            hasPrevTx = false
-            prevTxTS = 0
-            prevTxPayload.removeAll(keepingCapacity: true)
+            prev2Tx = nil
+            prev1Tx = nil
             for i in 0..<txRing.count {
                 txRing[i] = TxPacket()
             }
@@ -1207,6 +1218,8 @@ public final class AudioEngine: @unchecked Sendable {
         sendTS &+= UInt32(Self.frameSamples)
 
         guard !muted, let enc = encoder, let cb = onRTP else {
+            prev2Tx = nil
+            prev1Tx = nil
             updateLevels(tx: 0)
             return
         }
@@ -1240,31 +1253,26 @@ public final class AudioEngine: @unchecked Sendable {
         txRing[slot] = TxPacket(seq: seq, ts: ts, payload: primaryBytes, valid: true)
 
         var n = 0
-        if redEnabled && redPayloadType <= 127 && isQUICTransport() && hasPrevTx {
-            let tsDiff = ts &- prevTxTS
-            if tsDiff < Self.maxREDTimestampOffset && prevTxPayload.count <= Self.maxREDPrevBytes {
-                n = rtpOutScratch.withUnsafeMutableBufferPointer { dst in
-                    primaryBytes.withUnsafeBufferPointer { prim in
-                        prevTxPayload.withUnsafeBufferPointer { prev in
-                            qa_signal_pack_red(
-                                redPayloadType,
-                                seq,
-                                ts,
-                                sendSSRC,
-                                sendPT,
-                                false,
-                                prim.baseAddress,
-                                prim.count,
-                                sendPT,
-                                UInt16(tsDiff),
-                                prev.baseAddress,
-                                prev.count,
-                                dst.baseAddress,
-                                dst.count
-                            )
-                        }
-                    }
+        if redEnabled && redPayloadType <= 127 && isQUICTransport() {
+            var prevBlocks: [(ts: UInt32, payload: [UInt8])] = []
+            if let p1 = prev1Tx, seq == p1.seq &+ 1 {
+                if let p2 = prev2Tx, p1.seq == p2.seq &+ 1 {
+                    prevBlocks.append((ts: p2.ts, payload: p2.payload))
                 }
+                prevBlocks.append((ts: p1.ts, payload: p1.payload))
+            }
+            if !prevBlocks.isEmpty {
+                n = Self.packREDMulti(
+                    redPT: redPayloadType,
+                    primaryPT: sendPT,
+                    marker: false,
+                    seq: seq,
+                    ts: ts,
+                    ssrc: sendSSRC,
+                    prev: prevBlocks,
+                    curr: primaryBytes,
+                    into: &rtpOutScratch
+                )
             }
         }
         if n == 0 {
@@ -1276,9 +1284,12 @@ public final class AudioEngine: @unchecked Sendable {
                 }
             }
         }
-        hasPrevTx = true
-        prevTxTS = ts
-        prevTxPayload = primaryBytes
+        if let p1 = prev1Tx, seq == p1.seq &+ 1 {
+            prev2Tx = p1
+        } else {
+            prev2Tx = nil
+        }
+        prev1Tx = (seq: seq, ts: ts, payload: primaryBytes)
 
         guard n > 0 else {
             uplinkDrops &+= 1
@@ -1287,10 +1298,127 @@ public final class AudioEngine: @unchecked Sendable {
         cb(Data(rtpOutScratch.prefix(n)))
     }
 
-    // MARK: - RTCP Generic NACK & RFC 4588 RTX
+    static func packREDMulti(
+        redPT: UInt8,
+        primaryPT: UInt8,
+        marker: Bool,
+        seq: UInt16,
+        ts: UInt32,
+        ssrc: UInt32,
+        prev: [(ts: UInt32, payload: [UInt8])],
+        curr: [UInt8],
+        into out: inout [UInt8]
+    ) -> Int {
+        guard redPT <= 127, primaryPT <= 127, !curr.isEmpty else { return 0 }
+        var start = max(0, prev.count - maxREDRedundantBlocks)
+        for i in start..<prev.count {
+            let offset = ts &- prev[i].ts
+            if prev[i].payload.isEmpty || prev[i].payload.count > maxREDPrevBytes || offset >= maxREDTimestampOffset {
+                start = i + 1
+            }
+        }
+        var chosen = prev[start...]
+        var total = 0
+        while true {
+            let hdrLen = 4 * chosen.count + 1
+            let dataLen = chosen.reduce(0) { $0 + $1.payload.count }
+            let needed = 12 + hdrLen + dataLen + curr.count
+            if needed <= out.count {
+                total = needed
+                break
+            }
+            guard !chosen.isEmpty else { return 0 }
+            chosen = chosen.dropFirst()
+        }
+        out[0] = 0x80
+        out[1] = (marker ? 0x80 : 0) | redPT
+        out[2] = UInt8(truncatingIfNeeded: seq >> 8)
+        out[3] = UInt8(truncatingIfNeeded: seq)
+        out[4] = UInt8(truncatingIfNeeded: ts >> 24)
+        out[5] = UInt8(truncatingIfNeeded: ts >> 16)
+        out[6] = UInt8(truncatingIfNeeded: ts >> 8)
+        out[7] = UInt8(truncatingIfNeeded: ts)
+        out[8] = UInt8(truncatingIfNeeded: ssrc >> 24)
+        out[9] = UInt8(truncatingIfNeeded: ssrc >> 16)
+        out[10] = UInt8(truncatingIfNeeded: ssrc >> 8)
+        out[11] = UInt8(truncatingIfNeeded: ssrc)
+        var pos = 12
+        for blk in chosen {
+            let offset = ts &- blk.ts
+            let len = blk.payload.count
+            out[pos] = 0x80 | primaryPT
+            out[pos + 1] = UInt8(truncatingIfNeeded: offset >> 6)
+            out[pos + 2] = UInt8(truncatingIfNeeded: ((offset & 0x3F) << 2) | UInt32((len >> 8) & 0x03))
+            out[pos + 3] = UInt8(truncatingIfNeeded: len & 0xFF)
+            pos += 4
+        }
+        out[pos] = primaryPT
+        pos += 1
+        for blk in chosen {
+            out.replaceSubrange(pos..<(pos + blk.payload.count), with: blk.payload)
+            pos += blk.payload.count
+        }
+        out.replaceSubrange(pos..<(pos + curr.count), with: curr)
+        return total
+    }
+
+    static func unpackREDBlocks(_ data: Data) -> (redundant: [(back: Int64, tsOffset: UInt16, payload: [UInt8])], primary: [UInt8])? {
+        guard data.count > 12, data.count <= maxREDDatagramBytes else { return nil }
+        var pt: UInt8 = 0
+        var marker = false
+        var seq: UInt16 = 0
+        var ts: UInt32 = 0
+        var ssrc: UInt32 = 0
+        var pOff = 0
+        var pLen = 0
+        let parsed = data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return qa_signal_parse_rtp(base, raw.count, &pt, &marker, &seq, &ts, &ssrc, &pOff, &pLen)
+        }
+        guard parsed, pLen > 0, pOff + pLen <= data.count else { return nil }
+        let start = data.startIndex + pOff
+        let end = start + pLen
+        var hdrs: [(tsOffset: UInt16, len: Int)] = []
+        var hdrPos = start
+        while true {
+            guard hdrPos < end else { return nil }
+            let b0 = data[hdrPos]
+            if (b0 & 0x80) == 0 {
+                hdrPos += 1
+                break
+            }
+            guard hdrs.count < maxREDRedundantBlocks, hdrPos + 4 <= end else { return nil }
+            let b1 = data[hdrPos + 1]
+            let b2 = data[hdrPos + 2]
+            let b3 = data[hdrPos + 3]
+            let tsOffset = (UInt16(b1) << 6) | (UInt16(b2) >> 2)
+            let blockLen = ((Int(b2) & 0x03) << 8) | Int(b3)
+            guard blockLen > 0 else { return nil }
+            hdrs.append((tsOffset: tsOffset, len: blockLen))
+            hdrPos += 4
+        }
+        var dataPos = hdrPos
+        var redundant: [(back: Int64, tsOffset: UInt16, payload: [UInt8])] = []
+        let count = hdrs.count
+        for (i, h) in hdrs.enumerated() {
+            guard dataPos + h.len <= end else { return nil }
+            redundant.append((
+                back: Int64(count - i),
+                tsOffset: h.tsOffset,
+                payload: Array(data[dataPos..<(dataPos + h.len)])
+            ))
+            dataPos += h.len
+        }
+        guard dataPos < end else { return nil }
+        return (redundant: redundant, primary: Array(data[dataPos..<end]))
+    }
+
+    // MARK: - RTCP RR Loss Adaptation, Generic NACK & RFC 4588 RTX
+
+    var currentLossHintPercent: Int32 { lossHintPercent }
 
     func handleInboundRTCP(_ data: Data) {
-        guard rtxEnabled, rtxSSRC != 0, sendSSRC != 0, let cb = onRTP else { return }
+        guard sendSSRC != 0 else { return }
         let isValid = data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
             return qa_signal_validate_rtcp(base, raw.count)
@@ -1309,8 +1437,36 @@ public final class AudioEngine: @unchecked Sendable {
                 let subLen = (words + 1) * 4
                 guard off + subLen <= bytes.count else { return }
 
+                // Adapt Opus in-band FEC (LBRR) from RTCP RR/SR fraction_lost even when RTX is off.
+                if (pt == 201 || pt == 200), fmt > 0 {
+                    let rbStart = off + (pt == 200 ? 28 : 8)
+                    let rbCount = Int(fmt)
+                    for i in 0..<rbCount {
+                        let rb = rbStart + i * 24
+                        guard rb + 24 <= off + subLen else { break }
+                        let ssrc = (UInt32(bytes[rb]) << 24)
+                            | (UInt32(bytes[rb + 1]) << 16)
+                            | (UInt32(bytes[rb + 2]) << 8)
+                            | UInt32(bytes[rb + 3])
+                        if ssrc == sendSSRC {
+                            let frac = Int32(bytes[rb + 4])
+                            let pct = (frac * 100 + 128) / 256
+                            let smoothed = max(
+                                Self.defaultLossHintPercent,
+                                min(Self.maxLossHintPercent, (lossHintPercent * 3 + pct + 2) / 4)
+                            )
+                            if smoothed != lossHintPercent {
+                                lossHintPercent = smoothed
+                                if let enc = encoder {
+                                    _ = qa_opus_encoder_set_packet_loss_perc(enc, smoothed)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // RFC 4585 Generic NACK: PT=205 (RTPFB), FMT=1.
-                if pt == 205 && fmt == 1 && subLen >= 12 {
+                if rtxEnabled, rtxSSRC != 0, let cb = onRTP, pt == 205 && fmt == 1 && subLen >= 12 {
                     let mediaSSRC = (UInt32(bytes[off + 8]) << 24)
                         | (UInt32(bytes[off + 9]) << 16)
                         | (UInt32(bytes[off + 10]) << 8)
@@ -1453,7 +1609,8 @@ public final class AudioEngine: @unchecked Sendable {
             participantID: pkt.participantID,
             ssrc: ssrc,
             trackID: pkt.trackID,
-            sourceEpoch: pkt.generation
+            sourceEpoch: allocSourceEpoch(),
+            generation: pkt.generation
         ) else {
             return nil
         }
@@ -1523,10 +1680,10 @@ public final class AudioEngine: @unchecked Sendable {
         if let existing = receivers[key] {
             let sameLogical = !pubSID.isEmpty && existing.sessionKey == pubSID && existing.trackID == pkt.trackID
             if sameLogical {
-                if pkt.generation == 0 || pkt.generation >= existing.sourceEpoch {
+                if pkt.generation == 0 || pkt.generation >= existing.lastGeneration {
                     existing.participantID = pkt.participantID
                     existing.ssrc = ssrc
-                    existing.sourceEpoch = pkt.generation
+                    existing.lastGeneration = pkt.generation
                 }
                 rx = existing
             } else if wasAliased {
@@ -1537,7 +1694,7 @@ public final class AudioEngine: @unchecked Sendable {
                 guard let replacement = replaceReceiver(key: key, pkt: pkt, ssrc: ssrc, pubSID: pubSID) else { return }
                 rx = replacement
             } else if existing.trackID != pkt.trackID
-                || existing.sourceEpoch != pkt.generation
+                || existing.lastGeneration != pkt.generation
                 || existing.participantID != pkt.participantID
                 || existing.ssrc != ssrc
             {
@@ -1575,28 +1732,14 @@ public final class AudioEngine: @unchecked Sendable {
         }
 
         if pkt.isRED {
-            var ppt: UInt8 = 0
-            var primOff = 0
-            var primLen = 0
-            var rpt: UInt8 = 0
-            var rtsOff: UInt16 = 0
-            var redOff = 0
-            var redLen = 0
-            let count = pkt.data.withUnsafeBytes { raw -> Int in
-                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return qa_signal_unpack_red(
-                    base, raw.count, &ppt, &primOff, &primLen, &rpt, &rtsOff, &redOff, &redLen
-                )
+            guard let unpacked = Self.unpackREDBlocks(pkt.data) else { return }
+            for blk in unpacked.redundant {
+                let redExtSeq = extSeq - blk.back
+                let redTS = ts &- UInt32(blk.tsOffset)
+                rx.insert(extSeq: redExtSeq, ts: redTS, payload: blk.payload, isRecovered: true, nowMs: nowMs)
+                rx.missingSeqs.remove(redExtSeq)
             }
-            guard count > 0, primLen > 0, primOff + primLen <= pkt.data.count else { return }
-            if count == 2, redLen > 0, redOff + redLen <= pkt.data.count {
-                let redTS = ts &- UInt32(rtsOff)
-                let redBytes = Array(pkt.data[(baseIdx + redOff)..<(baseIdx + redOff + redLen)])
-                rx.insert(extSeq: extSeq - 1, ts: redTS, payload: redBytes, isRecovered: true, nowMs: nowMs)
-                rx.missingSeqs.remove(extSeq - 1)
-            }
-            let primBytes = Array(pkt.data[(baseIdx + primOff)..<(baseIdx + primOff + primLen)])
-            rx.insert(extSeq: extSeq, ts: ts, payload: primBytes, isRecovered: false, nowMs: nowMs)
+            rx.insert(extSeq: extSeq, ts: ts, payload: unpacked.primary, isRecovered: false, nowMs: nowMs)
         } else {
             let opusBytes = Array(pkt.data[(baseIdx + pOff)..<(baseIdx + pOff + pLen)])
             rx.insert(extSeq: extSeq, ts: ts, payload: opusBytes, isRecovered: false, nowMs: nowMs)

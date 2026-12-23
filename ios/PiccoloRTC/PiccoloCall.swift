@@ -578,7 +578,7 @@ public final class PiccoloCall: @unchecked Sendable {
 
         public init(
             trackID: UInt32 = 1,
-            payloadType: UInt8 = 96,
+            payloadType: UInt8 = AudioEngine.defaultPayloadType,
             dtx: Bool = true,
             startMuted: Bool = false,
             startOutputMuted: Bool = false,

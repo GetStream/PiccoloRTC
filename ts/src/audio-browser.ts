@@ -441,6 +441,12 @@ export class BrowserAudioAdapter implements AudioAdapter {
     return { playedMs: this.playedMs, underruns: this.underruns, bufferMs: this.bufferMs };
   }
 
+  trackStats(ssrc: number): AudioAdapterStats | undefined {
+    const st = this.streams.get(ssrc >>> 0);
+    if (!st) return undefined;
+    return { playedMs: st.playedMs, underruns: st.underruns, bufferMs: st.bufferMs };
+  }
+
   reset(): void {
     this.playedMs = 0;
     this.underruns = 0;
@@ -492,7 +498,25 @@ export class BrowserAudioAdapter implements AudioAdapter {
       },
       error: (e) => onError(e.message),
     });
-    enc.configure({ codec: "opus", sampleRate, numberOfChannels: 1, bitrate: 32_000 });
+    const baseConfig: AudioEncoderConfig = {
+      codec: "opus",
+      sampleRate,
+      numberOfChannels: 1,
+      bitrate: 32_000,
+    };
+    try {
+      enc.configure({
+        ...baseConfig,
+        opus: {
+          format: "opus",
+          frameDuration: 20_000,
+          useinbandfec: true,
+          usedtx: true,
+        },
+      });
+    } catch {
+      enc.configure(baseConfig);
+    }
     return enc;
   }
 

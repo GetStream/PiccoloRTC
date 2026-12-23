@@ -4,7 +4,7 @@ import type { RtpPacket } from "./types.ts";
 export const MIN_RTP_HEADER = 12;
 export const MAX_RTP_DATAGRAM = 1400;
 export const RED_PAYLOAD_TYPE = 63;
-export const RTX_PAYLOAD_TYPE = 97;
+export const RTX_PAYLOAD_TYPE = 112;
 
 /** RFC 5761 RTP/RTCP demultiplexing (second byte in 192..=223 means RTCP). */
 export function isRtcp(packet: Uint8Array): boolean {
@@ -244,6 +244,75 @@ export function packRedPacket(opts: PackRedOptions): Uint8Array | null {
   out[MIN_RTP_HEADER + 4] = primaryPt;
   out.set(opts.prevPayload, MIN_RTP_HEADER + 5);
   out.set(opts.currPayload, MIN_RTP_HEADER + 5 + prevLen);
+  return out;
+}
+
+export interface RedPrevFrame {
+  readonly ts: number;
+  readonly payload: Uint8Array;
+}
+
+export interface PackRedMultiOptions {
+  redPt?: number;
+  primaryPt: number;
+  marker?: boolean;
+  seq: number;
+  ts: number;
+  ssrc: number;
+  prev: readonly RedPrevFrame[];
+  currPayload: Uint8Array;
+}
+
+/**
+ * Pack up to 3 consecutive redundant frames (ordered oldest-first: n-k .. n-1)
+ * plus primary frame using RFC 2198 RED. Drops any oldest prefix that exceeds
+ * the 14-bit timestamp offset, 10-bit length, or MAX_RTP_DATAGRAM.
+ */
+export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null {
+  const currLen = opts.currPayload.length;
+  if (currLen === 0) return null;
+  let start = Math.max(0, opts.prev.length - 3);
+  for (let i = start; i < opts.prev.length; i++) {
+    const p = opts.prev[i]!;
+    const offset = (opts.ts - p.ts) >>> 0;
+    if (p.payload.length === 0 || p.payload.length > 1023 || offset >= 16384) {
+      start = i + 1;
+    }
+  }
+  let chosen = opts.prev.slice(start);
+  let total = 0;
+  while (true) {
+    const hdrLen = 4 * chosen.length + 1;
+    let dataLen = 0;
+    for (const b of chosen) dataLen += b.payload.length;
+    total = MIN_RTP_HEADER + hdrLen + dataLen + currLen;
+    if (total <= MAX_RTP_DATAGRAM) break;
+    if (chosen.length === 0) return null;
+    chosen = chosen.slice(1);
+  }
+  const redPt = (opts.redPt ?? RED_PAYLOAD_TYPE) & 0x7f;
+  const primaryPt = opts.primaryPt & 0x7f;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  out[0] = 0x80;
+  out[1] = (opts.marker ? 0x80 : 0) | redPt;
+  view.setUint16(2, opts.seq & 0xffff, false);
+  view.setUint32(4, opts.ts >>> 0, false);
+  view.setUint32(8, opts.ssrc >>> 0, false);
+  let pos = MIN_RTP_HEADER;
+  for (const b of chosen) {
+    const tsOffset = (opts.ts - b.ts) >>> 0;
+    const hdr =
+      (((0x80 | primaryPt) << 24) | ((tsOffset & 0x3fff) << 10) | (b.payload.length & 0x3ff)) >>> 0;
+    view.setUint32(pos, hdr, false);
+    pos += 4;
+  }
+  out[pos++] = primaryPt;
+  for (const b of chosen) {
+    out.set(b.payload, pos);
+    pos += b.payload.length;
+  }
+  out.set(opts.currPayload, pos);
   return out;
 }
 

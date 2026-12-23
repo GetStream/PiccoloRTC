@@ -38,7 +38,7 @@ data class PiccoloConfig(
     val caPem: ByteArray = ByteArray(0),
     val includeMetadata: Boolean = false,
     val publishAudio: Boolean = true,
-    val bitrate: Int = 24_000,
+    val bitrate: Int = 32_000,
     val red: Boolean = true,
     val rtx: Boolean = true,
     val unifiedSessionId: String = "",
@@ -66,7 +66,7 @@ data class TrackEncodingSpec(
     val clockRate: Int = 48_000,
     val channels: Int = 1,
     val dtx: Boolean = true,
-    val fmtp: String = "",
+    val fmtp: String = "minptime=10;useinbandfec=1",
 ) {
     internal fun toJsonObject(): JSONObject = JSONObject().apply {
         if (codec.isNotEmpty()) put("codec", codec)
@@ -155,6 +155,7 @@ data class TrackSpec(
                     clockRate = 48_000,
                     channels = 1,
                     dtx = dtx,
+                    fmtp = "minptime=10;useinbandfec=1",
                 ),
             ),
             layers = listOf(TrackLayerSpec(ssrc = ssrc)),

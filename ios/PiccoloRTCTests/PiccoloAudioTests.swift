@@ -660,9 +660,9 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.receivers.count, 1, "must reuse single receiver across handover")
         let rx = try XCTUnwrap(audio.receivers[1])
         XCTAssertEqual(rx.decoder, origDecoder, "Opus decoder instance must never be reset across handover")
-        XCTAssertEqual(rx.sourceEpoch, 2)
+        XCTAssertEqual(rx.lastGeneration, 2)
 
-        // Late draining gen=1 packet arriving AFTER gen=2 must NOT rewind sourceEpoch or reset decoder.
+        // Late draining gen=1 packet arriving AFTER gen=2 must NOT rewind lastGeneration or reset decoder.
         let latePkt = InboundRTPPacket(
             generation: 1, ssrc: 0x1111, payloadType: 111,
             participantID: 2, trackID: 7, receiverID: 1, layerIndex: 0,
@@ -673,7 +673,7 @@ final class AudioEngineTests: XCTestCase {
         audio.handleInboundRTP(latePkt)
         XCTAssertEqual(audio.receivers.count, 1)
         XCTAssertEqual(rx.decoder, origDecoder)
-        XCTAssertEqual(rx.sourceEpoch, 2, "late draining packet must not rewind sourceEpoch")
+        XCTAssertEqual(rx.lastGeneration, 2, "late draining packet must not rewind lastGeneration")
         XCTAssertEqual(rx.participantID, 9, "late draining packet must not rewind participantID")
 
         for _ in 0..<6 {
@@ -892,18 +892,18 @@ final class AudioEngineTests: XCTestCase {
         audio.workQueue.sync {
             audio.encoder = enc
             audio.sendSSRC = primarySSRC
-            audio.sendPT = 96
+            audio.sendPT = AudioEngine.defaultPayloadType
             audio.sendSeq = 0
             audio.sendTS = 0
             audio.redEnabled = true
             audio.rtxEnabled = true
-            audio.redPayloadType = 63
-            audio.rtxPayloadType = 97
+            audio.redPayloadType = AudioEngine.defaultREDPayloadType
+            audio.rtxPayloadType = AudioEngine.defaultRTXPayloadType
             audio.rtxSSRC = rtxSSRC
             audio.isQUICTransport = { true }
             audio.onRTP = { sink.append($0) }
 
-            // Emit 4 frames over QUIC (seq 0 plain PT 96; seq 1..3 RED PT 63).
+            // Emit 4 frames over QUIC (seq 0 plain PT 111; seq 1 RED 1-back; seq 2..3 RED 2-back PT 63).
             for f in 0..<4 {
                 for i in 0..<AudioEngine.frameSamples {
                     let t = Double(f * AudioEngine.frameSamples + i) / AudioEngine.sampleRate
@@ -916,20 +916,14 @@ final class AudioEngineTests: XCTestCase {
         let sent = sink.all()
         XCTAssertEqual(sent.count, 4)
 
-        // Extract plain primary payload of seq=2 from the RED packet for byte-exact comparison.
-        var ppt: UInt8 = 0
-        var primOff = 0
-        var primLen = 0
-        var rpt: UInt8 = 0
-        var rtsOff: UInt16 = 0
-        var redOff = 0
-        var redLen = 0
-        let blockCount = sent[2].withUnsafeBytes { raw -> Int in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return qa_signal_unpack_red(base, raw.count, &ppt, &primOff, &primLen, &rpt, &rtsOff, &redOff, &redLen)
-        }
-        XCTAssertEqual(blockCount, 2)
-        let expectedPrimary2 = Data(sent[2][primOff..<(primOff + primLen)])
+        // Verify seq=2 carries 2 redundant blocks (n-2, n-1) + primary (n) matching WebRTC.
+        let unpacked2 = try XCTUnwrap(AudioEngine.unpackREDBlocks(sent[2]))
+        XCTAssertEqual(unpacked2.redundant.count, 2)
+        XCTAssertEqual(unpacked2.redundant[0].back, 2)
+        XCTAssertEqual(unpacked2.redundant[0].tsOffset, UInt16(2 * AudioEngine.frameSamples))
+        XCTAssertEqual(unpacked2.redundant[1].back, 1)
+        XCTAssertEqual(unpacked2.redundant[1].tsOffset, UInt16(AudioEngine.frameSamples))
+        let expectedPrimary2 = Data(unpacked2.primary)
 
         sink.clear()
 
@@ -964,7 +958,7 @@ final class AudioEngineTests: XCTestCase {
             return qa_signal_parse_rtp(base, raw.count, &pt, &marker, &seq, &ts, &ssrc, &pOff, &pLen)
         }
         XCTAssertTrue(parsed)
-        XCTAssertEqual(pt, 97)
+        XCTAssertEqual(pt, AudioEngine.defaultRTXPayloadType)
         XCTAssertEqual(ssrc, rtxSSRC)
         XCTAssertEqual(seq, 0, "RTX must use its own independent incrementing sequence number")
         XCTAssertEqual(ts, UInt32(2 * AudioEngine.frameSamples))
@@ -985,7 +979,7 @@ final class AudioEngineTests: XCTestCase {
                 data: sent[0]
             ))
             rxEngine.handleInboundRTP(InboundRTPPacket(
-                generation: 1, ssrc: rtxSSRC, payloadType: 97,
+                generation: 1, ssrc: rtxSSRC, payloadType: AudioEngine.defaultRTXPayloadType,
                 participantID: 1, trackID: 1, receiverID: 1, layerIndex: 0,
                 trackType: .audio, codec: .opus, isRTX: true, isRED: false,
                 publisherSessionID: "tx",
@@ -1221,5 +1215,98 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertTrue(rx.missingSeqs.isEmpty)
         }
         XCTAssertTrue(rtcpSink.all().isEmpty, "Stale missing seq behind playout must NOT trigger NACK")
+    }
+
+    func testReceiverRecoversTwoPacketBurstFromREDAndAdaptsLossHintFromRR() throws {
+        let frames = try encodeSineOpusFrames(count: 6, dtx: false)
+        let frameTS = UInt32(AudioEngine.frameSamples)
+        let primarySSRC: UInt32 = 0x3344_5566
+        let rxEngine = AudioEngine()
+        defer { rxEngine.stop() }
+
+        // Pack 2-block RED for seq=3 carrying redundant seq=1 (offset 1920), seq=2 (offset 960), primary seq=3.
+        var redBuf = [UInt8](repeating: 0, count: AudioEngine.maxREDDatagramBytes)
+        let redLen = AudioEngine.packREDMulti(
+            redPT: AudioEngine.defaultREDPayloadType,
+            primaryPT: AudioEngine.defaultPayloadType,
+            marker: false,
+            seq: 3,
+            ts: 3 * frameTS,
+            ssrc: primarySSRC,
+            prev: [
+                (ts: 1 * frameTS, payload: frames[1]),
+                (ts: 2 * frameTS, payload: frames[2]),
+            ],
+            curr: frames[3],
+            into: &redBuf
+        )
+        XCTAssertGreaterThan(redLen, 12)
+        let redData = Data(redBuf.prefix(redLen))
+
+        rxEngine.workQueue.sync {
+            rxEngine.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: AudioEngine.defaultPayloadType,
+                participantID: 2, trackID: 1, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "peer",
+                data: makeRTPBytes(pt: AudioEngine.defaultPayloadType, seq: 0, ts: 0, ssrc: primarySSRC, payload: frames[0])
+            ))
+            rxEngine.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: AudioEngine.defaultREDPayloadType,
+                participantID: 2, trackID: 1, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: true,
+                publisherSessionID: "peer",
+                data: redData
+            ))
+            let rx = rxEngine.receivers[5]!
+            XCTAssertNotNil(rx.jitter[1 * frameTS], "2-back RED block must recover seq=1")
+            XCTAssertNotNil(rx.jitter[2 * frameTS], "1-back RED block must recover seq=2")
+            XCTAssertNotNil(rx.jitter[3 * frameTS])
+            XCTAssertTrue(rx.missingSeqs.isEmpty)
+
+            // Verify RTCP RR fraction_lost adapts Opus LBRR loss hint even with RTX disabled.
+            rxEngine.sendSSRC = primarySSRC
+            rxEngine.rtxEnabled = false
+            XCTAssertEqual(rxEngine.currentLossHintPercent, AudioEngine.defaultLossHintPercent)
+            var rr = Data([0x81, 201, 0, 7, 0, 0, 0, 99])
+            rr.append(contentsOf: [
+                UInt8(primarySSRC >> 24), UInt8((primarySSRC >> 16) & 0xFF),
+                UInt8((primarySSRC >> 8) & 0xFF), UInt8(primarySSRC & 0xFF),
+                102, 0, 0, 5, // ~40% loss
+            ])
+            rr.append(contentsOf: [UInt8](repeating: 0, count: 16))
+            rxEngine.handleInboundRTCP(rr)
+            XCTAssertGreaterThan(rxEngine.currentLossHintPercent, AudioEngine.defaultLossHintPercent)
+        }
+    }
+
+    func testReceiverSourceEpochImmutableAcrossHitlessHandover() throws {
+        let frames = try encodeSineOpusFrames(count: 6, dtx: false)
+        let frameTS = UInt32(AudioEngine.frameSamples)
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        audio.workQueue.sync {
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: 0x1001, payloadType: AudioEngine.defaultPayloadType,
+                participantID: 2, trackID: 1, receiverID: 10, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "alice",
+                data: makeRTPBytes(pt: AudioEngine.defaultPayloadType, seq: 0, ts: 0, ssrc: 0x1001, payload: frames[0])
+            ))
+            let epoch1 = audio.receivers[10]!.sourceEpoch
+            XCTAssertGreaterThan(epoch1, 0)
+            // Hitless handover: same logical track (alice, trackID 1) on gen 2, new SSRC/receiverID.
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 2, ssrc: 0x2002, payloadType: AudioEngine.defaultPayloadType,
+                participantID: 3, trackID: 1, receiverID: 20, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "alice",
+                data: makeRTPBytes(pt: AudioEngine.defaultPayloadType, seq: 1, ts: frameTS, ssrc: 0x2002, payload: frames[1])
+            ))
+            let rx = audio.receivers[10]!
+            XCTAssertEqual(rx.sourceEpoch, epoch1, "sourceEpoch must remain immutable across hitless handover")
+            XCTAssertEqual(rx.lastGeneration, 2)
+            XCTAssertEqual(rx.ssrc, 0x2002)
+        }
     }
 }

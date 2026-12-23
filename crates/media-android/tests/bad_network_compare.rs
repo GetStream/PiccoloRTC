@@ -1,26 +1,29 @@
 //! Controlled bad-network audio quality comparison across:
 //!   1. Plain Opus (FEC + PLC only, RED off, RTX off)
-//!   2. RED only (RFC 2198 PT 63, 1 redundant frame n-1)
-//!   3. Separate-SSRC RTX only (RFC 4588 PT 97 + NackTracker + RtxHistory)
-//!   4. RED + Separate-SSRC RTX (PiccoloRTC default on QUIC)
+//!   2. RED-1 only (RFC 2198 PT 63, 1 redundant frame n-1)
+//!   3. RED-2 only (RFC 2198 PT 63, 2 redundant frames n-2, n-1 — matching WebRTC)
+//!   4. Separate-SSRC RTX only (RFC 4588 PT 112 + NackTracker + RtxHistory)
+//!   5. RED-2 + Separate-SSRC RTX (PiccoloRTC default on QUIC)
+//!   6. RED-2 + Separate-SSRC RTX + Adaptive RTT-aware JB floor
 //!
-//! All 4 modes encode the exact same 5.0 s 48 kHz mono voiced signal with real
-//! `libopus 1.6.1`, traverse the exact same deterministic per-packet impairment
-//! trace, and decode through `media_base::jitter::JitterBuffer` + real `libopus`.
+//! All modes encode the exact same 5.0 s 48 kHz mono voiced signal with real
+//! `libopus 1.6.1` at 32 kbps (WebRTC VOIP default), traverse the exact same
+//! deterministic per-packet impairment trace, and decode through
+//! `media_base::jitter::JitterBuffer` + real `libopus`.
 
 use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::FRAME_TS;
 use media_codec_opus::{Decoder, DecoderFeatures, Encoder, EncoderConfig};
-use media_protocol::RED_PAYLOAD_TYPE;
-use media_protocol::RTX_PAYLOAD_TYPE;
+use media_protocol::{DEFAULT_PAYLOAD_TYPE, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE};
 use media_rtp::rtx::{
-    pack_red_into, pack_rtx_into, unpack_red, unwrap_rtx, NackTracker, RtxHistory, NACK_MAX_BATCH,
+    pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, NackTracker, RtxHistory,
+    NACK_MAX_BATCH,
 };
 
 const SAMPLE_RATE: f64 = 48_000.0;
 const FRAME_SAMPLES: usize = 960; // 20 ms
 const TOTAL_FRAMES: usize = 250; // 5.0 s
-const OPUS_PT: u8 = 96;
+const OPUS_PT: u8 = DEFAULT_PAYLOAD_TYPE;
 const PRIMARY_SSRC: u32 = 0x1122_3344;
 const RTX_SSRC: u32 = 0x1122_3345;
 
@@ -44,30 +47,47 @@ impl Rng {
 #[derive(Clone, Copy, Debug)]
 struct Mode {
     name: &'static str,
-    red: bool,
+    red_count: usize,
     rtx: bool,
+    adaptive_jb: bool,
 }
 
-const MODES: [Mode; 4] = [
+const MODES: [Mode; 6] = [
     Mode {
         name: "plain_opus",
-        red: false,
+        red_count: 0,
         rtx: false,
+        adaptive_jb: false,
     },
     Mode {
-        name: "red_only",
-        red: true,
+        name: "red1_only",
+        red_count: 1,
         rtx: false,
+        adaptive_jb: false,
+    },
+    Mode {
+        name: "red2_only",
+        red_count: 2,
+        rtx: false,
+        adaptive_jb: false,
     },
     Mode {
         name: "rtx_only",
-        red: false,
+        red_count: 0,
         rtx: true,
+        adaptive_jb: false,
     },
     Mode {
-        name: "red_plus_rtx",
-        red: true,
+        name: "red2_plus_rtx",
+        red_count: 2,
         rtx: true,
+        adaptive_jb: false,
+    },
+    Mode {
+        name: "red2_rtx_adapt",
+        red_count: 2,
+        rtx: true,
+        adaptive_jb: true,
     },
 ];
 
@@ -153,7 +173,7 @@ fn synthesize_pcm() -> Vec<f32> {
 
 fn encode_opus_stream(pcm: &[f32], loss_pct: u8) -> Vec<Vec<u8>> {
     let mut enc = Encoder::new(EncoderConfig {
-        bitrate_bps: 24_000,
+        bitrate_bps: 32_000,
         complexity: 9,
         dtx: false,
         dred_duration_frames: 0,
@@ -278,19 +298,24 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
         let send_ms = (i as u64) * 20;
         history.push(seq, ts, false, frame);
 
-        let pkt = if mode.red && i > 0 {
+        let pkt = if mode.red_count > 0 && i > 0 {
             let mut buf = vec![0u8; 1400];
-            let prev = &opus_frames[i - 1];
-            let prev_ts = (i as u32) * (FRAME_TS as u32);
-            let n = pack_red_into(
+            let k = mode.red_count.min(i);
+            let mut prev_blocks: [(u32, &[u8]); 2] = [(0, &[]), (0, &[])];
+            for (idx, src_i) in (i - k..i).enumerate() {
+                prev_blocks[idx] = (
+                    ((src_i + 1) as u32) * (FRAME_TS as u32),
+                    opus_frames[src_i].as_slice(),
+                );
+            }
+            let n = pack_red_multi_into(
                 RED_PAYLOAD_TYPE,
                 OPUS_PT,
                 false,
                 seq,
                 ts,
                 PRIMARY_SSRC,
-                prev_ts,
-                prev,
+                &prev_blocks[..k],
                 frame,
                 &mut buf,
             )
@@ -320,6 +345,9 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
     }
     let mut last_primary_seq: u16 = 0;
     let mut last_primary_ts: u32 = 0;
+    let mut active_floor_ms = profile.jb_floor_ms;
+    let mut last_nack_ms: u64 = 0;
+    let mut last_decay_ms: u64 = 0;
     let mut dec = Decoder::new(DecoderFeatures::NONE).expect("create decoder");
 
     let mut out_pcm = Vec::with_capacity(TOTAL_FRAMES * FRAME_SAMPLES);
@@ -377,8 +405,8 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
                     if mode.rtx {
                         nack.record(primary_seq, now_ms);
                     }
-                    if let Some(red_b) = blocks.redundant {
-                        let r_seq = primary_seq.wrapping_sub(1);
+                    for (back, red_b) in blocks.redundant_blocks() {
+                        let r_seq = primary_seq.wrapping_sub(back);
                         let r_ts = primary_ts.wrapping_sub(red_b.ts_offset as u32) as u64;
                         nack.mark_received(r_seq);
                         if jb.push_redundant(Packet {
@@ -422,6 +450,7 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
 
         if mode.rtx {
             let n = nack.collect_nacks(now_ms, &mut nack_out);
+            let mut emitted_any = false;
             for &miss_seq in &nack_out[..n] {
                 let back = last_primary_seq.wrapping_sub(miss_seq) as i16;
                 if back > 0 {
@@ -444,6 +473,7 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
                         f.payload,
                         &mut rbuf,
                     ) {
+                        emitted_any = true;
                         rtx_seq = rtx_seq.wrapping_add(1);
                         rbuf.truncate(len);
                         wire_bytes += len;
@@ -459,6 +489,25 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
                     }
                 }
             }
+            if mode.adaptive_jb && emitted_any {
+                last_nack_ms = now_ms;
+                let rtt_ms = (profile.one_way_ms * 2) as u32;
+                let target = (rtt_ms + 30).clamp(40, 120);
+                if target > active_floor_ms {
+                    active_floor_ms = target;
+                    last_decay_ms = now_ms;
+                    jb.set_floor_ms(target);
+                }
+            }
+        }
+        if mode.adaptive_jb
+            && active_floor_ms > profile.jb_floor_ms
+            && now_ms.saturating_sub(last_nack_ms) >= 2_000
+            && now_ms.saturating_sub(last_decay_ms) >= 1_000
+        {
+            active_floor_ms = active_floor_ms.saturating_sub(20).max(profile.jb_floor_ms);
+            last_decay_ms = now_ms;
+            jb.set_floor_ms(active_floor_ms);
         }
 
         if out_pcm.len() >= TOTAL_FRAMES * FRAME_SAMPLES {
@@ -529,12 +578,12 @@ fn bad_network_audio_comparison() {
     let opus_frames = encode_opus_stream(&src_pcm, 15);
     let ref_pcm = decode_clean_reference(&opus_frames);
 
-    println!("\n=== PiccoloRTC Bad-Network Audio Comparison (real libopus 1.6.1 24kbps + JitterBuffer, 250 frames / 5.0s) ===");
+    println!("\n=== PiccoloRTC Bad-Network Audio Comparison (real libopus 1.6.1 32kbps + JitterBuffer, 250 frames / 5.0s) ===");
     for profile in &PROFILES {
         println!("\n--- Profile: {} (one_way={}ms, jitter=±{:.0}ms, loss_good={:.0}%, burst_enter={:.0}%) ---",
             profile.name, profile.one_way_ms, profile.jitter_ms, profile.loss_good * 100.0, profile.enter_burst * 100.0);
         println!(
-            "{:<14} {:>7} {:>6} {:>7} {:>9} {:>7} {:>7} {:>7} {:>7} {:>9}",
+            "{:<16} {:>7} {:>6} {:>7} {:>9} {:>7} {:>7} {:>7} {:>7} {:>9}",
             "mode",
             "real%",
             "fec%",
@@ -550,7 +599,7 @@ fn bad_network_audio_comparison() {
         for mode in MODES {
             let m = simulate(profile, mode, &opus_frames, &ref_pcm);
             println!(
-                "{:<14} {:>6.1}% {:>5.1}% {:>6.1}% {:>7}ms {:>7} {:>7} {:>5}ms {:>7.1} {:>9.1}",
+                "{:<16} {:>6.1}% {:>5.1}% {:>6.1}% {:>7}ms {:>7} {:>7} {:>5}ms {:>7.1} {:>9.1}",
                 m.mode,
                 m.played_real_pct,
                 m.fec_pct,
@@ -565,24 +614,28 @@ fn bad_network_audio_comparison() {
             results.push(m);
         }
         let plain = &results[0];
-        let red = &results[1];
-        let both = &results[3];
+        let red1 = &results[1];
+        let red2 = &results[2];
+        let rtx_only = &results[3];
+        let red2_rtx = &results[4];
         if profile.name == "wifi_5pct_loss" || profile.name == "cellular_15pct_loss" {
             assert!(
-                both.concealed_plc_pct <= plain.concealed_plc_pct && both.played_real_pct > plain.played_real_pct,
-                "{}: expected red_plus_rtx to beat plain_opus (plain real={:.1}% plc={:.1}%, both real={:.1}% plc={:.1}%)",
-                profile.name, plain.played_real_pct, plain.concealed_plc_pct, both.played_real_pct, both.concealed_plc_pct
+                red2_rtx.concealed_plc_pct <= plain.concealed_plc_pct
+                    && red2_rtx.played_real_pct > plain.played_real_pct
+                    && red2.played_real_pct >= red1.played_real_pct,
+                "{}: expected red2_rtx > plain and red2 >= red1 (plain={:.1}%, red1={:.1}%, red2={:.1}%, red2_rtx={:.1}%)",
+                profile.name, plain.played_real_pct, red1.played_real_pct, red2.played_real_pct, red2_rtx.played_real_pct
             );
         }
         if profile.name == "burst_loss_low_rtt_jb80" {
             assert!(
-                both.played_real_pct >= red.played_real_pct
-                    && both.concealed_plc_pct <= red.concealed_plc_pct
-                    && results[2].rtx_recovered > 0
-                    && results[2].played_real_pct > plain.played_real_pct,
-                "{}: expected rtx_only > plain and red_plus_rtx >= red_only (plain={:.1}%, rtx={:.1}% rtxRec={}, red={:.1}%, both={:.1}% rtxRec={})",
-                profile.name, plain.played_real_pct, results[2].played_real_pct, results[2].rtx_recovered,
-                red.played_real_pct, both.played_real_pct, both.rtx_recovered
+                red2_rtx.played_real_pct >= red2.played_real_pct
+                    && red2_rtx.concealed_plc_pct <= red2.concealed_plc_pct
+                    && rtx_only.rtx_recovered > 0
+                    && rtx_only.played_real_pct > plain.played_real_pct,
+                "{}: expected rtx_only > plain and red2_rtx >= red2 (plain={:.1}%, rtx={:.1}% rtxRec={}, red2={:.1}%, both={:.1}% rtxRec={})",
+                profile.name, plain.played_real_pct, rtx_only.played_real_pct, rtx_only.rtx_recovered,
+                red2.played_real_pct, red2_rtx.played_real_pct, red2_rtx.rtx_recovered
             );
         }
     }

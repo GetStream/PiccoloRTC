@@ -188,6 +188,14 @@ impl MediaTransport {
     }
 
     #[inline]
+    fn rtt(&self) -> Option<Duration> {
+        match self {
+            Self::Quic(q) => q.rtt(),
+            Self::Tunnel(_) => None,
+        }
+    }
+
+    #[inline]
     fn send_rtp(&self, pkt: &[u8]) -> bool {
         match self {
             Self::Quic(q) => q.send_rtp(pkt),
@@ -2225,6 +2233,11 @@ impl Client {
     /// Maximum media payload/datagram size permitted by the active link.
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.current_media().and_then(|m| m.max_datagram_size())
+    }
+
+    /// Smoothed RTT of the active QUIC link, or `None` on TCP/WSS fallback.
+    pub fn rtt(&self) -> Option<Duration> {
+        self.current_media().and_then(|m| m.rtt())
     }
 
     pub fn inbound_track(&self, receiver_id: u32) -> Option<InboundTrack> {

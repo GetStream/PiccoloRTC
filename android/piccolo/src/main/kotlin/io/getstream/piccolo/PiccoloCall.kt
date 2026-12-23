@@ -240,7 +240,7 @@ class DeviceAudioDriver @JvmOverloads constructor(
 /** Audio configuration for [PiccoloCall]; video config will join as a sibling later. */
 data class PiccoloAudioConfig(
     val publish: Boolean = true,
-    val bitrate: Int = 24_000,
+    val bitrate: Int = 32_000,
     val red: Boolean = true,
     val rtx: Boolean = true,
     val startMuted: Boolean = false,

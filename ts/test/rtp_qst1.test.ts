@@ -201,7 +201,7 @@ describe("RTP & QST1", () => {
   });
 
   it("packs and unwraps RFC 4588 RTX packets and validates length >= 2", () => {
-    assert.equal(RTX_PAYLOAD_TYPE, 97);
+    assert.equal(RTX_PAYLOAD_TYPE, 112);
     const orig = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
     const rtx = packRtxPacket({
       marker: true,

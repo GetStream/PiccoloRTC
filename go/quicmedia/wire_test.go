@@ -249,6 +249,29 @@ func TestPackREDAndRTXAndHistoryAndNackTracker(t *testing.T) {
 	_, ok = PackREDInto(buf[:0], REDPayloadType, DefaultPayloadType, false, 11, 20000, 1, 19040, make([]byte, 1024), curr)
 	require.False(t, ok)
 
+	// Multi-block RED (n-2, n-1, n) roundtrip + oldest-prefix drop on 14-bit offset overflow.
+	p2 := []byte{0x01, 0x02}
+	red2, ok := PackREDMultiInto(buf[:0], REDPayloadType, DefaultPayloadType, false, 12, 9600, 0x1234, []REDBlock{
+		{TS: 9600 - 1920, Payload: p2},
+		{TS: 9600 - 960, Payload: prev},
+	}, curr)
+	require.True(t, ok)
+	split2 := SplitRED(red2, DefaultPayloadType)
+	require.Len(t, split2, 3)
+	require.Equal(t, p2, split2[0][12:])
+	require.Equal(t, prev, split2[1][12:])
+	require.Equal(t, curr, split2[2][12:])
+
+	redFallback, ok := PackREDMultiInto(buf[:0], REDPayloadType, DefaultPayloadType, false, 12, 20000, 0x1234, []REDBlock{
+		{TS: 20000 - 16384, Payload: p2},
+		{TS: 20000 - 960, Payload: prev},
+	}, curr)
+	require.True(t, ok)
+	splitFB := SplitRED(redFallback, DefaultPayloadType)
+	require.Len(t, splitFB, 2)
+	require.Equal(t, prev, splitFB[0][12:])
+	require.Equal(t, curr, splitFB[1][12:])
+
 	// RTX pack/unpack roundtrip and <2B rejection.
 	rtx, ok := PackRTXInto(buf[:0], RTXPayloadType, true, 42, 4800, 0x9999, 512, curr)
 	require.True(t, ok)

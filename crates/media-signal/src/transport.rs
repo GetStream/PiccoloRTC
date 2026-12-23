@@ -462,6 +462,11 @@ impl QuicMediaConn {
         self.conn.max_datagram_size()
     }
 
+    /// Smoothed QUIC connection RTT estimate.
+    pub fn rtt(&self) -> Option<Duration> {
+        Some(self.conn.rtt())
+    }
+
     /// Send one RTP (or RFC 2198 RED) packet on `FLOW_RTP`.
     pub fn send_rtp(&self, pkt: &[u8]) -> bool {
         self.send_flow(FLOW_RTP, pkt).is_ok()

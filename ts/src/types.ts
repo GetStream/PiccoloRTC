@@ -81,6 +81,7 @@ export const STATS_FLAG_HAS_EXT = 0x02;
 export const STATS_EXT_AUDIO_HEALTH = 1;
 
 export const DEFAULT_OPUS_PAYLOAD_TYPE = 111;
+export const DEFAULT_OPUS_FMTP = "minptime=10;useinbandfec=1";
 export const DEFAULT_OPUS_CLOCK_RATE = 48_000;
 export const DEFAULT_OPUS_CHANNELS = 1;
 

@@ -20,12 +20,14 @@ pub const E2EE_PROFILE: &str = "qa-sframe-mls/1";
 pub const PLAIN_DEV_PROFILE: &str = "qa-plain-dev/0";
 /// Maximum RTP audio packet (incl. extensions and SFrame) before transport overhead.
 pub const MAX_AUDIO_RTP: usize = 1100;
-/// Default negotiated dynamic payload type for the encrypted Opus profile.
-pub const DEFAULT_PAYLOAD_TYPE: u8 = 96;
+/// Default dynamic payload type for Opus (RFC 7587, matching WebRTC).
+pub const DEFAULT_PAYLOAD_TYPE: u8 = 111;
 /// RFC 2198 redundancy of a track's Opus.
 pub const RED_PAYLOAD_TYPE: u8 = 63;
-/// RFC 4588 retransmission payload type for a track's Opus.
-pub const RTX_PAYLOAD_TYPE: u8 = 97;
+/// RFC 4588 retransmission payload type for Opus (`111 + 1`, matching WebRTC).
+pub const RTX_PAYLOAD_TYPE: u8 = 112;
+/// Default Opus SDP fmtp parameters matching WebRTC.
+pub const OPUS_FMTP: &str = "minptime=10;useinbandfec=1";
 pub const OPUS_CLOCK_HZ: u32 = 48_000;
 pub const SAMPLES_PER_20MS: u32 = 960;
 

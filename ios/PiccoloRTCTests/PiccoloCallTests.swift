@@ -820,7 +820,7 @@ final class PiccoloCallTests: XCTestCase {
     }
 
     func testAudioConfigRedRTXDefaultsAndOptOut() throws {
-        // Default AudioConfig enables RED (PT 63) and RTX (PT 97) with distinct non-zero rtxSSRC.
+        // Default AudioConfig enables RED (PT 63) and RTX (PT 112) with distinct non-zero rtxSSRC.
         let defaultCfg = PiccoloCall.AudioConfig()
         XCTAssertTrue(defaultCfg.red)
         XCTAssertTrue(defaultCfg.rtx)
@@ -837,7 +837,7 @@ final class PiccoloCallTests: XCTestCase {
         )
         let spec = defaultCall.audio.makePublishTrackSpec()
         XCTAssertEqual(spec.redPayloadType, 63)
-        XCTAssertEqual(spec.rtxPayloadType, 97)
+        XCTAssertEqual(spec.rtxPayloadType, UInt32(AudioEngine.defaultRTXPayloadType))
         XCTAssertNotEqual(spec.ssrc, 0)
         XCTAssertNotEqual(spec.rtxSSRC, 0)
         XCTAssertNotEqual(spec.rtxSSRC, spec.ssrc)
@@ -905,7 +905,7 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertEqual(spy.calls[0].red, true)
         XCTAssertEqual(spy.calls[0].rtx, true)
         XCTAssertEqual(spy.calls[0].redPT, 63)
-        XCTAssertEqual(spy.calls[0].rtxPT, 97)
+        XCTAssertEqual(spy.calls[0].rtxPT, AudioEngine.defaultRTXPayloadType)
         XCTAssertEqual(spy.calls[0].rtxSSRC, call.audio.localRTXSSRC)
         XCTAssertNotEqual(spy.calls[0].rtxSSRC, call.audio.localSSRC)
 

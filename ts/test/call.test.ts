@@ -1070,15 +1070,15 @@ describe("PiccoloCall", () => {
     assert.equal(seen.length, countAfterFirst);
     assert.equal(Object.is(call.state, stableBeforeSecond), true);
 
-    // QST1 report has distinct receiverId entries (10 and 11) with sourceEpoch === generation (1).
+    // QST1 report has distinct receiverId entries (10 and 11) with immutable per-track sourceEpochs.
     call.peer.sendStatsNow(false);
     assert.equal(link.sentStats.length, 1);
     const report = decodeStatsReport(link.sentStats[0]!);
     assert.deepEqual(
       report.tracks.map((t) => ({ trackId: t.trackId, sourceEpoch: t.sourceEpoch })).sort((a, b) => a.trackId - b.trackId),
       [
-        { trackId: 10, sourceEpoch: call.generation },
-        { trackId: 11, sourceEpoch: call.generation },
+        { trackId: 10, sourceEpoch: 1 },
+        { trackId: 11, sourceEpoch: 2 },
       ],
     );
 
@@ -1249,7 +1249,7 @@ describe("PiccoloCall", () => {
     adapter.close();
   });
 
-  it("enables RED PT 63 and distinct-SSRC RTX PT 97 by default, supports opt-out, skips RED on WS, and answers NACK with RTX", async () => {
+  it("enables RED PT 63 (2 redundant frames) and distinct-SSRC RTX PT 112 by default, supports opt-out, skips RED on WS, and answers NACK with RTX", async () => {
     class QuicFakeLink extends FakeLink {
       override readonly transport = TransportKind.Quic;
       override readonly usesDatagrams = true;
@@ -1284,7 +1284,8 @@ describe("PiccoloCall", () => {
 
     qAudio.pushTestOpus(new Uint8Array([1, 2, 3]));
     qAudio.pushTestOpus(new Uint8Array([4, 5, 6]));
-    assert.equal(qLink.sentRTP.length, 2);
+    qAudio.pushTestOpus(new Uint8Array([7, 8, 9]));
+    assert.equal(qLink.sentRTP.length, 3);
     assert.equal(parseRtpPacket(qLink.sentRTP[0]!).payloadType, 111);
     const redPkt = parseRtpPacket(qLink.sentRTP[1]!);
     assert.equal(redPkt.payloadType, RED_PAYLOAD_TYPE);
@@ -1292,14 +1293,19 @@ describe("PiccoloCall", () => {
     assert.ok(blocks && blocks.length === 2);
     assert.deepEqual(blocks[0]!.payload, new Uint8Array([1, 2, 3]));
     assert.deepEqual(blocks[1]!.payload, new Uint8Array([4, 5, 6]));
+    const blocks2 = unpackRedPacket(qLink.sentRTP[2]!, 111);
+    assert.ok(blocks2 && blocks2.length === 3);
+    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([1, 2, 3]));
+    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([4, 5, 6]));
+    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([7, 8, 9]));
 
-    // Answer inbound RTCP NACK for primary seq 1 with RFC 4588 RTX on rtxSsrc (PT 97).
+    // Answer inbound RTCP NACK for primary seq 1 with RFC 4588 RTX on rtxSsrc (PT 112).
     qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1]));
-    assert.equal(qLink.sentRTP.length, 3);
-    const rtxOut = parseRtpPacket(qLink.sentRTP[2]!);
+    assert.equal(qLink.sentRTP.length, 4);
+    const rtxOut = parseRtpPacket(qLink.sentRTP[3]!);
     assert.equal(rtxOut.payloadType, RTX_PAYLOAD_TYPE);
     assert.equal(rtxOut.ssrc, rtxSsrc);
-    const unwrapped = unwrapRtxPacket(qLink.sentRTP[2]!, primarySsrc, 111);
+    const unwrapped = unwrapRtxPacket(qLink.sentRTP[3]!, primarySsrc, 111);
     assert.ok(unwrapped);
     assert.equal(unwrapped.origSeq, 1);
     assert.deepEqual(unwrapped.payload, new Uint8Array([1, 2, 3]));
@@ -1458,6 +1464,112 @@ describe("PiccoloCall", () => {
     // No spurious NACK for RED-recovered seq 4.
     assert.equal(link.sentRTCP.length, 1);
 
+    // Final QST1 report verifies RFC 3550 packetsLost == 0 (all gaps recovered) and packetsRecovered == 2.
+    await call.leave();
+    assert.equal(link.sentStats.length, 1);
+    const r = decodeStatsReport(link.sentStats[0]!);
+    assert.equal(r.tracks.length, 1);
+    assert.equal(r.tracks[0]!.packetsLost, 0);
+    assert.equal(r.tracks[0]!.packetsRecovered, 2);
+
+    call.close();
+  });
+
+  it("reports per-speaker QST1 stats independently with RFC 3550 packetsLost and immutable sourceEpoch", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:qst1-isolation",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio, publish: false },
+    });
+    await call.join();
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 1,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 2, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            {
+              participantId: 2,
+              backstage: false,
+              userId: "alice",
+              sessionId: "s-alice",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [{ codec: CodecId.Opus, payloadType: 111, clockRate: 48_000, channels: 1 }],
+                  layers: [{ ssrc: 0x1001 }],
+                },
+              ],
+            },
+            {
+              participantId: 3,
+              backstage: false,
+              userId: "bob",
+              sessionId: "s-bob",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [{ codec: CodecId.Opus, payloadType: 111, clockRate: 48_000, channels: 1 }],
+                  layers: [{ ssrc: 0x2002 }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    link.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [],
+          inboundTracks: {
+            isSnapshot: true,
+            tracks: [
+              { receiverId: 11, participantId: 2, trackId: 1, paused: false, ssrc: 0x1001 },
+              { receiverId: 22, participantId: 3, trackId: 1, paused: false, ssrc: 0x2002 },
+            ],
+            removedReceiverIds: [],
+          },
+        },
+      }),
+    );
+    // Alice: seq 1, 2, 5 -> 3 received, 2 lost (seq 3, 4).
+    for (const seq of [1, 2, 5]) {
+      link.onRTP?.(encodeRtpPacket({ payloadType: 111, sequenceNumber: seq, timestamp: seq * 960, ssrc: 0x1001, payload: new Uint8Array([1]) }));
+    }
+    // Bob: seq 10, 11 -> 2 received, 0 lost.
+    for (const seq of [10, 11]) {
+      link.onRTP?.(encodeRtpPacket({ payloadType: 111, sequenceNumber: seq, timestamp: seq * 960, ssrc: 0x2002, payload: new Uint8Array([2]) }));
+    }
+    await call.leave();
+    const report = decodeStatsReport(link.sentStats[0]!);
+    const aliceStats = report.tracks.find((t) => t.trackId === 11);
+    const bobStats = report.tracks.find((t) => t.trackId === 22);
+    assert.ok(aliceStats && bobStats);
+    assert.equal(aliceStats.playedMs, 60);
+    assert.equal(aliceStats.packetsLost, 2);
+    assert.equal(bobStats.playedMs, 40);
+    assert.equal(bobStats.packetsLost, 0);
+    assert.notEqual(aliceStats.sourceEpoch, bobStats.sourceEpoch);
     call.close();
   });
 });

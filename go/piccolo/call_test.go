@@ -717,10 +717,11 @@ func TestCallBuildStatsReportIncludesPerTrackPlayedMs(t *testing.T) {
 	rep := call.buildStatsReport(false)
 	require.Len(t, rep.Tracks, 2)
 	require.Equal(t, uint32(10), rep.Tracks[0].TrackID)
-	require.Equal(t, uint32(10), rep.Tracks[0].SourceEpoch)
+	require.NotZero(t, rep.Tracks[0].SourceEpoch)
 	require.Equal(t, uint32(60), rep.Tracks[0].PlayedMs)
 	require.Equal(t, uint32(20), rep.Tracks[1].TrackID)
-	require.Equal(t, uint32(10), rep.Tracks[1].SourceEpoch)
+	require.NotZero(t, rep.Tracks[1].SourceEpoch)
+	require.NotEqual(t, rep.Tracks[0].SourceEpoch, rep.Tracks[1].SourceEpoch)
 	require.Equal(t, uint32(20), rep.Tracks[1].PlayedMs)
 
 	require.NoError(t, call.Leave(ctx))
@@ -861,35 +862,42 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	require.NoError(t, <-joinErr)
 	defer call.Leave(context.Background())
 
-	// Frame 0 plain, frame 1 packed as RED PT 63 over QUIC.
+	// Frame 0 plain, frame 1 has 1 redundant block, frame 2 has 2 redundant blocks (n-2, n-1, n) over QUIC.
 	require.True(t, call.Audio.WriteOpus([]byte{0x01, 0x02}, 960))
 	require.True(t, call.Audio.WriteOpus([]byte{0x03, 0x04}, 960))
-	require.Eventually(t, func() bool {
-		srv.mu.Lock()
-		defer srv.mu.Unlock()
-		return len(srv.rtps) == 2
-	}, 2*time.Second, 5*time.Millisecond)
-	srv.mu.Lock()
-	p0, p1 := srv.rtps[0], srv.rtps[1]
-	srv.mu.Unlock()
-	require.Equal(t, uint8(quicmedia.DefaultPayloadType), p0[1]&0x7f)
-	require.Equal(t, uint8(quicmedia.REDPayloadType), p1[1]&0x7f)
-	split := quicmedia.SplitRED(p1, quicmedia.DefaultPayloadType)
-	require.Len(t, split, 2)
-	require.Equal(t, []byte{0x01, 0x02}, split[0][12:])
-	require.Equal(t, []byte{0x03, 0x04}, split[1][12:])
-
-	// Send RTCP Generic NACK for primary seq 1 -> expect RTX PT 97 on rtxSSRC with OSN=1.
-	nackCompound, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{1})
-	require.NoError(t, err)
-	require.True(t, srv.mc.SendRTCP(nackCompound))
+	require.True(t, call.Audio.WriteOpus([]byte{0x05, 0x06}, 960))
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
 		return len(srv.rtps) == 3
 	}, 2*time.Second, 5*time.Millisecond)
 	srv.mu.Lock()
-	rtxPkt := srv.rtps[2]
+	p0, p1, p2 := srv.rtps[0], srv.rtps[1], srv.rtps[2]
+	srv.mu.Unlock()
+	require.Equal(t, uint8(quicmedia.DefaultPayloadType), p0[1]&0x7f)
+	require.Equal(t, uint8(quicmedia.REDPayloadType), p1[1]&0x7f)
+	require.Equal(t, uint8(quicmedia.REDPayloadType), p2[1]&0x7f)
+	split := quicmedia.SplitRED(p1, quicmedia.DefaultPayloadType)
+	require.Len(t, split, 2)
+	require.Equal(t, []byte{0x01, 0x02}, split[0][12:])
+	require.Equal(t, []byte{0x03, 0x04}, split[1][12:])
+	split2 := quicmedia.SplitRED(p2, quicmedia.DefaultPayloadType)
+	require.Len(t, split2, 3)
+	require.Equal(t, []byte{0x01, 0x02}, split2[0][12:])
+	require.Equal(t, []byte{0x03, 0x04}, split2[1][12:])
+	require.Equal(t, []byte{0x05, 0x06}, split2[2][12:])
+
+	// Send RTCP Generic NACK for primary seq 1 -> expect RTX PT 112 on rtxSSRC with OSN=1.
+	nackCompound, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{1})
+	require.NoError(t, err)
+	require.True(t, srv.mc.SendRTCP(nackCompound))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 4
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	rtxPkt := srv.rtps[3]
 	srv.mu.Unlock()
 	require.Equal(t, uint8(quicmedia.RTXPayloadType), rtxPkt[1]&0x7f)
 	require.Equal(t, rtxSSRC, binary.BigEndian.Uint32(rtxPkt[8:12]))
@@ -1116,4 +1124,83 @@ func TestCallMutedParticipantDoesNotEmitNACK(t *testing.T) {
 	rtcpCap.mu.Lock()
 	defer rtcpCap.mu.Unlock()
 	require.Empty(t, rtcpCap.nack, "locally muted participant must not trigger outbound NACKs")
+}
+
+func TestCallQST1PacketsLostRecoveryAndImmutableSourceEpoch(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:qst1-loss",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: false},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
+		}),
+	})
+	const primarySSRC uint32 = 0x44556677
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 50, nil, &piccolopb.InboundTrack{
+		ReceiverId: 12, ParticipantId: 2, TrackId: 1, Ssrc: primarySSRC,
+	})
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 50, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "bob", SessionId: "s-bob",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: uint32(quicmedia.DefaultPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: primarySSRC}},
+			}}},
+		}},
+	}})
+	require.Eventually(t, func() bool {
+		_, ok := call.Client().ResolveSSRCMedia(primarySSRC, quicmedia.DefaultPayloadType)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Receive seq 1, 2, 5 -> 2 lost (3, 4).
+	route, _ := call.Client().ResolveSSRCMedia(primarySSRC, quicmedia.DefaultPayloadType)
+	for _, seq := range []uint16{1, 2, 5} {
+		call.deliverAudioRTP(route, makeAudioRTP(primarySSRC, seq, uint32(seq)*960, false, []byte{byte(seq)}), primarySSRC, seq, uint32(seq)*960, quicmedia.DefaultPayloadType, false, false)
+	}
+	r1 := call.buildStatsReport(false)
+	require.Len(t, r1.Tracks, 1)
+	require.Equal(t, uint32(60), r1.Tracks[0].PlayedMs)
+	require.Equal(t, uint32(2), r1.Tracks[0].PacketsLost)
+	require.Equal(t, uint32(0), r1.Tracks[0].PacketsRecovered)
+	epoch1 := r1.Tracks[0].SourceEpoch
+	require.NotZero(t, epoch1)
+
+	// Recover seq 3 -> lost drops to 1, recovered becomes 1, sourceEpoch stays immutable even after store epoch change.
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 51, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "bob", SessionId: "s-bob",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: uint32(quicmedia.DefaultPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: primarySSRC}},
+			}}},
+		}},
+	}})
+	call.deliverAudioRTP(route, makeAudioRTP(primarySSRC, 3, 3*960, false, []byte{3}), primarySSRC, 3, 3*960, quicmedia.DefaultPayloadType, false, true)
+	r2 := call.buildStatsReport(false)
+	require.Len(t, r2.Tracks, 1)
+	require.Equal(t, uint32(80), r2.Tracks[0].PlayedMs)
+	require.Equal(t, uint32(1), r2.Tracks[0].PacketsLost)
+	require.Equal(t, uint32(1), r2.Tracks[0].PacketsRecovered)
+	require.Equal(t, epoch1, r2.Tracks[0].SourceEpoch)
 }
