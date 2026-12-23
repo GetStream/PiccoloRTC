@@ -1165,4 +1165,61 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(pid, 1)
         XCTAssertEqual(blp, 0)
     }
+
+    func testReceiverPrunesPastPlayoutMissingSeqsFromNACK() throws {
+        final class RTCPSink: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var packets: [Data] = []
+            func append(_ d: Data) {
+                os_unfair_lock_lock(&lock)
+                packets.append(d)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [Data] {
+                os_unfair_lock_lock(&lock)
+                let copy = packets
+                os_unfair_lock_unlock(&lock)
+                return copy
+            }
+        }
+
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        let frames = try encodeSineOpusFrames(count: 6, dtx: false)
+        let rtcpSink = RTCPSink()
+        let primarySSRC: UInt32 = 0x5544_3322
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        audio.workQueue.sync {
+            audio.isQUICTransport = { true }
+            audio.sendRTCP = { rtcpSink.append($0) }
+            for seq in 0..<3 {
+                audio.handleInboundRTP(InboundRTPPacket(
+                    generation: 1, ssrc: primarySSRC, payloadType: 96,
+                    participantID: 7, trackID: 1, receiverID: 3, layerIndex: 0,
+                    trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                    publisherSessionID: "speaker-1",
+                    data: makeRTPBytes(seq: UInt16(seq), ts: UInt32(seq) * frameTS, ssrc: primarySSRC, payload: frames[seq])
+                ))
+            }
+            let rx = audio.receivers[3]!
+            var pcm = [Float](repeating: 0, count: AudioEngine.frameSamples)
+            // Advance playout through seq 0, 1, 2.
+            for _ in 0..<3 {
+                XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
+            }
+            XCTAssertEqual(rx.lastPlayedExtSeq, 2)
+            // Simulate a stale missing seq (seq 1) already behind playout + trigger gap check.
+            rx.missingSeqs.insert(1)
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 96,
+                participantID: 7, trackID: 1, receiverID: 3, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "speaker-1",
+                data: makeRTPBytes(seq: 3, ts: 3 * frameTS, ssrc: primarySSRC, payload: frames[3])
+            ))
+            XCTAssertTrue(rx.missingSeqs.isEmpty)
+        }
+        XCTAssertTrue(rtcpSink.all().isEmpty, "Stale missing seq behind playout must NOT trigger NACK")
+    }
 }

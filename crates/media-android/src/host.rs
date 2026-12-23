@@ -2184,11 +2184,33 @@ impl AudioPipeline {
         local_ssrc: u32,
         tr: &mut RxTrackState,
         fallback_ssrc: u32,
+        ref_pkt: (u16, u32),
         now_ms: u64,
         client: &SigClient,
     ) {
+        let (ref_seq, ref_ts) = ref_pkt;
+        let mut raw_seqs = [0u16; NACK_MAX_BATCH];
+        let raw_n = tr.nack.collect_nacks(now_ms, &mut raw_seqs);
+        if raw_n == 0 {
+            return;
+        }
         let mut seqs = [0u16; NACK_MAX_BATCH];
-        let n = tr.nack.collect_nacks(now_ms, &mut seqs);
+        let mut n = 0usize;
+        for &miss_seq in &raw_seqs[..raw_n] {
+            if tr.var_jitter.is_none() {
+                let back = ref_seq.wrapping_sub(miss_seq) as i16;
+                if back > 0 {
+                    let est_ts =
+                        ref_ts.wrapping_sub((back as u32).wrapping_mul(FRAME_SAMPLES as u32));
+                    if !tr.jitter.wants(est_ts as u64) {
+                        tr.nack.mark_received(miss_seq);
+                        continue;
+                    }
+                }
+            }
+            seqs[n] = miss_seq;
+            n += 1;
+        }
         if n == 0 {
             return;
         }
@@ -2454,6 +2476,7 @@ impl AudioPipeline {
                 local_ssrc,
                 tr,
                 decoder_key,
+                (pkt.seq, pkt.ts),
                 now_ms,
                 client,
             );
@@ -8114,6 +8137,58 @@ mod tests {
             assert_eq!(tr.packets_recovered, 2);
 
             let _ = client.leave(None).await;
+        });
+    }
+
+    #[test]
+    fn maybe_emit_nack_prunes_stale_seqs_behind_playout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let connector = Arc::new(MockConnector::new());
+            let mut cfg = SigClientConfig::new("mock://sfu", "default:call", connector.clone());
+            cfg.tokens = Some(Arc::new(StaticToken("jwt")));
+            let client = SigClient::new(cfg);
+
+            let mut tr = RxTrackState::new(1, 2, 3, 1, 0);
+            tr.primary_ssrc = 0x1234_5678;
+            // Push frames 0..3 and play through frame 2 so frames <= 2 are behind playout.
+            for seq in 0u16..3 {
+                let ts = (seq as u64) * (FRAME_SAMPLES as u64);
+                tr.jitter.push(
+                    Packet {
+                        ext_seq: seq as u64,
+                        timestamp: ts,
+                        payload: vec![0xf8, 0xff, 0xfe],
+                        dtx: false,
+                    },
+                    (seq as u64) * 20,
+                );
+            }
+            for t in 0u64..8 {
+                let _ = tr.jitter.pop(t * 20);
+            }
+            // Record gap seq 1..2 (stale, behind playout) against ref (seq 3, ts 3*960).
+            tr.nack.record(0, 0);
+            tr.nack.record(3, 60);
+            let mut nack_buf = Vec::new();
+            AudioPipeline::maybe_emit_nack(
+                &mut nack_buf,
+                0xdead_beef,
+                &mut tr,
+                0x1234_5678,
+                (3, 3 * (FRAME_SAMPLES as u32)),
+                60,
+                &client,
+            );
+            assert!(
+                nack_buf.is_empty(),
+                "stale seqs behind jb playout must be pruned"
+            );
+            let mut remaining = [0u16; NACK_MAX_BATCH];
+            assert_eq!(tr.nack.collect_nacks(200, &mut remaining), 0);
         });
     }
 }

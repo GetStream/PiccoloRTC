@@ -246,9 +246,7 @@ public final class AudioEngine: @unchecked Sendable {
 
             if let entry = jitter.removeValue(forKey: playTS) {
                 consecutiveMisses = 0
-                if !entry.isRecovered {
-                    lastPlayedExtSeq = entry.extSeq
-                }
+                lastPlayedExtSeq = max(lastPlayedExtSeq ?? entry.extSeq, entry.extSeq)
                 if decode(entry.payload, into: dst) {
                     playedMs &+= 20
                     currentGlitchMs = 0
@@ -1608,6 +1606,9 @@ public final class AudioEngine: @unchecked Sendable {
             if let maxSeq = rx.maxExtSeq {
                 let floor = maxSeq - Self.nackMaxGapFrames
                 rx.missingSeqs = rx.missingSeqs.filter { $0 > floor }
+            }
+            if let played = rx.lastPlayedExtSeq {
+                rx.missingSeqs = rx.missingSeqs.filter { $0 > played }
             }
             if !rx.missingSeqs.isEmpty,
                isQUICTransport(),

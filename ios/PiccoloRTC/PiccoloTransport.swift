@@ -80,7 +80,8 @@ final class PiccoloTransportManager: @unchecked Sendable {
         guard let link = links[linkID], !link.closed else { return 0 }
         switch link.transport {
         case .quic:
-            if let qMeta = link.datagramConnection?.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
+            if link.connected && link.datagramResolved,
+               let qMeta = link.datagramConnection?.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
                 let live = max(0, qMeta.usableDatagramFrameSize)
                 if live > 0 {
                     link.usableDatagramSize = live
@@ -813,14 +814,13 @@ final class PiccoloTransportManager: @unchecked Sendable {
         link.verifyContext = nil
 
         // Break handler ownership cycles explicitly before cancelling.
+        // NWConnectionGroup forbids mutating handlers after start(); all group
+        // closures capture [weak self, weak link] so cancel() tears down cleanly.
         conn?.stateUpdateHandler = nil
         conn?.viabilityUpdateHandler = nil
         conn?.betterPathUpdateHandler = nil
         dgram?.stateUpdateHandler = nil
         dgram?.cancel()
-        group?.stateUpdateHandler = nil
-        group?.newConnectionHandler = nil
-        group?.setReceiveHandler(maximumMessageSize: 1500, rejectOversizedMessages: true) { _, _, _ in }
 
         guard let conn else {
             group?.cancel()

@@ -1185,25 +1185,24 @@ func (c *Call) deliverAudioRTP(
 		c.duplicatesDropped.Add(1)
 		return
 	}
+	if sessionID != "" {
+		if _, muted := c.mutedParticipants[sessionID]; muted {
+			c.mu.Unlock()
+			return
+		}
+	}
 	if isQUIC && primarySSRC != 0 {
 		nt := c.nackTrackers[primarySSRC]
-		if nt == nil && len(c.nackTrackers) < 64 {
+		if nt == nil && !isRecovered && len(c.nackTrackers) < 64 {
 			nt = &quicmedia.NackTracker{}
 			c.nackTrackers[primarySSRC] = nt
 		}
 		if nt != nil {
-			missing = nt.RecordInto(missingBuf[:0], seq, time.Now())
-		}
-	}
-	if sessionID != "" {
-		if _, muted := c.mutedParticipants[sessionID]; muted {
-			c.mu.Unlock()
-			if len(missing) > 0 {
-				if compound, err := quicmedia.BuildNACKCompound(c.audio.SSRC, primarySSRC, missing); err == nil && len(compound) > 0 {
-					c.client.SendRTCP(compound)
-				}
+			if isRecovered {
+				nt.MarkReceived(seq)
+			} else {
+				missing = nt.RecordInto(missingBuf[:0], seq, time.Now())
 			}
-			return
 		}
 	}
 	rxID := route.ReceiverID

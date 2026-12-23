@@ -1061,3 +1061,59 @@ func TestCallInboundRTXAndREDAlwaysActiveWhenListenerOnly(t *testing.T) {
 	require.Equal(t, []uint16{2}, rtcpCap.nack)
 	rtcpCap.mu.Unlock()
 }
+
+func TestCallMutedParticipantDoesNotEmitNACK(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	rtcpCap := &rtcpCaptureSink{}
+	srv.mc.SetSink(rtcpCap, 1)
+
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:muted-no-nack",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: false},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
+		}),
+	})
+
+	const primarySSRC uint32 = 0x22334455
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 40, nil, &piccolopb.InboundTrack{
+		ReceiverId: 11, ParticipantId: 2, TrackId: 1, Ssrc: primarySSRC,
+	})
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 40, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "aria", SessionId: "aria-muted",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: uint32(quicmedia.DefaultPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: primarySSRC}},
+			}}},
+		}},
+	}})
+	require.Eventually(t, func() bool {
+		_, ok := call.Client().ResolveSSRCMedia(primarySSRC, quicmedia.DefaultPayloadType)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	call.Audio.SetParticipantMuted("aria-muted", true)
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(primarySSRC, 1, 960, false, []byte{1})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(primarySSRC, 3, 2880, false, []byte{3})))
+	time.Sleep(100 * time.Millisecond)
+
+	rtcpCap.mu.Lock()
+	defer rtcpCap.mu.Unlock()
+	require.Empty(t, rtcpCap.nack, "locally muted participant must not trigger outbound NACKs")
+}

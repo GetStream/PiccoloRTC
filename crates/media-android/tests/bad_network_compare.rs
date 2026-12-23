@@ -318,6 +318,8 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
     if profile.jb_floor_ms > 0 {
         jb.set_floor_ms(profile.jb_floor_ms);
     }
+    let mut last_primary_seq: u16 = 0;
+    let mut last_primary_ts: u32 = 0;
     let mut dec = Decoder::new(DecoderFeatures::NONE).expect("create decoder");
 
     let mut out_pcm = Vec::with_capacity(TOTAL_FRAMES * FRAME_SAMPLES);
@@ -370,9 +372,15 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
                     let primary_seq = u16::from_be_bytes([ev.bytes[2], ev.bytes[3]]);
                     let primary_ts =
                         u32::from_be_bytes([ev.bytes[4], ev.bytes[5], ev.bytes[6], ev.bytes[7]]);
+                    last_primary_seq = primary_seq;
+                    last_primary_ts = primary_ts;
+                    if mode.rtx {
+                        nack.record(primary_seq, now_ms);
+                    }
                     if let Some(red_b) = blocks.redundant {
                         let r_seq = primary_seq.wrapping_sub(1);
                         let r_ts = primary_ts.wrapping_sub(red_b.ts_offset as u32) as u64;
+                        nack.mark_received(r_seq);
                         if jb.push_redundant(Packet {
                             ext_seq: r_seq as u64,
                             timestamp: r_ts,
@@ -380,7 +388,6 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
                             dtx: false,
                         }) {
                             red_rec += 1;
-                            nack.mark_received(r_seq);
                         }
                     }
                     jb.push(
@@ -392,13 +399,12 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
                         },
                         now_ms,
                     );
-                    if mode.rtx {
-                        nack.record(primary_seq, now_ms);
-                    }
                 }
             } else {
                 let seq = u16::from_be_bytes([ev.bytes[2], ev.bytes[3]]);
                 let ts = u32::from_be_bytes([ev.bytes[4], ev.bytes[5], ev.bytes[6], ev.bytes[7]]);
+                last_primary_seq = seq;
+                last_primary_ts = ts;
                 jb.push(
                     Packet {
                         ext_seq: seq as u64,
@@ -417,6 +423,15 @@ fn simulate(profile: &Profile, mode: Mode, opus_frames: &[Vec<u8>], ref_pcm: &[f
         if mode.rtx {
             let n = nack.collect_nacks(now_ms, &mut nack_out);
             for &miss_seq in &nack_out[..n] {
+                let back = last_primary_seq.wrapping_sub(miss_seq) as i16;
+                if back > 0 {
+                    let est_ts =
+                        last_primary_ts.wrapping_sub((back as u32).wrapping_mul(FRAME_TS as u32));
+                    if !jb.wants(est_ts as u64) {
+                        nack.mark_received(miss_seq);
+                        continue;
+                    }
+                }
                 if let Some(f) = history.get(miss_seq) {
                     let mut rbuf = vec![0u8; 1400];
                     if let Some(len) = pack_rtx_into(
