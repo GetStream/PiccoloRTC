@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/GetStream/getstream-go-webrtc/piccolo"
-	"github.com/GetStream/getstream-go-webrtc/quicmedia"
+	"github.com/GetStream/PiccoloRTC/go/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
@@ -79,7 +79,7 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 
 	cli := piccolo.NewClient(piccolo.ClientConfig{
 		URL: entryURL, CallCID: callCID, UnifiedSessionID: "aria-go-sdk",
-		ClientDetails:   &piccolopb.ClientDetails{Sdk: "getstream-go-webrtc", SdkVersion: "showcase", Os: "go", Device: "aria-peer"},
+		ClientDetails:   &piccolopb.ClientDetails{Sdk: "piccolo-go", SdkVersion: "showcase", Os: "go", Device: "aria-peer"},
 		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
 		IncludeMetadata: true, Connector: conn, Tokens: piccolo.StaticToken(tok),
 		Listener: &ariaListener{peer: peer}, AllowMigrate: func(string) bool { return true },

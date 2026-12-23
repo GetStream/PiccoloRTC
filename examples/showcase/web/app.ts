@@ -250,7 +250,7 @@ async function joinCall(): Promise<void> {
     transformUrl: bridgeUrl,
     callCid: status?.call_cid ?? "default:piccolo-showcase",
     auth: { user_id: `web-${tabId}`, name: displayName, ...(listenOnly ? { roles: ["listener"] } : {}) },
-    audio: { speaker: speakerOn, dtx: true },
+    audio: { outputMuted: !speakerOn, dtx: true },
   });
   call = cur;
 
@@ -319,7 +319,7 @@ joinBtn.addEventListener("click", () => {
   if (active()) { const old = resetLocal("idle"); log("lifecycle", "leave", "Left call"); if (old) void old.leave().then(() => old.close()).finally(() => void refreshStatus()); }
   else void joinCall();
 });
-speakerBtn.addEventListener("click", () => { speakerOn = !speakerOn; call?.audio.setSpeaker(speakerOn); syncUI(); });
+speakerBtn.addEventListener("click", () => { speakerOn = !speakerOn; call?.audio.setOutputMuted(!speakerOn); syncUI(); });
 netSwitchBtn.addEventListener("click", () => {
   if (!call || uiState !== "attached") return;
   netSwitchBtn.disabled = true;

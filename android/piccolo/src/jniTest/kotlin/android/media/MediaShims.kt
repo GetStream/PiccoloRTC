@@ -15,6 +15,13 @@ object AudioFaults {
     var callbacksRegistered = 0
     var callbacksUnregistered = 0
     var activeCommDevices = 0
+    var clearCommDeviceCalls = 0
+    var focusRequests = 0
+    var focusAbandoned = 0
+    var lastFocusGain = 0
+    var modeWrites = 0
+    var preferredInputDeviceId: Int? = null
+    var setPreferredDeviceCalls = 0
 
     fun reset() {
         throwOnTrackPlay = false
@@ -29,11 +36,23 @@ object AudioFaults {
         callbacksRegistered = 0
         callbacksUnregistered = 0
         activeCommDevices = 0
+        clearCommDeviceCalls = 0
+        focusRequests = 0
+        focusAbandoned = 0
+        lastFocusGain = 0
+        modeWrites = 0
+        preferredInputDeviceId = null
+        setPreferredDeviceCalls = 0
     }
 }
 
-class AudioDeviceInfo(val type: Int) {
+class AudioDeviceInfo(
+    val type: Int,
+    val id: Int = nextId++,
+    val productName: CharSequence = "Device-$type",
+) {
     companion object {
+        private var nextId = 1
         const val TYPE_BUILTIN_MIC = 15
         const val TYPE_BUILTIN_SPEAKER = 2
         const val TYPE_BUILTIN_EARPIECE = 1
@@ -52,14 +71,59 @@ open class AudioDeviceCallback {
     open fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {}
 }
 
+class AudioFocusRequest private constructor(val focusGain: Int) {
+    class Builder(private val focusGain: Int) {
+        private var audioAttributes: AudioAttributes? = null
+        private var listener: AudioManager.OnAudioFocusChangeListener? = null
+        private var handler: Handler? = null
+
+        fun setAudioAttributes(audioAttributes: AudioAttributes): Builder {
+            this.audioAttributes = audioAttributes
+            return this
+        }
+
+        fun setOnAudioFocusChangeListener(
+            listener: AudioManager.OnAudioFocusChangeListener,
+            handler: Handler,
+        ): Builder {
+            this.listener = listener
+            this.handler = handler
+            return this
+        }
+
+        fun build(): AudioFocusRequest = AudioFocusRequest(focusGain)
+    }
+}
+
 class AudioManager {
+    fun interface OnAudioFocusChangeListener {
+        fun onAudioFocusChange(focusChange: Int)
+    }
+
     var mode: Int = MODE_NORMAL
+        set(value) {
+            field = value
+            AudioFaults.modeWrites++
+        }
     @Deprecated("legacy") var isSpeakerphoneOn: Boolean = false
     var communicationDevice: AudioDeviceInfo? = null
     var availableCommunicationDevices: List<AudioDeviceInfo> = listOf(
         AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
         AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE),
     )
+    var inputDevices: Array<AudioDeviceInfo> = emptyArray()
+    var outputDevices: Array<AudioDeviceInfo> = emptyArray()
+
+    fun requestAudioFocus(focusRequest: AudioFocusRequest): Int {
+        AudioFaults.focusRequests++
+        AudioFaults.lastFocusGain = focusRequest.focusGain
+        return AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    fun abandonAudioFocusRequest(focusRequest: AudioFocusRequest): Int {
+        AudioFaults.focusAbandoned++
+        return AUDIOFOCUS_REQUEST_GRANTED
+    }
 
     fun registerAudioDeviceCallback(cb: AudioDeviceCallback, handler: Handler?) {
         AudioFaults.callbacksRegistered++
@@ -80,14 +144,23 @@ class AudioManager {
 
     fun clearCommunicationDevice() {
         communicationDevice = null
+        AudioFaults.clearCommDeviceCalls++
     }
 
-    fun getDevices(flags: Int): Array<AudioDeviceInfo> = emptyArray()
+    fun getDevices(flags: Int): Array<AudioDeviceInfo> = when (flags) {
+        GET_DEVICES_INPUTS -> inputDevices
+        GET_DEVICES_OUTPUTS -> outputDevices
+        else -> emptyArray()
+    }
 
     companion object {
         const val MODE_NORMAL = 0
         const val MODE_IN_COMMUNICATION = 3
+        const val GET_DEVICES_INPUTS = 1
         const val GET_DEVICES_OUTPUTS = 2
+        const val AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE = 4
+        const val AUDIOFOCUS_REQUEST_FAILED = 0
+        const val AUDIOFOCUS_REQUEST_GRANTED = 1
     }
 }
 
@@ -182,6 +255,7 @@ class AudioRecord {
     var state: Int = STATE_INITIALIZED
     var audioSessionId: Int = 1
     var routedDevice: AudioDeviceInfo? = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_MIC)
+    var preferredDevice: AudioDeviceInfo? = null
     @Volatile var stopped = false
     @Volatile var released = false
 
@@ -207,6 +281,13 @@ class AudioRecord {
         if (stopped) return 0
         Thread.sleep(2)
         return sizeInFloats
+    }
+
+    fun setPreferredDevice(deviceInfo: AudioDeviceInfo?): Boolean {
+        preferredDevice = deviceInfo
+        AudioFaults.preferredInputDeviceId = deviceInfo?.id
+        AudioFaults.setPreferredDeviceCalls++
+        return true
     }
 
     fun stop() { stopped = true }

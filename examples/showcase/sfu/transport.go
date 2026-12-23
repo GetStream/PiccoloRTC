@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GetStream/getstream-go-webrtc/piccolo"
-	"github.com/GetStream/getstream-go-webrtc/quicmedia"
+	"github.com/GetStream/PiccoloRTC/go/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/gobwas/ws"
 	"github.com/quic-go/quic-go"
 )

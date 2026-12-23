@@ -1,0 +1,447 @@
+package piccolo
+
+import (
+	"context"
+	"encoding/binary"
+	"sync"
+	"testing"
+	"time"
+
+	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
+	"github.com/pion/rtcp"
+	"github.com/stretchr/testify/require"
+
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
+)
+
+type callTestServer struct {
+	fc     ReliableConn
+	mc     *quicmedia.Conn
+	frames chan []byte
+	done   chan struct{}
+
+	mu         sync.Mutex
+	rtps       [][]byte
+	stats      []quicmedia.StatsReport
+	ephemerals [][]byte
+}
+
+func newCallTestServer(t *testing.T) (ReliableConn, *quicmedia.Conn, *callTestServer) {
+	t.Helper()
+	cRaw, sRaw := newPipePair()
+	cliFC, cliMC := WrapMediaTunnel(context.Background(), cRaw)
+	srvFC, srvMC := WrapMediaTunnel(context.Background(), sRaw)
+	srv := &callTestServer{
+		fc:     srvFC,
+		mc:     srvMC,
+		frames: make(chan []byte, 32),
+		done:   make(chan struct{}),
+	}
+	srvMC.SetSink(callTestServerSink{srv: srv}, 1)
+	go func() {
+		defer close(srv.done)
+		defer close(srv.frames)
+		for {
+			b, err := srvFC.ReadFrame(context.Background(), nil)
+			if err != nil {
+				return
+			}
+			cp := append([]byte(nil), b...)
+			select {
+			case srv.frames <- cp:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cliMC.Stop()
+		srvMC.Stop()
+		_ = cliFC.Close()
+		_ = srvFC.Close()
+		<-srv.done
+	})
+	return cliFC, cliMC, srv
+}
+
+type callTestServerSink struct {
+	srv *callTestServer
+}
+
+func (s callTestServerSink) OnRTP(pkt []byte) {
+	cp := append([]byte(nil), pkt...)
+	s.srv.mu.Lock()
+	s.srv.rtps = append(s.srv.rtps, cp)
+	s.srv.mu.Unlock()
+}
+
+func (callTestServerSink) OnRTCP([]rtcp.Packet) {}
+
+func (s callTestServerSink) OnStats(snap quicmedia.StatsSnapshot) {
+	s.srv.mu.Lock()
+	s.srv.stats = append(s.srv.stats, snap.Report)
+	s.srv.mu.Unlock()
+}
+
+func (s callTestServerSink) OnEphemeral(frame []byte) {
+	cp := append([]byte(nil), frame...)
+	s.srv.mu.Lock()
+	s.srv.ephemerals = append(s.srv.ephemerals, cp)
+	s.srv.mu.Unlock()
+}
+
+func (s *callTestServer) nextReq(t *testing.T) *testSfuRequest {
+	t.Helper()
+	select {
+	case b, ok := <-s.frames:
+		require.True(t, ok, "server frame channel closed")
+		req, err := testUnmarshalRequest(b)
+		require.NoError(t, err)
+		return req
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for client request")
+		return nil
+	}
+}
+
+func (s *callTestServer) acceptJoin(t *testing.T, epoch uint32, inbound ...*piccolopb.InboundTrack) *piccolopb.Attach {
+	t.Helper()
+	att := s.nextReq(t).GetAttach()
+	require.NotNil(t, att)
+	var it *piccolopb.InboundTracks
+	if len(inbound) > 0 {
+		it = &piccolopb.InboundTracks{IsSnapshot: true, Tracks: inbound}
+	}
+	sendEv(t, s.fc, &testSfuEvent{Attached: &piccolopb.Attached{
+		SessionId:         "self-sess",
+		ResumeToken:       []byte("res-1"),
+		SelfParticipantId: 1,
+		Epoch:             epoch,
+		SessionUpdate:     &piccolopb.SessionUpdate{InboundTracks: it},
+	}})
+	return att
+}
+
+func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-1",
+		Tokens:        staticToken("tok-1"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true, DTX: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// WriteOpus before Join/Publish returns false.
+	require.False(t, call.WriteOpus([]byte{0xaa, 0xbb}, 0))
+
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+
+	att := srv.acceptJoin(t, 10)
+	require.Equal(t, []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS}, att.Codecs)
+
+	pub := srv.nextReq(t).GetPublish()
+	require.NotNil(t, pub)
+	require.Len(t, pub.Tracks, 1)
+	tr := pub.Tracks[0]
+	require.Equal(t, uint32(1), tr.TrackId)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_AUDIO, tr.TrackType)
+	require.False(t, tr.Muted)
+	require.Len(t, tr.Encodings, 1)
+	require.Equal(t, piccolopb.CodecId_CODEC_ID_OPUS, tr.Encodings[0].Codec)
+	require.Equal(t, uint32(quicmedia.DefaultPayloadType), tr.Encodings[0].PayloadType)
+	require.Equal(t, uint32(48000), tr.Encodings[0].ClockRate)
+	require.Equal(t, uint32(1), tr.Encodings[0].Channels)
+	require.True(t, tr.Encodings[0].Dtx)
+	require.Len(t, tr.Layers, 1)
+	ssrc := tr.Layers[0].Ssrc
+	require.NotZero(t, ssrc)
+
+	require.NoError(t, <-joinErr)
+	require.Equal(t, StateAttached, call.Client().State())
+
+	// Two Opus packets: default 960 sample increment and explicit 480.
+	require.True(t, call.WriteOpus([]byte{0x01, 0x02, 0x03}, 0))
+	require.True(t, call.WriteOpus([]byte{0x04, 0x05}, 480))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+
+	srv.mu.Lock()
+	p0, p1 := srv.rtps[0], srv.rtps[1]
+	srv.mu.Unlock()
+	require.Equal(t, uint16(0), binary.BigEndian.Uint16(p0[2:4]))
+	require.Equal(t, uint32(0), binary.BigEndian.Uint32(p0[4:8]))
+	require.Equal(t, ssrc, binary.BigEndian.Uint32(p0[8:12]))
+	require.Equal(t, []byte{0x01, 0x02, 0x03}, p0[12:])
+	require.Equal(t, uint16(1), binary.BigEndian.Uint16(p1[2:4]))
+	require.Equal(t, uint32(960), binary.BigEndian.Uint32(p1[4:8]))
+	require.Equal(t, []byte{0x04, 0x05}, p1[12:])
+
+	// Mute republishes Muted=true and suppresses WriteOpus.
+	require.NoError(t, call.SetMuted(ctx, true))
+	require.True(t, call.Muted())
+	mutePub := srv.nextReq(t).GetPublish()
+	require.NotNil(t, mutePub)
+	require.True(t, mutePub.Tracks[0].Muted)
+	require.False(t, call.WriteOpus([]byte{0x06}, 0))
+
+	// Unmute republishes Muted=false and resumes WriteOpus with next timestamp.
+	require.NoError(t, call.SetMuted(ctx, false))
+	require.False(t, call.Muted())
+	unmutePub := srv.nextReq(t).GetPublish()
+	require.NotNil(t, unmutePub)
+	require.False(t, unmutePub.Tracks[0].Muted)
+	require.True(t, call.WriteOpus([]byte{0x07}, 0))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 3
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	p2 := srv.rtps[2]
+	srv.mu.Unlock()
+	require.Equal(t, uint16(2), binary.BigEndian.Uint16(p2[2:4]))
+	require.Equal(t, uint32(960+480), binary.BigEndian.Uint32(p2[4:8]))
+
+	require.NoError(t, call.Leave(ctx))
+}
+
+func TestCallOnAudioParsesDedupAndPrunes(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-audio",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	var mu sync.Mutex
+	var got []InboundAudioPacket
+	unsub := call.OnAudio(func(p InboundAudioPacket) {
+		mu.Lock()
+		got = append(got, p)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, &piccolopb.InboundTrack{
+		ReceiverId: 1, ParticipantId: 2, TrackId: 7, Ssrc: 0x2222,
+	})
+	require.NoError(t, <-joinErr)
+
+	// Publish CallState with bob (session "bob-s1") and verify OnParticipants + dedup key pruning.
+	partCh := make(chan []ParticipantView, 2)
+	unsubPart := call.OnParticipants(func(ps []ParticipantView) { partCh <- ps })
+	defer unsubPart()
+
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 10, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2,
+			SessionId:     "bob-s1",
+			UserId:        "bob",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId:   7,
+				TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+			}}},
+		}},
+	}})
+	select {
+	case ps := <-partCh:
+		require.Len(t, ps, 1)
+		require.Equal(t, "bob", ps[0].UserID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for participants callback")
+	}
+	require.Len(t, call.Participants(), 1)
+
+	makeAudio := func(seq uint16, ts uint32, marker bool, body []byte) []byte {
+		p := make([]byte, 12+len(body))
+		p[0] = 0x80
+		pt := byte(quicmedia.DefaultPayloadType)
+		if marker {
+			pt |= 0x80
+		}
+		p[1] = pt
+		binary.BigEndian.PutUint16(p[2:4], seq)
+		binary.BigEndian.PutUint32(p[4:8], ts)
+		binary.BigEndian.PutUint32(p[8:12], 0x2222)
+		copy(p[12:], body)
+		return p
+	}
+
+	require.True(t, srv.mc.SendRTP(makeAudio(10, 9600, true, []byte{0xf1, 0xf2})))
+	require.True(t, srv.mc.SendRTP(makeAudio(10, 9600, true, []byte{0xf1, 0xf2}))) // duplicate
+	require.True(t, srv.mc.SendRTP(makeAudio(11, 10560, false, []byte{0xf3})))
+
+	require.Eventually(t, func() bool {
+		st := call.Stats()
+		return st.RxPackets == 2 && st.DuplicatesDropped == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	mu.Lock()
+	require.Len(t, got, 2)
+	require.Equal(t, uint16(10), got[0].Seq)
+	require.Equal(t, uint32(9600), got[0].Timestamp)
+	require.True(t, got[0].Marker)
+	require.Equal(t, uint8(quicmedia.DefaultPayloadType), got[0].PayloadType)
+	require.Equal(t, uint32(0x2222), got[0].SSRC)
+	require.Equal(t, []byte{0xf1, 0xf2}, got[0].Payload)
+	require.NotNil(t, got[0].Participant)
+	require.Equal(t, "bob-s1", got[0].Participant.SessionID)
+	require.Equal(t, uint32(7), got[0].Route.TrackID)
+	require.Equal(t, uint16(11), got[1].Seq)
+	require.False(t, got[1].Marker)
+	mu.Unlock()
+
+	// Verify dedup entry exists and is pruned when bob leaves.
+	call.mu.Lock()
+	_, hasBob := call.dedup[dedupKey{sessionID: "bob-s1", trackID: 7}]
+	call.mu.Unlock()
+	require.True(t, hasBob)
+
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 10, Version: 2, RemovedParticipantIds: []uint32{2},
+	}})
+	require.Eventually(t, func() bool {
+		call.mu.Lock()
+		defer call.mu.Unlock()
+		return len(call.dedup) == 0 && len(call.Participants()) == 0
+	}, 2*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, call.Leave(ctx))
+}
+
+func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-ev",
+		Tokens:        staticToken("tok"),
+		StatsInterval: 40 * time.Millisecond,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10)
+	require.NoError(t, <-joinErr)
+
+	// Send handles nil, string, []byte, and JSON struct.
+	require.NoError(t, call.Send(ctx, "ping", nil))
+	require.NoError(t, call.Send(ctx, "txt", "hello"))
+	require.NoError(t, call.Send(ctx, "bin", []byte{1, 2, 3}))
+	require.NoError(t, call.Send(ctx, "obj", struct {
+		OK bool `json:"ok"`
+	}{OK: true}))
+
+	evNil := srv.nextReq(t).GetCustomEvent()
+	require.Equal(t, "ping", evNil.Name)
+	require.Empty(t, evNil.Data)
+
+	evTxt := srv.nextReq(t).GetCustomEvent()
+	require.Equal(t, "txt", evTxt.Name)
+	require.Equal(t, []byte("hello"), evTxt.Data)
+
+	evBin := srv.nextReq(t).GetCustomEvent()
+	require.Equal(t, "bin", evBin.Name)
+	require.Equal(t, []byte{1, 2, 3}, evBin.Data)
+
+	evObj := srv.nextReq(t).GetCustomEvent()
+	require.Equal(t, "obj", evObj.Name)
+	require.JSONEq(t, `{"ok":true}`, string(evObj.Data))
+
+	// SendUnreliable delivers over FlowEphemeral.
+	require.True(t, call.SendUnreliable("cursor", struct {
+		X int `json:"x"`
+	}{X: 42}))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.ephemerals) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	eph, err := DecodeCustomEvent(srv.ephemerals[0], false)
+	srv.mu.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, "cursor", eph.Name)
+	require.JSONEq(t, `{"x":42}`, string(eph.Data))
+
+	// OnEvent + unsubscribe.
+	var mu sync.Mutex
+	var rx [][]byte
+	unsub := call.OnEvent("chat", func(data []byte) {
+		mu.Lock()
+		rx = append(rx, data)
+		mu.Unlock()
+	})
+	sendEv(t, srv.fc, &testSfuEvent{CustomEvent: &CustomEvent{Name: "chat", Data: []byte("one")}})
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(rx) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, []byte("one"), rx[0])
+
+	unsub()
+	sendEv(t, srv.fc, &testSfuEvent{CustomEvent: &CustomEvent{Name: "chat", Data: []byte("two")}})
+	// Sync with a subsequent event on a second subscriber to avoid relying on a sleep.
+	synced := make(chan struct{})
+	call.OnEvent("sync", func([]byte) { close(synced) })
+	sendEv(t, srv.fc, &testSfuEvent{CustomEvent: &CustomEvent{Name: "sync"}})
+	select {
+	case <-synced:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sync event")
+	}
+	mu.Lock()
+	require.Len(t, rx, 1)
+	mu.Unlock()
+
+	// Wait for at least one periodic QST1 stats report, then verify Leave sends Final: true.
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.stats) >= 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, call.Leave(ctx))
+	// Second Leave is idempotent.
+	require.NoError(t, call.Leave(ctx))
+
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		for _, r := range srv.stats {
+			if r.Final {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond)
+
+	st := call.Stats()
+	require.Equal(t, StateClosed, st.State)
+	require.Equal(t, uint32(1), st.Generation)
+	require.Equal(t, QualityUnknown, st.Quality)
+}

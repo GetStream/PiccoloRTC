@@ -12,7 +12,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/GetStream/getstream-go-webrtc/piccolo"
+	"github.com/GetStream/PiccoloRTC/go/piccolo"
 )
 
 // devCA holds an ephemeral self-signed TLS 1.3 CA and localhost leaf cert.

@@ -1,4 +1,11 @@
-import type { AudioAdapter, AudioAdapterStats, AudioLevels, AudioSource } from "./call.ts";
+import type {
+  AudioAdapter,
+  AudioAdapterStats,
+  AudioDevice,
+  AudioLevels,
+  AudioRoute,
+  AudioSource,
+} from "./call.ts";
 import type { InboundAudioFrame } from "./types.ts";
 
 const PLAYOUT_WORKLET = `class PcmPlayout extends AudioWorkletProcessor{constructor(){super();this.c=24000;this.r=this.w=this.n=this.f=this.p=this.u=this.b=0;this.ring=new Float32Array(this.c);this.t=2880;this.m=9600;this.on=false;this.port.onmessage=({data:d})=>{if(d?.type==="reset"){this.r=this.w=this.n=this.f=0;this.on=false;return;}if(!(d instanceof Float32Array))return;for(let i=0;i<d.length;i++){if(this.n>=this.c){this.r=(this.r+1)%this.c;this.n--;}this.ring[this.w]=d[i];this.w=(this.w+1)%this.c;this.n++;}if(this.n>this.m){const k=this.n-this.t;this.r=(this.r+k)%this.c;this.n-=k;}};}process(_,o){const out=o[0]?.[0];if(!out)return true;if(!this.on){if(this.n<this.t){out.fill(0);return true;}this.on=true;this.f=0;}let s=false;for(let i=0;i<out.length;i++){if(this.n>0){let v=this.ring[this.r];this.r=(this.r+1)%this.c;this.n--;if(this.f<64)v*=this.f++/64;out[i]=v;this.p++;}else{out[i]=0;s=true;}}if(s){this.on=false;this.f=0;this.u++;}if(++this.b>=180){this.b=0;this.port.postMessage({playedMs:Math.round(this.p/48),underruns:this.u,bufferMs:Math.round(this.n/48)});}return true;}}registerProcessor("pcm-playout",PcmPlayout);`;
@@ -17,7 +24,11 @@ interface RxStream {
   playedMs: number;
   underruns: number;
   bufferMs: number;
+  smoothedRms: number;
+  level: number;
 }
+
+type SinkAudioContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
 
 const DEFAULT_NOTES = [440, 554.37, 659.25];
 const SAMPLE_RATE = 48_000;
@@ -28,6 +39,15 @@ const rmsPct = (pcm: Float32Array): number => {
   for (let i = 0; i < pcm.length; i++) sum += pcm[i]! * pcm[i]!;
   return Math.min(100, Math.round(Math.sqrt(sum / Math.max(1, pcm.length)) * 360));
 };
+
+function guessAudioRoute(label: string): AudioRoute {
+  const s = label.toLowerCase();
+  if (/bluetooth|airpods|hands-free|beats|buds|sony wh|sony wf|bose/.test(s)) return "bluetooth";
+  if (/headset|headphone|earphone|wired|usb|line out|3\.5mm|jack/.test(s)) return "wired";
+  if (/earpiece|receiver|handset/.test(s)) return "earpiece";
+  if (/speaker|built-in|internal|default/.test(s)) return "speaker";
+  return "unknown";
+}
 
 /**
  * Built-in soft pulsed chime `AudioSource` (440 / 554.37 / 659.25 Hz).
@@ -68,13 +88,16 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private workletFailed = false;
   private micTapLoaded = false;
   private streams = new Map<number, RxStream>();
-  private speakerOn = true;
+  private outputMuted = false;
+  private inputDeviceId: string | null = null;
+  private outputDeviceId: string | null = null;
   private smoothedRms = 0;
   private rxLevel = 0;
   private txLevel = 0;
   private lastRxAt = 0;
   private decayTimer?: ReturnType<typeof setInterval>;
   private levelListeners = new Set<(levels: AudioLevels) => void>();
+  private participantLevelListeners = new Set<(ssrc: number, level: number) => void>();
 
   private micStream?: MediaStream;
   private micSource?: MediaStreamAudioSourceNode;
@@ -94,8 +117,13 @@ export class BrowserAudioAdapter implements AudioAdapter {
     return () => this.levelListeners.delete(handler);
   }
 
-  unlock(speakerEnabled = this.speakerOn): void {
-    this.speakerOn = speakerEnabled;
+  onParticipantLevel(handler: (ssrc: number, level: number) => void): () => void {
+    this.participantLevelListeners.add(handler);
+    return () => this.participantLevelListeners.delete(handler);
+  }
+
+  unlock(outputMuted = this.outputMuted): void {
+    this.outputMuted = outputMuted;
     if (typeof AudioContext === "undefined") return;
     if (!this.ctx || this.ctx.state === "closed") {
       this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
@@ -104,21 +132,95 @@ export class BrowserAudioAdapter implements AudioAdapter {
       this.workletFailed = false;
     }
     if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
+    if (this.outputDeviceId !== null) {
+      void (this.ctx as SinkAudioContext).setSinkId?.(this.outputDeviceId)?.catch(() => {});
+    }
     if (!this.gain) {
       this.gain = this.ctx.createGain();
-      this.gain.gain.value = speakerEnabled ? 1 : 0;
+      this.gain.gain.value = outputMuted ? 0 : 1;
       this.gain.connect(this.ctx.destination);
     }
     this.ensureDecayTimer();
     void this.ensureWorklet();
   }
 
-  setSpeaker(enabled: boolean): void {
-    this.speakerOn = enabled;
+  setOutputMuted(muted: boolean): void {
+    this.outputMuted = muted;
     if (!this.ctx || !this.gain) return;
-    if (enabled && this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
+    if (!muted && this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
     this.gain.gain.cancelScheduledValues(this.ctx.currentTime);
-    this.gain.gain.setTargetAtTime(enabled ? 1 : 0, this.ctx.currentTime, 0.012);
+    this.gain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.012);
+  }
+
+  listInputDevices(): Promise<AudioDevice[]> {
+    return this.listDevices("input");
+  }
+
+  listOutputDevices(): Promise<AudioDevice[]> {
+    return this.listDevices("output");
+  }
+
+  private async listDevices(kind: "input" | "output"): Promise<AudioDevice[]> {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
+      return [];
+    }
+    const target = kind === "input" ? "audioinput" : "audiooutput";
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === target)
+      .map((d) => ({
+        id: d.deviceId,
+        name: d.label,
+        kind,
+        route: guessAudioRoute(d.label),
+      }));
+  }
+
+  async setInputDevice(deviceId: string | null): Promise<void> {
+    const oldStream = this.micStream;
+    const oldSource = this.micSource;
+    const tapNode = this.micNode;
+    const ctx = this.ctx;
+    if (!oldStream || !oldSource || !tapNode || !ctx) {
+      this.inputDeviceId = deviceId;
+      return;
+    }
+    const nextStream = await navigator.mediaDevices.getUserMedia({
+      audio: this.micConstraints(deviceId),
+    });
+    if (this.ctx !== ctx || this.micStream !== oldStream || this.micNode !== tapNode) {
+      nextStream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    let nextSource: MediaStreamAudioSourceNode | undefined;
+    try {
+      nextSource = ctx.createMediaStreamSource(nextStream);
+      nextSource.connect(tapNode);
+    } catch (err) {
+      try {
+        nextSource?.disconnect();
+      } catch {
+        /* ignore */
+      }
+      nextStream.getTracks().forEach((t) => t.stop());
+      throw err;
+    }
+    try {
+      oldSource.disconnect();
+    } catch {
+      /* ignore */
+    }
+    oldStream.getTracks().forEach((t) => t.stop());
+    this.micStream = nextStream;
+    this.micSource = nextSource;
+    this.inputDeviceId = deviceId;
+  }
+
+  async setOutputDevice(deviceId: string | null): Promise<void> {
+    if (this.ctx && this.ctx.state !== "closed") {
+      await (this.ctx as SinkAudioContext).setSinkId?.(deviceId ?? "");
+    }
+    this.outputDeviceId = deviceId;
   }
 
   decode(frame: InboundAudioFrame): void {
@@ -166,7 +268,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     const ctx = this.ctx;
     if (!ctx || !this.supported) throw new Error("WebCodecs audio unavailable");
     this.micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: this.micConstraints(this.inputDeviceId),
     });
     this.micEncoder = new AudioEncoder({
       output: (ch) => {
@@ -319,19 +421,42 @@ export class BrowserAudioAdapter implements AudioAdapter {
       this.decayTimer = undefined;
     }
     this.reset();
+    this.participantLevelListeners.clear();
     this.gain = this.moduleReady = undefined;
     this.workletReady = this.workletFailed = this.micTapLoaded = false;
     if (this.ctx && this.ctx.state !== "closed") void this.ctx.close().catch(() => {});
     this.ctx = undefined;
   }
 
+  private micConstraints(deviceId: string | null): MediaTrackConstraints {
+    return {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+    };
+  }
+
   private ensureDecayTimer(): void {
     if (this.decayTimer !== undefined) return;
     this.decayTimer = setInterval(() => {
-      if (Date.now() - this.lastRxAt > 260 && this.smoothedRms > 0.001) {
+      const now = Date.now();
+      if (now - this.lastRxAt > 260 && this.smoothedRms > 0.001) {
         this.smoothedRms *= 0.55;
         this.rxLevel = this.smoothedRms < 0.002 ? 0 : Math.min(100, Math.round(this.smoothedRms * 360));
+        if (this.rxLevel === 0) this.smoothedRms = 0;
         this.emitLevels();
+      }
+      for (const st of this.streams.values()) {
+        if (now - st.lastSeenMs > 260 && st.smoothedRms > 0.001) {
+          st.smoothedRms *= 0.55;
+          const next = st.smoothedRms < 0.002 ? 0 : Math.min(100, Math.round(st.smoothedRms * 360));
+          if (next === 0) st.smoothedRms = 0;
+          if (next !== st.level) {
+            st.level = next;
+            this.emitParticipantLevel(st.ssrc, st.level);
+          }
+        }
       }
     }, 100);
   }
@@ -346,6 +471,11 @@ export class BrowserAudioAdapter implements AudioAdapter {
     if (this.levelListeners.size === 0) return;
     const levels: AudioLevels = { rx: this.rxLevel, tx: this.txLevel };
     for (const fn of this.levelListeners) fn(levels);
+  }
+
+  private emitParticipantLevel(ssrc: number, level: number): void {
+    if (this.participantLevelListeners.size === 0) return;
+    for (const fn of this.participantLevelListeners) fn(ssrc, level);
   }
 
   private getStream(ssrc: number, now: number): RxStream {
@@ -382,6 +512,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
       playedMs: 0,
       underruns: 0,
       bufferMs: 60,
+      smoothedRms: 0,
+      level: 0,
     };
     this.streams.set(ssrc, st);
     this.initDec(st);
@@ -390,6 +522,11 @@ export class BrowserAudioAdapter implements AudioAdapter {
   }
 
   private dispose(st: RxStream): void {
+    if (st.level > 0) {
+      st.level = 0;
+      st.smoothedRms = 0;
+      this.emitParticipantLevel(st.ssrc, 0);
+    }
     try {
       if (st.decoder && st.decoder.state !== "closed") st.decoder.close();
     } catch {
@@ -507,7 +644,11 @@ export class BrowserAudioAdapter implements AudioAdapter {
     if (this.streams.get(st.ssrc) !== st) return;
     let sum = 0;
     for (let i = 0; i < frames; i++) sum += pcm[i]! * pcm[i]!;
-    this.smoothedRms = this.smoothedRms * 0.6 + Math.sqrt(sum / Math.max(1, frames)) * 0.4;
+    const rms = Math.sqrt(sum / Math.max(1, frames));
+    st.smoothedRms = st.smoothedRms * 0.6 + rms * 0.4;
+    st.level = Math.min(100, Math.round(st.smoothedRms * 360));
+    this.emitParticipantLevel(st.ssrc, st.level);
+    this.smoothedRms = this.smoothedRms * 0.6 + rms * 0.4;
     this.rxLevel = Math.min(100, Math.round(this.smoothedRms * 360));
     this.emitLevels();
     if (st.worklet) {

@@ -100,6 +100,111 @@ public enum PiccoloError: Error, Sendable, Equatable {
     case datagramTooLarge(size: Int, max: Int)
     case transportFailed(String)
     case audioStartFailed(String)
+    case micPermissionDenied
+
+    var eventCode: String {
+        switch self {
+        case .e2eeUnsupported: return "e2ee_unsupported"
+        case .initializationFailed: return "initialization_failed"
+        case .invalidArgument: return "invalid_argument"
+        case .invalidState: return "invalid_state"
+        case .closed: return "closed"
+        case .mediaUnavailable: return "media_unavailable"
+        case .datagramTooLarge: return "datagram_too_large"
+        case .transportFailed: return "transport_failed"
+        case .audioStartFailed: return "audio_start_failed"
+        case .micPermissionDenied: return "mic_permission_denied"
+        }
+    }
+
+    var eventMessage: String {
+        switch self {
+        case .e2eeUnsupported: return "end-to-end encryption is not supported"
+        case .initializationFailed: return "failed to initialize client"
+        case let .invalidArgument(msg): return msg
+        case .invalidState: return "invalid client state"
+        case .closed: return "client is closed"
+        case let .mediaUnavailable(transport):
+            return transport.map { "media unavailable on \($0.rawValue)" } ?? "media unavailable"
+        case let .datagramTooLarge(size, max):
+            return "datagram too large (\(size) > \(max))"
+        case let .transportFailed(msg): return msg
+        case let .audioStartFailed(msg): return msg
+        case .micPermissionDenied: return "microphone permission denied"
+        }
+    }
+}
+
+public enum AudioRoute: String, Sendable, Equatable {
+    case speaker
+    case earpiece
+    case bluetooth
+    case wired
+    case unknown
+}
+
+public enum AudioDeviceKind: String, Sendable, Equatable {
+    case input
+    case output
+}
+
+public struct AudioDevice: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let name: String
+    public let kind: AudioDeviceKind
+    public let route: AudioRoute
+
+    public init(id: String, name: String, kind: AudioDeviceKind, route: AudioRoute) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.route = route
+    }
+}
+
+public struct AudioLevels: Sendable, Equatable {
+    public let rx: Float
+    public let tx: Float
+
+    public static let zero = AudioLevels(rx: 0, tx: 0)
+
+    public init(rx: Float, tx: Float) {
+        self.rx = rx
+        self.tx = tx
+    }
+}
+
+public enum ConnectionQuality: String, Sendable, Equatable {
+    case excellent
+    case good
+    case fair
+    case poor
+    case unknown
+}
+
+public struct CallStats: Sendable, Equatable {
+    public let state: ConnectionState
+    public let transport: TransportKind?
+    public let generation: UInt32
+    public let playedMs: UInt32
+    public let underruns: UInt32
+    public let quality: ConnectionQuality
+
+    public init(
+        state: ConnectionState,
+        transport: TransportKind?,
+        generation: UInt32,
+        playedMs: UInt32,
+        underruns: UInt32,
+        quality: ConnectionQuality
+    ) {
+        self.state = state
+        self.transport = transport
+        self.generation = generation
+        self.playedMs = playedMs
+        self.underruns = underruns
+        self.quality = quality
+    }
 }
 
 public enum SendResult: Sendable, Equatable {

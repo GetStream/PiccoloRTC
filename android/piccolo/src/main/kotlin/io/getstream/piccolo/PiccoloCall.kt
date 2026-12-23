@@ -3,7 +3,33 @@ package io.getstream.piccolo
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+
+/** Qualitative connection status reported in [CallStats]. */
+enum class ConnectionQuality {
+    EXCELLENT,
+    GOOD,
+    FAIR,
+    POOR,
+    UNKNOWN,
+}
+
+/** Snapshot of call state, active transport, generation, and connection quality. */
+data class CallStats(
+    val state: String,
+    val transport: String,
+    val generation: Int,
+    val quality: ConnectionQuality,
+)
+
+/** Policy governing which remote participants [PiccoloCall] auto-subscribes to. */
+sealed class AutoSubscribePolicy {
+    object All : AutoSubscribePolicy()
+    object None : AutoSubscribePolicy()
+    data class Filter(val predicate: (Participant) -> Boolean) : AutoSubscribePolicy()
+}
 
 /** Simplified auth configuration for [PiccoloCall]. */
 sealed class PiccoloAuth {
@@ -63,9 +89,19 @@ private fun toJsonObject(fields: Map<String, Any?>): JSONObject = JSONObject().a
 interface PiccoloAudioDriver {
     var inputMuted: Boolean
     var outputMuted: Boolean
-    var speakerRoute: Boolean
+    var preferredRoute: AudioRoute
+        get() = AudioRoute.SPEAKER
+        set(_) {}
+    val route: AudioRoute
+        get() = preferredRoute
+    val inputDevices: List<AudioDevice>
+        get() = emptyList()
+    val outputDevices: List<AudioDevice>
+        get() = emptyList()
     val levels: AudioLevels?
 
+    fun setInputDevice(id: String?) {}
+    fun setOutputDevice(id: String?) {}
     fun start(): Boolean
     fun stop()
 }
@@ -75,8 +111,21 @@ class DeviceAudioDriver @JvmOverloads constructor(
     context: Context,
     io: AudioIO,
     voiceProcessing: Boolean = true,
+    manageAudioFocus: Boolean = true,
 ) : PiccoloAudioDriver {
-    val deviceAudio = DeviceAudio(context, io, voiceProcessing)
+    val deviceAudio = DeviceAudio(context, io, voiceProcessing, manageAudioFocus)
+
+    internal var onError: ((String) -> Unit)? = null
+    internal var onRouteChanged: ((AudioRoute) -> Unit)? = null
+
+    init {
+        deviceAudio.onEvent = { name, info ->
+            when (name) {
+                "error" -> onError?.invoke(info["error"]?.toString() ?: "audio error")
+                "route" -> onRouteChanged?.invoke(deviceAudio.route)
+            }
+        }
+    }
 
     override var inputMuted: Boolean
         get() = deviceAudio.inputMuted
@@ -86,13 +135,24 @@ class DeviceAudioDriver @JvmOverloads constructor(
         get() = deviceAudio.outputMuted
         set(value) { deviceAudio.outputMuted = value }
 
-    override var speakerRoute: Boolean
-        get() = deviceAudio.speakerOn
-        set(value) { deviceAudio.speakerOn = value }
+    override var preferredRoute: AudioRoute
+        get() = deviceAudio.preferredRoute
+        set(value) { deviceAudio.preferredRoute = value }
+
+    override val route: AudioRoute
+        get() = deviceAudio.route
+
+    override val inputDevices: List<AudioDevice>
+        get() = deviceAudio.inputDevices
+
+    override val outputDevices: List<AudioDevice>
+        get() = deviceAudio.outputDevices
 
     override val levels: AudioLevels
         get() = deviceAudio.levels
 
+    override fun setInputDevice(id: String?) = deviceAudio.setInputDevice(id)
+    override fun setOutputDevice(id: String?) = deviceAudio.setOutputDevice(id)
     override fun start(): Boolean = deviceAudio.start()
     override fun stop() = deviceAudio.stop()
 }
@@ -102,9 +162,10 @@ data class PiccoloAudioConfig(
     val publish: Boolean = true,
     val bitrate: Int = 24_000,
     val startMuted: Boolean = false,
-    val speakerEnabled: Boolean = true,
-    val speakerRoute: Boolean = true,
+    val startOutputMuted: Boolean = false,
+    val defaultRoute: AudioRoute = AudioRoute.SPEAKER,
     val voiceProcessing: Boolean = true,
+    val manageAudioFocus: Boolean = true,
     val driverFactory: ((AudioIO) -> PiccoloAudioDriver)? = null,
 ) {
     override fun equals(other: Any?): Boolean =
@@ -113,9 +174,10 @@ data class PiccoloAudioConfig(
                 publish == other.publish &&
                 bitrate == other.bitrate &&
                 startMuted == other.startMuted &&
-                speakerEnabled == other.speakerEnabled &&
-                speakerRoute == other.speakerRoute &&
+                startOutputMuted == other.startOutputMuted &&
+                defaultRoute == other.defaultRoute &&
                 voiceProcessing == other.voiceProcessing &&
+                manageAudioFocus == other.manageAudioFocus &&
                 driverFactory === other.driverFactory
             )
 
@@ -123,9 +185,10 @@ data class PiccoloAudioConfig(
         var r = publish.hashCode()
         r = 31 * r + bitrate
         r = 31 * r + startMuted.hashCode()
-        r = 31 * r + speakerEnabled.hashCode()
-        r = 31 * r + speakerRoute.hashCode()
+        r = 31 * r + startOutputMuted.hashCode()
+        r = 31 * r + defaultRoute.hashCode()
         r = 31 * r + voiceProcessing.hashCode()
+        r = 31 * r + manageAudioFocus.hashCode()
         return r
     }
 }
@@ -139,6 +202,7 @@ data class PiccoloCallConfig(
     val includeMetadata: Boolean = true,
     val unifiedSessionId: String = "",
     val watchNetwork: Boolean = true,
+    val autoSubscribe: AutoSubscribePolicy = AutoSubscribePolicy.All,
     val audio: PiccoloAudioConfig = PiccoloAudioConfig(),
 ) {
     override fun equals(other: Any?): Boolean =
@@ -151,6 +215,7 @@ data class PiccoloCallConfig(
                 includeMetadata == other.includeMetadata &&
                 unifiedSessionId == other.unifiedSessionId &&
                 watchNetwork == other.watchNetwork &&
+                autoSubscribe == other.autoSubscribe &&
                 audio == other.audio
             )
 
@@ -162,6 +227,7 @@ data class PiccoloCallConfig(
         r = 31 * r + includeMetadata.hashCode()
         r = 31 * r + unifiedSessionId.hashCode()
         r = 31 * r + watchNetwork.hashCode()
+        r = 31 * r + autoSubscribe.hashCode()
         r = 31 * r + audio.hashCode()
         return r
     }
@@ -175,22 +241,35 @@ class PiccoloAudioController internal constructor(
     private val client: PiccoloClient,
     private val config: PiccoloAudioConfig,
     val driver: PiccoloAudioDriver?,
+    private val onParticipantMuteChanged: (() -> Unit)? = null,
 ) {
+    private val mutedParticipants: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
     @Volatile var canPublish: Boolean = false
         private set
     @Volatile var isMuted: Boolean = config.startMuted
         private set
-    @Volatile var isSpeakerEnabled: Boolean = config.speakerEnabled
+    @Volatile var isOutputMuted: Boolean = config.startOutputMuted
         private set
-    @Volatile var isSpeakerRoute: Boolean = config.speakerRoute
+    @Volatile var preferredRoute: AudioRoute = config.defaultRoute
         private set
+    @Volatile private var lastReportedRoute: AudioRoute = config.defaultRoute
+
+    val route: AudioRoute
+        get() = driver?.route ?: lastReportedRoute
+
+    val inputDevices: List<AudioDevice>
+        get() = driver?.inputDevices ?: emptyList()
+
+    val outputDevices: List<AudioDevice>
+        get() = driver?.outputDevices ?: emptyList()
 
     val levels: AudioLevels?
         get() = driver?.levels
 
     init {
-        driver?.outputMuted = !config.speakerEnabled
-        driver?.speakerRoute = config.speakerRoute
+        driver?.outputMuted = config.startOutputMuted
+        driver?.preferredRoute = config.defaultRoute
         driver?.inputMuted = config.startMuted
         client.setMuted(config.startMuted)
     }
@@ -201,19 +280,38 @@ class PiccoloAudioController internal constructor(
         client.setMuted(muted)
     }
 
-    fun setSpeaker(enabled: Boolean) {
-        isSpeakerEnabled = enabled
-        driver?.outputMuted = !enabled
+    fun setOutputMuted(muted: Boolean) {
+        isOutputMuted = muted
+        driver?.outputMuted = muted
     }
 
-    fun setSpeakerRoute(speaker: Boolean) {
-        isSpeakerRoute = speaker
-        driver?.speakerRoute = speaker
+    fun setInputDevice(id: String?) {
+        driver?.setInputDevice(id)
     }
 
-    internal fun start() {
-        driver?.start()
+    fun setOutputDevice(id: String?) {
+        driver?.setOutputDevice(id)
+        driver?.route?.let { lastReportedRoute = it }
     }
+
+    fun setRoute(route: AudioRoute) {
+        preferredRoute = route
+        lastReportedRoute = route
+        driver?.preferredRoute = route
+    }
+
+    fun setParticipantMuted(sessionId: String, muted: Boolean) {
+        val changed = if (muted) mutedParticipants.add(sessionId) else mutedParticipants.remove(sessionId)
+        if (changed) onParticipantMuteChanged?.invoke()
+    }
+
+    fun isParticipantMuted(sessionId: String): Boolean = sessionId in mutedParticipants
+
+    internal fun updateRoute(route: AudioRoute) {
+        lastReportedRoute = route
+    }
+
+    internal fun start(): Boolean = driver?.start() ?: true
 
     internal fun stop() {
         driver?.stop()
@@ -221,6 +319,7 @@ class PiccoloAudioController internal constructor(
 
     internal fun resetOnClosed() {
         canPublish = false
+        mutedParticipants.clear()
         driver?.inputMuted = true
         driver?.stop()
     }
@@ -271,7 +370,10 @@ class PiccoloCall @JvmOverloads constructor(
         client = client,
         config = config.audio,
         driver = config.audio.driverFactory?.invoke(client)
-            ?: context?.let { DeviceAudioDriver(it, client, config.audio.voiceProcessing) },
+            ?: context?.let {
+                DeviceAudioDriver(it, client, config.audio.voiceProcessing, config.audio.manageAudioFocus)
+            },
+        onParticipantMuteChanged = { reconcileSubscriptions() },
     )
 
     private val watcher: NetworkWatcher? = if (config.watchNetwork && context != null) {
@@ -281,8 +383,13 @@ class PiccoloCall @JvmOverloads constructor(
     }
 
     private val callListeners = CopyOnWriteArrayList<(CallEvent) -> Unit>()
+    private val participantListeners = CopyOnWriteArrayList<(List<Participant>) -> Unit>()
+    private val stateListeners = CopyOnWriteArrayList<(String, String) -> Unit>()
+    private val errorListeners = CopyOnWriteArrayList<(CallEvent.Error) -> Unit>()
+    private val pendingJoins = CopyOnWriteArrayList<CompletableFuture<CallEvent.Attached>>()
     private val eventHandlers = HashMap<String, CopyOnWriteArrayList<(ByteArray) -> Unit>>()
     private val eventLock = Any()
+    private val subLock = Any()
 
     @Volatile var state: String = "idle"
         private set
@@ -297,14 +404,46 @@ class PiccoloCall @JvmOverloads constructor(
     @Volatile var participants: List<Participant> = emptyList()
         private set
 
+    internal var lastSubscribedTargetsForTest: List<SubscriptionTarget>? = null
+        private set
+    internal var subscribeCountForTest: Int = 0
+        private set
+
+    val stats: CallStats
+        get() {
+            val quality = when {
+                state == "attached" && transport.isNotEmpty() -> ConnectionQuality.GOOD
+                else -> ConnectionQuality.UNKNOWN
+            }
+            return CallStats(
+                state = state,
+                transport = transport,
+                generation = generation,
+                quality = quality,
+            )
+        }
+
     init {
+        (audio.driver as? DeviceAudioDriver)?.let { d ->
+            d.onError = { msg -> emitError(CallEvent.Error("audio_error", msg, "")) }
+            d.onRouteChanged = { r -> audio.updateRoute(r) }
+        }
         client.listener = PiccoloClient.Listener(::handleEvent)
     }
 
     fun join() {
-        audio.start()
+        if (!audio.start()) {
+            emitError(CallEvent.Error("audio_start_failed", "audio driver failed to start", ""))
+        }
         watcher?.start()
         client.join()
+    }
+
+    fun joinAsync(): CompletableFuture<CallEvent.Attached> {
+        val future = CompletableFuture<CallEvent.Attached>()
+        pendingJoins += future
+        join()
+        return future
     }
 
     fun networkChanged() {
@@ -334,6 +473,21 @@ class PiccoloCall @JvmOverloads constructor(
         return { callListeners.remove(handler) }
     }
 
+    fun onParticipants(handler: (List<Participant>) -> Unit): () -> Unit {
+        participantListeners += handler
+        return { participantListeners.remove(handler) }
+    }
+
+    fun onStateChanged(handler: (String, String) -> Unit): () -> Unit {
+        stateListeners += handler
+        return { stateListeners.remove(handler) }
+    }
+
+    fun onError(handler: (CallEvent.Error) -> Unit): () -> Unit {
+        errorListeners += handler
+        return { errorListeners.remove(handler) }
+    }
+
     fun onEvent(name: String, handler: (ByteArray) -> Unit): () -> Unit {
         synchronized(eventLock) {
             eventHandlers.getOrPut(name) { CopyOnWriteArrayList() } += handler
@@ -356,6 +510,7 @@ class PiccoloCall @JvmOverloads constructor(
         }
 
     fun leave() {
+        failPendingJoins(IllegalStateException("call closed before attach"))
         watcher?.stop()
         audio.stop()
         client.close()
@@ -363,18 +518,90 @@ class PiccoloCall @JvmOverloads constructor(
 
     override fun close() = leave()
 
-    private fun handleEvent(ev: CallEvent) {
+    private fun emitError(ev: CallEvent.Error) {
+        failPendingJoins(IllegalStateException("${ev.code}: ${ev.message}"))
+        errorListeners.forEach { it(ev) }
+        callListeners.forEach { it(ev) }
+    }
+
+    private fun completePendingJoins(ev: CallEvent.Attached) {
+        val snapshot = ArrayList(pendingJoins)
+        if (snapshot.isEmpty()) return
+        pendingJoins.removeAll(snapshot.toSet())
+        snapshot.forEach { it.complete(ev) }
+    }
+
+    private fun failPendingJoins(cause: Throwable) {
+        val snapshot = ArrayList(pendingJoins)
+        if (snapshot.isEmpty()) return
+        pendingJoins.removeAll(snapshot.toSet())
+        snapshot.forEach { it.completeExceptionally(cause) }
+    }
+
+    private fun reconcileSubscriptions() {
+        if (state == "closed") return
+        val targets = synchronized(subLock) {
+            val currentParts = participants
+            val selfId = selfParticipantId
+            val selfSid = sessionId
+            val desired = when (val policy = config.autoSubscribe) {
+                AutoSubscribePolicy.All -> currentParts.filter { p ->
+                    p.sessionId.isNotEmpty() &&
+                        !(selfId != 0 && p.participantId == selfId) &&
+                        !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
+                        !audio.isParticipantMuted(p.sessionId)
+                }
+                AutoSubscribePolicy.None -> emptyList()
+                is AutoSubscribePolicy.Filter -> currentParts.filter { p ->
+                    p.sessionId.isNotEmpty() &&
+                        !(selfId != 0 && p.participantId == selfId) &&
+                        !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
+                        !audio.isParticipantMuted(p.sessionId) &&
+                        policy.predicate(p)
+                }
+            }.map { p ->
+                SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
+            }.sortedBy { it.sessionId }
+
+            if (desired == lastSubscribedTargetsForTest) return
+            if (desired.isEmpty() && lastSubscribedTargetsForTest == null) return
+            desired
+        }
+        val ok = runCatching { client.subscribe(targets) }
+            .onFailure { err ->
+                emitError(CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", ""))
+            }
+            .isSuccess
+        if (ok) {
+            synchronized(subLock) {
+                lastSubscribedTargetsForTest = targets
+                subscribeCountForTest++
+            }
+        }
+    }
+
+    internal fun handleEvent(ev: CallEvent) {
         when (ev) {
-            is CallEvent.StateChanged -> state = ev.to
+            is CallEvent.StateChanged -> {
+                state = ev.to
+                stateListeners.forEach { it(ev.from, ev.to) }
+            }
             is CallEvent.Attached -> {
+                val prev = state
                 state = "attached"
                 sessionId = ev.sessionId
                 selfParticipantId = ev.selfParticipantId
                 generation = ev.generation
                 transport = ev.transport
+                if (prev != "attached") stateListeners.forEach { it(prev, "attached") }
+                completePendingJoins(ev)
+                if (participants.isNotEmpty()) reconcileSubscriptions()
             }
             is CallEvent.StateUpdated -> {
-                participants = ev.state.participants
+                val parts = ev.state.participants
+                participants = parts
+                participantListeners.forEach { it(parts) }
+                reconcileSubscriptions()
             }
             is CallEvent.GrantsChanged -> audio.applyGrants(ev.grants)
             is CallEvent.RemoteMuted -> audio.applyRemoteMute(ev.mute)
@@ -383,14 +610,22 @@ class PiccoloCall @JvmOverloads constructor(
                 list?.forEach { it(ev.data) }
             }
             is CallEvent.Closed -> {
+                val prev = state
                 state = "closed"
                 sessionId = ""
                 selfParticipantId = 0
                 participants = emptyList()
+                synchronized(subLock) { lastSubscribedTargetsForTest = null }
                 watcher?.stop()
                 audio.resetOnClosed()
+                if (prev != "closed") stateListeners.forEach { it(prev, "closed") }
+                participantListeners.forEach { it(emptyList()) }
+                failPendingJoins(IllegalStateException("call closed before attach: ${ev.code}"))
             }
-            is CallEvent.Error -> Unit
+            is CallEvent.Error -> {
+                failPendingJoins(IllegalStateException("${ev.code}: ${ev.message}"))
+                errorListeners.forEach { it(ev) }
+            }
         }
         callListeners.forEach { it(ev) }
     }

@@ -502,7 +502,7 @@ object PiccoloJniTest {
             val mockDriver = object : PiccoloAudioDriver {
                 override var inputMuted = false
                 override var outputMuted = false
-                override var speakerRoute = true
+                override var preferredRoute = AudioRoute.SPEAKER
                 override val levels: AudioLevels? = null
                 override fun start(): Boolean { started++; return true }
                 override fun stop() { stopped++ }
@@ -514,18 +514,19 @@ object PiccoloJniTest {
                     auth = jsonAuth,
                     watchNetwork = false,
                     audio = PiccoloAudioConfig(
-                        speakerEnabled = true,
-                        speakerRoute = true,
+                        startOutputMuted = false,
+                        defaultRoute = AudioRoute.SPEAKER,
                         driverFactory = { mockDriver },
                     ),
                 ),
             )
             checkTrue(call.audio.driver === mockDriver, "driver escape hatch")
-            checkTrue(call.audio.isSpeakerEnabled && !mockDriver.outputMuted, "speaker starts enabled")
-            call.audio.setSpeaker(false)
-            checkTrue(!call.audio.isSpeakerEnabled && mockDriver.outputMuted, "speaker mute forwarded")
-            call.audio.setSpeakerRoute(false)
-            checkTrue(!call.audio.isSpeakerRoute && !mockDriver.speakerRoute, "speaker route forwarded")
+            checkTrue(!call.audio.isOutputMuted && !mockDriver.outputMuted, "output starts unmuted")
+            call.audio.setOutputMuted(true)
+            checkTrue(call.audio.isOutputMuted && mockDriver.outputMuted, "output mute forwarded")
+            call.audio.setRoute(AudioRoute.EARPIECE)
+            checkEq(AudioRoute.EARPIECE, call.audio.preferredRoute, "preferred route updated")
+            checkEq(AudioRoute.EARPIECE, mockDriver.preferredRoute, "preferred route forwarded")
             checkEq(null, call.audio.levels, "levels delegated to driver")
 
             val chatCount = AtomicInteger(0)
@@ -597,6 +598,443 @@ object PiccoloJniTest {
             })
             da.outputMuted = true
             checkTrue(da.outputMuted, "DeviceAudio.outputMuted toggled")
+        }
+
+        // 14. Audio-start failure surfaces CallEvent.Error("audio_start_failed", ...) and fails joinAsync().
+        test("audio_start_failure_and_device_audio_error_forwarding") {
+            val failingDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = false
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:audio-fail",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { failingDriver }),
+                ),
+            )
+            try {
+                val callErrors = mutableListOf<CallEvent.Error>()
+                val directErrors = mutableListOf<CallEvent.Error>()
+                call.onCallEvent { if (it is CallEvent.Error) callErrors += it }
+                val unsubErr = call.onError { directErrors += it }
+
+                val future = call.joinAsync()
+                checkEq(1, callErrors.size, "callListeners received audio_start_failed")
+                checkEq("audio_start_failed", callErrors[0].code, "audio_start_failed code")
+                checkEq("audio driver failed to start", callErrors[0].message, "audio_start_failed message")
+                checkEq(callErrors, directErrors, "onError received audio_start_failed")
+                checkTrue(future.isCompletedExceptionally, "joinAsync fails on audio_start_failed")
+
+                unsubErr()
+            } finally {
+                call.close()
+            }
+
+            // Runtime DeviceAudio error event forwards as CallEvent.Error("audio_error", msg).
+            val am = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
+            val ctx = Context(am)
+            val call2 = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:runtime-audio-err",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                ),
+                context = ctx,
+            )
+            try {
+                val errors = mutableListOf<CallEvent.Error>()
+                call2.onError { errors += it }
+                val devDriver = call2.audio.driver as DeviceAudioDriver
+                devDriver.deviceAudio.onEvent?.invoke("error", mapOf("error" to "mic disconnected"))
+                checkEq(1, errors.size, "runtime DeviceAudio error forwarded")
+                checkEq("audio_error", errors[0].code, "audio_error code")
+                checkEq("mic disconnected", errors[0].message, "audio_error message")
+            } finally {
+                call2.close()
+            }
+        }
+
+        // 15. AudioRoute / setRoute and manageAudioFocus = false (Telecom coexistence) vs true.
+        test("audio_route_and_manage_audio_focus") {
+            val amManaged = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
+            AudioFaults.reset()
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = 0
+            }
+            val managed = DeviceAudio(Context(amManaged), io, manageAudioFocus = true)
+            checkTrue(managed.start(), "managed DeviceAudio starts")
+            checkEq(1, AudioFaults.focusRequests, "focus requested when manageAudioFocus=true")
+            checkEq(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE, AudioFaults.lastFocusGain, "exclusive transient focus gain")
+            checkEq(AudioManager.MODE_IN_COMMUNICATION, amManaged.mode, "mode set to MODE_IN_COMMUNICATION")
+            checkTrue(AudioFaults.activeCommDevices >= 1, "setCommunicationDevice called when managed")
+            managed.stop()
+            checkEq(1, AudioFaults.focusAbandoned, "focus abandoned on stop")
+            checkEq(AudioManager.MODE_NORMAL, amManaged.mode, "mode restored on stop")
+            checkTrue(AudioFaults.clearCommDeviceCalls >= 1, "clearCommunicationDevice called on stop")
+
+            val amExternal = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
+            AudioFaults.reset()
+            val unmanaged = DeviceAudio(Context(amExternal), io, manageAudioFocus = false)
+            checkTrue(unmanaged.start(), "unmanaged DeviceAudio starts")
+            checkEq(0, AudioFaults.focusRequests, "no focus request when manageAudioFocus=false")
+            checkEq(0, AudioFaults.modeWrites, "am.mode untouched when manageAudioFocus=false")
+            checkEq(0, AudioFaults.activeCommDevices, "setCommunicationDevice skipped when manageAudioFocus=false")
+            unmanaged.preferredRoute = AudioRoute.EARPIECE
+            checkEq(0, AudioFaults.activeCommDevices, "preferredRoute toggle skips setCommunicationDevice when unmanaged")
+            unmanaged.stop()
+            checkEq(0, AudioFaults.focusAbandoned, "no focus abandon when manageAudioFocus=false")
+            checkEq(0, AudioFaults.modeWrites, "am.mode untouched on stop when manageAudioFocus=false")
+            checkEq(0, AudioFaults.clearCommDeviceCalls, "clearCommunicationDevice skipped on stop when unmanaged")
+
+            // Multi-device input/output listing, selecting by ID among 2+ headsets, setOutputMuted, setRoute.
+            val spk = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 10, productName = "Speaker")
+            val ear = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, id = 11, productName = "Earpiece")
+            val bt1 = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 20, productName = "Headset A")
+            val bt2 = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 21, productName = "Headset B")
+            val usbOut = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_USB_HEADSET, id = 30, productName = "USB DAC")
+            val micBuiltin = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC, id = 40, productName = "Built-in Mic")
+            val micBt2 = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 41, productName = "Headset B Mic")
+            val amMulti = AudioManager().apply {
+                mode = AudioManager.MODE_NORMAL
+                availableCommunicationDevices = listOf(spk, ear, bt1, bt2, usbOut)
+                inputDevices = arrayOf(micBuiltin, micBt2)
+                outputDevices = arrayOf(spk, ear, bt1, bt2, usbOut)
+            }
+            AudioFaults.reset()
+            val multiCall = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:multi-device",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(
+                        startOutputMuted = false,
+                        defaultRoute = AudioRoute.SPEAKER,
+                        manageAudioFocus = true,
+                    ),
+                ),
+                context = Context(amMulti),
+            )
+            try {
+                checkEq(
+                    listOf("40" to AudioRoute.UNKNOWN, "41" to AudioRoute.BLUETOOTH),
+                    multiCall.audio.inputDevices.map { it.id to it.route },
+                    "inputDevices lists all inputs with routes",
+                )
+                checkEq(
+                    listOf(
+                        "10" to AudioRoute.SPEAKER,
+                        "11" to AudioRoute.EARPIECE,
+                        "20" to AudioRoute.BLUETOOTH,
+                        "21" to AudioRoute.BLUETOOTH,
+                        "30" to AudioRoute.WIRED,
+                    ),
+                    multiCall.audio.outputDevices.map { it.id to it.route },
+                    "outputDevices lists all outputs with routes",
+                )
+                checkTrue(multiCall.audio.inputDevices.all { it.kind == AudioDeviceKind.INPUT }, "input kind set")
+                checkTrue(multiCall.audio.outputDevices.all { it.kind == AudioDeviceKind.OUTPUT }, "output kind set")
+
+                // Pre-select input device before start; verify applied on start.
+                multiCall.audio.setInputDevice("41")
+                multiCall.audio.setOutputDevice("21") // Second Bluetooth headset
+                val devDriver = multiCall.audio.driver as DeviceAudioDriver
+                checkTrue(devDriver.start(), "multi-device start succeeds")
+                checkEq(21, amMulti.communicationDevice?.id, "selected exact output device bt2 (id=21)")
+                checkEq(41, AudioFaults.preferredInputDeviceId, "selected exact input device micBt2 (id=41)")
+
+                // Switch to USB headset output by ID.
+                multiCall.audio.setOutputDevice("30")
+                checkEq(30, amMulti.communicationDevice?.id, "switched to exact output device usbOut (id=30)")
+
+                // Clear output device restores automatic default (prefers external headset -> bt1 id=20).
+                multiCall.audio.setOutputDevice(null)
+                checkEq(20, amMulti.communicationDevice?.id, "null output device restores automatic default")
+
+                // Clear input device restores default (null).
+                multiCall.audio.setInputDevice(null)
+                checkEq(null, AudioFaults.preferredInputDeviceId, "null input device restores default")
+
+                // setOutputMuted toggles output mute cleanly.
+                checkTrue(!multiCall.audio.isOutputMuted, "output starts unmuted")
+                multiCall.audio.setOutputMuted(true)
+                checkTrue(multiCall.audio.isOutputMuted && devDriver.outputMuted, "setOutputMuted(true) forwarded")
+                multiCall.audio.setOutputMuted(false)
+                checkTrue(!multiCall.audio.isOutputMuted && !devDriver.outputMuted, "setOutputMuted(false) forwarded")
+
+                // setRoute shorthand clears explicit output device ID and updates preferredRoute.
+                multiCall.audio.setOutputDevice("21")
+                checkEq(21, amMulti.communicationDevice?.id, "explicit bt2 set before setRoute")
+                multiCall.audio.setRoute(AudioRoute.WIRED)
+                checkEq(AudioRoute.WIRED, multiCall.audio.preferredRoute, "setRoute updates preferredRoute")
+                checkEq(30, amMulti.communicationDevice?.id, "setRoute(WIRED) selects USB headset")
+
+                devDriver.stop()
+            } finally {
+                multiCall.close()
+            }
+
+            // AudioRoute mapping + setRoute on mock driver.
+            val mockDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:route-test",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }, manageAudioFocus = false),
+                ),
+            )
+            try {
+                checkEq(AudioRoute.SPEAKER, call.audio.route, "initial route is SPEAKER")
+                call.audio.setRoute(AudioRoute.EARPIECE)
+                checkEq(AudioRoute.EARPIECE, call.audio.route, "setRoute EARPIECE updates route")
+                checkEq(AudioRoute.EARPIECE, mockDriver.preferredRoute, "EARPIECE sets preferredRoute")
+                call.audio.setRoute(AudioRoute.BLUETOOTH)
+                checkEq(AudioRoute.BLUETOOTH, call.audio.route, "setRoute BLUETOOTH updates route")
+                call.audio.setRoute(AudioRoute.SPEAKER)
+                checkEq(AudioRoute.SPEAKER, call.audio.route, "setRoute SPEAKER updates route")
+                call.audio.setRoute(AudioRoute.WIRED)
+                checkEq(AudioRoute.WIRED, call.audio.route, "setRoute WIRED updates route")
+                call.audio.setRoute(AudioRoute.UNKNOWN)
+                checkEq(AudioRoute.UNKNOWN, call.audio.route, "setRoute UNKNOWN updates route")
+            } finally {
+                call.close()
+            }
+        }
+
+        // 16. AutoSubscribePolicy.Filter + per-participant local mute + dedup.
+        test("auto_subscribe_filter_and_participant_mute") {
+            fun makeParticipant(id: Int, session: String, userId: String) = Participant(
+                participantId = id,
+                backstage = false,
+                userId = userId,
+                sessionId = session,
+                tracks = emptyList(),
+                metadata = null,
+            )
+
+            val mockDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:sub-filter",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    autoSubscribe = AutoSubscribePolicy.Filter { p -> p.userId.startsWith("vip-") },
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }),
+                ),
+            )
+            try {
+                val pSelf = makeParticipant(1, "sess-self", "vip-self")
+                val pVip1 = makeParticipant(2, "sess-vip1", "vip-alice")
+                val pVip2 = makeParticipant(3, "sess-vip2", "vip-bob")
+                val pOther = makeParticipant(4, "sess-other", "guest-charlie")
+
+                call.handleEvent(
+                    CallEvent.Attached(
+                        sessionId = "sess-self",
+                        selfParticipantId = 1,
+                        epoch = 1,
+                        startedAtUnix = 0,
+                        e2eeEnabled = false,
+                        generation = 1,
+                        url = "wss://sfu.example:4433",
+                        transport = "quic",
+                        mediaCapable = true,
+                        rawJson = "{}",
+                    ),
+                )
+                val state = CallState(
+                    epoch = 1,
+                    version = 1,
+                    truncated = false,
+                    total = 4,
+                    anonymous = 0,
+                    pins = emptyList(),
+                    participants = listOf(pSelf, pVip2, pOther, pVip1),
+                )
+                call.handleEvent(CallEvent.StateUpdated(state))
+                checkEq(
+                    listOf("sess-vip1", "sess-vip2"),
+                    call.lastSubscribedTargetsForTest?.map { it.sessionId },
+                    "Filter excludes self and non-matching users",
+                )
+                checkEq(1, call.subscribeCountForTest, "subscribed once on initial state")
+
+                // Unchanged state must not re-invoke subscribe.
+                call.handleEvent(CallEvent.StateUpdated(state))
+                checkEq(1, call.subscribeCountForTest, "dedup skips unchanged subscription list")
+
+                // Mute one VIP locally.
+                call.audio.setParticipantMuted("sess-vip1", true)
+                checkTrue(call.audio.isParticipantMuted("sess-vip1"), "participant marked muted")
+                checkEq(
+                    listOf("sess-vip2"),
+                    call.lastSubscribedTargetsForTest?.map { it.sessionId },
+                    "muted participant removed from subscriptions",
+                )
+                checkEq(2, call.subscribeCountForTest, "subscribe updated after mute")
+
+                // Re-muting same participant is a no-op.
+                call.audio.setParticipantMuted("sess-vip1", true)
+                checkEq(2, call.subscribeCountForTest, "duplicate mute does not re-subscribe")
+
+                // Unmute restores subscription.
+                call.audio.setParticipantMuted("sess-vip1", false)
+                checkTrue(!call.audio.isParticipantMuted("sess-vip1"), "participant marked unmuted")
+                checkEq(
+                    listOf("sess-vip1", "sess-vip2"),
+                    call.lastSubscribedTargetsForTest?.map { it.sessionId },
+                    "unmuted participant restored to subscriptions",
+                )
+                checkEq(3, call.subscribeCountForTest, "subscribe updated after unmute")
+            } finally {
+                call.close()
+            }
+
+            // AutoSubscribePolicy.None never subscribes.
+            val noneCall = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:sub-none",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    autoSubscribe = AutoSubscribePolicy.None,
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }),
+                ),
+            )
+            try {
+                noneCall.handleEvent(
+                    CallEvent.StateUpdated(
+                        CallState(1, 1, false, 1, 0, emptyList(), listOf(makeParticipant(2, "s2", "vip-a"))),
+                    ),
+                )
+                checkEq(0, noneCall.subscribeCountForTest, "AutoSubscribePolicy.None skips subscribe")
+            } finally {
+                noneCall.close()
+            }
+        }
+
+        // 17. joinAsync(), onParticipants, onStateChanged, onError, and call.stats.
+        test("join_async_listeners_and_stats") {
+            val mockDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:symmetry",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }),
+                ),
+            )
+            try {
+                checkEq(
+                    CallStats(state = "idle", transport = "", generation = 0, quality = ConnectionQuality.UNKNOWN),
+                    call.stats,
+                    "initial stats before attach",
+                )
+
+                val transitions = mutableListOf<Pair<String, String>>()
+                val partUpdates = mutableListOf<List<Participant>>()
+                val errors = mutableListOf<CallEvent.Error>()
+                val unsubState = call.onStateChanged { from, to -> transitions += from to to }
+                val unsubParts = call.onParticipants { partUpdates += it }
+                val unsubErr = call.onError { errors += it }
+
+                val attachedFuture = call.joinAsync()
+                checkTrue(!attachedFuture.isDone, "joinAsync pending before Attached")
+
+                call.handleEvent(CallEvent.StateChanged("idle", "connecting", "{}"))
+                val attachedEv = CallEvent.Attached(
+                    sessionId = "s-ok",
+                    selfParticipantId = 7,
+                    epoch = 1,
+                    startedAtUnix = 100,
+                    e2eeEnabled = false,
+                    generation = 2,
+                    url = "wss://sfu.example:4433",
+                    transport = "quic",
+                    mediaCapable = true,
+                    rawJson = "{}",
+                )
+                call.handleEvent(attachedEv)
+                checkEq(attachedEv, attachedFuture.get(1, TimeUnit.SECONDS), "joinAsync completes with Attached")
+                checkEq(
+                    CallStats(state = "attached", transport = "quic", generation = 2, quality = ConnectionQuality.GOOD),
+                    call.stats,
+                    "stats reflect attached state",
+                )
+                checkEq(listOf("idle" to "connecting", "connecting" to "attached"), transitions, "onStateChanged fired")
+
+                val remote = Participant(9, false, "u9", "s9", emptyList(), null)
+                call.handleEvent(CallEvent.StateUpdated(CallState(1, 2, false, 1, 0, emptyList(), listOf(remote))))
+                checkEq(1, partUpdates.size, "onParticipants fired")
+                checkEq(listOf(remote), partUpdates[0], "onParticipants delivered participants")
+
+                val errEv = CallEvent.Error("rate_limited", "slow down", "{}")
+                call.handleEvent(errEv)
+                checkEq(listOf(errEv), errors, "onError delivered CallEvent.Error")
+
+                unsubState()
+                unsubParts()
+                unsubErr()
+                call.handleEvent(CallEvent.StateChanged("attached", "reconnecting", "{}"))
+                checkEq(2, transitions.size, "unsubscribed onStateChanged not called")
+            } finally {
+                call.close()
+            }
+
+            // joinAsync() fails exceptionally on Closed before attach.
+            val callClosed = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:join-closed",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }),
+                ),
+            )
+            try {
+                val closedFuture = callClosed.joinAsync()
+                callClosed.handleEvent(CallEvent.Closed("rejected", "{}"))
+                checkTrue(closedFuture.isCompletedExceptionally, "joinAsync fails on Closed before attach")
+                expectThrows(java.util.concurrent.ExecutionException::class.java, "closed future throws ExecutionException") {
+                    closedFuture.get(1, TimeUnit.SECONDS)
+                }
+            } finally {
+                callClosed.close()
+            }
         }
 
         println("ALL $passed ANDROID JNI TESTS PASSED")

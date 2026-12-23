@@ -4,24 +4,97 @@ import XCTest
 
 private final class MockAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
     var mutedHistory: [Bool] = []
-    var speakerHistory: [Bool] = []
-    var speakerRouteHistory: [Bool] = []
+    var outputMutedHistory: [Bool] = []
     var dtxHistory: [Bool] = []
+    var enqueuedPackets: [InboundRTPPacket] = []
+    var startError: Error?
     var started = false
     var stopped = false
 
     func setMuted(_ muted: Bool) { mutedHistory.append(muted) }
     func setDTX(_ enabled: Bool) { dtxHistory.append(enabled) }
-    func setSpeakerEnabled(_ enabled: Bool) { speakerHistory.append(enabled) }
-    func setSpeakerRoute(_ speaker: Bool) { speakerRouteHistory.append(speaker) }
+    func setOutputMuted(_ muted: Bool) { outputMutedHistory.append(muted) }
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
+        if let startError { throw startError }
         started = true
     }
     func stop() { stopped = true }
-    func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
+    func enqueueInboundRTP(_ pkt: InboundRTPPacket) { enqueuedPackets.append(pkt) }
     func qst1Snapshot() -> ([RxStats], AudioHealth) {
         ([RxStats(trackID: 1, sourceEpoch: 1, playedMs: 240, underruns: 0, bufferMs: 40)], AudioHealth())
     }
+}
+
+private final class RouteLevelsMockAdapter: PiccoloAudioAdapter, @unchecked Sendable {
+    var currentRoute: AudioRoute = .bluetooth
+    var levels: AudioLevels = AudioLevels(rx: 0.4, tx: 0.7)
+    var inputDevices: [AudioDevice] = [
+        AudioDevice(id: "mic-bt", name: "AirPods Mic", kind: .input, route: .bluetooth),
+    ]
+    var outputDevices: [AudioDevice] = [
+        AudioDevice(id: "speaker", name: "Speaker", kind: .output, route: .speaker),
+        AudioDevice(id: "earpiece", name: "Earpiece", kind: .output, route: .earpiece),
+        AudioDevice(id: "out-bt", name: "AirPods", kind: .output, route: .bluetooth),
+    ]
+    var inputDeviceHistory: [String?] = []
+    var outputDeviceHistory: [String?] = []
+    var routeHistory: [AudioRoute] = []
+
+    func setMuted(_ muted: Bool) {}
+    func setDTX(_ enabled: Bool) {}
+    func setOutputMuted(_ muted: Bool) {}
+    func setInputDevice(_ id: String?) { inputDeviceHistory.append(id) }
+    func setOutputDevice(_ id: String?) { outputDeviceHistory.append(id) }
+    func setRoute(_ route: AudioRoute) { routeHistory.append(route) }
+    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {}
+    func stop() {}
+    func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
+    func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
+}
+
+private func nextEvent(from stream: AsyncStream<CallEvent>, timeout: Duration = .seconds(1)) async -> CallEvent? {
+    await withTaskGroup(of: CallEvent?.self) { group in
+        group.addTask {
+            var it = stream.makeAsyncIterator()
+            return await it.next()
+        }
+        group.addTask {
+            try? await Task.sleep(for: timeout)
+            return nil
+        }
+        let first = await group.next() ?? nil
+        group.cancelAll()
+        return first
+    }
+}
+
+private func makeRTPPacket(participantID: UInt32, publisherSessionID: String = "", seq: UInt8 = 1) -> InboundRTPPacket {
+    InboundRTPPacket(
+        generation: 1,
+        ssrc: 100 + participantID,
+        payloadType: 96,
+        participantID: participantID,
+        trackID: 1,
+        receiverID: participantID,
+        layerIndex: 0,
+        trackType: .audio,
+        codec: .opus,
+        isRTX: false,
+        isRED: false,
+        publisherSessionID: publisherSessionID,
+        data: Data([0x80, 96, 0, seq, 0, 0, 0, 0, 0, 0, 0, 1, 0xAA])
+    )
+}
+
+private func makeParticipant(id: UInt32, sessionID: String) -> Participant {
+    Participant(
+        participantID: id,
+        backstage: false,
+        userID: "user-\(id)",
+        sessionID: sessionID,
+        tracks: [],
+        metadata: nil
+    )
 }
 
 private actor Counter {
@@ -85,7 +158,7 @@ final class PiccoloCallTests: XCTestCase {
             config: .init(
                 options: ClientOptions(e2ee: false, requireMediaCapable: false),
                 auth: .json(["user_id": "ios"]),
-                audio: .init(dtx: true, startMuted: false, speakerEnabled: true),
+                audio: .init(dtx: true, startMuted: false, startOutputMuted: false),
                 watchNetwork: false
             ),
             audio: adapter
@@ -94,18 +167,15 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertTrue(call.audio.adapter === adapter)
         XCTAssertEqual(adapter.dtxHistory, [true])
         XCTAssertEqual(adapter.mutedHistory, [true]) // muted until granted
-        XCTAssertEqual(adapter.speakerHistory, [true])
-        XCTAssertTrue(call.audio.isSpeakerEnabled)
+        XCTAssertEqual(adapter.outputMutedHistory, [false])
+        XCTAssertFalse(call.audio.isOutputMuted)
         XCTAssertFalse(call.audio.canPublish)
         XCTAssertEqual(call.audio.playedMs, 0)
         XCTAssertEqual(call.audio.underruns, 0)
 
-        call.audio.setSpeaker(false)
-        XCTAssertFalse(call.audio.isSpeakerEnabled)
-        XCTAssertEqual(adapter.speakerHistory.last, false)
-
-        call.audio.setSpeakerRoute(true)
-        XCTAssertEqual(adapter.speakerRouteHistory.last, true)
+        call.audio.setOutputMuted(true)
+        XCTAssertTrue(call.audio.isOutputMuted)
+        XCTAssertEqual(adapter.outputMutedHistory.last, true)
 
         await call.audio.setMuted(true)
         XCTAssertTrue(call.audio.isMuted)
@@ -175,10 +245,260 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertFalse(call.audio.canPublish)
     }
 
-    func testAudioEngineSpeakerToggleIsSafeBeforeStart() {
+    func testAudioEngineControlsAreSafeBeforeStart() {
         let engine = AudioEngine()
-        engine.setSpeakerEnabled(false)
-        engine.setSpeakerEnabled(true)
-        engine.setSpeakerRoute(true)
+        engine.setOutputMuted(true)
+        engine.setOutputMuted(false)
+        engine.setInputDevice(nil)
+        engine.setOutputDevice("speaker")
+        engine.setOutputDevice("earpiece")
+        engine.setOutputDevice(nil)
+        engine.setRoute(.earpiece)
+        engine.setRoute(.speaker)
+        engine.setRoute(.unknown)
+        XCTAssertEqual(engine.levels, .zero)
+    }
+
+    func testAudioStartFailedAndMicPermissionDeniedEmitErrors() async throws {
+        // 1. Mic permission denied emits mic_permission_denied without starting adapter.
+        let deniedAdapter = MockAudioAdapter()
+        let deniedCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: deniedAdapter
+        )
+        deniedCall.audio.requestRecordPermission = { false }
+        await deniedCall.audio.ensureStartedAndPublished()
+        let deniedEvent = await nextEvent(from: deniedCall.events)
+        guard case let .error(code: deniedCode, message: _) = deniedEvent else {
+            return XCTFail("expected .error event for mic permission denied, got \(String(describing: deniedEvent))")
+        }
+        XCTAssertEqual(deniedCode, "mic_permission_denied")
+        XCTAssertFalse(deniedAdapter.started)
+
+        // 2. adapter.start throw emits audio_start_failed with error description.
+        let failingAdapter = MockAudioAdapter()
+        let boom = NSError(domain: "PiccoloTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "hardware busy"])
+        failingAdapter.startError = boom
+        let failingCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: failingAdapter
+        )
+        failingCall.audio.requestRecordPermission = { true }
+        await failingCall.audio.ensureStartedAndPublished()
+        let startEvent = await nextEvent(from: failingCall.events)
+        guard case let .error(code: startCode, message: startMsg) = startEvent else {
+            return XCTFail("expected .error event for audio start failure, got \(String(describing: startEvent))")
+        }
+        XCTAssertEqual(startCode, "audio_start_failed")
+        XCTAssertTrue(startMsg.contains("hardware busy"), "unexpected message: \(startMsg)")
+    }
+
+    func testManagesAudioSessionForwardedToDefaultAudioAdapter() throws {
+        let engine = AudioEngine()
+        XCTAssertTrue(engine.managesAudioSession)
+        let adapter = DefaultAudioAdapter(engine: engine)
+        _ = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(managesAudioSession: false),
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        XCTAssertFalse(engine.managesAudioSession)
+    }
+
+    func testAudioRouteDevicesAndLevelsForwardingAndDefaults() throws {
+        // Default protocol extensions keep minimal custom adapters source-compatible.
+        let defaultMock = MockAudioAdapter()
+        let defaultCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: defaultMock
+        )
+        XCTAssertEqual(defaultCall.audio.route, .unknown)
+        XCTAssertEqual(defaultCall.audio.levels, .zero)
+        XCTAssertTrue(defaultCall.audio.inputDevices.isEmpty)
+        XCTAssertTrue(defaultCall.audio.outputDevices.isEmpty)
+        defaultCall.audio.setInputDevice("any")
+        defaultCall.audio.setOutputDevice("speaker")
+        defaultCall.audio.setRoute(.earpiece)
+        defaultCall.audio.setRoute(.speaker)
+
+        // Custom adapter returning live route, devices, and levels forwards cleanly.
+        let custom = RouteLevelsMockAdapter()
+        let customCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: custom
+        )
+        XCTAssertEqual(customCall.audio.route, .bluetooth)
+        XCTAssertEqual(customCall.audio.levels, AudioLevels(rx: 0.4, tx: 0.7))
+        XCTAssertEqual(customCall.audio.inputDevices.map(\.id), ["mic-bt"])
+        XCTAssertEqual(customCall.audio.outputDevices.map(\.id), ["speaker", "earpiece", "out-bt"])
+
+        customCall.audio.setInputDevice("mic-bt")
+        customCall.audio.setInputDevice(nil)
+        XCTAssertEqual(custom.inputDeviceHistory, ["mic-bt", nil])
+
+        customCall.audio.setOutputDevice("out-bt")
+        customCall.audio.setOutputDevice("speaker")
+        customCall.audio.setOutputDevice(nil)
+        XCTAssertEqual(custom.outputDeviceHistory, ["out-bt", "speaker", nil])
+
+        customCall.audio.setRoute(.wired)
+        XCTAssertEqual(custom.routeHistory, [.wired])
+    }
+
+    func testParticipantsAndPerParticipantLocalMuteDropsInboundRTP() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+
+        let p1 = makeParticipant(id: 1, sessionID: "sess-a")
+        let p2 = makeParticipant(id: 2, sessionID: "sess-b")
+        await call.handle(.callState(CallState(
+            epoch: 1,
+            version: 1,
+            truncated: false,
+            total: 2,
+            anonymous: 0,
+            pins: [],
+            participants: [p1, p2]
+        )))
+        XCTAssertEqual(call.participants, [p1, p2])
+
+        XCTAssertFalse(call.audio.isParticipantMuted(sessionID: "sess-a"))
+        call.audio.setParticipantMuted(sessionID: "sess-a", muted: true)
+        XCTAssertTrue(call.audio.isParticipantMuted(sessionID: "sess-a"))
+
+        // Dropped via participantID -> sessionID map even when publisherSessionID is empty.
+        let mutedByPID = makeRTPPacket(participantID: 1, publisherSessionID: "", seq: 1)
+        // Dropped via explicit publisherSessionID.
+        let mutedBySID = makeRTPPacket(participantID: 99, publisherSessionID: "sess-a", seq: 2)
+        // Forwarded for unmuted participant.
+        let unmuted = makeRTPPacket(participantID: 2, publisherSessionID: "", seq: 3)
+        call.handleInboundRTP(mutedByPID)
+        call.handleInboundRTP(mutedBySID)
+        call.handleInboundRTP(unmuted)
+        XCTAssertEqual(adapter.enqueuedPackets, [unmuted])
+
+        // Unmuting restores delivery.
+        call.audio.setParticipantMuted(sessionID: "sess-a", muted: false)
+        XCTAssertFalse(call.audio.isParticipantMuted(sessionID: "sess-a"))
+        call.handleInboundRTP(mutedByPID)
+        XCTAssertEqual(adapter.enqueuedPackets, [unmuted, mutedByPID])
+
+        // .closed clears participants and local mute state.
+        call.audio.setParticipantMuted(sessionID: "sess-b", muted: true)
+        await call.handle(.closed(code: .leave, reason: "bye"))
+        XCTAssertTrue(call.participants.isEmpty)
+        XCTAssertFalse(call.audio.isParticipantMuted(sessionID: "sess-b"))
+    }
+
+    func testZeroArgJoinThrowsInvalidArgumentWhenURLOrCallCIDMissing() async throws {
+        let missingURL = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false,
+                url: nil,
+                callCID: "default:room-1"
+            ),
+            audio: MockAudioAdapter()
+        )
+        do {
+            try await missingURL.join()
+            XCTFail("expected invalidArgument for missing url")
+        } catch PiccoloError.invalidArgument {
+            // expected
+        }
+
+        let emptyCID = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false,
+                url: "https://example.test",
+                callCID: ""
+            ),
+            audio: MockAudioAdapter()
+        )
+        do {
+            try await emptyCID.join()
+            XCTFail("expected invalidArgument for empty callCID")
+        } catch PiccoloError.invalidArgument {
+            // expected
+        }
+    }
+
+    func testCallStatsSnapshotAndQualityDerivation() async throws {
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: MockAudioAdapter()
+        )
+
+        let initial = call.stats
+        XCTAssertEqual(initial.state, .idle)
+        XCTAssertNil(initial.transport)
+        XCTAssertEqual(initial.playedMs, 0)
+        XCTAssertEqual(initial.underruns, 0)
+        XCTAssertEqual(initial.quality, .unknown)
+
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "s1",
+            selfParticipantID: 7,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 2,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        XCTAssertEqual(call.stats.transport, .quic)
+
+        // 1000 ms = 50 frames: 0 -> excellent, 1 (2%) -> good, 3 (6%) -> fair, 5 (10%) -> poor
+        call.audio.recordStats(playedMs: 1000, underruns: 0)
+        XCTAssertEqual(call.stats.quality, .excellent)
+        XCTAssertEqual(call.stats.playedMs, 1000)
+
+        call.audio.recordStats(playedMs: 1000, underruns: 1)
+        XCTAssertEqual(call.stats.quality, .good)
+
+        call.audio.recordStats(playedMs: 1000, underruns: 3)
+        XCTAssertEqual(call.stats.quality, .fair)
+
+        call.audio.recordStats(playedMs: 1000, underruns: 5)
+        XCTAssertEqual(call.stats.quality, .poor)
+
+        await call.handle(.closed(code: .leave, reason: "done"))
+        XCTAssertNil(call.stats.transport)
     }
 }

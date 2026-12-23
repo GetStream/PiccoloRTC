@@ -152,7 +152,7 @@ final class ShowcaseViewModel {
                     allowCrossHostMigrate: true, codecs: [.opus], requireMediaCapable: false, pinnedAnchor: cert
                 ),
                 auth: .json(identity),
-                audio: .init(dtx: true, startMuted: false, speakerEnabled: isSpeakerOn),
+                audio: .init(dtx: true, startMuted: false, startOutputMuted: !isSpeakerOn),
                 autoSubscribe: .all,
                 statsInterval: .seconds(1),
                 watchNetwork: true
@@ -180,7 +180,7 @@ final class ShowcaseViewModel {
 
     func leaveCall() async { await teardown(); await refreshStatus() }
     func networkSwitch() { call?.networkChanged(); log("NET", "networkChanged()", .teal) }
-    func toggleSpeaker() { isSpeakerOn.toggle(); call?.audio.setSpeaker(isSpeakerOn) }
+    func toggleSpeaker() { isSpeakerOn.toggle(); call?.audio.setOutputMuted(!isSpeakerOn) }
 
     private func teardown() async {
         eventTask?.cancel(); eventTask = nil

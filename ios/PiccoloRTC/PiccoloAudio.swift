@@ -359,6 +359,8 @@ public final class AudioEngine: @unchecked Sendable {
 
     private var statsLock = os_unfair_lock()
     private var cachedStats = StatsSnapshot(tracks: [], health: .init())
+    private var levelsLock = os_unfair_lock()
+    private var _levels: AudioLevels = .zero
     private var configLock = os_unfair_lock()
     private var _managesAudioSession = true
 
@@ -368,7 +370,7 @@ public final class AudioEngine: @unchecked Sendable {
     var interrupted = false
     var pendingConfigChange = false
     private var muted = false
-    private var speakerEnabled = true
+    private var outputMuted = false
     var sessionActivated = false
     #if os(iOS)
     var activateSession: () throws -> Void = {
@@ -445,22 +447,143 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     /// Mutes or unmutes decoded playout without tearing down the audio session or jitter buffers.
-    public func setSpeakerEnabled(_ enabled: Bool) {
+    public func setOutputMuted(_ muted: Bool) {
         workQueue.async {
-            self.speakerEnabled = enabled
-            self.engine.mainMixerNode.outputVolume = enabled ? 1.0 : 0.0
+            self.outputMuted = muted
+            self.engine.mainMixerNode.outputVolume = muted ? 0.0 : 1.0
         }
     }
 
-    /// Overrides the iOS output route (`.speaker` vs system default/earpiece) when this engine
-    /// manages `AVAudioSession`.
-    public func setSpeakerRoute(_ speaker: Bool) {
+    #if os(iOS)
+    private static func route(for portType: AVAudioSession.Port) -> AudioRoute {
+        switch portType {
+        case .builtInSpeaker:
+            return .speaker
+        case .builtInReceiver:
+            return .earpiece
+        case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
+            return .bluetooth
+        case .headphones, .headsetMic, .usbAudio, .lineOut:
+            return .wired
+        default:
+            return .unknown
+        }
+    }
+    #endif
+
+    public var currentRoute: AudioRoute {
+        #if os(iOS)
+        guard let port = AVAudioSession.sharedInstance().currentRoute.outputs.first else {
+            return .unknown
+        }
+        return Self.route(for: port.portType)
+        #else
+        return .unknown
+        #endif
+    }
+
+    public var inputDevices: [AudioDevice] {
+        #if os(iOS)
+        let inputs = AVAudioSession.sharedInstance().availableInputs ?? []
+        return inputs.map {
+            AudioDevice(id: $0.uid, name: $0.portName, kind: .input, route: Self.route(for: $0.portType))
+        }
+        #else
+        return []
+        #endif
+    }
+
+    public var outputDevices: [AudioDevice] {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        var seen = Set<String>(["speaker", "earpiece"])
+        var result: [AudioDevice] = [
+            AudioDevice(id: "speaker", name: "Speaker", kind: .output, route: .speaker),
+            AudioDevice(id: "earpiece", name: "Earpiece", kind: .output, route: .earpiece),
+        ]
+        let candidates = (session.availableInputs ?? []) + session.currentRoute.outputs
+        for port in candidates {
+            let r = Self.route(for: port.portType)
+            guard r == .bluetooth || r == .wired else { continue }
+            guard seen.insert(port.uid).inserted else { continue }
+            result.append(AudioDevice(id: port.uid, name: port.portName, kind: .output, route: r))
+        }
+        return result
+        #else
+        return []
+        #endif
+    }
+
+    public func setInputDevice(_ id: String?) {
         #if os(iOS)
         workQueue.async {
             guard self.managesAudioSession else { return }
-            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .speaker : .none)
+            let session = AVAudioSession.sharedInstance()
+            guard let id else {
+                try? session.setPreferredInput(nil)
+                return
+            }
+            if let port = session.availableInputs?.first(where: { $0.uid == id }) {
+                try? session.setPreferredInput(port)
+            }
         }
         #endif
+    }
+
+    public func setOutputDevice(_ id: String?) {
+        #if os(iOS)
+        workQueue.async {
+            guard self.managesAudioSession else { return }
+            let session = AVAudioSession.sharedInstance()
+            switch id {
+            case "speaker":
+                try? session.overrideOutputAudioPort(.speaker)
+            case "earpiece", nil:
+                try? session.overrideOutputAudioPort(.none)
+            case let uid?:
+                try? session.overrideOutputAudioPort(.none)
+                if let port = session.availableInputs?.first(where: { $0.uid == uid }) {
+                    try? session.setPreferredInput(port)
+                }
+            }
+        }
+        #endif
+    }
+
+    public func setRoute(_ route: AudioRoute) {
+        #if os(iOS)
+        workQueue.async {
+            guard self.managesAudioSession else { return }
+            let session = AVAudioSession.sharedInstance()
+            switch route {
+            case .speaker:
+                try? session.overrideOutputAudioPort(.speaker)
+            case .earpiece, .unknown:
+                try? session.overrideOutputAudioPort(.none)
+            case .bluetooth:
+                try? session.overrideOutputAudioPort(.none)
+                if let bt = session.availableInputs?.first(where: {
+                    $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
+                }) {
+                    try? session.setPreferredInput(bt)
+                }
+            case .wired:
+                try? session.overrideOutputAudioPort(.none)
+                if let wired = session.availableInputs?.first(where: {
+                    $0.portType == .headsetMic || $0.portType == .usbAudio
+                }) {
+                    try? session.setPreferredInput(wired)
+                }
+            }
+        }
+        #endif
+    }
+
+    public var levels: AudioLevels {
+        os_unfair_lock_lock(&levelsLock)
+        let v = _levels
+        os_unfair_lock_unlock(&levelsLock)
+        return v
     }
 
     public func setBitrate(_ bitrateBps: Int32) {
@@ -621,7 +744,7 @@ public final class AudioEngine: @unchecked Sendable {
         self.sourceNode = node
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: monoFormat)
-        engine.mainMixerNode.outputVolume = speakerEnabled ? 1.0 : 0.0
+        engine.mainMixerNode.outputVolume = outputMuted ? 0.0 : 1.0
 
         // Coalescing wakeup from real-time tap -> workQueue (zero tap allocations or async closures).
         let sig = DispatchSource.makeUserDataAddSource(queue: workQueue)
@@ -700,6 +823,9 @@ public final class AudioEngine: @unchecked Sendable {
         captureRing.reset()
         playoutRing.reset()
         onRTP = nil
+        os_unfair_lock_lock(&levelsLock)
+        _levels = .zero
+        os_unfair_lock_unlock(&levelsLock)
 
         #if os(iOS)
         if deactivateSession && sessionActivated {
@@ -941,7 +1067,13 @@ public final class AudioEngine: @unchecked Sendable {
         let ts = sendTS
         sendTS &+= UInt32(Self.frameSamples)
 
-        guard !muted, let enc = encoder, let cb = onRTP else { return }
+        guard !muted, let enc = encoder, let cb = onRTP else {
+            updateTXLevel(0)
+            return
+        }
+
+        let txRMS = encodeScratch.withUnsafeBufferPointer { Self.computeRMS($0) }
+        updateTXLevel(txRMS)
 
         let encodedLen = Int(encodeScratch.withUnsafeBufferPointer { pcmPtr in
             opusOutScratch.withUnsafeMutableBufferPointer { outPtr in
@@ -1150,10 +1282,35 @@ public final class AudioEngine: @unchecked Sendable {
                 mixAccum[i] = max(-1.0, min(1.0, mixAccum[i]))
             }
         }
+        let rxRMS = active > 0 ? mixAccum.withUnsafeBufferPointer { Self.computeRMS($0) } : 0
+        updateRXLevel(rxRMS)
         mixAccum.withUnsafeBufferPointer { ptr in
             _ = playoutRing.write(from: ptr.baseAddress!, count: Self.frameSamples)
         }
         publishStatsSnapshot()
+    }
+
+    @inline(__always)
+    private static func computeRMS(_ buffer: UnsafeBufferPointer<Float>) -> Float {
+        guard let base = buffer.baseAddress, !buffer.isEmpty else { return 0 }
+        var sum: Float = 0
+        for i in 0..<buffer.count {
+            let s = base[i]
+            sum += s * s
+        }
+        return min(1.0, (sum / Float(buffer.count)).squareRoot())
+    }
+
+    private func updateTXLevel(_ rms: Float) {
+        os_unfair_lock_lock(&levelsLock)
+        _levels = AudioLevels(rx: _levels.rx, tx: rms)
+        os_unfair_lock_unlock(&levelsLock)
+    }
+
+    private func updateRXLevel(_ rms: Float) {
+        os_unfair_lock_lock(&levelsLock)
+        _levels = AudioLevels(rx: rms, tx: _levels.tx)
+        os_unfair_lock_unlock(&levelsLock)
     }
 
     private func publishStatsSnapshot() {

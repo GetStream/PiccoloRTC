@@ -4,6 +4,7 @@ import {
   normalizeAuth,
   PiccoloCall,
   type AudioAdapter,
+  type AudioDevice,
   type AudioLevels,
   type AudioSource,
 } from "../src/call.ts";
@@ -25,26 +26,56 @@ import { encodeCustomEventFrame } from "../src/wire.ts";
 class MockAudioAdapter implements AudioAdapter {
   readonly supported = true;
   unlocked = 0;
-  speaker = true;
+  outputMuted = false;
   decoded = 0;
+  decodedSsrcs: number[] = [];
   micRunning = false;
   sourceRunning = false;
   resets = 0;
   closed = false;
+  inputDeviceList: AudioDevice[] = [];
+  outputDeviceList: AudioDevice[] = [];
+  inputDevices: Array<string | null> = [];
+  outputDevices: Array<string | null> = [];
+  failNextInputDevice = false;
+  failNextOutputDevice = false;
+  mockStats = { playedMs: 640, underruns: 1, bufferMs: 40 };
   private levelCb?: (l: AudioLevels) => void;
+  private participantLevelCb?: (ssrc: number, level: number) => void;
   private emitOpus?: (b: Uint8Array) => void;
   private emitError?: (msg: string) => void;
   failNextMic = false;
 
-  unlock(speakerEnabled = true): void {
+  unlock(outputMuted = false): void {
     this.unlocked++;
-    this.speaker = speakerEnabled;
+    this.outputMuted = outputMuted;
   }
-  setSpeaker(enabled: boolean): void {
-    this.speaker = enabled;
+  setOutputMuted(muted: boolean): void {
+    this.outputMuted = muted;
   }
-  decode(_frame: InboundAudioFrame): void {
+  async listInputDevices(): Promise<AudioDevice[]> {
+    return this.inputDeviceList;
+  }
+  async listOutputDevices(): Promise<AudioDevice[]> {
+    return this.outputDeviceList;
+  }
+  async setInputDevice(deviceId: string | null): Promise<void> {
+    if (this.failNextInputDevice) {
+      this.failNextInputDevice = false;
+      throw new Error("input device unavailable");
+    }
+    this.inputDevices.push(deviceId);
+  }
+  async setOutputDevice(deviceId: string | null): Promise<void> {
+    if (this.failNextOutputDevice) {
+      this.failNextOutputDevice = false;
+      throw new Error("output device unavailable");
+    }
+    this.outputDevices.push(deviceId);
+  }
+  decode(frame: InboundAudioFrame): void {
     this.decoded++;
+    this.decodedSsrcs.push(frame.packet.ssrc >>> 0);
     this.levelCb?.({ rx: 42, tx: this.micRunning ? 30 : 0 });
   }
   async startMic(
@@ -86,13 +117,22 @@ class MockAudioAdapter implements AudioAdapter {
   pushTestError(msg: string): void {
     this.emitError?.(msg);
   }
+  emitParticipantLevel(ssrc: number, level: number): void {
+    this.participantLevelCb?.(ssrc >>> 0, level);
+  }
   stats() {
-    return { playedMs: 640, underruns: 1, bufferMs: 40 };
+    return this.mockStats;
   }
   onLevels(fn: (l: AudioLevels) => void): () => void {
     this.levelCb = fn;
     return () => {
       if (this.levelCb === fn) this.levelCb = undefined;
+    };
+  }
+  onParticipantLevel(fn: (ssrc: number, level: number) => void): () => void {
+    this.participantLevelCb = fn;
+    return () => {
+      if (this.participantLevelCb === fn) this.participantLevelCb = undefined;
     };
   }
   reset(): void {
@@ -372,10 +412,13 @@ describe("PiccoloCall", () => {
     assert.equal(frames.length, 1);
     assert.equal(levels.length, 1);
 
-    // Speaker output toggle.
-    call.audio.setSpeaker(false);
-    assert.equal(call.audio.speakerEnabled, false);
-    assert.equal(audio.speaker, false);
+    // Output mute toggle.
+    call.audio.setOutputMuted(true);
+    assert.equal(call.audio.outputMuted, true);
+    assert.equal(audio.outputMuted, true);
+    call.audio.setOutputMuted(false);
+    assert.equal(call.audio.outputMuted, false);
+    assert.equal(audio.outputMuted, false);
 
     // Capture failure rolls back cleanly without leaving micEnabled stuck true.
     audio.failNextMic = true;
@@ -451,5 +494,291 @@ describe("PiccoloCall", () => {
 
     call.close();
     assert.equal(audio.closed, true);
+  });
+
+  it("forwards audio capture/encoder errors through call.on('error') alongside audio.onError", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const onErrorMsgs: string[] = [];
+    const callErrorMsgs: string[] = [];
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:err",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: {
+        adapter: audio,
+        onError: (err) => onErrorMsgs.push(err.message),
+      },
+    });
+    const unsub = call.on("error", (ev) => callErrorMsgs.push(ev.error.message));
+
+    await call.join();
+    await call.audio.setMic(true);
+    audio.pushTestError("encoder died");
+    assert.deepEqual(onErrorMsgs, ["encoder died"]);
+    assert.deepEqual(callErrorMsgs, ["encoder died"]);
+
+    unsub();
+    audio.pushTestError("after unsub");
+    assert.deepEqual(onErrorMsgs, ["encoder died", "after unsub"]);
+    assert.deepEqual(callErrorMsgs, ["encoder died"]);
+
+    call.close();
+  });
+
+  it("tracks input/output device selection, delegates to adapter, and preserves state on failure", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:dev",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+
+    assert.equal(call.audio.inputDeviceId, null);
+    assert.equal(call.audio.outputDeviceId, null);
+
+    audio.inputDeviceList = [
+      { id: "mic-1", name: "Built-in Mic", kind: "input", route: "speaker" },
+      { id: "mic-2", name: "USB Headset", kind: "input", route: "wired" },
+    ];
+    audio.outputDeviceList = [
+      { id: "spk-1", name: "AirPods Pro", kind: "output", route: "bluetooth" },
+      { id: "spk-2", name: "Internal Speakers", kind: "output", route: "speaker" },
+    ];
+    assert.deepEqual(await call.audio.listInputDevices(), audio.inputDeviceList);
+    assert.deepEqual(await call.audio.listOutputDevices(), audio.outputDeviceList);
+
+    await call.audio.setInputDevice("mic-2");
+    await call.audio.setOutputDevice("spk-2");
+    assert.equal(call.audio.inputDeviceId, "mic-2");
+    assert.equal(call.audio.outputDeviceId, "spk-2");
+    assert.deepEqual(audio.inputDevices, ["mic-2"]);
+    assert.deepEqual(audio.outputDevices, ["spk-2"]);
+
+    audio.failNextInputDevice = true;
+    await assert.rejects(() => call.audio.setInputDevice("mic-bad"), /input device unavailable/);
+    assert.equal(call.audio.inputDeviceId, "mic-2");
+
+    audio.failNextOutputDevice = true;
+    await assert.rejects(() => call.audio.setOutputDevice("spk-bad"), /output device unavailable/);
+    assert.equal(call.audio.outputDeviceId, "spk-2");
+
+    await call.audio.setInputDevice(null);
+    await call.audio.setOutputDevice(null);
+    assert.equal(call.audio.inputDeviceId, null);
+    assert.equal(call.audio.outputDeviceId, null);
+    assert.deepEqual(audio.inputDevices, ["mic-2", null]);
+    assert.deepEqual(audio.outputDevices, ["spk-2", null]);
+
+    call.close();
+  });
+
+  it("locally mutes inbound frames per participant before decode and tracks speaking levels with cleanup", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:mute",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+    await call.join();
+
+    // Populate call state with aria (SSRC 0x11223344) and bob (SSRC 0x55667788).
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 1,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 2, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            {
+              participantId: 1,
+              backstage: false,
+              userId: "aria",
+              sessionId: "aria-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [
+                    { codec: CodecId.Opus, payloadType: 96, clockRate: 48_000, channels: 1 },
+                  ],
+                  layers: [{ ssrc: 0x11223344 }],
+                },
+              ],
+            },
+            {
+              participantId: 2,
+              backstage: false,
+              userId: "bob",
+              sessionId: "bob-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [
+                    { codec: CodecId.Opus, payloadType: 96, clockRate: 48_000, channels: 1 },
+                  ],
+                  layers: [{ ssrc: 0x55667788 }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    link.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [],
+          inboundTracks: {
+            isSnapshot: false,
+            tracks: [
+              { receiverId: 11, participantId: 2, trackId: 1, paused: false, ssrc: 0x55667788, rtxSsrc: 0 },
+            ],
+            removedReceiverIds: [],
+          },
+        },
+      }),
+    );
+
+    const ariaRtp = (seq: number) =>
+      encodeRtpPacket({ ssrc: 0x11223344, sequenceNumber: seq, timestamp: seq * 960, payloadType: 96, payload: new Uint8Array([1]) });
+    const bobRtp = (seq: number) =>
+      encodeRtpPacket({ ssrc: 0x55667788, sequenceNumber: seq, timestamp: seq * 960, payloadType: 96, payload: new Uint8Array([2]) });
+
+    // Both decoded initially; map ssrc -> sessionId.
+    link.onRTP?.(ariaRtp(1));
+    link.onRTP?.(bobRtp(1));
+    assert.deepEqual(audio.decodedSsrcs, [0x11223344, 0x55667788]);
+
+    // Levels & speaking threshold (> 5).
+    audio.emitParticipantLevel(0x11223344, 40);
+    audio.emitParticipantLevel(0x55667788, 5);
+    assert.equal(call.audio.participantLevels.get("aria-sess"), 40);
+    assert.equal(call.audio.participantLevels.get("bob-sess"), 5);
+    assert.deepEqual(call.audio.speakingParticipants, ["aria-sess"]);
+
+    // Mute aria locally: drops before decode and clears aria's level/speaking entry.
+    call.audio.setParticipantMuted("aria-sess", true);
+    assert.equal(call.audio.isParticipantMuted("aria-sess"), true);
+    assert.equal(call.audio.isParticipantMuted("bob-sess"), false);
+    assert.equal(call.audio.participantLevels.has("aria-sess"), false);
+    assert.deepEqual(call.audio.speakingParticipants, []);
+
+    link.onRTP?.(ariaRtp(2));
+    link.onRTP?.(bobRtp(2));
+    assert.deepEqual(audio.decodedSsrcs, [0x11223344, 0x55667788, 0x55667788]);
+
+    // Level updates for muted participant are ignored.
+    audio.emitParticipantLevel(0x11223344, 80);
+    assert.equal(call.audio.participantLevels.has("aria-sess"), false);
+
+    // Unmuting allows decoding and levels again.
+    call.audio.setParticipantMuted("aria-sess", false);
+    link.onRTP?.(ariaRtp(3));
+    assert.deepEqual(audio.decodedSsrcs, [0x11223344, 0x55667788, 0x55667788, 0x11223344]);
+    audio.emitParticipantLevel(0x11223344, 30);
+    assert.equal(call.audio.participantLevels.get("aria-sess"), 30);
+
+    // Decay to 0 removes entry.
+    audio.emitParticipantLevel(0x11223344, 0);
+    assert.equal(call.audio.participantLevels.has("aria-sess"), false);
+
+    // Cleanup on leave/close clears tracked levels.
+    audio.emitParticipantLevel(0x55667788, 60);
+    assert.deepEqual(call.audio.speakingParticipants, ["bob-sess"]);
+    await call.leave();
+    assert.equal(call.audio.participantLevels.size, 0);
+    assert.deepEqual(call.audio.speakingParticipants, []);
+    call.close();
+  });
+
+  it("exposes call.stats snapshot and derives connection quality", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    audio.mockStats = { playedMs: 0, underruns: 0, bufferMs: 60 };
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:stats",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+
+    // Before join: unknown quality, no transport.
+    assert.deepEqual(call.stats, {
+      state: "idle",
+      transport: undefined,
+      generation: 0,
+      playedMs: 0,
+      underruns: 0,
+      bufferMs: 60,
+      rxPackets: 0,
+      sequenceGaps: 0,
+      duplicatesDropped: 0,
+      quality: "unknown",
+    });
+
+    await call.join();
+    assert.equal(call.stats.state, "attached");
+    assert.equal(call.stats.transport, TransportKind.Ws);
+    assert.equal(call.stats.generation, 1);
+    assert.equal(call.stats.quality, "unknown");
+
+    const rtp = (seq: number) =>
+      encodeRtpPacket({ ssrc: 0x11223344, sequenceNumber: seq, timestamp: seq * 960, payloadType: 96, payload: new Uint8Array([1]) });
+
+    // Clean frames with 0 underruns -> excellent.
+    for (let s = 1; s <= 10; s++) link.onRTP?.(rtp(s));
+    audio.mockStats = { playedMs: 200, underruns: 0, bufferMs: 40 };
+    assert.equal(call.stats.rxPackets, 10);
+    assert.equal(call.stats.playedMs, 200);
+    assert.equal(call.stats.quality, "excellent");
+
+    // Duplicate dropped counted, still excellent.
+    link.onRTP?.(rtp(10));
+    assert.equal(call.stats.duplicatesDropped, 1);
+    assert.equal(call.stats.quality, "excellent");
+
+    // 1 underrun -> good.
+    audio.mockStats = { playedMs: 220, underruns: 1, bufferMs: 40 };
+    assert.equal(call.stats.quality, "good");
+
+    // 3 underruns -> fair.
+    audio.mockStats = { playedMs: 240, underruns: 3, bufferMs: 40 };
+    assert.equal(call.stats.quality, "fair");
+
+    // High gap rate -> poor.
+    audio.mockStats = { playedMs: 260, underruns: 0, bufferMs: 40 };
+    link.onRTP?.(rtp(15)); // 4 sequence gaps across 15 total (26.7%)
+    assert.equal(call.stats.sequenceGaps, 4);
+    assert.equal(call.stats.quality, "poor");
+
+    await call.leave();
+    call.close();
+    assert.equal(call.stats.state, "closed");
+    assert.equal(call.stats.quality, "unknown");
   });
 });

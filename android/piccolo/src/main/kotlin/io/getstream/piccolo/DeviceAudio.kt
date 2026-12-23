@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -21,6 +22,29 @@ import android.os.Process
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/** Active audio output route reported by [DeviceAudio] or [PiccoloAudioDriver]. */
+enum class AudioRoute {
+    SPEAKER,
+    EARPIECE,
+    BLUETOOTH,
+    WIRED,
+    UNKNOWN,
+}
+
+/** Direction of an [AudioDevice]. */
+enum class AudioDeviceKind {
+    INPUT,
+    OUTPUT,
+}
+
+/** Host audio input or output device descriptor exposed by [DeviceAudio] and [PiccoloAudioController]. */
+data class AudioDevice(
+    val id: String,
+    val name: String,
+    val kind: AudioDeviceKind,
+    val route: AudioRoute,
+)
+
 /**
  * Optional device audio for [PiccoloClient] (or any [AudioIO]): AudioRecord with the
  * VOICE_COMMUNICATION source (the platform's echo cancellation and noise suppression,
@@ -30,6 +54,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * microphone) it feeds silence at the playout cadence, so the call runs receive-only.
  * Apps with their own audio pipeline leave this class out and call [AudioIO] directly.
  *
+ * When [manageAudioFocus] is false, audio focus requests, [AudioManager.mode] changes,
+ * and communication device routing are skipped so Telecom or a custom audio manager
+ * remains in control.
+ *
  * Use from the main thread. [onEvent] (main thread): "route" {route}, "started"
  * {aec, ns, agc, capture}, "stopped", "error" {error}.
  */
@@ -37,6 +65,7 @@ class DeviceAudio @JvmOverloads constructor(
     context: Context,
     private val io: AudioIO,
     private val voiceProcessing: Boolean = true,
+    private val manageAudioFocus: Boolean = true,
 ) {
     private val ctx = context.applicationContext
     private val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -50,12 +79,68 @@ class DeviceAudio @JvmOverloads constructor(
     var onEvent: ((String, Map<String, Any?>) -> Unit)? = null
     val levels = AudioLevels()
 
-    /** Loudspeaker instead of the earpiece when no headset or Bluetooth device is connected. */
-    var speakerOn = true
+    /** Preferred output route when no explicit output device ID or headset overrides it. */
+    var preferredRoute: AudioRoute = AudioRoute.SPEAKER
         set(v) {
             field = v
-            if (running) applyRoute()
+            preferredOutputDeviceId = null
+            if (running) {
+                applyRoute()
+                emit("route", mapOf("route" to routeDescription))
+            }
         }
+
+    /** Explicit input device ID selected via [setInputDevice], or null for platform default. */
+    @Volatile var preferredInputDeviceId: String? = null
+        private set
+
+    /** Explicit output device ID selected via [setOutputDevice], or null for automatic routing. */
+    @Volatile var preferredOutputDeviceId: String? = null
+        private set
+
+    /** Available audio input devices reported by [AudioManager]. */
+    val inputDevices: List<AudioDevice>
+        get() = am.getDevices(AudioManager.GET_DEVICES_INPUTS).map { dev ->
+            AudioDevice(
+                id = dev.id.toString(),
+                name = dev.productName.toString().ifEmpty { typeName(dev.type) },
+                kind = AudioDeviceKind.INPUT,
+                route = routeForType(dev.type),
+            )
+        }
+
+    /** Available audio output devices reported by [AudioManager]. */
+    val outputDevices: List<AudioDevice>
+        get() {
+            val raw = if (Build.VERSION.SDK_INT >= 31) {
+                am.availableCommunicationDevices
+            } else {
+                am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
+            }
+            return raw.map { dev ->
+                AudioDevice(
+                    id = dev.id.toString(),
+                    name = dev.productName.toString().ifEmpty { typeName(dev.type) },
+                    kind = AudioDeviceKind.OUTPUT,
+                    route = routeForType(dev.type),
+                )
+            }
+        }
+
+    /** Selects a specific input device by [AudioDevice.id], or null to restore default routing. */
+    fun setInputDevice(id: String?) {
+        preferredInputDeviceId = id
+        applyInputDevice(currentRun?.record)
+    }
+
+    /** Selects a specific output device by [AudioDevice.id], or null to restore automatic default. */
+    fun setOutputDevice(id: String?) {
+        preferredOutputDeviceId = id
+        if (running) {
+            applyRoute()
+            emit("route", mapOf("route" to routeDescription))
+        }
+    }
 
     @Volatile var running = false
         private set
@@ -101,6 +186,7 @@ class DeviceAudio @JvmOverloads constructor(
     @Volatile private var currentRun: RunState? = null
     private val retiredRuns = mutableListOf<RunState>()
     private var previousMode = AudioManager.MODE_NORMAL
+    private var focusRequest: AudioFocusRequest? = null
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = routeChanged()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = routeChanged()
@@ -130,11 +216,17 @@ class DeviceAudio @JvmOverloads constructor(
         previousMode = am.mode
         val run = RunState()
         try {
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (manageAudioFocus) {
+                requestFocus()
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
             val t = try {
                 buildTrack()
             } catch (e: Exception) {
-                am.mode = previousMode
+                if (manageAudioFocus) {
+                    abandonFocus()
+                    am.mode = previousMode
+                }
                 emit("error", mapOf("error" to "playout: ${e.message}"))
                 return false
             }
@@ -150,7 +242,10 @@ class DeviceAudio @JvmOverloads constructor(
             run.record = r
             run.captureAvailable = r != null
             captureAvailable = run.captureAvailable
-            r?.let { enableEffects(it.audioSessionId, run) }
+            r?.let {
+                applyInputDevice(it)
+                enableEffects(it.audioSessionId, run)
+            }
             am.registerAudioDeviceCallback(deviceCallback, main)
             run.callbackRegistered = true
             applyRoute()
@@ -194,10 +289,13 @@ class DeviceAudio @JvmOverloads constructor(
         aecActive = false
         nsActive = false
         agcActive = false
-        runCatching {
-            if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+        if (manageAudioFocus) {
+            abandonFocus()
+            runCatching {
+                if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+            }
+            runCatching { am.mode = previousMode }
         }
-        runCatching { am.mode = previousMode }
     }
 
     fun stop() {
@@ -227,10 +325,22 @@ class DeviceAudio @JvmOverloads constructor(
         aecActive = false
         nsActive = false
         agcActive = false
-        if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
-        am.mode = previousMode
+        if (manageAudioFocus) {
+            abandonFocus()
+            if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+            am.mode = previousMode
+        }
         emit("stopped", emptyMap())
     }
+
+    /** Current audio route mapped to [AudioRoute]. */
+    val route: AudioRoute
+        get() {
+            val run = currentRun
+            val dev = run?.track?.routedDevice
+                ?: if (Build.VERSION.SDK_INT >= 31) am.communicationDevice else null
+            return dev?.let { routeForType(it.type) } ?: preferredRoute
+        }
 
     /** Current route, e.g. "BUILTIN_MIC -> BUILTIN_SPEAKER". */
     val routeDescription: String
@@ -388,7 +498,45 @@ class DeviceAudio @JvmOverloads constructor(
         emit("route", mapOf("route" to routeDescription))
     }
 
+    private fun requestFocus() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setOnAudioFocusChangeListener({ }, main)
+                .build()
+            if (am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                focusRequest = req
+            }
+        }
+    }
+
+    private fun abandonFocus() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            focusRequest?.let { req ->
+                runCatching { am.abandonAudioFocusRequest(req) }
+                focusRequest = null
+            }
+        }
+    }
+
+    private fun applyInputDevice(record: AudioRecord?) {
+        val r = record ?: return
+        val id = preferredInputDeviceId
+        val target = if (id == null) {
+            null
+        } else {
+            am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id.toString() == id }
+        }
+        r.setPreferredDevice(target)
+    }
+
     private fun applyRoute() {
+        if (!manageAudioFocus) return
         val external = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_USB_HEADSET,
@@ -396,17 +544,41 @@ class DeviceAudio @JvmOverloads constructor(
         )
         if (Build.VERSION.SDK_INT >= 31) {
             val devices = am.availableCommunicationDevices
-            val headset = devices.firstOrNull { it.type in external }
-            val target = headset
-                ?: devices.firstOrNull {
-                    it.type == if (speakerOn) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
+            val explicit = preferredOutputDeviceId?.let { id ->
+                devices.firstOrNull { it.id.toString() == id }
+            }
+            val target = explicit ?: when (preferredRoute) {
+                AudioRoute.BLUETOOTH ->
+                    devices.firstOrNull { routeForType(it.type) == AudioRoute.BLUETOOTH }
+                        ?: devices.firstOrNull { it.type in external }
+                AudioRoute.WIRED ->
+                    devices.firstOrNull { routeForType(it.type) == AudioRoute.WIRED }
+                        ?: devices.firstOrNull { it.type in external }
+                AudioRoute.EARPIECE ->
+                    devices.firstOrNull { it.type in external }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+                AudioRoute.SPEAKER, AudioRoute.UNKNOWN ->
+                    devices.firstOrNull { it.type in external }
+                        ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            }
             if (target != null) am.setCommunicationDevice(target) else am.clearCommunicationDevice()
         } else {
             val headset = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in external }
             @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = speakerOn && !headset
+            am.isSpeakerphoneOn = (preferredRoute == AudioRoute.SPEAKER) && !headset
         }
+    }
+
+    private fun routeForType(t: Int): AudioRoute = when (t) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+        AudioDeviceInfo.TYPE_BLE_HEADSET -> AudioRoute.BLUETOOTH
+        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+        AudioDeviceInfo.TYPE_USB_HEADSET -> AudioRoute.WIRED
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> AudioRoute.EARPIECE
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> AudioRoute.SPEAKER
+        else -> AudioRoute.UNKNOWN
     }
 
     private fun emit(name: String, info: Map<String, Any?>) {
