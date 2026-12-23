@@ -17,6 +17,7 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws
     func stop()
     func enqueueInboundRTP(_ pkt: InboundRTPPacket)
+    func dropReceiver(sessionID: String)
     func qst1Snapshot() -> ([RxStats], AudioHealth)
 }
 
@@ -27,6 +28,7 @@ public extension PiccoloAudioAdapter {
     var outputDevices: [AudioDevice] { [] }
     func setInputDevice(_ id: String?) {}
     func setOutputDevice(_ id: String?) {}
+    func dropReceiver(sessionID: String) {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
     }
@@ -55,6 +57,7 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     }
     public func stop() { engine.stop() }
     public func enqueueInboundRTP(_ pkt: InboundRTPPacket) { engine.enqueueInboundRTP(pkt) }
+    public func dropReceiver(sessionID: String) { engine.dropReceiver(sessionID: sessionID) }
     public func qst1Snapshot() -> ([RxStats], AudioHealth) { engine.qst1Snapshot() }
 }
 
@@ -280,6 +283,9 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 return _mutedParticipants.remove(sessionID) != nil
             }
         }
+        if muted && changed {
+            adapter.dropReceiver(sessionID: sessionID)
+        }
         if changed {
             onStateChange()
         }
@@ -314,6 +320,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _isRunning = false
             _isPublished = false
             _canPublish = false
+            _playedMs = 0
+            _underruns = 0
             _mutedParticipants.removeAll()
         }
     }
@@ -587,12 +595,16 @@ public final class PiccoloCall: @unchecked Sendable {
         )
         self.watcher = config.watchNetwork ? NetworkWatcher(client: client, observeForeground: true) : nil
         ref.set(self)
+        (audio as? DefaultAudioAdapter)?.engine.onRouteChange = {
+            ref.get()?.notifyStateChange()
+        }
         startEventBridge()
     }
 
     deinit {
         eventTask?.cancel()
-        statsTask?.cancel()
+        cancelStatsTask()
+        audio.adapter.stop()
         watcher?.stop()
         continuation.finish()
         stateContinuation.finish()
@@ -667,13 +679,14 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     public func leave() async {
-        let shouldSendFinal = withLock { () -> Bool in
-            if _isLeaving { return false }
+        let (shouldSendFinal, taskToCancel) = withLock { () -> (Bool, Task<Void, Never>?) in
+            let t = statsTask
+            statsTask = nil
+            if _isLeaving { return (false, t) }
             _isLeaving = true
-            return true
+            return (true, t)
         }
-        statsTask?.cancel()
-        statsTask = nil
+        taskToCancel?.cancel()
         if shouldSendFinal {
             let seq = withLock { () -> UInt64 in
                 _qst1Seq &+= 1
@@ -685,15 +698,7 @@ public final class PiccoloCall: @unchecked Sendable {
         audio.stopAndReset()
         watcher?.stop()
         await client.leave()
-        withLock {
-            _sessionID = ""
-            _selfParticipantID = 0
-            _transport = nil
-            _participants = []
-            _participantSessions = [:]
-            _grants = nil
-            _subscribedSessions = []
-        }
+        clearSessionState()
         notifyStateChange()
     }
 
@@ -861,22 +866,34 @@ public final class PiccoloCall: @unchecked Sendable {
             let handlers = withLock { customHandlers[name] ?? [] }
             for entry in handlers { entry.fn(data) }
         case .closed:
-            statsTask?.cancel()
-            statsTask = nil
+            cancelStatsTask()
             audio.stopAndReset()
             watcher?.stop()
-            withLock {
-                _sessionID = ""
-                _selfParticipantID = 0
-                _transport = nil
-                _participants = []
-                _participantSessions = [:]
-                _grants = nil
-                _subscribedSessions = []
-            }
+            clearSessionState()
             notifyStateChange()
         case .error:
             break
+        }
+    }
+
+    private func cancelStatsTask() {
+        let task = withLock { () -> Task<Void, Never>? in
+            let t = statsTask
+            statsTask = nil
+            return t
+        }
+        task?.cancel()
+    }
+
+    private func clearSessionState() {
+        withLock {
+            _sessionID = ""
+            _selfParticipantID = 0
+            _transport = nil
+            _participants = []
+            _participantSessions = [:]
+            _grants = nil
+            _subscribedSessions = []
         }
     }
 
@@ -896,48 +913,57 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     private func reconcileSubscriptions(_ state: CallState) async {
-        let selfPID = selfParticipantID
-        let wanted: [String]
+        let (selfPID, selfSID) = withLock { (_selfParticipantID, _sessionID) }
+        guard selfPID != 0 || !selfSID.isEmpty else { return }
+        let predicate: (Participant) -> Bool
         switch config.autoSubscribe {
         case .none:
             return
         case .all:
-            wanted = state.participants
-                .filter { $0.participantID != selfPID && !$0.sessionID.isEmpty }
-                .map(\.sessionID)
-                .sorted()
+            predicate = { _ in true }
         case let .filter(pred):
-            wanted = state.participants
-                .filter { $0.participantID != selfPID && !$0.sessionID.isEmpty && pred($0) }
-                .map(\.sessionID)
-                .sorted()
+            predicate = pred
         }
-        let changed = withLock { () -> Bool in
-            if _subscribedSessions == wanted { return false }
-            _subscribedSessions = wanted
-            return true
+        let wanted = state.participants
+            .filter { $0.participantID != selfPID && $0.sessionID != selfSID && !$0.sessionID.isEmpty && predicate($0) }
+            .map(\.sessionID)
+            .sorted()
+        let needsUpdate = withLock { _subscribedSessions != wanted }
+        guard needsUpdate else { return }
+        do {
+            try await client.subscribe(subscriptions: wanted.map { Subscription(target: .session(id: $0, trackType: .audio)) })
+            withLock { _subscribedSessions = wanted }
+        } catch {
+            continuation.yield(.error(code: "subscribe_failed", message: error.localizedDescription))
         }
-        guard changed else { return }
-        try? await client.subscribe(subscriptions: wanted.map { Subscription(target: .session(id: $0, trackType: .audio)) })
     }
 
     private func startStatsLoop() {
-        statsTask?.cancel()
-        guard let interval = config.statsInterval else { return }
-        statsTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: interval)
-                guard !Task.isCancelled, let self, self.client.state == .attached else { continue }
-                let seq = self.withLock { () -> UInt64 in
-                    self._qst1Seq &+= 1
-                    return self._qst1Seq
-                }
-                let (tracks, health) = self.audio.adapter.qst1Snapshot()
-                _ = self.client.sendStats(seq: seq, isFinal: false, tracks: tracks, health: health)
-                let played = tracks.reduce(0) { max($0, $1.playedMs) }
-                let drops = tracks.reduce(0) { $0 &+ $1.underruns }
-                self.audio.recordStats(playedMs: played, underruns: drops)
-            }
+        guard let interval = config.statsInterval else {
+            cancelStatsTask()
+            return
         }
+        let prev = withLock { () -> Task<Void, Never>? in
+            let t = statsTask
+            statsTask = nil
+            guard !_isLeaving else { return t }
+            statsTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: interval)
+                    guard !Task.isCancelled, let self, self.client.state == .attached else { continue }
+                    let seq = self.withLock { () -> UInt64 in
+                        self._qst1Seq &+= 1
+                        return self._qst1Seq
+                    }
+                    let (tracks, health) = self.audio.adapter.qst1Snapshot()
+                    _ = self.client.sendStats(seq: seq, isFinal: false, tracks: tracks, health: health)
+                    let played = tracks.reduce(0) { max($0, $1.playedMs) }
+                    let drops = tracks.reduce(0) { $0 &+ $1.underruns }
+                    self.audio.recordStats(playedMs: played, underruns: drops)
+                }
+            }
+            return t
+        }
+        prev?.cancel()
     }
 }

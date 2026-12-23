@@ -234,31 +234,7 @@ data class PiccoloAudioConfig(
     val voiceProcessing: Boolean = true,
     val manageAudioFocus: Boolean = true,
     val driverFactory: ((AudioIO) -> PiccoloAudioDriver)? = null,
-) {
-    override fun equals(other: Any?): Boolean =
-        this === other || (
-            other is PiccoloAudioConfig &&
-                publish == other.publish &&
-                bitrate == other.bitrate &&
-                startMuted == other.startMuted &&
-                startOutputMuted == other.startOutputMuted &&
-                defaultRoute == other.defaultRoute &&
-                voiceProcessing == other.voiceProcessing &&
-                manageAudioFocus == other.manageAudioFocus &&
-                driverFactory === other.driverFactory
-            )
-
-    override fun hashCode(): Int {
-        var r = publish.hashCode()
-        r = 31 * r + bitrate
-        r = 31 * r + startMuted.hashCode()
-        r = 31 * r + startOutputMuted.hashCode()
-        r = 31 * r + defaultRoute.hashCode()
-        r = 31 * r + voiceProcessing.hashCode()
-        r = 31 * r + manageAudioFocus.hashCode()
-        return r
-    }
-}
+)
 
 /** Configuration for [PiccoloCall]. */
 data class PiccoloCallConfig(
@@ -349,16 +325,22 @@ class PiccoloAudioController internal constructor(
 
     init {
         driver?.outputMuted = config.startOutputMuted
-        driver?.preferredRoute = config.defaultRoute
+        if (driver is DeviceAudioDriver) {
+            driver.deviceAudio.setDefaultRoute(config.defaultRoute)
+        } else {
+            driver?.preferredRoute = config.defaultRoute
+        }
         driver?.inputMuted = config.startMuted
         client.setMuted(config.startMuted)
     }
 
     fun setMuted(muted: Boolean) {
+        val changed = isMuted != muted
         isMuted = muted
-        driver?.inputMuted = muted || !canPublish
-        client.setMuted(muted)
-        onStateChange?.invoke()
+        val effectiveMuted = muted || !canPublish
+        driver?.inputMuted = effectiveMuted
+        client.setMuted(effectiveMuted)
+        if (changed) onStateChange?.invoke()
     }
 
     fun setOutputMuted(muted: Boolean) {
@@ -418,8 +400,9 @@ class PiccoloAudioController internal constructor(
     internal fun applyGrants(grants: CallGrants): Boolean {
         val changed = canPublish != grants.canPublishAudio
         canPublish = grants.canPublishAudio
-        driver?.inputMuted = isMuted || !canPublish
-        if (!canPublish) client.setMuted(true)
+        val effectiveMuted = isMuted || !canPublish
+        driver?.inputMuted = effectiveMuted
+        client.setMuted(effectiveMuted)
         if (changed) onStateChange?.invoke()
         return changed
     }
@@ -508,42 +491,36 @@ class PiccoloCall @JvmOverloads constructor(
     internal var subscribeCountForTest: Int = 0
         private set
 
+    private fun deriveQuality(conn: ConnectionState, trans: TransportKind?): ConnectionQuality = when {
+        conn == ConnectionState.HANDOVER || conn == ConnectionState.RECONNECTING -> ConnectionQuality.POOR
+        conn == ConnectionState.ATTACHED && trans != null -> ConnectionQuality.GOOD
+        else -> ConnectionQuality.UNKNOWN
+    }
+
     val stats: CallStats
         get() {
             val conn = connection
             val trans = transport
-            val quality = if (conn == ConnectionState.ATTACHED && trans != null) {
-                ConnectionQuality.GOOD
-            } else {
-                ConnectionQuality.UNKNOWN
-            }
             return CallStats(
                 state = conn,
                 transport = trans,
                 generation = generation,
-                quality = quality,
+                quality = deriveQuality(conn, trans),
             )
         }
 
     val state: PiccoloCallState
         get() {
-            val conn = connection
-            val trans = transport
-            val gen = generation
-            val quality = if (conn == ConnectionState.ATTACHED && trans != null) {
-                ConnectionQuality.GOOD
-            } else {
-                ConnectionQuality.UNKNOWN
-            }
+            val currentStats = stats
             return PiccoloCallState(
-                connection = conn,
-                transport = trans,
+                connection = currentStats.state,
+                transport = currentStats.transport,
                 sessionId = sessionId,
                 selfParticipantId = selfParticipantId,
-                generation = gen,
+                generation = currentStats.generation,
                 participants = participants,
                 grants = grants,
-                stats = CallStats(state = conn, transport = trans, generation = gen, quality = quality),
+                stats = currentStats,
                 audio = audio.state,
             )
         }
@@ -675,29 +652,25 @@ class PiccoloCall @JvmOverloads constructor(
     }
 
     private fun reconcileSubscriptions() {
-        if (connection == ConnectionState.CLOSED) return
+        if (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER) return
         val targets = synchronized(subLock) {
             val currentParts = participants
             val selfId = selfParticipantId
             val selfSid = sessionId
-            val desired = when (val policy = config.autoSubscribe) {
-                AutoSubscribePolicy.All -> currentParts.filter { p ->
-                    p.sessionId.isNotEmpty() &&
-                        !(selfId != 0 && p.participantId == selfId) &&
-                        !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
-                        !audio.isParticipantMuted(p.sessionId)
-                }
-                AutoSubscribePolicy.None -> emptyList()
-                is AutoSubscribePolicy.Filter -> currentParts.filter { p ->
+            val policy = config.autoSubscribe
+            val desired = if (policy == AutoSubscribePolicy.None) {
+                emptyList()
+            } else {
+                currentParts.filter { p ->
                     p.sessionId.isNotEmpty() &&
                         !(selfId != 0 && p.participantId == selfId) &&
                         !(selfSid.isNotEmpty() && p.sessionId == selfSid) &&
                         !audio.isParticipantMuted(p.sessionId) &&
-                        policy.predicate(p)
-                }
-            }.map { p ->
-                SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
-            }.sortedBy { it.sessionId }
+                        (policy !is AutoSubscribePolicy.Filter || policy.predicate(p))
+                }.map { p ->
+                    SubscriptionTarget.bySession(p.sessionId, trackType = "audio")
+                }.sortedBy { it.sessionId }
+            }
 
             if (desired == lastSubscribedTargetsForTest) return
             if (desired.isEmpty() && lastSubscribedTargetsForTest == null) return
@@ -705,7 +678,9 @@ class PiccoloCall @JvmOverloads constructor(
         }
         val ok = runCatching { client.subscribe(targets) }
             .onFailure { err ->
-                emitError(CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", ""))
+                val ev = CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", "")
+                errorListeners.forEach { it(ev) }
+                callListeners.forEach { it(ev) }
             }
             .isSuccess
         if (ok) {
@@ -760,6 +735,7 @@ class PiccoloCall @JvmOverloads constructor(
                 connection = ConnectionState.CLOSED
                 sessionId = ""
                 selfParticipantId = 0
+                generation = 0
                 transport = null
                 participants = emptyList()
                 grants = null

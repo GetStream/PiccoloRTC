@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -16,7 +15,6 @@ import (
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
 	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	piccolopb "github.com/GetStream/protocol/protobuf/video/sfu/piccolo"
-	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )
 
@@ -58,13 +56,10 @@ func (c *hintedConnector) Connect(ctx context.Context, target string) (piccolo.R
 
 // AriaPeer is a Go SDK participant streaming live Opus audio, QST1 stats, and auto-replies.
 type AriaPeer struct {
-	client    *piccolo.Client
+	call      *piccolo.Call
 	connector *hintedConnector
-	sessionID atomic.Value
-	muted     atomic.Bool
 	chimeLeft atomic.Int32
-	rxPackets atomic.Uint64
-	replyCh   chan []byte
+	replyCh   chan any
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -72,34 +67,73 @@ type AriaPeer struct {
 }
 
 func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub *Hub) (*AriaPeer, error) {
-	tok, _ := json.Marshal(map[string]any{"user_id": "aria", "name": "Aria (Go SDK)", "roles": []string{"host"}})
+	tok, err := piccolo.JSONToken(map[string]any{"user_id": "aria", "name": "Aria (Go SDK)", "roles": []string{"host"}})
+	if err != nil {
+		return nil, fmt.Errorf("aria token: %w", err)
+	}
 	conn := &hintedConnector{tlsCfg: ca.ClientTLSConfig("localhost")}
 	aCtx, cancel := context.WithCancel(context.Background())
-	peer := &AriaPeer{connector: conn, replyCh: make(chan []byte, 8), ctx: aCtx, cancel: cancel}
-
-	cli := piccolo.NewClient(piccolo.ClientConfig{
-		URL: entryURL, CallCID: callCID, UnifiedSessionID: "aria-go-sdk",
-		ClientDetails:   &piccolopb.ClientDetails{Sdk: "piccolo-go", SdkVersion: "showcase", Os: "go", Device: "aria-peer"},
+	call := piccolo.NewCall(piccolo.CallConfig{
+		URL:              entryURL,
+		CallCID:          callCID,
+		UnifiedSessionID: "aria-go-sdk",
+		ClientDetails: &piccolopb.ClientDetails{
+			Sdk:        "piccolo-go",
+			SdkVersion: "showcase",
+			Os:         "go",
+			Device:     "aria-peer",
+		},
 		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
-		IncludeMetadata: true, Connector: conn, Tokens: piccolo.StaticToken(tok),
-		Listener: &ariaListener{peer: peer}, AllowMigrate: func(string) bool { return true },
+		IncludeMetadata: true,
+		Connector:       conn,
+		Tokens:          tok,
+		AllowMigrate:    func(string) bool { return true },
+		Audio: piccolo.CallAudioConfig{
+			Publish:     true,
+			TrackID:     ariaAudioTrackID,
+			SSRC:        ariaAudioSSRC,
+			PayloadType: quicmedia.DefaultPayloadType,
+			ClockRate:   audioSampleRate,
+			Channels:    audioChannels,
+		},
+		StatsInterval: 2 * time.Second,
 	})
-	peer.client = cli
-	cli.SetMediaSink(&ariaMediaSink{peer: peer})
-	if err := cli.Join(ctx); err != nil {
+	peer := &AriaPeer{
+		call:      call,
+		connector: conn,
+		replyCh:   make(chan any, 8),
+		ctx:       aCtx,
+		cancel:    cancel,
+	}
+
+	call.OnEvent("chat.message", func(data []byte) {
+		var msg struct{ Text string }
+		_ = json.Unmarshal(data, &msg)
+		reply := "Loud and clear from Aria!"
+		if t := strings.TrimSpace(msg.Text); t != "" {
+			reply = fmt.Sprintf("Aria heard: %q", t)
+		}
+		peer.chimeLeft.Store(15)
+		select {
+		case peer.replyCh <- map[string]any{"text": reply, "reply_to": msg.Text, "from": "aria"}:
+		default:
+		}
+	})
+	call.OnEvent("reaction.burst", func(data []byte) {
+		var react struct{ Emoji string }
+		_ = json.Unmarshal(data, &react)
+		if react.Emoji == "" {
+			react.Emoji = "✨"
+		}
+		peer.chimeLeft.Store(10)
+		call.SendUnreliable("aria.reaction", map[string]any{"emoji": react.Emoji, "from": "aria"})
+	})
+	if err := call.Join(ctx); err != nil {
 		cancel()
 		return nil, fmt.Errorf("aria join: %w", err)
 	}
-	track := &piccolopb.Track{
-		TrackId: ariaAudioTrackID, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
-		Encodings: []*piccolopb.Encoding{{Codec: piccolopb.CodecId_CODEC_ID_OPUS, PayloadType: quicmedia.DefaultPayloadType, ClockRate: audioSampleRate, Channels: audioChannels}},
-		Layers:    []*piccolopb.Layer{{Ssrc: ariaAudioSSRC}},
-	}
-	if err := cli.Publish(ctx, []*piccolopb.Track{track}); err != nil {
-		_ = cli.Leave(context.Background(), nil)
-		cancel()
-		return nil, fmt.Errorf("aria publish: %w", err)
-	}
+	st := call.State()
+	slog.Info("aria attached", "session", st.SessionID, "url", entryURL, "gen", st.Generation)
 	if hub != nil {
 		hub.SetMigrateHint(func(sid, transport string) {
 			if sid == peer.SessionID() {
@@ -107,20 +141,20 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 			}
 		})
 	}
-	peer.wg.Add(3)
+	peer.wg.Add(2)
 	go peer.audioLoop()
-	go peer.statsLoop()
 	go peer.replyLoop()
 	return peer, nil
 }
 
-func (a *AriaPeer) SessionID() string { s, _ := a.sessionID.Load().(string); return s }
+func (a *AriaPeer) SessionID() string { return a.call.State().SessionID }
+
 func (a *AriaPeer) Close() {
 	a.once.Do(func() {
 		a.cancel()
 		a.wg.Wait()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = a.client.Leave(ctx, nil)
+		_ = a.call.Leave(ctx)
 		cancel()
 	})
 }
@@ -133,7 +167,7 @@ func (a *AriaPeer) replyLoop() {
 			return
 		case payload := <-a.replyCh:
 			ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
-			_ = a.client.SendEvent(ctx, "aria.reply", payload)
+			_ = a.call.Send(ctx, "aria.reply", payload)
 			cancel()
 		}
 	}
@@ -147,9 +181,7 @@ func (a *AriaPeer) audioLoop() {
 		return
 	}
 	_ = enc.SetBitrate(32000)
-
 	pcm, opusBuf := make([]float32, audioFrameSamples), make([]byte, 512)
-	rtpBuf := make([]byte, quicmedia.MinRTP+len(opusBuf))
 	chords := [5]float64{261.63, 329.63, 392.00, 493.88, 587.33}
 	var phases [5]float64
 	var lfo, chime float64
@@ -160,9 +192,6 @@ func (a *AriaPeer) audioLoop() {
 		}
 		return s
 	}
-
-	var seq uint16 = 1
-	var ts uint32
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -170,8 +199,7 @@ func (a *AriaPeer) audioLoop() {
 		case <-a.ctx.Done():
 			return
 		case <-ticker.C:
-			if a.muted.Load() {
-				ts += audioFrameSamples
+			if a.call.Audio.Muted() {
 				continue
 			}
 			rem := a.chimeLeft.Load()
@@ -189,92 +217,9 @@ func (a *AriaPeer) audioLoop() {
 				}
 				pcm[i] = float32(s)
 			}
-			n, err := enc.Encode(pcm, opusBuf)
-			if err != nil || n <= 0 {
-				continue
+			if n, err := enc.Encode(pcm, opusBuf); err == nil && n > 0 {
+				a.call.Audio.WriteOpus(opusBuf[:n], audioFrameSamples)
 			}
-			rtpBuf[0], rtpBuf[1] = 0x80, quicmedia.DefaultPayloadType
-			binary.BigEndian.PutUint16(rtpBuf[2:4], seq)
-			binary.BigEndian.PutUint32(rtpBuf[4:8], ts)
-			binary.BigEndian.PutUint32(rtpBuf[8:12], ariaAudioSSRC)
-			copy(rtpBuf[quicmedia.MinRTP:], opusBuf[:n])
-			_ = a.client.SendRTP(rtpBuf[:quicmedia.MinRTP+n])
-			seq++
-			ts += audioFrameSamples
 		}
 	}
 }
-
-func (a *AriaPeer) statsLoop() {
-	defer a.wg.Done()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for seq := uint64(1); ; seq++ {
-		select {
-		case <-a.ctx.Done():
-			return
-		case <-ticker.C:
-			var tracks []quicmedia.TrackRxStats
-			if rx := a.rxPackets.Load(); rx > 0 {
-				tracks = []quicmedia.TrackRxStats{{TrackID: 1, SourceEpoch: 1, PlayedMs: uint32(rx * 20), BufferMs: 40}}
-			}
-			_ = a.client.SendStats(quicmedia.StatsReport{Seq: seq, Tracks: tracks})
-		}
-	}
-}
-
-type ariaListener struct {
-	piccolo.NopListener
-	peer *AriaPeer
-}
-
-func (l *ariaListener) OnAttached(info piccolo.AttachedInfo) {
-	l.peer.sessionID.Store(info.SessionID)
-	slog.Info("aria attached", "session", info.SessionID, "url", info.URL, "gen", info.Generation, "epoch", info.Epoch)
-}
-
-func (l *ariaListener) OnSessionUpdate(upd *piccolopb.SessionUpdate) {
-	for _, opt := range upd.GetPublishOptions().GetPublishOptions() {
-		if opt != nil && opt.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
-			l.peer.muted.Store(opt.Paused)
-		}
-	}
-	for _, rm := range upd.GetRemoteMutes() {
-		if rm != nil && rm.TrackId == ariaAudioTrackID {
-			l.peer.muted.Store(true)
-		}
-	}
-}
-
-func (l *ariaListener) OnCustomEvent(ev piccolo.CustomEvent) {
-	switch ev.Name {
-	case "chat.message":
-		var msg struct{ Text string }
-		_ = json.Unmarshal(ev.Data, &msg)
-		reply := "Loud and clear from Aria!"
-		if t := strings.TrimSpace(msg.Text); t != "" {
-			reply = fmt.Sprintf("Aria heard: %q", t)
-		}
-		b, _ := json.Marshal(map[string]any{"text": reply, "reply_to": msg.Text, "from": "aria"})
-		l.peer.chimeLeft.Store(15)
-		select {
-		case l.peer.replyCh <- b:
-		default:
-		}
-	case "reaction.burst":
-		var react struct{ Emoji string }
-		_ = json.Unmarshal(ev.Data, &react)
-		if react.Emoji == "" {
-			react.Emoji = "✨"
-		}
-		b, _ := json.Marshal(map[string]any{"emoji": react.Emoji, "from": "aria"})
-		l.peer.chimeLeft.Store(10)
-		_ = l.peer.client.SendUnreliableEvent("aria.reaction", b)
-	}
-}
-
-type ariaMediaSink struct{ peer *AriaPeer }
-
-func (s *ariaMediaSink) OnRTP([]byte)                    { s.peer.rxPackets.Add(1) }
-func (s *ariaMediaSink) OnRTCP([]rtcp.Packet)            {}
-func (s *ariaMediaSink) OnStats(quicmedia.StatsSnapshot) {}

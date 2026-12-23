@@ -8,6 +8,7 @@ private final class MockAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
     var outputMutedHistory: [Bool] = []
     var dtxHistory: [Bool] = []
     var enqueuedPackets: [InboundRTPPacket] = []
+    var droppedReceiverSessionIDs: [String] = []
     var startError: Error?
     var started = false
     var stopped = false
@@ -21,6 +22,7 @@ private final class MockAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
     }
     func stop() { stopped = true }
     func enqueueInboundRTP(_ pkt: InboundRTPPacket) { enqueuedPackets.append(pkt) }
+    func dropReceiver(sessionID: String) { droppedReceiverSessionIDs.append(sessionID) }
     func qst1Snapshot() -> ([RxStats], AudioHealth) {
         ([RxStats(trackID: 1, sourceEpoch: 1, playedMs: 240, underruns: 0, bufferMs: 40)], AudioHealth())
     }
@@ -445,12 +447,82 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertFalse(call.audio.isParticipantMuted(sessionID: "sess-a"))
         call.handleInboundRTP(mutedByPID)
         XCTAssertEqual(adapter.enqueuedPackets, [unmuted, mutedByPID])
+        XCTAssertEqual(adapter.droppedReceiverSessionIDs, ["sess-a"])
+
+        // Muting the same session again does not double-drop; unmuting does not drop.
+        call.audio.setParticipantMuted(sessionID: "sess-a", muted: true)
+        call.audio.setParticipantMuted(sessionID: "sess-a", muted: true)
+        call.audio.setParticipantMuted(sessionID: "sess-a", muted: false)
+        XCTAssertEqual(adapter.droppedReceiverSessionIDs, ["sess-a", "sess-a"])
 
         // .closed clears participants and local mute state.
         call.audio.setParticipantMuted(sessionID: "sess-b", muted: true)
         await call.handle(.closed(code: .leave, reason: "bye"))
         XCTAssertTrue(call.participants.isEmpty)
         XCTAssertFalse(call.audio.isParticipantMuted(sessionID: "sess-b"))
+    }
+
+    func testClosedResetsCallStatsPlayedMsAndUnderruns() async throws {
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: MockAudioAdapter()
+        )
+        call.audio.recordStats(playedMs: 1200, underruns: 4)
+        XCTAssertEqual(call.state.stats.playedMs, 1200)
+        XCTAssertEqual(call.state.stats.underruns, 4)
+
+        await call.handle(.closed(code: .leave, reason: "done"))
+        XCTAssertEqual(call.state.stats.playedMs, 0)
+        XCTAssertEqual(call.state.stats.underruns, 0)
+    }
+
+    func testAudioEngineDropReceiverPreventsUnderrunsAndPacketLoss() {
+        let engine = AudioEngine()
+        let pkt = makeRTPPacket(participantID: 7, publisherSessionID: "sess-drop", seq: 1)
+
+        engine.workQueue.sync {
+            engine.handleInboundRTP(pkt)
+        }
+        let beforeCount = engine.workQueue.sync { engine.receivers.count }
+        XCTAssertEqual(beforeCount, 1)
+
+        engine.dropReceiver(sessionID: "sess-drop")
+        let afterCount = engine.workQueue.sync { engine.receivers.count }
+        XCTAssertEqual(afterCount, 0)
+
+        engine.workQueue.sync {
+            for _ in 0..<20 {
+                engine.mixAndQueuePlayoutFrame()
+            }
+        }
+        let (tracks, _) = engine.qst1Snapshot()
+        XCTAssertTrue(tracks.isEmpty)
+        let totalUnderruns = tracks.reduce(UInt32(0)) { $0 &+ $1.underruns }
+        let totalLost = tracks.reduce(UInt32(0)) { $0 &+ $1.packetsLost }
+        XCTAssertEqual(totalUnderruns, 0)
+        XCTAssertEqual(totalLost, 0)
+    }
+
+    func testDefaultAudioAdapterRouteChangeTriggersOnState() throws {
+        let adapter = DefaultAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        let exp = expectation(description: "onState called on engine.onRouteChange")
+        let unsub = call.onState { _ in exp.fulfill() }
+        defer { unsub() }
+
+        adapter.engine.onRouteChange?()
+        wait(for: [exp], timeout: 1.0)
     }
 
     func testZeroArgJoinThrowsInvalidArgumentWhenURLOrCallCIDMissing() async throws {

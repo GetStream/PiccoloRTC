@@ -341,7 +341,7 @@ export class PiccoloPeer {
       }
     }
     for (const rm of upd.remoteMutes) {
-      if (rm.trackId === this.audioTrackId) {
+      if (rm.trackId === 0 || rm.trackId === this.audioTrackId) {
         this.muted = true;
       }
       for (const fn of this.muteListeners) fn(rm);

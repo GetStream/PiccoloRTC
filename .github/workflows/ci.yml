@@ -7,7 +7,7 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: { group: github-private-amd64 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
@@ -22,7 +22,7 @@ jobs:
       - run: cargo test -p media-base --features tsm
 
   miri:
-    runs-on: ubuntu-latest
+    runs-on: { group: github-private-amd64 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -32,7 +32,7 @@ jobs:
       - run: MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p media-protocol
 
   android-jni:
-    runs-on: ubuntu-latest
+    runs-on: { group: github-private-amd64 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
@@ -50,7 +50,7 @@ jobs:
       - run: ./tools/test-android-jni.sh
 
   ios-and-sanitizers:
-    runs-on: macos-15
+    runs-on: { group: scaleway-macos }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
@@ -91,7 +91,7 @@ jobs:
             OTHER_CFLAGS="-Wall -Wextra -Werror"
 
   typescript:
-    runs-on: ubuntu-latest
+    runs-on: { group: github-private-amd64 }
     defaults:
       run:
         working-directory: ts
@@ -103,12 +103,12 @@ jobs:
       - run: npm test
 
   go:
-    runs-on: ubuntu-latest
+    runs-on: { group: github-private-amd64 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.27"
+          go-version: "1.27.x"
       - name: Lint and test Go SDK
         working-directory: go
         run: |

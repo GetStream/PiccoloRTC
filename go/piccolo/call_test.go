@@ -251,7 +251,7 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 	p2 := srv.rtps[2]
 	srv.mu.Unlock()
 	require.Equal(t, uint16(2), binary.BigEndian.Uint16(p2[2:4]))
-	require.Equal(t, uint32(960+480), binary.BigEndian.Uint32(p2[4:8]))
+	require.Equal(t, uint32(960+480+960), binary.BigEndian.Uint32(p2[4:8]))
 
 	// Revoking CanPublishAudio via SessionUpdate propagates to State/AudioState.
 	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{
@@ -572,4 +572,254 @@ func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
 	require.Equal(t, StateClosed, st.State)
 	require.Equal(t, uint32(1), st.Generation)
 	require.Equal(t, QualityUnknown, st.Quality)
+}
+
+func TestCallRemoteCloseStopsStatsLoopWithoutLeave(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-remote-close",
+		Tokens:        staticToken("tok"),
+		StatsInterval: 20 * time.Millisecond,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, nil)
+	require.NoError(t, <-joinErr)
+
+	call.mu.Lock()
+	statsDone := call.statsDone
+	call.mu.Unlock()
+	require.NotNil(t, statsDone)
+
+	// Terminal server close triggers handleClosed and must stop statsLoop without Leave.
+	sendEv(t, srv.fc, &testSfuEvent{Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_CALL_ENDED}})
+	select {
+	case <-statsDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("statsLoop did not exit after remote close")
+	}
+	require.Equal(t, StateClosed, call.Connection())
+
+	// Calling Leave afterwards is still safe and returns promptly.
+	require.NoError(t, call.Leave(ctx))
+}
+
+func TestCallSetMutedRollbackOnPublishFailure(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-mute-rollback",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, nil)
+	require.NotNil(t, srv.nextReq(t).GetPublish())
+	require.NoError(t, <-joinErr)
+
+	var mu sync.Mutex
+	var emitted []CallState
+	unsub := call.OnState(func(st CallState) {
+		mu.Lock()
+		emitted = append(emitted, st)
+		mu.Unlock()
+	})
+	defer unsub()
+
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	err := call.Audio.SetMuted(canceledCtx, true)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, call.Audio.Muted())
+	require.False(t, call.Audio.State().Muted)
+
+	mu.Lock()
+	require.Empty(t, emitted)
+	mu.Unlock()
+
+	require.NoError(t, call.Leave(ctx))
+}
+
+func TestCallBuildStatsReportIncludesPerTrackPlayedMs(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-rx-stats",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, nil,
+		&piccolopb.InboundTrack{ReceiverId: 10, ParticipantId: 2, TrackId: 1, Ssrc: 0x2222},
+		&piccolopb.InboundTrack{ReceiverId: 20, ParticipantId: 3, TrackId: 1, Ssrc: 0x3333},
+	)
+	require.NoError(t, <-joinErr)
+
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 10, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{
+			{
+				ParticipantId: 2,
+				SessionId:     "bob-s1",
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+					TrackId:   1,
+					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				}}},
+			},
+			{
+				ParticipantId: 3,
+				SessionId:     "carol-s1",
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+					TrackId:   1,
+					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				}}},
+			},
+		},
+	}})
+	require.Eventually(t, func() bool {
+		return len(call.Participants()) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Send 3 packets on receiver 10 (with 1 duplicate) and 1 on receiver 20; both share TrackId 1.
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x01})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x01})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 2, 1920, false, []byte{0x02})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 3, 2880, false, []byte{0x03})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x3333, 1, 960, false, []byte{0x04})))
+
+	require.Eventually(t, func() bool {
+		st := call.Stats()
+		return st.RxPackets == 4 && st.DuplicatesDropped == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	rep := call.buildStatsReport(false)
+	require.Len(t, rep.Tracks, 2)
+	require.Equal(t, uint32(10), rep.Tracks[0].TrackID)
+	require.Equal(t, uint32(10), rep.Tracks[0].SourceEpoch)
+	require.Equal(t, uint32(60), rep.Tracks[0].PlayedMs)
+	require.Equal(t, uint32(20), rep.Tracks[1].TrackID)
+	require.Equal(t, uint32(10), rep.Tracks[1].SourceEpoch)
+	require.Equal(t, uint32(20), rep.Tracks[1].PlayedMs)
+
+	require.NoError(t, call.Leave(ctx))
+}
+
+func TestCallClassifyQualityReconnectingAndHandover(t *testing.T) {
+	require.Equal(t, QualityPoor, classifyQuality(StateReconnecting, 0))
+	require.Equal(t, QualityPoor, classifyQuality(StateReconnecting, 10*time.Millisecond))
+	require.Equal(t, QualityPoor, classifyQuality(StateHandover, 0))
+	require.Equal(t, QualityPoor, classifyQuality(StateHandover, 10*time.Millisecond))
+	require.Equal(t, QualityUnknown, classifyQuality(StateAttached, 0))
+	require.Equal(t, QualityExcellent, classifyQuality(StateAttached, 50*time.Millisecond))
+	require.Equal(t, QualityGood, classifyQuality(StateAttached, 150*time.Millisecond))
+	require.Equal(t, QualityFair, classifyQuality(StateAttached, 350*time.Millisecond))
+	require.Equal(t, QualityPoor, classifyQuality(StateAttached, 600*time.Millisecond))
+}
+
+func TestCallOnAudioIsolatesSubscribers(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:call-audio-iso",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, nil, &piccolopb.InboundTrack{
+		ReceiverId: 1, ParticipantId: 2, TrackId: 7, Ssrc: 0x2222,
+	})
+	require.NoError(t, <-joinErr)
+
+	ch1 := make(chan []byte, 1)
+	ch2 := make(chan []byte, 1)
+	unsub1 := call.Audio.OnAudio(func(p InboundAudioPacket) {
+		cp := append([]byte(nil), p.Payload...)
+		p.Payload[0] = 0xff
+		ch1 <- cp
+	})
+	defer unsub1()
+	unsub2 := call.Audio.OnAudio(func(p InboundAudioPacket) {
+		ch2 <- p.Payload
+	})
+	defer unsub2()
+
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x11, 0x22})))
+	select {
+	case got1 := <-ch1:
+		require.Equal(t, []byte{0x11, 0x22}, got1)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subscriber 1")
+	}
+	select {
+	case got2 := <-ch2:
+		require.Equal(t, []byte{0x11, 0x22}, got2)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for subscriber 2")
+	}
+
+	require.NoError(t, call.Leave(ctx))
+}
+
+func TestCallSessionUpdateAppliesRemoteMuteAndPause(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:mute-test",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+		Audio: CallAudioConfig{Publish: true, TrackID: 1, SSRC: 0x2222},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 11, nil)
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{
+		RemoteMutes: []*piccolopb.RemoteMute{{TrackId: 1}},
+	}})
+	require.Eventually(t, call.Audio.Muted, 2*time.Second, 5*time.Millisecond)
+	require.False(t, call.Audio.WriteOpus([]byte{0x01, 0x02}, 960))
+
+	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{
+		PublishOptions: &piccolopb.PublishOptionList{
+			PublishOptions: []*piccolopb.PublishOption{{TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Paused: false}},
+		},
+	}})
+	require.Eventually(t, func() bool { return !call.Audio.Muted() }, 2*time.Second, 5*time.Millisecond)
 }

@@ -773,12 +773,18 @@ object PiccoloJniTest {
                 multiCall.audio.setOutputMuted(false)
                 checkTrue(!multiCall.audio.isOutputMuted && !devDriver.outputMuted, "setOutputMuted(false) forwarded")
 
-                // setRoute shorthand clears explicit output device ID and updates preferredRoute.
+                // setRoute shorthand clears explicit output device ID and overrides connected headsets.
                 multiCall.audio.setOutputDevice("21")
                 checkEq(21, amMulti.communicationDevice?.id, "explicit bt2 set before setRoute")
                 multiCall.audio.setRoute(AudioRoute.WIRED)
                 checkEq(AudioRoute.WIRED, multiCall.audio.preferredRoute, "setRoute updates preferredRoute")
                 checkEq(30, amMulti.communicationDevice?.id, "setRoute(WIRED) selects USB headset")
+                multiCall.audio.setRoute(AudioRoute.SPEAKER)
+                checkEq(10, amMulti.communicationDevice?.id, "setRoute(SPEAKER) selects built-in speaker even with BT connected")
+                multiCall.audio.setRoute(AudioRoute.EARPIECE)
+                checkEq(11, amMulti.communicationDevice?.id, "setRoute(EARPIECE) selects built-in earpiece even with BT connected")
+                multiCall.audio.setOutputDevice(null)
+                checkEq(20, amMulti.communicationDevice?.id, "setOutputDevice(null) restores automatic external headset")
 
                 devDriver.stop()
             } finally {
@@ -1046,6 +1052,22 @@ object PiccoloJniTest {
                 checkEq(countBeforeGrants + 1, stateSnapshots.size, "GrantsChanged emits single unified state snapshot")
                 checkEq(granted, call.state.grants, "state.grants updated")
                 checkTrue(call.state.audio.canPublish, "audio.state.canPublish updated in snapshot")
+                checkTrue(!mockDriver.inputMuted, "grant unmutes driver")
+
+                // GrantsChanged(false) -> GrantsChanged(true) mutes and unmutes driver & client cleanly.
+                val revoked = CallGrants(canPublishAudio = false, canPublishVideo = false, canScreenshare = false)
+                call.handleEvent(CallEvent.GrantsChanged(revoked))
+                checkTrue(!call.audio.canPublish && mockDriver.inputMuted, "grant revoke mutes driver")
+                call.handleEvent(CallEvent.GrantsChanged(granted))
+                checkTrue(call.audio.canPublish && !mockDriver.inputMuted, "grant restore unmutes driver")
+
+                // Handover and Reconnecting report POOR connection quality.
+                call.handleEvent(CallEvent.StateChanged("attached", "handover", "{}"))
+                checkEq(ConnectionQuality.POOR, call.stats.quality, "HANDOVER reports POOR quality")
+                call.handleEvent(CallEvent.StateChanged("handover", "reconnecting", "{}"))
+                checkEq(ConnectionQuality.POOR, call.stats.quality, "RECONNECTING reports POOR quality")
+                call.handleEvent(CallEvent.StateChanged("reconnecting", "attached", "{}"))
+                checkEq(ConnectionQuality.GOOD, call.stats.quality, "ATTACHED with transport restores GOOD quality")
 
                 // Audio state mutations notify onState with immutable AudioState snapshots.
                 call.audio.setMuted(true)
@@ -1064,10 +1086,12 @@ object PiccoloJniTest {
                 call.handleEvent(errEv)
                 checkEq(listOf(errEv), errors, "onError delivered CallEvent.Error")
 
-                // Closed clears grants, participants, transport, and mutedParticipants and notifies onState.
+                // Closed clears grants, participants, transport, generation, and mutedParticipants and notifies onState.
                 call.handleEvent(CallEvent.Closed("leave", "{}"))
                 val closedSnap = stateSnapshots.last()
                 checkEq(ConnectionState.CLOSED, closedSnap.connection, "closed snapshot connection")
+                checkEq(0, closedSnap.generation, "closed snapshot generation reset to 0")
+                checkEq(0, call.generation, "closed generation reset to 0")
                 checkEq(null, closedSnap.transport, "closed snapshot transport cleared")
                 checkEq(null, closedSnap.grants, "closed snapshot grants cleared")
                 checkTrue(closedSnap.participants.isEmpty(), "closed snapshot participants cleared")
@@ -1079,7 +1103,7 @@ object PiccoloJniTest {
                 unsubParts()
                 unsubErr()
                 call.handleEvent(CallEvent.StateChanged("attached", "reconnecting", "{}"))
-                checkEq(3, transitions.size, "unsubscribed onStateChanged not called")
+                checkEq(6, transitions.size, "unsubscribed onStateChanged not called")
                 checkEq(countBeforeUnsub, stateSnapshots.size, "unsubscribed onState not called")
             } finally {
                 call.close()

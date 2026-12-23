@@ -919,4 +919,194 @@ describe("PiccoloCall", () => {
 
     call.close();
   });
+
+  it("handles wildcard remoteMute (trackId: 0), multi-speaker QST1 rxStats keys, participant pruning, and throttled frame state notifications", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    audio.mockStats = { playedMs: 0, underruns: 0, bufferMs: 40 };
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:harden",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+
+    const seen: PiccoloCallState[] = [];
+    const unsub = call.subscribe((s) => seen.push(s));
+
+    await call.join();
+
+    // 1. Wildcard remoteMute (trackId: 0) sets muted=true and notifies subscribe().
+    const countBeforeMute = seen.length;
+    link.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [{ trackId: 0, reason: 1 }],
+        },
+      }),
+    );
+    assert.equal(call.audio.muted, true);
+    assert.equal(call.state.audio.muted, true);
+    assert.equal(seen.length, countBeforeMute + 1);
+
+    // 2. Populate two remote participants (aria receiverId=10, bob receiverId=11).
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 1,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 2, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            {
+              participantId: 1,
+              backstage: false,
+              userId: "aria",
+              sessionId: "aria-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [{ codec: CodecId.Opus, payloadType: 96, clockRate: 48_000, channels: 1 }],
+                  layers: [{ ssrc: 0x11223344 }],
+                },
+              ],
+            },
+            {
+              participantId: 2,
+              backstage: false,
+              userId: "bob",
+              sessionId: "bob-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [{ codec: CodecId.Opus, payloadType: 96, clockRate: 48_000, channels: 1 }],
+                  layers: [{ ssrc: 0x55667788 }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    link.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [],
+          inboundTracks: {
+            isSnapshot: false,
+            tracks: [
+              { receiverId: 11, participantId: 2, trackId: 1, paused: false, ssrc: 0x55667788, rtxSsrc: 0 },
+            ],
+            removedReceiverIds: [],
+          },
+        },
+      }),
+    );
+
+    // 3. First inbound frame notifies subscribe immediately with updated rxPackets & quality.
+    const countBeforeFirstRtp = seen.length;
+    link.onRTP?.(
+      encodeRtpPacket({
+        ssrc: 0x11223344,
+        sequenceNumber: 1,
+        timestamp: 960,
+        payloadType: 96,
+        payload: new Uint8Array([1]),
+      }),
+    );
+    assert.ok(seen.length >= countBeforeFirstRtp + 1);
+    assert.equal(seen.at(-1)?.stats.rxPackets, 1);
+    assert.equal(seen.at(-1)?.stats.quality, "excellent");
+    assert.equal(Object.is(call.state, call.state), true);
+
+    // Second frame immediately after is throttled; state reference stays stable between notifications.
+    const countAfterFirst = seen.length;
+    const stableBeforeSecond = call.state;
+    link.onRTP?.(
+      encodeRtpPacket({
+        ssrc: 0x55667788,
+        sequenceNumber: 1,
+        timestamp: 960,
+        payloadType: 96,
+        payload: new Uint8Array([2]),
+      }),
+    );
+    assert.equal(seen.length, countAfterFirst);
+    assert.equal(Object.is(call.state, stableBeforeSecond), true);
+
+    // QST1 report has distinct receiverId entries (10 and 11) with sourceEpoch === generation (1).
+    call.peer.sendStatsNow(false);
+    assert.equal(link.sentStats.length, 1);
+    const report = decodeStatsReport(link.sentStats[0]!);
+    assert.deepEqual(
+      report.tracks.map((t) => ({ trackId: t.trackId, sourceEpoch: t.sourceEpoch })).sort((a, b) => a.trackId - b.trackId),
+      [
+        { trackId: 10, sourceEpoch: call.generation },
+        { trackId: 11, sourceEpoch: call.generation },
+      ],
+    );
+
+    // 4. Emit levels for both, then remove bob via state_updated -> bob pruned cleanly.
+    audio.emitParticipantLevel(0x11223344, 50);
+    audio.emitParticipantLevel(0x55667788, 60);
+    assert.deepEqual(call.state.audio.speakingParticipants.toSorted(), ["aria-sess", "bob-sess"]);
+
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 2,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 1, anonymous: 0 },
+          removedParticipantIds: [2],
+          participants: [
+            {
+              participantId: 1,
+              backstage: false,
+              userId: "aria",
+              sessionId: "aria-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [{ codec: CodecId.Opus, payloadType: 96, clockRate: 48_000, channels: 1 }],
+                  layers: [{ ssrc: 0x11223344 }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    assert.equal(call.state.audio.participantLevels.has("bob-sess"), false);
+    assert.deepEqual(call.state.audio.speakingParticipants, ["aria-sess"]);
+
+    // Subsequent level updates for departed bob's SSRC are ignored (ssrcToSession pruned).
+    audio.emitParticipantLevel(0x55667788, 90);
+    assert.equal(call.state.audio.participantLevels.has("bob-sess"), false);
+
+    unsub();
+    call.close();
+  });
 });

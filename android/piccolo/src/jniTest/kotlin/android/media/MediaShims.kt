@@ -158,7 +158,10 @@ class AudioManager {
         const val MODE_IN_COMMUNICATION = 3
         const val GET_DEVICES_INPUTS = 1
         const val GET_DEVICES_OUTPUTS = 2
+        const val AUDIOFOCUS_GAIN = 1
         const val AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE = 4
+        const val AUDIOFOCUS_LOSS = -1
+        const val AUDIOFOCUS_LOSS_TRANSIENT = -2
         const val AUDIOFOCUS_REQUEST_FAILED = 0
         const val AUDIOFOCUS_REQUEST_GRANTED = 1
     }

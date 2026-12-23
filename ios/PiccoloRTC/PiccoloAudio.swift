@@ -361,8 +361,11 @@ public final class AudioEngine: @unchecked Sendable {
     private var cachedStats = StatsSnapshot(tracks: [], health: .init())
     private var levelsLock = os_unfair_lock()
     private var _levels: AudioLevels = .zero
+    private var sessionGenLock = os_unfair_lock()
+    private var _sessionGenSnapshot: UInt64 = 0
     private var configLock = os_unfair_lock()
     private var _managesAudioSession = true
+    private var _onRouteChange: (@Sendable () -> Void)?
 
     // workQueue-confined state
     var sessionGen: UInt64 = 0
@@ -416,6 +419,20 @@ public final class AudioEngine: @unchecked Sendable {
         set {
             os_unfair_lock_lock(&configLock)
             _managesAudioSession = newValue
+            os_unfair_lock_unlock(&configLock)
+        }
+    }
+
+    public var onRouteChange: (@Sendable () -> Void)? {
+        get {
+            os_unfair_lock_lock(&configLock)
+            let cb = _onRouteChange
+            os_unfair_lock_unlock(&configLock)
+            return cb
+        }
+        set {
+            os_unfair_lock_lock(&configLock)
+            _onRouteChange = newValue
             os_unfair_lock_unlock(&configLock)
         }
     }
@@ -519,13 +536,14 @@ public final class AudioEngine: @unchecked Sendable {
         workQueue.async {
             guard self.managesAudioSession else { return }
             let session = AVAudioSession.sharedInstance()
-            guard let id else {
+            if let id {
+                if let port = session.availableInputs?.first(where: { $0.uid == id }) {
+                    try? session.setPreferredInput(port)
+                }
+            } else {
                 try? session.setPreferredInput(nil)
-                return
             }
-            if let port = session.availableInputs?.first(where: { $0.uid == id }) {
-                try? session.setPreferredInput(port)
-            }
+            self.onRouteChange?()
         }
         #endif
     }
@@ -540,12 +558,14 @@ public final class AudioEngine: @unchecked Sendable {
                 try? session.overrideOutputAudioPort(.speaker)
             case "earpiece", nil:
                 try? session.overrideOutputAudioPort(.none)
+                try? session.setPreferredInput(nil)
             case let uid?:
                 try? session.overrideOutputAudioPort(.none)
                 if let port = session.availableInputs?.first(where: { $0.uid == uid }) {
                     try? session.setPreferredInput(port)
                 }
             }
+            self.onRouteChange?()
         }
         #endif
     }
@@ -560,6 +580,7 @@ public final class AudioEngine: @unchecked Sendable {
                 try? session.overrideOutputAudioPort(.speaker)
             case .earpiece, .unknown:
                 try? session.overrideOutputAudioPort(.none)
+                try? session.setPreferredInput(nil)
             case .bluetooth:
                 try? session.overrideOutputAudioPort(.none)
                 if let bt = session.availableInputs?.first(where: {
@@ -575,6 +596,7 @@ public final class AudioEngine: @unchecked Sendable {
                     try? session.setPreferredInput(wired)
                 }
             }
+            self.onRouteChange?()
         }
         #endif
     }
@@ -643,10 +665,29 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     public func enqueueInboundRTP(_ pkt: InboundRTPPacket) {
-        let gen = onWorkQueue { sessionGen }
+        os_unfair_lock_lock(&sessionGenLock)
+        let gen = _sessionGenSnapshot
+        os_unfair_lock_unlock(&sessionGenLock)
         workQueue.async {
             guard self.started, self.sessionGen == gen else { return }
             self.handleInboundRTP(pkt)
+        }
+    }
+
+    public func dropReceiver(sessionID: String) {
+        guard !sessionID.isEmpty else { return }
+        workQueue.async {
+            let droppedKeys = Set(
+                self.receivers.compactMap { key, rx in
+                    rx.sessionKey == sessionID ? key : nil
+                }
+            )
+            guard !droppedKeys.isEmpty else { return }
+            for key in droppedKeys {
+                self.receivers.removeValue(forKey: key)
+            }
+            self.receiverAlias = self.receiverAlias.filter { !droppedKeys.contains($0.value) }
+            self.publishStatsSnapshot()
         }
     }
 
@@ -708,6 +749,9 @@ public final class AudioEngine: @unchecked Sendable {
         self.playoutRing.reset()
         self.sessionGen &+= 1
         let activeGen = self.sessionGen
+        os_unfair_lock_lock(&sessionGenLock)
+        _sessionGenSnapshot = activeGen
+        os_unfair_lock_unlock(&sessionGenLock)
         self.interrupted = false
 
         self.inputHWFormat = hwFormat
@@ -788,6 +832,10 @@ public final class AudioEngine: @unchecked Sendable {
 
     private func stopLocked(deactivateSession: Bool = true, preserveReceivers: Bool = false) {
         sessionGen &+= 1
+        let stoppedGen = sessionGen
+        os_unfair_lock_lock(&sessionGenLock)
+        _sessionGenSnapshot = stoppedGen
+        os_unfair_lock_unlock(&sessionGenLock)
         let wasStarted = started
         started = false
         interrupted = false
@@ -879,17 +927,19 @@ public final class AudioEngine: @unchecked Sendable {
                 self.handleInterruption(began: type == .began, expectedGen: activeGen)
             }
         }
-        observerTokens = [cfgObs, intObs]
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.onRouteChange?()
+        }
+        observerTokens = [cfgObs, intObs, routeObs]
         #endif
     }
 
     #if os(iOS)
-    func handleConfigurationChange(expectedGen: UInt64) {
-        guard started, sessionGen == expectedGen else { return }
-        if interrupted {
-            pendingConfigChange = true
-            return
-        }
+    private func restartLocked(reconfigureSession: Bool) {
         let ssrc = sendSSRC
         let pt = sendPT
         let cb = onRTP
@@ -903,12 +953,21 @@ public final class AudioEngine: @unchecked Sendable {
                 ssrc: ssrc,
                 payloadType: pt,
                 preserveClock: true,
-                reconfigureSession: false,
+                reconfigureSession: reconfigureSession,
                 onRTP: cb
             )
         } catch {
             stopLocked()
         }
+    }
+
+    func handleConfigurationChange(expectedGen: UInt64) {
+        guard started, sessionGen == expectedGen else { return }
+        if interrupted {
+            pendingConfigChange = true
+            return
+        }
+        restartLocked(reconfigureSession: false)
     }
 
     func handleInterruption(began: Bool, expectedGen: UInt64) {
@@ -934,25 +993,7 @@ public final class AudioEngine: @unchecked Sendable {
         }
         if pendingConfigChange {
             pendingConfigChange = false
-            let ssrc = sendSSRC
-            let pt = sendPT
-            let cb = onRTP
-            stopLocked(deactivateSession: false, preserveReceivers: true)
-            guard let cb else {
-                stopLocked()
-                return
-            }
-            do {
-                try startLocked(
-                    ssrc: ssrc,
-                    payloadType: pt,
-                    preserveClock: true,
-                    reconfigureSession: managesAudioSession,
-                    onRTP: cb
-                )
-            } catch {
-                stopLocked()
-            }
+            restartLocked(reconfigureSession: managesAudioSession)
             return
         }
         do {
@@ -1068,12 +1109,12 @@ public final class AudioEngine: @unchecked Sendable {
         sendTS &+= UInt32(Self.frameSamples)
 
         guard !muted, let enc = encoder, let cb = onRTP else {
-            updateTXLevel(0)
+            updateLevels(tx: 0)
             return
         }
 
         let txRMS = encodeScratch.withUnsafeBufferPointer { Self.computeRMS($0) }
-        updateTXLevel(txRMS)
+        updateLevels(tx: txRMS)
 
         let encodedLen = Int(encodeScratch.withUnsafeBufferPointer { pcmPtr in
             opusOutScratch.withUnsafeMutableBufferPointer { outPtr in
@@ -1107,6 +1148,33 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     // MARK: - Inbound Routing, Per-Receiver Jitter & Mixing
+
+    private func replaceReceiver(
+        key: UInt32,
+        pkt: InboundRTPPacket,
+        ssrc: UInt32,
+        pubSID: String
+    ) -> ReceiverState? {
+        if receivers[key] != nil {
+            receiverAlias = receiverAlias.filter { $0.value != key }
+        } else if receivers.count >= Self.maxReceivers,
+                  let oldestKey = receivers.min(by: { $0.value.lastActiveMs < $1.value.lastActiveMs })?.key {
+            receivers.removeValue(forKey: oldestKey)
+            receiverAlias = receiverAlias.filter { $0.value != oldestKey }
+        }
+        guard let replacement = ReceiverState(
+            receiverID: key,
+            participantID: pkt.participantID,
+            ssrc: ssrc,
+            trackID: pkt.trackID,
+            sourceEpoch: pkt.generation
+        ) else {
+            return nil
+        }
+        replacement.sessionKey = pubSID
+        receivers[key] = replacement
+        return replacement
+    }
 
     func handleInboundRTP(_ pkt: InboundRTPPacket) {
         guard !interrupted else { return }
@@ -1155,25 +1223,7 @@ public final class AudioEngine: @unchecked Sendable {
                 // alias and leave the original speaker's live decoder untouched.
                 receiverAlias.removeValue(forKey: incomingKey)
                 key = incomingKey
-                if receivers[key] != nil {
-                    receiverAlias = receiverAlias.filter { $0.value != key }
-                } else if receivers.count >= Self.maxReceivers {
-                    if let oldestKey = receivers.min(by: { $0.value.lastActiveMs < $1.value.lastActiveMs })?.key {
-                        receivers.removeValue(forKey: oldestKey)
-                        receiverAlias = receiverAlias.filter { $0.value != oldestKey }
-                    }
-                }
-                guard let replacement = ReceiverState(
-                    receiverID: key,
-                    participantID: pkt.participantID,
-                    ssrc: ssrc,
-                    trackID: pkt.trackID,
-                    sourceEpoch: pkt.generation
-                ) else {
-                    return
-                }
-                replacement.sessionKey = pubSID
-                receivers[key] = replacement
+                guard let replacement = replaceReceiver(key: key, pkt: pkt, ssrc: ssrc, pubSID: pubSID) else { return }
                 rx = replacement
             } else if existing.trackID != pkt.trackID
                 || existing.sourceEpoch != pkt.generation
@@ -1181,18 +1231,7 @@ public final class AudioEngine: @unchecked Sendable {
                 || existing.ssrc != ssrc
             {
                 // Reassigned receiver: reset decoder & jitter state cleanly and drop stale aliases.
-                receiverAlias = receiverAlias.filter { $0.value != key }
-                guard let replacement = ReceiverState(
-                    receiverID: key,
-                    participantID: pkt.participantID,
-                    ssrc: ssrc,
-                    trackID: pkt.trackID,
-                    sourceEpoch: pkt.generation
-                ) else {
-                    return
-                }
-                replacement.sessionKey = pubSID
-                receivers[key] = replacement
+                guard let replacement = replaceReceiver(key: key, pkt: pkt, ssrc: ssrc, pubSID: pubSID) else { return }
                 rx = replacement
             } else {
                 if existing.sessionKey.isEmpty && !pubSID.isEmpty {
@@ -1201,23 +1240,7 @@ public final class AudioEngine: @unchecked Sendable {
                 rx = existing
             }
         } else {
-            if receivers.count >= Self.maxReceivers {
-                if let oldestKey = receivers.min(by: { $0.value.lastActiveMs < $1.value.lastActiveMs })?.key {
-                    receivers.removeValue(forKey: oldestKey)
-                    receiverAlias = receiverAlias.filter { $0.value != oldestKey }
-                }
-            }
-            guard let created = ReceiverState(
-                receiverID: key,
-                participantID: pkt.participantID,
-                ssrc: ssrc,
-                trackID: pkt.trackID,
-                sourceEpoch: pkt.generation
-            ) else {
-                return
-            }
-            created.sessionKey = pubSID
-            receivers[key] = created
+            guard let created = replaceReceiver(key: key, pkt: pkt, ssrc: ssrc, pubSID: pubSID) else { return }
             rx = created
         }
 
@@ -1283,7 +1306,7 @@ public final class AudioEngine: @unchecked Sendable {
             }
         }
         let rxRMS = active > 0 ? mixAccum.withUnsafeBufferPointer { Self.computeRMS($0) } : 0
-        updateRXLevel(rxRMS)
+        updateLevels(rx: rxRMS)
         mixAccum.withUnsafeBufferPointer { ptr in
             _ = playoutRing.write(from: ptr.baseAddress!, count: Self.frameSamples)
         }
@@ -1301,15 +1324,9 @@ public final class AudioEngine: @unchecked Sendable {
         return min(1.0, (sum / Float(buffer.count)).squareRoot())
     }
 
-    private func updateTXLevel(_ rms: Float) {
+    private func updateLevels(rx: Float? = nil, tx: Float? = nil) {
         os_unfair_lock_lock(&levelsLock)
-        _levels = AudioLevels(rx: _levels.rx, tx: rms)
-        os_unfair_lock_unlock(&levelsLock)
-    }
-
-    private func updateRXLevel(_ rms: Float) {
-        os_unfair_lock_lock(&levelsLock)
-        _levels = AudioLevels(rx: rms, tx: _levels.tx)
+        _levels = AudioLevels(rx: rx ?? _levels.rx, tx: tx ?? _levels.tx)
         os_unfair_lock_unlock(&levelsLock)
     }
 

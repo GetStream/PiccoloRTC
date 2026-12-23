@@ -40,6 +40,20 @@ const rmsPct = (pcm: Float32Array): number => {
   return Math.min(100, Math.round(Math.sqrt(sum / Math.max(1, pcm.length)) * 360));
 };
 
+function safeClose(codec?: { state: string; close(): void }): void {
+  try {
+    if (codec && codec.state !== "closed") codec.close();
+  } catch {
+    /* ignore */
+  }
+}
+
+function decayRms(rms: number): [nextRms: number, level: number] {
+  const decayed = rms * 0.55;
+  if (decayed < 0.002) return [0, 0];
+  return [decayed, Math.min(100, Math.round(decayed * 360))];
+}
+
 function guessAudioRoute(label: string): AudioRoute {
   const s = label.toLowerCase();
   if (/bluetooth|airpods|hands-free|beats|buds|sony wh|sony wf|bose/.test(s)) return "bluetooth";
@@ -103,6 +117,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private micSource?: MediaStreamAudioSourceNode;
   private micNode?: AudioNode;
   private micEncoder?: AudioEncoder;
+  private micGen = 0;
 
   private sourceTimer?: ReturnType<typeof setInterval>;
   private sourceEncoder?: AudioEncoder;
@@ -130,6 +145,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
       this.moduleReady = undefined;
       this.workletReady = false;
       this.workletFailed = false;
+      this.micTapLoaded = false;
+      this.gain = undefined;
     }
     if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
     if (this.outputDeviceId !== null) {
@@ -267,71 +284,74 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.stopSource();
     const ctx = this.ctx;
     if (!ctx || !this.supported) throw new Error("WebCodecs audio unavailable");
-    this.micStream = await navigator.mediaDevices.getUserMedia({
+    const gen = ++this.micGen;
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: this.micConstraints(this.inputDeviceId),
     });
-    this.micEncoder = new AudioEncoder({
-      output: (ch) => {
-        const b = new Uint8Array(ch.byteLength);
-        ch.copyTo(b);
-        onOpus(b);
-      },
-      error: (e) => onError(e.message),
-    });
-    this.micEncoder.configure({ codec: "opus", sampleRate: SAMPLE_RATE, numberOfChannels: 1, bitrate: 32_000 });
-    this.micSource = ctx.createMediaStreamSource(this.micStream);
-    let tsUs = 0;
-    const enc = (s: Float32Array, sr: number) => {
-      if (!this.micEncoder || this.micEncoder.state !== "configured") return;
-      if (isMuted()) {
-        this.setTxLevel(0);
-        return;
-      }
-      this.setTxLevel(rmsPct(s));
-      this.micEncoder.encode(
-        new AudioData({
-          format: "f32",
-          sampleRate: sr,
-          numberOfFrames: s.length,
-          numberOfChannels: 1,
-          timestamp: tsUs,
-          data: s,
-        }),
-      );
-      tsUs += Math.round((s.length / sr) * 1_000_000);
-    };
-    if (ctx.audioWorklet) {
-      if (!this.micTapLoaded) {
-        const u = URL.createObjectURL(new Blob([MIC_TAP_WORKLET], { type: "text/javascript" }));
-        try {
-          await ctx.audioWorklet.addModule(u);
-          this.micTapLoaded = true;
-        } finally {
-          URL.revokeObjectURL(u);
+    if (gen !== this.micGen || this.ctx !== ctx) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    this.micStream = stream;
+    try {
+      this.micEncoder = this.createOpusEncoder(SAMPLE_RATE, onOpus, onError);
+      this.micSource = ctx.createMediaStreamSource(stream);
+      let tsUs = 0;
+      const enc = (s: Float32Array, sr: number) => {
+        if (!this.micEncoder || this.micEncoder.state !== "configured") return;
+        if (isMuted()) {
+          this.setTxLevel(0);
+          return;
         }
+        this.setTxLevel(rmsPct(s));
+        this.encodePcm(this.micEncoder, s, sr, tsUs);
+        tsUs += Math.round((s.length / sr) * 1_000_000);
+      };
+      if (ctx.audioWorklet) {
+        if (!this.micTapLoaded) {
+          const u = URL.createObjectURL(new Blob([MIC_TAP_WORKLET], { type: "text/javascript" }));
+          try {
+            await ctx.audioWorklet.addModule(u);
+            this.micTapLoaded = true;
+          } finally {
+            URL.revokeObjectURL(u);
+          }
+          if (gen !== this.micGen || this.ctx !== ctx) {
+            this.stopMic();
+            return;
+          }
+        }
+        const n = new AudioWorkletNode(ctx, "pcm-tap");
+        n.port.onmessage = (e: MessageEvent<Float32Array>) => enc(e.data, ctx.sampleRate);
+        this.micSource.connect(n);
+        this.micNode = n;
+      } else {
+        const n = ctx.createScriptProcessor(1024, 1, 1);
+        n.onaudioprocess = (e) => enc(e.inputBuffer.getChannelData(0), e.inputBuffer.sampleRate);
+        this.micSource.connect(n);
+        n.connect(ctx.destination);
+        this.micNode = n;
       }
-      const n = new AudioWorkletNode(ctx, "pcm-tap");
-      n.port.onmessage = (e: MessageEvent<Float32Array>) => enc(e.data, ctx.sampleRate);
-      this.micSource.connect(n);
-      this.micNode = n;
-    } else {
-      const n = ctx.createScriptProcessor(1024, 1, 1);
-      n.onaudioprocess = (e) => enc(e.inputBuffer.getChannelData(0), e.inputBuffer.sampleRate);
-      this.micSource.connect(n);
-      n.connect(ctx.destination);
-      this.micNode = n;
+    } catch (err) {
+      if (gen === this.micGen) this.stopMic();
+      throw err;
     }
   }
 
   stopMic(): void {
+    this.micGen++;
+    if (this.micNode) {
+      if ("port" in this.micNode) {
+        (this.micNode as AudioWorkletNode).port.onmessage = null;
+      }
+      if ("onaudioprocess" in this.micNode) {
+        (this.micNode as ScriptProcessorNode).onaudioprocess = null;
+      }
+    }
     this.micSource?.disconnect();
     this.micNode?.disconnect();
     this.micSource = this.micNode = undefined;
-    try {
-      if (this.micEncoder && this.micEncoder.state !== "closed") this.micEncoder.close();
-    } catch {
-      /* ignore */
-    }
+    safeClose(this.micEncoder);
     this.micEncoder = undefined;
     this.micStream?.getTracks().forEach((t) => t.stop());
     this.micStream = undefined;
@@ -349,16 +369,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     if (!this.supported) throw new Error("WebCodecs AudioEncoder unavailable");
     source.reset?.();
     this.sourceTsUs = 0;
-    const enc = new AudioEncoder({
-      output: (ch) => {
-        const b = new Uint8Array(ch.byteLength);
-        ch.copyTo(b);
-        onOpus(b);
-      },
-      error: (e) => onError(e.message),
-    });
-    enc.configure({ codec: "opus", sampleRate: source.sampleRate, numberOfChannels: 1, bitrate: 32_000 });
-    this.sourceEncoder = enc;
+    this.sourceEncoder = this.createOpusEncoder(source.sampleRate, onOpus, onError);
     const pcm = new Float32Array(source.frameSamples);
     const intervalMs = Math.max(10, Math.round((source.frameSamples / source.sampleRate) * 1000));
     this.sourceTimer = setInterval(() => {
@@ -369,16 +380,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
       }
       source.nextFrame(pcm);
       this.setTxLevel(rmsPct(pcm));
-      this.sourceEncoder.encode(
-        new AudioData({
-          format: "f32",
-          sampleRate: source.sampleRate,
-          numberOfFrames: pcm.length,
-          numberOfChannels: 1,
-          timestamp: this.sourceTsUs,
-          data: pcm,
-        }),
-      );
+      this.encodePcm(this.sourceEncoder, pcm, source.sampleRate, this.sourceTsUs);
       this.sourceTsUs += Math.round((pcm.length / source.sampleRate) * 1_000_000);
     }, intervalMs);
   }
@@ -388,11 +390,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
       clearInterval(this.sourceTimer);
       this.sourceTimer = undefined;
     }
-    try {
-      if (this.sourceEncoder && this.sourceEncoder.state !== "closed") this.sourceEncoder.close();
-    } catch {
-      /* ignore */
-    }
+    safeClose(this.sourceEncoder);
     this.sourceEncoder = undefined;
     this.setTxLevel(0);
   }
@@ -421,11 +419,45 @@ export class BrowserAudioAdapter implements AudioAdapter {
       this.decayTimer = undefined;
     }
     this.reset();
+    this.levelListeners.clear();
     this.participantLevelListeners.clear();
     this.gain = this.moduleReady = undefined;
     this.workletReady = this.workletFailed = this.micTapLoaded = false;
     if (this.ctx && this.ctx.state !== "closed") void this.ctx.close().catch(() => {});
     this.ctx = undefined;
+  }
+
+  private createOpusEncoder(
+    sampleRate: number,
+    onOpus: (bytes: Uint8Array) => void,
+    onError: (msg: string) => void,
+  ): AudioEncoder {
+    const enc = new AudioEncoder({
+      output: (ch) => {
+        const b = new Uint8Array(ch.byteLength);
+        ch.copyTo(b);
+        onOpus(b);
+      },
+      error: (e) => onError(e.message),
+    });
+    enc.configure({ codec: "opus", sampleRate, numberOfChannels: 1, bitrate: 32_000 });
+    return enc;
+  }
+
+  private encodePcm(enc: AudioEncoder, pcm: Float32Array, sampleRate: number, tsUs: number): void {
+    const data = new AudioData({
+      format: "f32",
+      sampleRate,
+      numberOfFrames: pcm.length,
+      numberOfChannels: 1,
+      timestamp: tsUs,
+      data: pcm,
+    });
+    try {
+      enc.encode(data);
+    } finally {
+      data.close();
+    }
   }
 
   private micConstraints(deviceId: string | null): MediaTrackConstraints {
@@ -442,18 +474,15 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.decayTimer = setInterval(() => {
       const now = Date.now();
       if (now - this.lastRxAt > 260 && this.smoothedRms > 0.001) {
-        this.smoothedRms *= 0.55;
-        this.rxLevel = this.smoothedRms < 0.002 ? 0 : Math.min(100, Math.round(this.smoothedRms * 360));
-        if (this.rxLevel === 0) this.smoothedRms = 0;
+        [this.smoothedRms, this.rxLevel] = decayRms(this.smoothedRms);
         this.emitLevels();
       }
       for (const st of this.streams.values()) {
         if (now - st.lastSeenMs > 260 && st.smoothedRms > 0.001) {
-          st.smoothedRms *= 0.55;
-          const next = st.smoothedRms < 0.002 ? 0 : Math.min(100, Math.round(st.smoothedRms * 360));
-          if (next === 0) st.smoothedRms = 0;
-          if (next !== st.level) {
-            st.level = next;
+          const [nextRms, nextLevel] = decayRms(st.smoothedRms);
+          st.smoothedRms = nextRms;
+          if (nextLevel !== st.level) {
+            st.level = nextLevel;
             this.emitParticipantLevel(st.ssrc, st.level);
           }
         }
@@ -527,11 +556,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
       st.smoothedRms = 0;
       this.emitParticipantLevel(st.ssrc, 0);
     }
-    try {
-      if (st.decoder && st.decoder.state !== "closed") st.decoder.close();
-    } catch {
-      /* ignore */
-    }
+    safeClose(st.decoder);
     try {
       st.worklet?.disconnect();
     } catch {
@@ -617,11 +642,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
 
   private recoverDec(st: RxStream): void {
     st.decErrors++;
-    try {
-      if (st.decoder && st.decoder.state !== "closed") st.decoder.close();
-    } catch {
-      /* ignore */
-    }
+    safeClose(st.decoder);
     st.decoder = undefined;
     if (st.decErrors < 12 && this.streams.get(st.ssrc) === st) this.initDec(st);
   }

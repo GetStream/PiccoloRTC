@@ -2,6 +2,7 @@ package piccolo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -134,24 +135,35 @@ type dedupKey struct {
 	trackID       uint32
 }
 
-type audioSub struct {
-	id uint64
-	fn func(InboundAudioPacket)
+type callRxTrack struct {
+	trackID       uint32
+	sourceEpoch   uint32
+	packets       uint64
+	sessionID     string
+	participantID uint32
 }
 
-type partSub struct {
+type subEntry[T any] struct {
 	id uint64
-	fn func([]ParticipantView)
+	fn T
 }
 
-type eventSub struct {
-	id uint64
-	fn func([]byte)
+func addSub[T any](mu *sync.Mutex, nextID *uint64, subs *[]subEntry[T], fn T) uint64 {
+	mu.Lock()
+	*nextID++
+	id := *nextID
+	*subs = append(*subs, subEntry[T]{id: id, fn: fn})
+	mu.Unlock()
+	return id
 }
 
-type stateSub struct {
-	id uint64
-	fn func(CallState)
+func removeSub[T any](subs []subEntry[T], id uint64) []subEntry[T] {
+	for i, s := range subs {
+		if s.id == id {
+			return slices.Delete(subs, i, i+1)
+		}
+	}
+	return subs
 }
 
 // AudioController manages local Opus publishing, muting, local output/participant
@@ -161,23 +173,31 @@ type AudioController struct {
 }
 
 // SetMuted updates the local mute state and republishes the audio track's muted
-// flag if an audio track has been published.
+// flag if an audio track has been published. Rolls back local mute state and
+// emits no state change if republishing fails.
 func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	c := a.call
 	c.mu.Lock()
-	changed := c.muted != muted
+	prev := c.muted
+	changed := prev != muted
 	c.muted = muted
 	pub := c.published
 	c.mu.Unlock()
 
-	var err error
 	if pub {
-		err = c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)})
+		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
+			c.mu.Lock()
+			if c.muted == muted {
+				c.muted = prev
+			}
+			c.mu.Unlock()
+			return err
+		}
 	}
 	if changed {
 		c.emitState()
 	}
-	return err
+	return nil
 }
 
 // Muted reports whether the local audio track is muted.
@@ -256,7 +276,12 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	}
 	c := a.call
 	c.mu.Lock()
-	if !c.published || c.muted {
+	if !c.published {
+		c.mu.Unlock()
+		return false
+	}
+	if c.muted {
+		c.rtpTS += durationSamples
 		c.mu.Unlock()
 		return false
 	}
@@ -288,19 +313,10 @@ func (a *AudioController) OnAudio(fn func(InboundAudioPacket)) (unsubscribe func
 		return func() {}
 	}
 	c := a.call
-	c.mu.Lock()
-	c.nextSubID++
-	id := c.nextSubID
-	c.audioSubs = append(c.audioSubs, audioSub{id: id, fn: fn})
-	c.mu.Unlock()
+	id := addSub(&c.mu, &c.nextSubID, &c.audioSubs, fn)
 	return func() {
 		c.mu.Lock()
-		for i, s := range c.audioSubs {
-			if s.id == id {
-				c.audioSubs = slices.Delete(c.audioSubs, i, i+1)
-				break
-			}
-		}
+		c.audioSubs = removeSub(c.audioSubs, id)
 		c.mu.Unlock()
 	}
 }
@@ -346,12 +362,13 @@ type Call struct {
 	rtpSeq            uint16
 	rtpTS             uint32
 	dedup             map[dedupKey]*quicmedia.RTPSeqDedup
+	rxTracks          map[uint32]*callRxTrack
 
 	nextSubID uint64
-	audioSubs []audioSub
-	partSubs  []partSub
-	eventSubs map[string][]eventSub
-	stateSubs []stateSub
+	audioSubs []subEntry[func(InboundAudioPacket)]
+	partSubs  []subEntry[func([]ParticipantView)]
+	eventSubs map[string][]subEntry[func([]byte)]
+	stateSubs []subEntry[func(CallState)]
 
 	statsStarted bool
 	statsStop    chan struct{}
@@ -403,7 +420,8 @@ func NewCall(cfg CallConfig) *Call {
 		statsInterval:     statsInterval,
 		mutedParticipants: make(map[string]struct{}),
 		dedup:             make(map[dedupKey]*quicmedia.RTPSeqDedup),
-		eventSubs:         make(map[string][]eventSub),
+		rxTracks:          make(map[uint32]*callRxTrack),
+		eventSubs:         make(map[string][]subEntry[func([]byte)]),
 	}
 	c.Audio = &AudioController{call: c}
 	c.client = NewClient(ClientConfig{
@@ -478,6 +496,8 @@ func (c *Call) Leave(ctx context.Context) error {
 	defer close(done)
 	if stopCh != nil {
 		close(stopCh)
+	}
+	if statsDone != nil {
 		<-statsDone
 	}
 	final := c.buildStatsReport(true)
@@ -501,19 +521,10 @@ func (c *Call) OnState(fn func(CallState)) (unsubscribe func()) {
 	if fn == nil {
 		return func() {}
 	}
-	c.mu.Lock()
-	c.nextSubID++
-	id := c.nextSubID
-	c.stateSubs = append(c.stateSubs, stateSub{id: id, fn: fn})
-	c.mu.Unlock()
+	id := addSub(&c.mu, &c.nextSubID, &c.stateSubs, fn)
 	return func() {
 		c.mu.Lock()
-		for i, s := range c.stateSubs {
-			if s.id == id {
-				c.stateSubs = slices.Delete(c.stateSubs, i, i+1)
-				break
-			}
-		}
+		c.stateSubs = removeSub(c.stateSubs, id)
 		c.mu.Unlock()
 	}
 }
@@ -547,21 +558,14 @@ func (c *Call) OnEvent(name string, fn func(data []byte)) (unsubscribe func()) {
 	c.mu.Lock()
 	c.nextSubID++
 	id := c.nextSubID
-	c.eventSubs[name] = append(c.eventSubs[name], eventSub{id: id, fn: fn})
+	c.eventSubs[name] = append(c.eventSubs[name], subEntry[func([]byte)]{id: id, fn: fn})
 	c.mu.Unlock()
 	return func() {
 		c.mu.Lock()
-		subs := c.eventSubs[name]
-		for i, s := range subs {
-			if s.id == id {
-				subs = slices.Delete(subs, i, i+1)
-				if len(subs) == 0 {
-					delete(c.eventSubs, name)
-				} else {
-					c.eventSubs[name] = subs
-				}
-				break
-			}
+		if subs := removeSub(c.eventSubs[name], id); len(subs) == 0 {
+			delete(c.eventSubs, name)
+		} else {
+			c.eventSubs[name] = subs
 		}
 		c.mu.Unlock()
 	}
@@ -573,19 +577,10 @@ func (c *Call) OnParticipants(fn func([]ParticipantView)) (unsubscribe func()) {
 	if fn == nil {
 		return func() {}
 	}
-	c.mu.Lock()
-	c.nextSubID++
-	id := c.nextSubID
-	c.partSubs = append(c.partSubs, partSub{id: id, fn: fn})
-	c.mu.Unlock()
+	id := addSub(&c.mu, &c.nextSubID, &c.partSubs, fn)
 	return func() {
 		c.mu.Lock()
-		for i, s := range c.partSubs {
-			if s.id == id {
-				c.partSubs = slices.Delete(c.partSubs, i, i+1)
-				break
-			}
-		}
+		c.partSubs = removeSub(c.partSubs, id)
 		c.mu.Unlock()
 	}
 }
@@ -747,33 +742,72 @@ func (c *Call) startStatsLoop() {
 }
 
 func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
+	c.mu.Lock()
+	var tracks []quicmedia.TrackRxStats
+	if len(c.rxTracks) > 0 {
+		tracks = make([]quicmedia.TrackRxStats, 0, len(c.rxTracks))
+		for _, tr := range c.rxTracks {
+			tracks = append(tracks, quicmedia.TrackRxStats{
+				TrackID:     tr.trackID,
+				SourceEpoch: tr.sourceEpoch,
+				PlayedMs:    uint32(tr.packets * 20),
+			})
+		}
+		slices.SortFunc(tracks, func(a, b quicmedia.TrackRxStats) int {
+			return cmp.Compare(a.TrackID, b.TrackID)
+		})
+		if len(tracks) > quicmedia.MaxStatsTracks {
+			tracks = tracks[:quicmedia.MaxStatsTracks]
+		}
+	}
+	c.mu.Unlock()
 	return quicmedia.StatsReport{
 		Seq:         c.statsSeq.Add(1),
 		Final:       final,
+		Tracks:      tracks,
 		UplinkDrops: c.uplinkDrops.Load(),
 	}
+}
+
+func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
+	if upd == nil {
+		return false
+	}
+	changed := false
+	if upd.Grants != nil && !proto.Equal(c.grants, upd.Grants) {
+		c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
+		changed = true
+	}
+	for _, opt := range upd.GetPublishOptions().GetPublishOptions() {
+		if opt != nil && opt.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO && c.muted != opt.Paused {
+			c.muted = opt.Paused
+			changed = true
+		}
+	}
+	for _, rm := range upd.GetRemoteMutes() {
+		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
+			c.muted = true
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (c *Call) handleAttached(info AttachedInfo) {
 	c.mu.Lock()
 	c.sessionID = info.SessionID
 	c.selfParticipantID = info.SelfParticipantID
-	if info.SessionUpdate != nil && info.SessionUpdate.Grants != nil {
-		c.grants = proto.Clone(info.SessionUpdate.Grants).(*piccolopb.CallGrants)
-	}
+	c.applySessionUpdateLocked(info.SessionUpdate)
 	c.mu.Unlock()
 	c.emitState()
 }
 
 func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
-	if upd == nil || upd.Grants == nil {
+	if upd == nil {
 		return
 	}
 	c.mu.Lock()
-	changed := !proto.Equal(c.grants, upd.Grants)
-	if changed {
-		c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
-	}
+	changed := c.applySessionUpdateLocked(upd)
 	c.mu.Unlock()
 	if changed {
 		c.emitState()
@@ -788,13 +822,19 @@ func (c *Call) handleClosed() {
 	c.published = false
 	clear(c.mutedParticipants)
 	clear(c.dedup)
+	clear(c.rxTracks)
+	stopCh := c.statsStop
+	c.statsStop = nil
 	c.mu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
 	c.emitState()
 }
 
 func (c *Call) handleStateChanged(snap CallSnapshot) {
 	c.mu.Lock()
-	if len(c.dedup) > 0 {
+	if len(c.dedup) > 0 || len(c.rxTracks) > 0 {
 		activeSessions := make(map[string]struct{}, len(snap.Participants))
 		activeIDs := make(map[uint32]struct{}, len(snap.Participants))
 		for _, p := range snap.Participants {
@@ -803,13 +843,22 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 			}
 			activeIDs[p.ParticipantID] = struct{}{}
 		}
+		isActive := func(sid string, pid uint32) bool {
+			if sid != "" {
+				_, ok := activeSessions[sid]
+				return ok
+			}
+			_, ok := activeIDs[pid]
+			return ok
+		}
 		for k := range c.dedup {
-			if k.sessionID != "" {
-				if _, ok := activeSessions[k.sessionID]; !ok {
-					delete(c.dedup, k)
-				}
-			} else if _, ok := activeIDs[k.participantID]; !ok {
+			if !isActive(k.sessionID, k.participantID) {
 				delete(c.dedup, k)
+			}
+		}
+		for rxID, tr := range c.rxTracks {
+			if !isActive(tr.sessionID, tr.participantID) {
+				delete(c.rxTracks, rxID)
 			}
 		}
 	}
@@ -850,6 +899,9 @@ func (c *Call) handleRTP(raw []byte) {
 	if !ok {
 		return
 	}
+	if route.IsRTX || (route.TrackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED && route.TrackType != piccolopb.TrackType_TRACK_TYPE_AUDIO) {
+		return
+	}
 	var part *ParticipantView
 	var key dedupKey
 	var sessionID string
@@ -864,49 +916,84 @@ func (c *Call) handleRTP(raw []byte) {
 	} else {
 		key = dedupKey{participantID: route.ParticipantID, trackID: route.TrackID}
 	}
+	sourceEpoch := c.client.store.Epoch()
 
 	c.mu.Lock()
-	if sessionID != "" {
-		if _, muted := c.mutedParticipants[sessionID]; muted {
-			c.mu.Unlock()
-			return
-		}
-	}
 	d := c.dedup[key]
 	if d == nil {
 		d = &quicmedia.RTPSeqDedup{}
 		c.dedup[key] = d
 	}
 	allowed := d.Allow(seq)
-	var subs []audioSub
-	if allowed && !c.outputMuted && len(c.audioSubs) > 0 {
+	if !allowed {
+		c.mu.Unlock()
+		c.duplicatesDropped.Add(1)
+		return
+	}
+	if sessionID != "" {
+		if _, muted := c.mutedParticipants[sessionID]; muted {
+			c.mu.Unlock()
+			return
+		}
+	}
+	rxID := route.ReceiverID
+	if rxID == 0 {
+		rxID = route.TrackID
+	}
+	tr := c.rxTracks[rxID]
+	if tr == nil && len(c.rxTracks) < quicmedia.MaxStatsTracks {
+		tr = &callRxTrack{
+			trackID:       rxID,
+			sourceEpoch:   sourceEpoch,
+			sessionID:     sessionID,
+			participantID: route.ParticipantID,
+		}
+		c.rxTracks[rxID] = tr
+	}
+	if tr != nil {
+		tr.trackID = rxID
+		tr.sourceEpoch = sourceEpoch
+		if sessionID != "" {
+			tr.sessionID = sessionID
+		}
+		tr.participantID = route.ParticipantID
+		tr.packets++
+	}
+	var subs []subEntry[func(InboundAudioPacket)]
+	if !c.outputMuted && len(c.audioSubs) > 0 {
 		subs = slices.Clone(c.audioSubs)
 	}
 	c.mu.Unlock()
 
-	if !allowed {
-		c.duplicatesDropped.Add(1)
-		return
-	}
 	c.rxPackets.Add(1)
 	if len(subs) == 0 {
 		return
 	}
 	rawCopy := bytes.Clone(raw)
 	payloadCopy, _ := quicmedia.RTPPayload(rawCopy)
-	pkt := InboundAudioPacket{
-		Route:       route,
-		Participant: part,
-		SSRC:        ssrc,
-		Seq:         seq,
-		Timestamp:   ts,
-		PayloadType: pt,
-		Marker:      marker,
-		Payload:     payloadCopy,
-		Raw:         rawCopy,
-	}
-	for _, s := range subs {
-		s.fn(pkt)
+	for i, s := range subs {
+		pktRaw := rawCopy
+		pktPayload := payloadCopy
+		pktPart := part
+		if i > 0 {
+			pktRaw = bytes.Clone(raw)
+			pktPayload, _ = quicmedia.RTPPayload(pktRaw)
+			if part != nil {
+				cp := cloneParticipantView(*part)
+				pktPart = &cp
+			}
+		}
+		s.fn(InboundAudioPacket{
+			Route:       route,
+			Participant: pktPart,
+			SSRC:        ssrc,
+			Seq:         seq,
+			Timestamp:   ts,
+			PayloadType: pt,
+			Marker:      marker,
+			Payload:     pktPayload,
+			Raw:         pktRaw,
+		})
 	}
 }
 
@@ -1005,7 +1092,10 @@ func randomNonZeroSSRC() uint32 {
 }
 
 func classifyQuality(state ClientState, rtt time.Duration) ConnectionQuality {
-	if (state != StateAttached && state != StateHandover) || rtt <= 0 {
+	if state == StateReconnecting || state == StateHandover {
+		return QualityPoor
+	}
+	if state != StateAttached || rtt <= 0 {
 		return QualityUnknown
 	}
 	switch {

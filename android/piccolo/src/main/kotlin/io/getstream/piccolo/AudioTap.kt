@@ -53,4 +53,15 @@ class AudioLevels {
             outN = 0
         }
     }
+
+    internal fun reset() {
+        micRms = 0f
+        outRms = 0f
+        micBlocks = 0L
+        outBlocks = 0L
+        micAcc = 0.0
+        micN = 0
+        outAcc = 0.0
+        outN = 0
+    }
 }

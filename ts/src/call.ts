@@ -2,6 +2,7 @@ import type { PiccoloClient } from "./client.ts";
 import { PiccoloPeer, type PiccoloPeerConfig, type PublishAudioOptions } from "./peer.ts";
 import {
   ClientState,
+  TrackType,
   type AttachedInfo,
   type CallEvent,
   type CallGrants,
@@ -197,6 +198,8 @@ export class PiccoloAudioController {
   private _rxPackets = 0;
   private _levels: AudioLevels = { rx: 0, tx: 0 };
   private _stateCache: AudioState | undefined;
+  private lastStatsNotifyAt = 0;
+  private statsNotifyTimer?: ReturnType<typeof setTimeout>;
   private readonly mutedParticipants = new Set<string>();
   private readonly ssrcToSession = new Map<number, string>();
   private readonly _participantLevels = new Map<string, number>();
@@ -245,6 +248,12 @@ export class PiccoloAudioController {
     }
 
     this.unsubFrame = this.peer.onAudioFrame((frame) => {
+      if (
+        frame.route.isRtx ||
+        (frame.route.trackType !== TrackType.Unspecified && frame.route.trackType !== TrackType.Audio)
+      ) {
+        return;
+      }
       const sid = frame.participant?.sessionId;
       if (sid && this.mutedParticipants.has(sid)) {
         return;
@@ -255,8 +264,8 @@ export class PiccoloAudioController {
       }
       const s = this.adapter?.stats();
       this.peer.recordRxStats({
-        trackId: frame.route.trackId || 1,
-        sourceEpoch: 1,
+        trackId: frame.route.receiverId || frame.route.trackId || 1,
+        sourceEpoch: this.peer.generation || 1,
         playedMs: s?.playedMs || this._rxPackets * 20,
         concealedMs: 0,
         underruns: s?.underruns ?? 0,
@@ -265,12 +274,16 @@ export class PiccoloAudioController {
         packetsRecovered: 0,
       });
       this.adapter?.decode(frame);
+      this.scheduleStatsNotify();
       for (const fn of this.frameListeners) fn(frame);
     });
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
-      if (!g.canPublishAudio && (this._micEnabled || this._sourceEnabled)) {
-        this.stopLocalState();
+      if (!g.canPublishAudio) {
+        this._published = false;
+        if (this._micEnabled || this._sourceEnabled) {
+          this.stopLocalState();
+        }
       }
       this.invalidate();
     });
@@ -339,11 +352,7 @@ export class PiccoloAudioController {
   }
 
   get speakingParticipants(): readonly string[] {
-    const out: string[] = [];
-    for (const [sid, level] of this._participantLevels) {
-      if (level > 5) out.push(sid);
-    }
-    return out;
+    return this.state.speakingParticipants;
   }
 
   get rxPackets(): number {
@@ -520,7 +529,27 @@ export class PiccoloAudioController {
   }
 
   /** @internal */
+  pruneParticipants(activeSessions: ReadonlySet<string>): void {
+    let changed = false;
+    for (const sid of this._participantLevels.keys()) {
+      if (!activeSessions.has(sid)) {
+        this._participantLevels.delete(sid);
+        changed = true;
+      }
+    }
+    for (const [ssrc, sid] of this.ssrcToSession.entries()) {
+      if (!activeSessions.has(sid)) {
+        this.ssrcToSession.delete(ssrc);
+        changed = true;
+      }
+    }
+    if (changed) this.invalidate();
+  }
+
+  /** @internal */
   prepareJoin(): void {
+    this.clearStatsNotifyTimer();
+    this.lastStatsNotifyAt = 0;
     this._rxPackets = 0;
     this.ssrcToSession.clear();
     const changed = this._participantLevels.size > 0 || this._levels.rx !== 0 || this._levels.tx !== 0;
@@ -540,6 +569,7 @@ export class PiccoloAudioController {
 
   /** @internal */
   dispose(): void {
+    this.clearStatsNotifyTimer();
     this.stopLocalState();
     this.unsubAudioLevels?.();
     this.unsubAudioLevels = undefined;
@@ -555,12 +585,37 @@ export class PiccoloAudioController {
     this.adapter?.close();
   }
 
+  private scheduleStatsNotify(): void {
+    const now = Date.now();
+    if (this._rxPackets === 1 || now - this.lastStatsNotifyAt >= 250) {
+      this.clearStatsNotifyTimer();
+      this.lastStatsNotifyAt = now;
+      this.emitChange();
+      return;
+    }
+    if (this.statsNotifyTimer === undefined) {
+      this.statsNotifyTimer = setTimeout(() => {
+        this.statsNotifyTimer = undefined;
+        this.lastStatsNotifyAt = Date.now();
+        this.emitChange();
+      }, 250);
+    }
+  }
+
+  private clearStatsNotifyTimer(): void {
+    if (this.statsNotifyTimer !== undefined) {
+      clearTimeout(this.statsNotifyTimer);
+      this.statsNotifyTimer = undefined;
+    }
+  }
+
   private emitChange(): void {
     this._stateCache = undefined;
     this.onChange?.();
   }
 
   private stopLocalState(): boolean {
+    this.clearStatsNotifyTimer();
     this.adapter?.stopMic();
     this.adapter?.stopSource();
     this.adapter?.reset();
@@ -671,7 +726,12 @@ export class PiccoloCall {
       this.notifyState();
     });
 
-    this.unsubStateUpdated = this.peer.on("state_updated", () => {
+    this.unsubStateUpdated = this.peer.on("state_updated", (ev) => {
+      const active = new Set<string>();
+      for (const p of ev.snapshot.participants) {
+        if (p.sessionId) active.add(p.sessionId);
+      }
+      this.audio.pruneParticipants(active);
       this.notifyState();
     });
 
