@@ -113,7 +113,7 @@ pub struct ClientConfig {
     /// `0` means unlimited retries until `leave()` or terminal close code.
     pub max_retries: usize,
     /// Bounded overlap keeping the previous media-capable link alive during
-    /// same-session Resume handover. Default `150ms`, clamped `<= 500ms`; zero disables.
+    /// same-session Resume handover. Default `200ms`, clamped `<= 500ms`; zero disables.
     pub handover_overlap: Duration,
 }
 
@@ -139,7 +139,7 @@ impl ClientConfig {
             reconnect_backoff: Duration::from_millis(100),
             max_backoff: Duration::from_secs(5),
             max_retries: 0,
-            handover_overlap: Duration::from_millis(150),
+            handover_overlap: Duration::from_millis(200),
         }
     }
 }
@@ -1359,7 +1359,7 @@ impl ClientInner {
                         started_at: std::time::Instant::now(),
                         routes: old_routes,
                         new_rtp_seen: 0,
-                        bicast_left: 3,
+                        bicast_left: 8,
                         timer,
                     });
                 }

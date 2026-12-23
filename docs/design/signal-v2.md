@@ -46,6 +46,17 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 - **`CallStateStore`:** atomic multi-chunk commit (`chunk_index == 0` resets partial buffer; `MAX_PENDING_CHUNKS = 256`; `MAX_TRACKED_PARTICIPANTS = 10_000`). Backed by a sorted `Vec` (O(log N) lookup, O(1) ordered append) to avoid `BTreeMap` code size in `#![no_std]`. Omitting `tracks`/`metadata`/`pins` leaves stored values unchanged; empty wrappers clear them. Epoch change wipes state and re-sends declarative `Subscribe`.
 - **Make-before-break `Migrate`:** blocks downgrade from `wss://` or `host:port` to `ws://`; dials target with `generation + 1` within `deadline_ms`; rolls back to live `Attached` link on failure; on success installs new link, re-sends `Subscribe`, sends `Close(LEAVE)`, and drains the retired link within a shared 200 ms budget (cancelled promptly on `leave()`).
 - **`CloseCode` policy:** `Drain` / `CallFull` / `Unavailable` retry with exponential backoff; `ResumeExpired` / `Unauthorized` fetch a fresh token and cold `Join`; everything else (including `Unknown(_)`) is terminal.
+
+## Hitless Migration & Overlap
+
+Planned server-to-server moves (`Migrate`) run make-before-break with a bounded overlap window so voice calls continue with zero gaps:
+
+1. **Pre-warm target SFU:** Before emitting `Migrate`, the coordinator chooses target node(s) (matching client transport: `wss://.../signal/v2` for WSS, `host:port` for QUIC/TCP) and `StreamReplicator` pre-warms remote speaker forwarding on each target so media is ready in 0 inter-SFU RTTs upon `Attach`. On drain, subscribers are signaled before publishers (`15 ms` head start between waves).
+2. **Parallel `Attach(Resume, gen+1)`:** The incumbent link stays active while the client dials the target. Failures or timeouts roll back cleanly to the live incumbent link.
+3. **`200 ms` overlap & dedup:** Default overlap is `200 ms` (configurable, capped at `500 ms`; `0` disables).
+   - **Downlink:** Both SFUs forward RTP during the overlap; clients keep existing Opus decoders keyed by stable publisher `session_id` and deduplicate overlap packets.
+   - **Uplink:** Clients switch primary send to the new link immediately and bicast the first `8` packets (`~160 ms` at 20 ms Opus) to the draining link; the SFU deduplicates uplink RTP with a 12-byte 64-bit sliding bitmap (`RTPSeqDedup`).
+4. **Retire & fence:** After overlap expires (or earlier on `Close(REPLACED)`), the old link closes and the monotonic `generation` fence drops any stale frames. Abrupt crashes/drops fall back to Opus in-band FEC + PLC until `Resume` reattaches.
 - **Graceful `leave`:** optionally sends `QST1` `FINAL` on Flow 2, sends `Close(LEAVE)`, waits up to 200 ms for peer close, shuts down tasks, and invokes `on_closed` once.
 - **Bounded buffers:** steady-state `send_req` reuses `LinkTx::tx_buf` (shrunk above 8 KiB), `VarintFrameReader` shrinks above 16 KiB, and `CallStateStore` resets `pend_chunks` above 16 entries.
 
@@ -53,7 +64,7 @@ All signaling messages on every transport are the exact same proto3 `SfuRequest`
 
 | Artifact | `.a` on disk (`ios-arm64`) | gzipped | ARM64 `__TEXT,__text` | Exported symbols |
 |---|---:|---:|---:|---|
-| `ios/QuicAudioSignalCore.xcframework` | 229,112 B (223.7 KiB) | 101,264 B (98.9 KiB) | 115,840 B (113.1 KiB) | 46 (`_qa_signal_*` only) |
+| `ios/QuicAudioSignalCore.xcframework` | 228,832 B (223.5 KiB) | 102,319 B (99.9 KiB) | 117,600 B (114.8 KiB) | 46 (`_qa_signal_*` only) |
 | `ios/PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11 (`_qa_opus_*` only) |
 
 Production crash debuggability is kept intact: no `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code duplication and keep stack traces readable; ship stripped binaries with archived dSYMs for full symbolication at 0 shipped bytes.

@@ -233,13 +233,13 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
   // Old link must still be open during overlap!
   assert.equal(linkA.closed, false);
 
-  // Uplink bicast: first 3 go to BOTH links, 4th only to linkB.
+  // Uplink bicast: first 8 (~160ms @ 20ms) go to BOTH links, 9..10 only to linkB.
   await peer.publishAudio({ ssrc: 0xaaaa });
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 10; i++) {
     assert.equal(peer.sendAudioFrame(new Uint8Array([0x48, i])), true);
   }
-  assert.equal(linkA.sentRtp.length, 3);
-  assert.equal(linkB.sentRtp.length, 4);
+  assert.equal(linkA.sentRtp.length, 8);
+  assert.equal(linkB.sentRtp.length, 10);
 
   // Overlapping downlink: frame 3 on old linkA, dup frame 3 + frames 4,5 on new linkB.
   linkA.onRTP?.(makeOpusRtp(3, 0x1111));

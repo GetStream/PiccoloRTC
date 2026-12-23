@@ -60,7 +60,7 @@ export interface PiccoloClientConfig {
   reconnectBackoffMs?: number;
   maxBackoffMs?: number;
   maxRetries?: number;
-  /** Bounded overlap keeping the previous media-capable link open during same-session handover (default 150ms, 0 disables, max 500ms). */
+  /** Bounded overlap keeping the previous media-capable link open during same-session handover (default 200ms, 0 disables, max 500ms). */
   handoverOverlapMs?: number;
 }
 
@@ -71,11 +71,11 @@ const DEFAULT_MIGRATE_DEADLINE_MS = 10_000;
 const MAX_MIGRATE_DEADLINE_MS = 30_000;
 const MIGRATE_RETRY_BASE_MS = 150;
 const MIGRATE_RETRY_MAX_MS = 1_200;
-const DEFAULT_HANDOVER_OVERLAP_MS = 150;
+const DEFAULT_HANDOVER_OVERLAP_MS = 200;
 const MAX_HANDOVER_OVERLAP_MS = 500;
 const MIN_HANDOVER_OVERLAP_GRACE_MS = 40;
 const HANDOVER_OVERLAP_NEW_RTP = 3;
-const HANDOVER_UPLINK_BICAST = 3;
+const HANDOVER_UPLINK_BICAST = 8;
 
 const textEncoder = new TextEncoder();
 

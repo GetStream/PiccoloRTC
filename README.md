@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0" /></a>
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/QuicAudioSignalCore-221.9%20KiB-blue" alt="QuicAudioSignalCore 221.9 KiB" />
+  <img src="https://img.shields.io/badge/QuicAudioSignalCore-223.5%20KiB-blue" alt="QuicAudioSignalCore 223.5 KiB" />
   <img src="https://img.shields.io/badge/PiccoloOpusCore-345.2%20KiB-blue" alt="PiccoloOpusCore 345.2 KiB" />
 </p>
 
@@ -20,7 +20,7 @@ It exists because a voice call does not need all of WebRTC. A client that only e
 
 ## Highlights
 
-- **Tiny.** The iOS signaling core is a 221.9 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
+- **Tiny.** The iOS signaling core is a 223.5 KiB static library and the Opus codec is 345.2 KiB ([measured sizes](#binary-size)). The core is `#![no_std]` + `alloc` with a hand-coded proto3 codec.
 - **1-RTT join and resume.** One `Attach` message carries the join (or resume) and the subscription set, so there is no offer/answer exchange.
 - **One connection for everything.** Signaling and media share a single QUIC connection: a reliable stream for control, datagrams for media.
 - **Fallback that still carries audio.** If UDP is blocked, the client falls back to TLS/TCP, then WSS, and tunnels media over that same connection.
@@ -68,6 +68,22 @@ Reliable `CustomEvent` messages carry a 1 to 64 byte UTF-8 `name` and up to 256 
 The client is a 6-state machine: `Idle` → `Connecting` → `Attached` ↔ `Handover` → `Reconnecting` → `Closed`. Reconnect behavior follows the close code alone: `Drain`, `CallFull`, and `Unavailable` retry with backoff, `ResumeExpired` and `Unauthorized` fetch a fresh token and rejoin, and everything else is terminal.
 
 The full protocol contract is in [docs/design/signal-v2.md](docs/design/signal-v2.md).
+
+## How migration works
+
+When a server needs to drain or rebalance, clients move between SFU nodes without dropping audio:
+
+```text
+1. Pre-warm new SFU   ──►  remote speakers already replicated before client moves
+2. Connect in parallel ──►  client keeps old link live while dialing new SFU (gen + 1)
+3. 200 ms overlap     ──►  both links briefly carry audio; duplicates are dropped
+4. Close old link     ──►  old SFU shuts down cleanly with Close(REPLACED)
+```
+
+- **Listening (downlink):** The SFU replicates remote speakers onto the target node *before* sending `Migrate`. Remote speakers never double-publish.
+- **Speaking (uplink):** Listeners move first. When a speaker moves, it switches primary send to the new SFU immediately and sends a short 8-packet (~160 ms) tail to the old SFU so remote listeners stay continuous; the SFU drops overlap duplicates with `RTPSeqDedup`.
+- **No glitches:** Clients keep the same Opus decoder and jitter buffer alive across the switch and drop duplicate packets by sequence/timestamp.
+- **If a link dies suddenly:** A crashed SFU or hard network drop cannot overlap, so Opus in-band FEC and PLC bridge the gap until `Resume` reattaches.
 
 ## Quick start
 
@@ -285,7 +301,7 @@ Measured on the `ios-arm64` slices checked into this repo. These are static arch
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols |
 |---|---:|---:|---:|---|
-| `QuicAudioSignalCore.xcframework` | 227,216 B (221.9 KiB) | 101,575 B (99.2 KiB) | 116,868 B (114.1 KiB) | 46, all `_qa_signal_*` |
+| `QuicAudioSignalCore.xcframework` | 228,832 B (223.5 KiB) | 102,319 B (99.9 KiB) | 117,600 B (114.8 KiB) | 46, all `_qa_signal_*` |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` |
 
 Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.
@@ -306,12 +322,11 @@ Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. C
 | `ios/PiccoloTransportBridge` | Objective-C TLS verification bridge and lock-free audio ring. |
 | `ios/PiccoloRTCTests` | XCTest suite. |
 | `ts/` | Zero-dependency TypeScript client and peer (`@getstream/piccolo`) for Node.js and browsers. |
-| `examples/showcase/` | Dual micro-SFU (Go), iOS SwiftUI app, and zero-build web showcase (`examples/showcase/web`). |
+| `examples/showcase/` | 3-node micro-SFU (Go), iOS SwiftUI Call Room, and zero-build Web Studio (`examples/showcase/web`). |
 | `ios/QuicAudioSignalCore.xcframework` | Prebuilt signaling core (device arm64, simulator arm64). |
 | `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | C wrapper (`qa_opus.h`) over libopus and its prebuilt XCFramework. |
 | `tests/c` | Sanitizer harness for the C ABI. |
 | `tools/` | XCFramework build scripts and test runners. |
-| `examples/showcase` | Dual micro-SFU (Go SDK + `gopus`) with live migration, moderation, permissions, QST1 stats, and SwiftUI iOS client. |
 | `docs/design/signal-v2.md` | Protocol contract and lifecycle invariants. |
 
 ## Build and test

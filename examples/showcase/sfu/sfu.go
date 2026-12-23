@@ -43,8 +43,6 @@ type vtFrame interface {
 	MarshalToSizedBufferVT([]byte) (int, error)
 }
 
-// Hub coordinates shared call state, media forwarding, migrations, moderation,
-// permissions, custom events, and telemetry across N micro-SFU nodes.
 type Hub struct {
 	callCID       string
 	startedAtUnix uint32
@@ -84,7 +82,7 @@ type SFUNode struct {
 	epoch            uint32
 	hub              *Hub
 	ln               *nodeListener
-	replicatedTracks map[string]uint32 // guarded by hub.mu
+	replicatedTracks map[string]uint32
 }
 
 func (n *SFUNode) ID() string     { return n.id }
@@ -181,8 +179,7 @@ func NewHub(callCID, addrA, addrB string, ca *devCA, extraAddrs ...string) (*Hub
 			return nil, err
 		}
 		node.ln = ln
-		h.nodes[id] = node
-		h.nodeOrder = append(h.nodeOrder, id)
+		h.nodes[id], h.nodeOrder = node, append(h.nodeOrder, id)
 	}
 	h.wg.Add(1)
 	go h.telemetryLoop()
@@ -255,7 +252,7 @@ func (h *Hub) applyAttachUpdatesLocked(sess *Session, att *piccolopb.Attach, for
 		}
 	}
 	if att.Subscribe != nil {
-		sess.explicitSubs = cloneTrackSubscriptions(att.Subscribe.Subscriptions)
+		sess.explicitSubs = cloneSubs(att.Subscribe.Subscriptions)
 	}
 	if changed {
 		h.version++
@@ -274,10 +271,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 		userID = fmt.Sprintf("guest-%d", h.nextSessionSeq)
 	}
 	if name == "" {
-		name = userID
-		if userID == "aria" {
-			name = "Aria (Go SDK)"
-		}
+		name = cmp.Or(map[string]string{"aria": "Aria (Go SDK)"}[userID], userID)
 	}
 	if len(roles) == 0 {
 		roles = []string{"participant"}
@@ -310,7 +304,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 	}
 	h.mu.Unlock()
 	h.wakeTelemetry()
-	slog.Info("join", "node", node.id, "transport", ac.transport, "session", sess.sessionID, "user", sess.userID, "pid", sess.participantID, "gen", att.Generation)
+	slog.Info("join", "node", node.id, "transport", ac.transport, "session", sess.sessionID, "user", sess.userID, "gen", att.Generation)
 	return sess, piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED
 }
 
@@ -333,8 +327,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach,
 		return nil, piccolopb.CloseCode_CLOSE_CODE_STALE_GENERATION
 	}
 
-	oldConn := sess.conn
-	prevDrain, prevTimer := sess.drainingConn, sess.drainingTimer
+	oldConn, prevDrain, prevTimer := sess.conn, sess.drainingConn, sess.drainingTimer
 	sess.drainingConn, sess.drainingTimer = nil, nil
 	useOverlap := oldConn != nil && oldConn != ac && oldConn.mc != nil && ac.mc != nil
 	if useOverlap {
@@ -378,7 +371,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach,
 	}
 	h.migrationsCompleted.Add(1)
 	h.wakeTelemetry()
-	slog.Info("resume", "node", node.id, "transport", ac.transport, "session", sess.sessionID, "user", sess.userID, "gen", att.Generation, "overlap", useOverlap)
+	slog.Info("resume", "node", node.id, "transport", ac.transport, "session", sess.sessionID, "gen", att.Generation, "overlap", useOverlap)
 	return sess, piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED
 }
 
@@ -392,10 +385,8 @@ func (h *Hub) finishAttachLocked(node *SFUNode, ac *activeConn, sess *Session, g
 		ResumeTtlSeconds: resumeTTLSeconds, SelfParticipantId: sess.participantID,
 		Epoch: node.epoch, StartedAtUnix: h.startedAtUnix,
 		SessionUpdate: &piccolopb.SessionUpdate{
-			Grants:         &piccolopb.CallGrants{CanPublishAudio: sess.canPublishAudio},
-			PublishOptions: mutedPublishOpts(sess.muted), RemoteMutes: remoteMutes,
-			InboundTracks: inboundSnap, ResumeToken: slices.Clone(sess.resumeToken),
-			ResumeTtlSeconds: resumeTTLSeconds,
+			Grants: &piccolopb.CallGrants{CanPublishAudio: sess.canPublishAudio}, PublishOptions: mutedPublishOpts(sess.muted),
+			RemoteMutes: remoteMutes, InboundTracks: inboundSnap, ResumeToken: slices.Clone(sess.resumeToken), ResumeTtlSeconds: resumeTTLSeconds,
 		},
 	})
 	if sendSnap {
@@ -449,7 +440,7 @@ func (h *Hub) handleSubscribe(sess *Session, ac *activeConn, sub *piccolopb.Subs
 	if sess.closed || sess.conn != ac {
 		return
 	}
-	sess.explicitSubs = cloneTrackSubscriptions(sub.Subscriptions)
+	sess.explicitSubs = cloneSubs(sub.Subscriptions)
 	snap, _ := h.reconcileInboundLocked(sess)
 	ac.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{InboundTracks: snap})
 }
@@ -461,15 +452,12 @@ func (h *Hub) handleCustomEvent(sender *Session, ev piccolo.CustomEvent, reliabl
 	if reliable && ev.Name == "permission.request" {
 		reason := "Requesting microphone access"
 		var payload struct{ Reason string }
-		if len(ev.Data) > 0 && json.Unmarshal(ev.Data, &payload) == nil && strings.TrimSpace(payload.Reason) != "" {
+		if json.Unmarshal(ev.Data, &payload) == nil && strings.TrimSpace(payload.Reason) != "" {
 			reason = strings.TrimSpace(payload.Reason)
 		}
 		h.mu.Lock()
 		if !sender.closed {
-			req := &PendingPermission{
-				sender.sessionID, sender.participantID, sender.userID, sender.name, reason,
-				time.Now().UTC().Format(time.RFC3339),
-			}
+			req := &PendingPermission{sender.sessionID, sender.participantID, sender.userID, sender.name, reason, time.Now().UTC().Format(time.RFC3339)}
 			h.pendingPermissions[sender.sessionID] = req
 			b, _ := json.Marshal(req)
 			h.broadcastReliableEventLocked("permission.requested", b, "")
@@ -508,7 +496,6 @@ func (h *Hub) handleLeave(sess *Session, ac *activeConn) {
 		h.removeSessionLocked(sess)
 	}
 	h.mu.Unlock()
-	slog.Info("leave", "session", sess.sessionID, "user", sess.userID)
 }
 
 func (h *Hub) detachConn(sess *Session, ac *activeConn) {
@@ -544,8 +531,7 @@ func (h *Hub) removeSessionLocked(sess *Session) {
 	delete(h.pendingPermissions, sess.sessionID)
 	pinsChanged := false
 	if idx := slices.Index(h.pins, sess.participantID); idx >= 0 {
-		h.pins = slices.Delete(h.pins, idx, idx+1)
-		pinsChanged = true
+		h.pins, pinsChanged = slices.Delete(h.pins, idx, idx+1), true
 	}
 	h.version++
 	h.broadcastDeltaLocked(h.version, nil, []uint32{sess.participantID}, pinsChanged, sess.sessionID)
@@ -558,9 +544,7 @@ func (h *Hub) filterTracksLocked(sess *Session, tracks []*piccolopb.Track) (acce
 			continue
 		}
 		if isAudioTrack(tr) && !sess.canPublishAudio {
-			remoteMutes = append(remoteMutes, &piccolopb.RemoteMute{
-				TrackId: tr.TrackId, Reason: piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED,
-			})
+			remoteMutes = append(remoteMutes, &piccolopb.RemoteMute{TrackId: tr.TrackId, Reason: piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED})
 			continue
 		}
 		cp := proto.Clone(tr).(*piccolopb.Track)
@@ -573,23 +557,22 @@ func (h *Hub) filterTracksLocked(sess *Session, tracks []*piccolopb.Track) (acce
 }
 
 func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot, delta *piccolopb.InboundTracks) {
-	type trackKey struct{ pid, tid uint32 }
-	type trackBinding struct {
+	type key struct{ pid, tid uint32 }
+	type binding struct {
 		ssrc, rtx uint32
 		paused    bool
 	}
-	desired := make(map[trackKey]trackBinding)
+	desired := make(map[key]binding)
 	add := func(pub *Session, tr *piccolopb.Track) {
 		ssrc, rtx := trackSSRC(pub, tr)
-		desired[trackKey{pub.participantID, tr.TrackId}] = trackBinding{ssrc, rtx, tr.Paused}
+		desired[key{pub.participantID, tr.TrackId}] = binding{ssrc, rtx, tr.Paused}
 	}
 	for _, pub := range h.sessions {
-		if pub.closed || pub.sessionID == sub.sessionID {
-			continue
-		}
-		for _, tr := range pub.tracks {
-			if tr != nil && tr.TrackId != 0 && isAudioTrack(tr) {
-				add(pub, tr)
+		if !pub.closed && pub.sessionID != sub.sessionID {
+			for _, tr := range pub.tracks {
+				if tr != nil && tr.TrackId != 0 && isAudioTrack(tr) {
+					add(pub, tr)
+				}
 			}
 		}
 	}
@@ -623,42 +606,39 @@ func (h *Hub) reconcileInboundLocked(sub *Session) (snapshot, delta *piccolopb.I
 		}
 	}
 
-	existing := make(map[trackKey]*piccolopb.InboundTrack, len(sub.inbound))
+	existing := make(map[key]*piccolopb.InboundTrack, len(sub.inbound))
 	var removed []uint32
-	var upsertedTracks []*piccolopb.InboundTrack
+	var upserted []*piccolopb.InboundTrack
 	for rid, it := range sub.inbound {
-		key := trackKey{it.ParticipantId, it.TrackId}
-		if _, ok := desired[key]; !ok {
+		k := key{it.ParticipantId, it.TrackId}
+		if _, ok := desired[k]; !ok {
 			removed = append(removed, rid)
 			delete(sub.inbound, rid)
 		} else {
-			existing[key] = it
+			existing[k] = it
 		}
 	}
-	for key, b := range desired {
-		if it := existing[key]; it != nil {
+	for k, b := range desired {
+		if it := existing[k]; it != nil {
 			if it.Ssrc != b.ssrc || it.RtxSsrc != b.rtx || it.Paused != b.paused {
 				it.Ssrc, it.RtxSsrc, it.Paused = b.ssrc, b.rtx, b.paused
-				upsertedTracks = append(upsertedTracks, proto.Clone(it).(*piccolopb.InboundTrack))
+				upserted = append(upserted, proto.Clone(it).(*piccolopb.InboundTrack))
 			}
 			continue
 		}
 		sub.nextReceiverID++
-		it := &piccolopb.InboundTrack{
-			ReceiverId: sub.nextReceiverID, ParticipantId: key.pid, TrackId: key.tid,
-			Paused: b.paused, Ssrc: b.ssrc, RtxSsrc: b.rtx,
-		}
+		it := &piccolopb.InboundTrack{ReceiverId: sub.nextReceiverID, ParticipantId: k.pid, TrackId: k.tid, Paused: b.paused, Ssrc: b.ssrc, RtxSsrc: b.rtx}
 		sub.inbound[it.ReceiverId] = it
-		upsertedTracks = append(upsertedTracks, proto.Clone(it).(*piccolopb.InboundTrack))
+		upserted = append(upserted, proto.Clone(it).(*piccolopb.InboundTrack))
 	}
 	all := make([]*piccolopb.InboundTrack, 0, len(sub.inbound))
 	for _, it := range sub.inbound {
 		all = append(all, proto.Clone(it).(*piccolopb.InboundTrack))
 	}
 	slices.SortFunc(all, func(a, b *piccolopb.InboundTrack) int { return cmp.Compare(a.ReceiverId, b.ReceiverId) })
-	if len(upsertedTracks) > 0 || len(removed) > 0 {
+	if len(upserted) > 0 || len(removed) > 0 {
 		slices.Sort(removed)
-		delta = &piccolopb.InboundTracks{Tracks: upsertedTracks, RemovedReceiverIds: removed}
+		delta = &piccolopb.InboundTracks{Tracks: upserted, RemovedReceiverIds: removed}
 	}
 	return &piccolopb.InboundTracks{IsSnapshot: true, Tracks: all}, delta
 }
@@ -680,10 +660,8 @@ func (h *Hub) buildParticipantProtoLocked(s *Session) *piccolopb.Participant {
 	}
 	return &piccolopb.Participant{
 		ParticipantId: s.participantID, Backstage: s.backstage, UserId: s.userID, SessionId: s.sessionID,
-		Tracks: &piccolopb.TrackList{Tracks: tracks},
-		Metadata: &piccolopb.ParticipantMetadata{
-			Name: s.name, Roles: slices.Clone(s.roles), Custom: slices.Clone(s.custom), JoinedAtOffsetSeconds: s.joinedAtOffset,
-		},
+		Tracks:   &piccolopb.TrackList{Tracks: tracks},
+		Metadata: &piccolopb.ParticipantMetadata{Name: s.name, Roles: slices.Clone(s.roles), Custom: slices.Clone(s.custom), JoinedAtOffsetSeconds: s.joinedAtOffset},
 	}
 }
 
@@ -745,12 +723,12 @@ func (h *Hub) sendMigrateToNode(sessionID, targetNodeID, transport, leaseID stri
 		}
 		return "", fmt.Errorf("session %q or target %q unavailable", sessionID, targetNodeID)
 	}
-	effTransport := transport
-	if effTransport == "" || effTransport == "auto" {
-		effTransport = sess.transport
+	eff := transport
+	if eff == "" || eff == "auto" {
+		eff = sess.transport
 	}
 	targetURL := node.Addr()
-	if effTransport == "wss" {
+	if eff == "wss" {
 		targetURL = node.WSSURL()
 	}
 	conn, tok := sess.conn, h.issueResumeToken(sessionID)
@@ -761,11 +739,9 @@ func (h *Hub) sendMigrateToNode(sessionID, targetNodeID, transport, leaseID stri
 	hint := h.migrateHint
 	h.migrateHintMu.RUnlock()
 	if hint != nil {
-		hint(sessionID, effTransport)
+		hint(sessionID, eff)
 	}
-	if !conn.sendEvent(piccolo.FrameMigrate, &piccolopb.Migrate{
-		Url: targetURL, ResumeToken: tok, DeadlineMs: 10000, Reason: piccolopb.GoAwayReason_GO_AWAY_REASON_REBALANCE,
-	}) {
+	if !conn.sendEvent(piccolo.FrameMigrate, &piccolopb.Migrate{Url: targetURL, ResumeToken: tok, DeadlineMs: 10000, Reason: piccolopb.GoAwayReason_GO_AWAY_REASON_REBALANCE}) {
 		if abortOnErr && coord != nil && leaseID != "" {
 			coord.AbortMigration(leaseID)
 		}
@@ -954,10 +930,7 @@ func (h *Hub) HandlePermission(sessionID, action string) error {
 			sess.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{Grants: &piccolopb.CallGrants{CanPublishAudio: true}})
 		}
 	}
-	b, _ := json.Marshal(map[string]any{
-		"session_id": sess.sessionID, "participant_id": sess.participantID,
-		"user_id": sess.userID, "name": sess.name, "can_publish_audio": sess.canPublishAudio,
-	})
+	b, _ := json.Marshal(map[string]any{"session_id": sess.sessionID, "participant_id": sess.participantID, "user_id": sess.userID, "name": sess.name, "can_publish_audio": sess.canPublishAudio})
 	h.broadcastReliableEventLocked(evName, b, "")
 	h.mu.Unlock()
 	return nil
@@ -990,16 +963,16 @@ func (h *Hub) issueResumeToken(sessionID string) []byte {
 }
 
 func (h *Hub) verifyResumeToken(tok []byte) (string, bool) {
-	parts := strings.Split(string(tok), "|")
-	if len(parts) != 4 {
+	p := strings.Split(string(tok), "|")
+	if len(p) != 4 {
 		return "", false
 	}
-	sig, err := hex.DecodeString(parts[3])
-	exp, err2 := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || err2 != nil || time.Now().Unix() > exp || !hmac.Equal(sig, h.signResume(parts[0]+"|"+parts[1]+"|"+parts[2])) {
+	sig, err := hex.DecodeString(p[3])
+	exp, err2 := strconv.ParseInt(p[1], 10, 64)
+	if err != nil || err2 != nil || time.Now().Unix() > exp || !hmac.Equal(sig, h.signResume(p[0]+"|"+p[1]+"|"+p[2])) {
 		return "", false
 	}
-	return parts[0], true
+	return p[0], true
 }
 
 func parseJoinIdentity(token []byte) (userID, name string, roles []string, custom []byte) {
@@ -1043,11 +1016,8 @@ func sanitizeID(s string) string {
 	return cmp.Or(b.String(), "user")
 }
 
-func cloneTrackSubscriptions(subs []*piccolopb.TrackSubscription) []*piccolopb.TrackSubscription {
-	if len(subs) == 0 {
-		return nil
-	}
-	out := make([]*piccolopb.TrackSubscription, 0, len(subs))
+func cloneSubs(subs []*piccolopb.TrackSubscription) []*piccolopb.TrackSubscription {
+	var out []*piccolopb.TrackSubscription
 	for _, s := range subs {
 		if s != nil {
 			out = append(out, proto.Clone(s).(*piccolopb.TrackSubscription))

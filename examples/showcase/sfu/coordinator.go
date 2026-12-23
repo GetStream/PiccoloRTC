@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	handoverOverlapDuration = 150 * time.Millisecond
+	handoverOverlapDuration = 200 * time.Millisecond
 	defaultLeaseTTL         = 30 * time.Second
 )
 

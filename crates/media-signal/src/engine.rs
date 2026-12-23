@@ -59,7 +59,7 @@ const MAX_INBOUND_TUNNELED: usize = 64;
 const MAX_HANDOVER_OVERLAP_MS: u64 = 500;
 const MIN_HANDOVER_OVERLAP_MS: u64 = 40;
 const HANDOVER_OVERLAP_NEW_RTP: u8 = 3;
-const HANDOVER_UPLINK_BICAST: u8 = 3;
+const HANDOVER_UPLINK_BICAST: u8 = 8;
 
 /// Transport selection mode for [`SignalEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4401,7 +4401,7 @@ mod tests {
             .iter()
             .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
 
-        // Uplink bicast: first 3 RTP packets hit both c_id and p_id; 4th hits only c_id.
+        // Uplink bicast: first 8 RTP packets (~160ms @ 20ms) hit both c_id and p_id; 9..10 hit only c_id.
         let make_rtp = |seq: u16, ssrc: u32| -> Vec<u8> {
             let mut b = vec![0u8; 22];
             b[0] = 0x80;
@@ -4411,7 +4411,7 @@ mod tests {
             b[8..12].copy_from_slice(&ssrc.to_be_bytes());
             b
         };
-        for seq in 1u16..=4 {
+        for seq in 1u16..=10 {
             assert!(eng.send_rtp(&make_rtp(seq, 0xAAAA)));
         }
         let dgs: Vec<u32> = eng
@@ -4422,8 +4422,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(dgs.iter().filter(|&&id| id == p_id).count(), 3);
-        assert_eq!(dgs.iter().filter(|&&id| id == c_id).count(), 4);
+        assert_eq!(dgs.iter().filter(|&&id| id == p_id).count(), 8);
+        assert_eq!(dgs.iter().filter(|&&id| id == c_id).count(), 10);
 
         // Downlink overlap: old SSRC 0x1111 on p_id resolves via draining routes!
         let mut dg_old = vec![FLOW_RTP as u8];
