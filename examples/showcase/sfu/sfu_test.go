@@ -335,10 +335,17 @@ func TestShowcaseCAAndStatusAndAriaAudio(t *testing.T) {
 	})
 
 	// Decode an actual forwarded RTP packet from Aria with gopus to verify real audio.
+	// Over QUIC, Aria sends RFC 2198 RED (PT 63) by default; unwrap the primary Opus frame.
 	pkt := alice.lastRTPPacket()
 	payload, ok := quicmedia.RTPPayload(pkt)
 	if !ok || len(payload) == 0 {
 		t.Fatalf("invalid RTP payload from Aria: len=%d", len(pkt))
+	}
+	if pkt[1]&0x7f == quicmedia.REDPayloadType {
+		payload = quicmedia.REDPrimaryPayload(payload)
+		if len(payload) == 0 {
+			t.Fatalf("invalid RED primary payload from Aria: len=%d", len(pkt))
+		}
 	}
 	dec, err := gopus.NewDecoder(gopus.DefaultDecoderConfig(audioSampleRate, audioChannels))
 	if err != nil {

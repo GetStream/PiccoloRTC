@@ -11,9 +11,20 @@ import {
   type AudioSource,
   type PiccoloCallState,
 } from "../src/call.ts";
-import { encodeEvent } from "../src/proto.ts";
+import { decodeRequest, encodeEvent } from "../src/proto.ts";
 import { decodeStatsReport } from "../src/qst1.ts";
-import { encodeRtpPacket } from "../src/rtp.ts";
+import {
+  encodeNackCompound,
+  encodeRtpPacket,
+  packRedPacket,
+  packRtxPacket,
+  parseNacks,
+  parseRtpPacket,
+  RED_PAYLOAD_TYPE,
+  RTX_PAYLOAD_TYPE,
+  unpackRedPacket,
+  unwrapRtxPacket,
+} from "../src/rtp.ts";
 import { WebSocketConnector, type WebSocketLike } from "../src/transports/websocket.ts";
 import {
   CodecId,
@@ -1236,5 +1247,217 @@ describe("PiccoloCall", () => {
     assert.equal(internal.processorNode, undefined);
 
     adapter.close();
+  });
+
+  it("enables RED PT 63 and distinct-SSRC RTX PT 97 by default, supports opt-out, skips RED on WS, and answers NACK with RTX", async () => {
+    class QuicFakeLink extends FakeLink {
+      override readonly transport = TransportKind.Quic;
+      override readonly usesDatagrams = true;
+      sentRTCP: Uint8Array[] = [];
+      override sendRTCP(packet: Uint8Array): boolean {
+        this.sentRTCP.push(packet);
+        return true;
+      }
+    }
+
+    // 1. Default ON over WebTransport/QUIC: advertises PT 63 + PT 97 + distinct rtxSsrc, packs RED on frame 2+, answers NACK with RTX.
+    const qLink = new QuicFakeLink();
+    const qAudio = new MockAudioAdapter();
+    const qCall = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:red-rtx-on",
+      connector: { connect: async () => qLink },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: qAudio },
+    });
+    await qCall.join();
+    await qCall.audio.setMic(true);
+    const pubReq = qLink.sentFrames.map((f) => decodeRequest(f)).find((r) => r.type === "publish");
+    assert.ok(pubReq && pubReq.type === "publish");
+    const tr = pubReq.tracks[0]!;
+    assert.equal(tr.encodings[0]!.redPayloadType, RED_PAYLOAD_TYPE);
+    assert.equal(tr.encodings[0]!.rtxPayloadType, RTX_PAYLOAD_TYPE);
+    const primarySsrc = tr.layers[0]!.ssrc;
+    const rtxSsrc = tr.layers[0]!.rtxSsrc!;
+    assert.ok(rtxSsrc !== 0 && rtxSsrc !== primarySsrc);
+
+    qAudio.pushTestOpus(new Uint8Array([1, 2, 3]));
+    qAudio.pushTestOpus(new Uint8Array([4, 5, 6]));
+    assert.equal(qLink.sentRTP.length, 2);
+    assert.equal(parseRtpPacket(qLink.sentRTP[0]!).payloadType, 111);
+    const redPkt = parseRtpPacket(qLink.sentRTP[1]!);
+    assert.equal(redPkt.payloadType, RED_PAYLOAD_TYPE);
+    const blocks = unpackRedPacket(qLink.sentRTP[1]!, 111);
+    assert.ok(blocks && blocks.length === 2);
+    assert.deepEqual(blocks[0]!.payload, new Uint8Array([1, 2, 3]));
+    assert.deepEqual(blocks[1]!.payload, new Uint8Array([4, 5, 6]));
+
+    // Answer inbound RTCP NACK for primary seq 1 with RFC 4588 RTX on rtxSsrc (PT 97).
+    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1]));
+    assert.equal(qLink.sentRTP.length, 3);
+    const rtxOut = parseRtpPacket(qLink.sentRTP[2]!);
+    assert.equal(rtxOut.payloadType, RTX_PAYLOAD_TYPE);
+    assert.equal(rtxOut.ssrc, rtxSsrc);
+    const unwrapped = unwrapRtxPacket(qLink.sentRTP[2]!, primarySsrc, 111);
+    assert.ok(unwrapped);
+    assert.equal(unwrapped.origSeq, 1);
+    assert.deepEqual(unwrapped.payload, new Uint8Array([1, 2, 3]));
+    qCall.close();
+
+    // 2. WebSocket fallback skips RED even when red=true, and opt-out disables advertisement.
+    const wsLink = new FakeLink();
+    const wsAudio = new MockAudioAdapter();
+    const wsCall = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:red-ws",
+      connector: { connect: async () => wsLink },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: wsAudio, red: true, rtx: false },
+    });
+    await wsCall.join();
+    await wsCall.audio.setMic(true);
+    const wsPub = wsLink.sentFrames.map((f) => decodeRequest(f)).find((r) => r.type === "publish");
+    assert.ok(wsPub && wsPub.type === "publish");
+    assert.equal(wsPub.tracks[0]!.encodings[0]!.redPayloadType, 63);
+    assert.equal(wsPub.tracks[0]!.encodings[0]!.rtxPayloadType ?? 0, 0);
+    assert.equal(wsPub.tracks[0]!.layers[0]!.rtxSsrc ?? 0, 0);
+    wsAudio.pushTestOpus(new Uint8Array([10, 11]));
+    wsAudio.pushTestOpus(new Uint8Array([12, 13]));
+    assert.equal(parseRtpPacket(wsLink.sentRTP[0]!).payloadType, 111);
+    assert.equal(parseRtpPacket(wsLink.sentRTP[1]!).payloadType, 111);
+    wsCall.close();
+  });
+
+  it("handles inbound RTX and RED out of the box when listener-only or red/rtx disabled, without duplicate SSRC entries", async () => {
+    class QuicFakeLink extends FakeLink {
+      override readonly transport = TransportKind.Quic;
+      override readonly usesDatagrams = true;
+      sentRTCP: Uint8Array[] = [];
+      override sendRTCP(packet: Uint8Array): boolean {
+        this.sentRTCP.push(packet);
+        return true;
+      }
+    }
+
+    const link = new QuicFakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:rx-recovery",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio, red: false, rtx: false },
+    });
+    const received: Array<{ seq: number; ssrc: number; payload: Uint8Array }> = [];
+    call.audio.onFrame((f) => {
+      received.push({ seq: f.packet.sequenceNumber, ssrc: f.packet.ssrc, payload: f.packet.payload });
+    });
+    await call.join();
+
+    const primarySsrc = 0x1122_3344;
+    const rtxSsrc = 0x1122_3345;
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 2,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 1, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            {
+              participantId: 1,
+              backstage: false,
+              userId: "aria",
+              sessionId: "aria-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [
+                    {
+                      codec: CodecId.Opus,
+                      payloadType: 96,
+                      redPayloadType: RED_PAYLOAD_TYPE,
+                      rtxPayloadType: RTX_PAYLOAD_TYPE,
+                      clockRate: 48_000,
+                      channels: 1,
+                    },
+                  ],
+                  layers: [{ ssrc: primarySsrc, rtxSsrc }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    link.onFrame?.(
+      encodeEvent({
+        type: "session_update",
+        sessionUpdate: {
+          remoteMutes: [],
+          inboundTracks: {
+            isSnapshot: true,
+            tracks: [
+              { receiverId: 10, participantId: 1, trackId: 1, paused: false, ssrc: primarySsrc, rtxSsrc },
+            ],
+            removedReceiverIds: [],
+          },
+        },
+      }),
+    );
+
+    // Deliver seq 1, skip seq 2, deliver seq 3 -> triggers NACK for primary seq 2.
+    link.onRTP?.(encodeRtpPacket({ payloadType: 96, sequenceNumber: 1, timestamp: 960, ssrc: primarySsrc, payload: new Uint8Array([1]) }));
+    link.onRTP?.(encodeRtpPacket({ payloadType: 96, sequenceNumber: 3, timestamp: 2880, ssrc: primarySsrc, payload: new Uint8Array([3]) }));
+    assert.equal(link.sentRTCP.length, 1);
+    assert.deepEqual(parseNacks(link.sentRTCP[0]!), [{ mediaSsrc: primarySsrc, seq: 2 }]);
+
+    // Deliver RTX recovering seq 2; duplicate RTX for seq 2 must be dropped.
+    const rtx2 = packRtxPacket({ rtxPt: RTX_PAYLOAD_TYPE, rtxSeq: 50, ts: 1920, rtxSsrc, origSeq: 2, origPayload: new Uint8Array([2]) })!;
+    link.onRTP?.(rtx2);
+    link.onRTP?.(rtx2);
+
+    // Deliver RED carrying recovered seq 4 + primary seq 5 (seq 4 was lost).
+    const red5 = packRedPacket({
+      redPt: RED_PAYLOAD_TYPE,
+      primaryPt: 96,
+      seq: 5,
+      ts: 4800,
+      ssrc: primarySsrc,
+      prevTs: 3840,
+      prevPayload: new Uint8Array([4]),
+      currPayload: new Uint8Array([5]),
+    })!;
+    link.onRTP?.(red5);
+    // Duplicate RED for seq 5 + seq 4 must not double-deliver.
+    link.onRTP?.(red5);
+
+    assert.deepEqual(
+      received.map((r) => ({ seq: r.seq, ssrc: r.ssrc, b: r.payload[0] })),
+      [
+        { seq: 1, ssrc: primarySsrc, b: 1 },
+        { seq: 3, ssrc: primarySsrc, b: 3 },
+        { seq: 2, ssrc: primarySsrc, b: 2 },
+        { seq: 4, ssrc: primarySsrc, b: 4 },
+        { seq: 5, ssrc: primarySsrc, b: 5 },
+      ],
+    );
+    // rtxSsrc must never appear as a decoded SSRC.
+    assert.equal(audio.decodedSsrcs.includes(rtxSsrc), false);
+    // No spurious NACK for RED-recovered seq 4.
+    assert.equal(link.sentRTCP.length, 1);
+
+    call.close();
   });
 });

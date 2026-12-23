@@ -1,5 +1,14 @@
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
-import { parseRtpPacket, RtpAudioPacketizer } from "./rtp.ts";
+import {
+  packRedPacket,
+  packRtxPacket,
+  parseNacks,
+  parseRtpPacket,
+  RED_PAYLOAD_TYPE,
+  RTX_PAYLOAD_TYPE,
+  RtpAudioPacketizer,
+  RtxHistory,
+} from "./rtp.ts";
 import {
   CodecId,
   DEFAULT_OPUS_CHANNELS,
@@ -42,12 +51,27 @@ export interface PublishAudioOptions {
   muted?: boolean;
   payloadType?: number;
   ssrc?: number;
+  /** Enable RFC 2198 RED PT 63 (1 redundant frame) over WebTransport/QUIC (default `true`). */
+  red?: boolean;
+  /** Enable separate-SSRC RFC 4588 RTX PT 97 retransmission (default `true`). */
+  rtx?: boolean;
+  redPayloadType?: number;
+  rtxPayloadType?: number;
+  rtxSsrc?: number;
 }
 
 function randomNonZeroU32(): number {
   const buf = new Uint32Array(1);
   crypto.getRandomValues(buf);
   return (buf[0]! >>> 0) || 1;
+}
+
+function allocateDistinctRtxSsrc(primarySsrc: number): number {
+  const primary = primarySsrc >>> 0;
+  for (;;) {
+    const candidate = randomNonZeroU32();
+    if (candidate !== primary) return candidate;
+  }
 }
 
 /**
@@ -68,6 +92,14 @@ export class PiccoloPeer {
   private packetizer: RtpAudioPacketizer;
   private publishedTrack: Track | undefined;
   private muted = false;
+  private redEnabled = true;
+  private rtxEnabled = true;
+  private redPayloadType = RED_PAYLOAD_TYPE;
+  private rtxPayloadType = RTX_PAYLOAD_TYPE;
+  private rtxSsrc = 0;
+  private rtxSeq = 0;
+  private readonly rtxHistory = new RtxHistory();
+  private prevOpus: { ts: number; payload: Uint8Array } | undefined;
   private _grants: CallGrants | undefined;
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   private statsSeq = 0;
@@ -95,6 +127,7 @@ export class PiccoloPeer {
 
     this.client.setMediaSink({
       onRTP: (raw) => this.handleInboundRtp(raw),
+      onRTCP: (raw) => this.handleInboundRtcp(raw),
     });
     this.client.on("attached", (ev) => {
       if (ev.info.sessionUpdate) this.applySessionUpdate(ev.info.sessionUpdate);
@@ -162,6 +195,14 @@ export class PiccoloPeer {
     return this.muted;
   }
 
+  get audioSsrc(): number {
+    return this.packetizer.ssrc;
+  }
+
+  get audioRtxSsrc(): number {
+    return this.rtxSsrc;
+  }
+
   /** Hitless receive continuity counters deduplicated by logical track `(sessionId, trackId)`. */
   get continuity(): { duplicatesDropped: number; sequenceGaps: number } {
     return { duplicatesDropped: this._duplicatesDropped, sequenceGaps: this._sequenceGaps };
@@ -200,11 +241,34 @@ export class PiccoloPeer {
   }
 
   async publishAudio(options?: PublishAudioOptions): Promise<Track> {
-    const ssrc = options?.ssrc ?? this.packetizer.ssrc;
+    const ssrc = (options?.ssrc ?? this.packetizer.ssrc) >>> 0;
     const pt = options?.payloadType ?? this.defaultPayloadType;
     if (ssrc !== this.packetizer.ssrc || pt !== this.packetizer.payloadType) {
       this.packetizer = new RtpAudioPacketizer({ ssrc, payloadType: pt });
+      this.rtxHistory.clear();
+      this.prevOpus = undefined;
     }
+    const red = options?.red ?? true;
+    const rtx = options?.rtx ?? true;
+    const redPt = red ? (options?.redPayloadType ?? RED_PAYLOAD_TYPE) & 0x7f : 0;
+    const rtxPt = rtx ? (options?.rtxPayloadType ?? RTX_PAYLOAD_TYPE) & 0x7f : 0;
+    let rtxSsrc = 0;
+    if (rtx) {
+      const requested = options?.rtxSsrc ? options.rtxSsrc >>> 0 : 0;
+      if (requested !== 0 && requested !== ssrc) {
+        rtxSsrc = requested;
+      } else if (this.rtxSsrc !== 0 && this.rtxSsrc !== ssrc) {
+        rtxSsrc = this.rtxSsrc;
+      } else {
+        rtxSsrc = allocateDistinctRtxSsrc(ssrc);
+      }
+    }
+    this.redEnabled = red;
+    this.rtxEnabled = rtx;
+    this.redPayloadType = redPt;
+    this.rtxPayloadType = rtxPt;
+    this.rtxSsrc = rtxSsrc;
+
     this.muted = options?.muted ?? this.muted;
     const track: Track = {
       trackId: this.audioTrackId,
@@ -215,12 +279,14 @@ export class PiccoloPeer {
         {
           codec: CodecId.Opus,
           payloadType: pt,
+          redPayloadType: redPt,
+          rtxPayloadType: rtxPt,
           clockRate: this.clockRate,
           channels: this.channels,
           ...(options?.dtx !== undefined ? { dtx: options.dtx } : {}),
         },
       ],
-      layers: [{ ssrc }],
+      layers: [{ ssrc, rtxSsrc }],
     };
     this.publishedTrack = track;
     await this.client.publish([track]);
@@ -229,11 +295,16 @@ export class PiccoloPeer {
 
   async unpublishAudio(): Promise<void> {
     this.publishedTrack = undefined;
+    this.rtxHistory.clear();
+    this.prevOpus = undefined;
     await this.client.publish([]);
   }
 
   async setMuted(muted: boolean): Promise<void> {
     this.muted = muted;
+    if (muted) {
+      this.prevOpus = undefined;
+    }
     if (this.publishedTrack) {
       this.publishedTrack = { ...this.publishedTrack, muted };
       await this.client.publish([this.publishedTrack]);
@@ -243,8 +314,31 @@ export class PiccoloPeer {
   /** Packetize and transmit one encoded Opus frame. Returns `false` when muted or not published. */
   sendAudioFrame(opusPayload: Uint8Array, durationSamples = 960, marker = false): boolean {
     if (this.muted || !this.publishedTrack) return false;
-    const pkt = this.packetizer.packetize(opusPayload, durationSamples, marker);
-    const ok = this.client.sendRTP(pkt);
+    const seq = this.packetizer.nextSequence;
+    const ts = this.packetizer.nextTimestamp;
+    const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, marker);
+    this.rtxHistory.store(seq, ts, marker, opusPayload);
+
+    let outPkt = primaryPkt;
+    if (this.redEnabled && this.client.usesDatagrams && this.prevOpus) {
+      const redPkt = packRedPacket({
+        redPt: this.redPayloadType || RED_PAYLOAD_TYPE,
+        primaryPt: this.packetizer.payloadType,
+        marker,
+        seq,
+        ts,
+        ssrc: this.packetizer.ssrc,
+        prevTs: this.prevOpus.ts,
+        prevPayload: this.prevOpus.payload,
+        currPayload: opusPayload,
+      });
+      if (redPkt) {
+        outPkt = redPkt;
+      }
+    }
+    this.prevOpus = opusPayload.length > 0 ? { ts, payload: opusPayload.slice() } : undefined;
+
+    const ok = this.client.sendRTP(outPkt);
     if (!ok) this.health.uplinkDrops++;
     return ok;
   }
@@ -315,12 +409,16 @@ export class PiccoloPeer {
       };
     }
     this.seqDedup.clear();
+    this.rtxHistory.clear();
+    this.prevOpus = undefined;
     await this.client.leave(finalReport);
   }
 
   close(): void {
     this.stopStatsLoop();
     this.seqDedup.clear();
+    this.rtxHistory.clear();
+    this.prevOpus = undefined;
     this.client.close();
   }
 
@@ -348,6 +446,31 @@ export class PiccoloPeer {
     }
   }
 
+  private handleInboundRtcp(raw: Uint8Array): void {
+    if (!this.rtxEnabled || !this.publishedTrack || this.rtxSsrc === 0) return;
+    const nacks = parseNacks(raw);
+    if (nacks.length === 0) return;
+    const primarySsrc = this.packetizer.ssrc >>> 0;
+    const rtxPt = this.rtxPayloadType || RTX_PAYLOAD_TYPE;
+    for (const n of nacks) {
+      if ((n.mediaSsrc >>> 0) !== primarySsrc) continue;
+      const entry = this.rtxHistory.lookup(n.seq);
+      if (!entry) continue;
+      const rtxPkt = packRtxPacket({
+        rtxPt,
+        marker: entry.marker,
+        rtxSeq: this.rtxSeq,
+        ts: entry.ts,
+        rtxSsrc: this.rtxSsrc,
+        origSeq: entry.seq,
+        origPayload: entry.payload,
+      });
+      if (!rtxPkt) continue;
+      this.rtxSeq = (this.rtxSeq + 1) & 0xffff;
+      this.client.sendRTP(rtxPkt);
+    }
+  }
+
   private handleInboundRtp(raw: Uint8Array): void {
     let packet;
     try {
@@ -357,11 +480,14 @@ export class PiccoloPeer {
     }
     const route = this.client.resolveSSRCMedia(packet.ssrc, packet.payloadType);
     if (!route) return;
-    const pubSid = this.client.publisherSessionFor(route.participantId, packet.ssrc);
-    const logicalKey = `${pubSid || `pid:${route.participantId}`}:${route.trackId}`;
-    if (!this.checkAndRecordSeq(logicalKey, packet.sequenceNumber)) {
-      this._duplicatesDropped++;
-      return;
+    // Never feed RTX sequence numbers into the primary stream deduplicator.
+    if (!route.isRtx) {
+      const pubSid = this.client.publisherSessionFor(route.participantId, packet.ssrc);
+      const logicalKey = `${pubSid || `pid:${route.participantId}`}:${route.trackId}`;
+      if (!this.checkAndRecordSeq(logicalKey, packet.sequenceNumber)) {
+        this._duplicatesDropped++;
+        return;
+      }
     }
     const participant = this.client.participantById(route.participantId);
     const frame: InboundAudioFrame = { route, participant, packet, raw };

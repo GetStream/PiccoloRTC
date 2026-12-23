@@ -26,6 +26,12 @@ use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::mixer::Mixer;
 use media_base::packetizer::Packetizer;
 use media_base::{AudioProcessor, FRAME_SAMPLES, SAMPLE_RATE};
+use media_protocol::{RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE};
+use media_rtp::rtcp::{for_each_nack, write_nack_compound};
+use media_rtp::rtx::{
+    pack_red_into, pack_rtx_into, unpack_red, unwrap_rtx, NackTracker, RtxHistory, NACK_MAX_BATCH,
+    RED_MAX_BLOCK_LEN, RED_MAX_TS_OFFSET,
+};
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
 use media_signal::{
     parse_connector_target, validate_custom_event, validate_publish_tracks, validate_subscriptions,
@@ -58,6 +64,8 @@ const MAX_STATS_TRACKS: usize = 16;
 const MAX_STATS_FRAME: usize = 600;
 /// Bounded inbound RTP queue capacity between the transport receive loop and host thread.
 const INBOUND_RTP_CAP: usize = 256;
+/// Bounded inbound RTCP queue capacity between the transport receive loop and host thread.
+const INBOUND_RTCP_CAP: usize = 64;
 /// Maximum age of a queued inbound RTP packet before dropping as stale.
 const MAX_RTP_AGE: Duration = Duration::from_millis(500);
 /// Maximum capture frames encoded and sent per 10 ms host tick.
@@ -123,6 +131,10 @@ pub struct HostConfig {
     pub publish_audio: bool,
     /// Opus encoder bitrate in bps (`<= 0` uses 24_000).
     pub bitrate: i32,
+    /// Enable RFC 2198 RED (`PT 63`, 1 redundant frame `n-1`) on uplink audio over QUIC.
+    pub red: bool,
+    /// Enable RFC 4588 RTX (`PT 97`, separate `rtx_ssrc`) retransmission on uplink audio.
+    pub rtx: bool,
 }
 
 impl Default for HostConfig {
@@ -137,6 +149,8 @@ impl Default for HostConfig {
             e2ee: false,
             publish_audio: true,
             bitrate: DEFAULT_BITRATE,
+            red: true,
+            rtx: true,
         }
     }
 }
@@ -367,6 +381,7 @@ struct HostListener {
     events: Arc<EventQueue>,
     ctl: mpsc::UnboundedSender<Ctl>,
     media_blocked: Arc<AtomicBool>,
+    transport_is_quic: Arc<AtomicBool>,
     inbound_dirty: Arc<AtomicBool>,
     inbound_auth_gen: Arc<AtomicU64>,
     has_snapshot: Arc<AtomicBool>,
@@ -378,6 +393,8 @@ struct HostListener {
 
 impl Listener for HostListener {
     fn on_attached(&self, info: AttachedInfo) {
+        self.transport_is_quic
+            .store(info.transport == "quic", Ordering::Release);
         let prev_epoch = self.last_epoch.swap(info.epoch, Ordering::AcqRel);
         self.last_generation
             .store(info.generation, Ordering::Release);
@@ -502,6 +519,7 @@ impl Listener for HostListener {
     }
 
     fn on_closed(&self, code: CloseCode) {
+        self.transport_is_quic.store(false, Ordering::Release);
         self.has_snapshot.store(false, Ordering::Release);
         if !self.closed_once.swap(true, Ordering::AcqRel) {
             let ev = json!({
@@ -534,7 +552,97 @@ struct InboundRtp {
     seq: u16,
     ts: u32,
     ssrc: u32,
-    payload: Vec<u8>,
+    raw: Vec<u8>,
+    payload_offset: usize,
+    payload_len: usize,
+}
+
+impl InboundRtp {
+    fn payload(&self) -> &[u8] {
+        &self.raw[self.payload_offset..self.payload_offset + self.payload_len]
+    }
+
+    #[cfg(test)]
+    fn from_parts(
+        generation: u32,
+        arrival: Instant,
+        pt: u8,
+        seq: u16,
+        ts: u32,
+        ssrc: u32,
+        payload: Vec<u8>,
+    ) -> Self {
+        let payload_len = payload.len();
+        let raw = encode_rtp(pt, false, seq, ts, ssrc, &payload);
+        Self {
+            generation,
+            arrival,
+            pt,
+            seq,
+            ts,
+            ssrc,
+            raw,
+            payload_offset: 12,
+            payload_len,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_wire(generation: u32, arrival: Instant, wire: Vec<u8>) -> Self {
+        let (pt, seq, ts, ssrc, payload_offset, payload_len) =
+            decode_rtp_span(&wire).expect("valid test RTP packet");
+        Self {
+            generation,
+            arrival,
+            pt,
+            seq,
+            ts,
+            ssrc,
+            raw: wire,
+            payload_offset,
+            payload_len,
+        }
+    }
+}
+
+struct InboundRtcpQueue {
+    buf: Mutex<VecDeque<(u32, Vec<u8>)>>,
+    closed: AtomicBool,
+}
+
+impl InboundRtcpQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(VecDeque::with_capacity(INBOUND_RTCP_CAP)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn push(&self, generation: u32, pkt: Vec<u8>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut q) = self.buf.lock() {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if q.len() >= INBOUND_RTCP_CAP {
+                q.pop_front();
+            }
+            q.push_back((generation, pkt));
+        }
+    }
+
+    fn pop(&self) -> Option<(u32, Vec<u8>)> {
+        self.buf.lock().ok()?.pop_front()
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut q) = self.buf.lock() {
+            q.clear();
+        }
+    }
 }
 
 struct InboundRtpQueue {
@@ -664,6 +772,7 @@ impl InboundRtpQueue {
 
 struct HostMediaSink {
     queue: Arc<InboundRtpQueue>,
+    rtcp_queue: Arc<InboundRtcpQueue>,
 }
 
 impl MediaSink for HostMediaSink {
@@ -672,8 +781,8 @@ impl MediaSink for HostMediaSink {
     }
 
     fn on_rtp_with_gen(&self, generation: u32, pkt: &[u8]) {
-        if let Some((pt, seq, ts, ssrc, payload)) = decode_rtp(pkt) {
-            if !payload.is_empty() {
+        if let Some((pt, seq, ts, ssrc, payload_offset, payload_len)) = decode_rtp_span(pkt) {
+            if payload_len > 0 {
                 self.queue.push(InboundRtp {
                     generation,
                     arrival: Instant::now(),
@@ -681,9 +790,22 @@ impl MediaSink for HostMediaSink {
                     seq,
                     ts,
                     ssrc,
-                    payload: payload.to_vec(),
+                    raw: pkt.to_vec(),
+                    payload_offset,
+                    payload_len,
                 });
             }
+        }
+    }
+
+    fn on_rtcp(&self, pkt: &[u8]) {
+        self.on_rtcp_with_gen(0, pkt);
+    }
+
+    fn on_rtcp_with_gen(&self, generation: u32, pkt: &[u8]) {
+        if pkt.len() >= 4 {
+            self.rtcp_queue.push(generation, pkt.to_vec());
+            self.queue.notify.notify_one();
         }
     }
 
@@ -731,7 +853,7 @@ fn encode_rtp(pt: u8, marker: bool, seq: u16, ts: u32, ssrc: u32, payload: &[u8]
     out
 }
 
-fn decode_rtp(pkt: &[u8]) -> Option<(u8, u16, u32, u32, &[u8])> {
+fn decode_rtp_span(pkt: &[u8]) -> Option<(u8, u16, u32, u32, usize, usize)> {
     if pkt.len() < 12 || (pkt[0] >> 6) != 2 {
         return None;
     }
@@ -767,7 +889,13 @@ fn decode_rtp(pkt: &[u8]) -> Option<(u8, u16, u32, u32, &[u8])> {
         }
         end -= pad;
     }
-    Some((pt, seq, ts, ssrc, &pkt[off..end]))
+    Some((pt, seq, ts, ssrc, off, end - off))
+}
+
+#[cfg(test)]
+fn decode_rtp(pkt: &[u8]) -> Option<(u8, u16, u32, u32, &[u8])> {
+    let (pt, seq, ts, ssrc, off, len) = decode_rtp_span(pkt)?;
+    Some((pt, seq, ts, ssrc, &pkt[off..off + len]))
 }
 
 /// Canonical Opus DTX / silence packet check.
@@ -879,6 +1007,12 @@ struct VarPacket {
     samples: usize,
     payload: Vec<u8>,
     dtx: bool,
+}
+
+enum RxFrameKind {
+    Primary,
+    Retransmit,
+    Redundant,
 }
 
 enum VarPlayout {
@@ -1115,6 +1249,8 @@ struct RxTrackState {
     receiver_id: u32,
     participant_id: u32,
     track_id: u32,
+    primary_ssrc: u32,
+    nack: NackTracker,
     session_key: String,
     source_epoch: u32,
     played_ms: u32,
@@ -1147,6 +1283,8 @@ impl RxTrackState {
             receiver_id,
             participant_id,
             track_id,
+            primary_ssrc: 0,
+            nack: NackTracker::default(),
             session_key: String::new(),
             source_epoch,
             played_ms: 0,
@@ -1239,9 +1377,21 @@ impl RxTrackState {
 struct AudioPubSpec {
     track_id: u32,
     ssrc: u32,
+    rtx_ssrc: u32,
     payload_type: u8,
+    rtx_payload_type: u8,
+    red_payload_type: u8,
     muted: bool,
     dtx: bool,
+}
+
+fn alloc_distinct_rtx_ssrc(primary_ssrc: u32) -> u32 {
+    loop {
+        let cand = rand::random::<u32>().max(1);
+        if cand != primary_ssrc {
+            return cand;
+        }
+    }
 }
 
 fn extract_audio_pub(tracks: &[Track]) -> Option<AudioPubSpec> {
@@ -1249,8 +1399,8 @@ fn extract_audio_pub(tracks: &[Track]) -> Option<AudioPubSpec> {
         .iter()
         .find(|t| t.track_type == TrackType::Audio && !t.paused)?;
     let layer = tr.layers.iter().find(|l| !l.inactive && l.ssrc != 0)?;
-    let (payload_type, dtx) = if tr.encodings.is_empty() {
-        (OPUS_PT, true)
+    let (payload_type, rtx_payload_type, red_payload_type, dtx) = if tr.encodings.is_empty() {
+        (OPUS_PT, 0, 0, true)
     } else {
         let enc = tr
             .encodings
@@ -1261,15 +1411,23 @@ fn extract_audio_pub(tracks: &[Track]) -> Option<AudioPubSpec> {
         } else {
             enc.payload_type
         };
-        if pt > 127 {
+        if pt > 127 || enc.rtx_payload_type > 127 || enc.red_payload_type > 127 {
             return None;
         }
-        (pt as u8, enc.dtx)
+        (
+            pt as u8,
+            enc.rtx_payload_type as u8,
+            enc.red_payload_type as u8,
+            enc.dtx,
+        )
     };
     Some(AudioPubSpec {
         track_id: tr.track_id,
         ssrc: layer.ssrc,
+        rtx_ssrc: layer.rtx_ssrc,
         payload_type,
+        rtx_payload_type,
+        red_payload_type,
         muted: tr.muted,
         dtx,
     })
@@ -1320,6 +1478,9 @@ struct AudioPipeline {
     mixer: Mixer,
     enc_buf: Vec<u8>,
     rtp_buf: Vec<u8>,
+    red_buf: Vec<u8>,
+    rtx_buf: Vec<u8>,
+    nack_buf: Vec<u8>,
     dec_buf: Vec<f32>,
     dec_scratch: Vec<f32>,
     mix_out: Vec<f32>,
@@ -1327,6 +1488,15 @@ struct AudioPipeline {
     capture_processor: Option<Box<dyn AudioProcessor>>,
     publish_audio: bool,
     pub_dtx: bool,
+    red: bool,
+    rtx: bool,
+    red_pt: u8,
+    rtx_pt: u8,
+    rtx_ssrc: u32,
+    rtx_seq: u16,
+    rtx_history: RtxHistory,
+    prev_tx_frame: Option<(u32, Vec<u8>)>,
+    transport_is_quic: Arc<AtomicBool>,
     muted: bool,
     track_muted: bool,
     media_blocked: Arc<AtomicBool>,
@@ -1340,6 +1510,14 @@ struct AudioPipeline {
     capture_dropped_samples: Arc<AtomicU64>,
     unrouted_drops: u64,
     age_drops: u64,
+    #[cfg(test)]
+    tx_rtx_sent: u64,
+    #[cfg(test)]
+    tx_red_sent: u64,
+    #[cfg(test)]
+    rx_rtx_recovered: u64,
+    #[cfg(test)]
+    rx_red_recovered: u64,
     stats_send_failures: u32,
     stats_seq: u64,
     stats_cursor: usize,
@@ -1373,6 +1551,9 @@ impl AudioPipeline {
             mixer: Mixer::new(FRAME_SAMPLES),
             enc_buf: vec![0u8; 1276],
             rtp_buf: vec![0u8; 12 + 1276],
+            red_buf: vec![0u8; 12 + 5 + RED_MAX_BLOCK_LEN + 1276],
+            rtx_buf: vec![0u8; 12 + 2 + 1276],
+            nack_buf: Vec::with_capacity(64),
             dec_buf: vec![0f32; FRAME_SAMPLES],
             dec_scratch: vec![0f32; MAX_OPUS_PACKET_SAMPLES],
             mix_out: vec![0f32; FRAME_SAMPLES],
@@ -1380,6 +1561,15 @@ impl AudioPipeline {
             capture_processor: None,
             publish_audio,
             pub_dtx: true,
+            red: true,
+            rtx: true,
+            red_pt: RED_PAYLOAD_TYPE,
+            rtx_pt: RTX_PAYLOAD_TYPE,
+            rtx_ssrc: alloc_distinct_rtx_ssrc(local_ssrc),
+            rtx_seq: rand::random(),
+            rtx_history: RtxHistory::new(),
+            prev_tx_frame: None,
+            transport_is_quic: Arc::new(AtomicBool::new(false)),
             muted: false,
             track_muted: false,
             media_blocked,
@@ -1393,11 +1583,42 @@ impl AudioPipeline {
             capture_dropped_samples,
             unrouted_drops: 0,
             age_drops: 0,
+            #[cfg(test)]
+            tx_rtx_sent: 0,
+            #[cfg(test)]
+            tx_red_sent: 0,
+            #[cfg(test)]
+            rx_rtx_recovered: 0,
+            #[cfg(test)]
+            rx_red_recovered: 0,
             stats_send_failures: 0,
             stats_seq: 0,
             stats_cursor: 0,
             last_stats_ms: 0,
         }
+    }
+
+    fn configure_red_rtx(
+        &mut self,
+        rtx_ssrc: u32,
+        red: bool,
+        rtx: bool,
+        transport_is_quic: Arc<AtomicBool>,
+    ) {
+        self.red = red;
+        self.rtx = rtx;
+        self.red_pt = if red { RED_PAYLOAD_TYPE } else { 0 };
+        self.rtx_pt = if rtx { RTX_PAYLOAD_TYPE } else { 0 };
+        self.rtx_ssrc = if rtx && rtx_ssrc != 0 && rtx_ssrc != self.packetizer.ssrc {
+            rtx_ssrc
+        } else {
+            0
+        };
+        self.transport_is_quic = transport_is_quic;
+    }
+
+    fn is_quic_transport(&self) -> bool {
+        self.transport_is_quic.load(Ordering::Acquire)
     }
 
     fn set_inbound_auth_gen(&mut self, inbound_auth_gen: Arc<AtomicU64>) {
@@ -1427,10 +1648,18 @@ impl AudioPipeline {
             None => {
                 self.publish_audio = false;
                 self.track_muted = false;
+                self.prev_tx_frame = None;
+                self.rtx_history.clear();
             }
             Some(spec) => {
                 self.publish_audio = true;
                 self.track_muted = spec.muted;
+                self.red_pt = spec.red_payload_type;
+                self.red = spec.red_payload_type != 0;
+                self.rtx_pt = spec.rtx_payload_type;
+                self.rtx =
+                    spec.rtx_payload_type != 0 && spec.rtx_ssrc != 0 && spec.rtx_ssrc != spec.ssrc;
+                self.rtx_ssrc = if self.rtx { spec.rtx_ssrc } else { 0 };
                 if self.pub_dtx != spec.dtx {
                     self.pub_dtx = spec.dtx;
                     self.codec.set_dtx(spec.dtx);
@@ -1446,6 +1675,8 @@ impl AudioPipeline {
                         rand::random(),
                         rand::random(),
                     );
+                    self.prev_tx_frame = None;
+                    self.rtx_history.clear();
                     #[cfg(test)]
                     self.active_pub_ssrc.store(spec.ssrc, Ordering::Release);
                 } else {
@@ -1643,6 +1874,7 @@ impl AudioPipeline {
             return;
         }
         if self.muted || self.track_muted {
+            self.prev_tx_frame = None;
             self.packetizer.skip_frame();
             return;
         }
@@ -1658,32 +1890,143 @@ impl AudioPipeline {
             return;
         };
         let hdr = self.packetizer.next_header();
-        let dtx = opus_silence(&self.enc_buf[..n]);
+        let primary = &self.enc_buf[..n];
+        let dtx = opus_silence(primary);
+
+        // Store plain primary Opus frame in RTX history (never RED-wrapped).
+        self.rtx_history
+            .push(hdr.sequence, hdr.timestamp, hdr.marker, primary);
+
         let Some(pkt_len) = encode_rtp_into(
             hdr.payload_type,
             hdr.marker,
             hdr.sequence,
             hdr.timestamp,
             hdr.ssrc,
-            &self.enc_buf[..n],
+            primary,
             &mut self.rtp_buf,
         ) else {
             self.packetizer.skip_frame();
             return;
         };
-        if client.send_rtp(&self.rtp_buf[..pkt_len]) {
+
+        // On QUIC with RED enabled and a previous frame within 14-bit offset & 10-bit length,
+        // send RFC 2198 RED (PT 63, 1 redundant frame n-1); fallback to plain primary otherwise.
+        let mut wire_pkt: &[u8] = &self.rtp_buf[..pkt_len];
+        let mut sent_red = false;
+        if self.red && self.red_pt != 0 && self.is_quic_transport() {
+            if let Some((prev_ts, ref prev_payload)) = self.prev_tx_frame {
+                let offset = hdr.timestamp.wrapping_sub(prev_ts);
+                if !prev_payload.is_empty()
+                    && offset < RED_MAX_TS_OFFSET
+                    && prev_payload.len() <= RED_MAX_BLOCK_LEN
+                {
+                    if let Some(red_len) = pack_red_into(
+                        self.red_pt,
+                        hdr.payload_type,
+                        hdr.marker,
+                        hdr.sequence,
+                        hdr.timestamp,
+                        hdr.ssrc,
+                        prev_ts,
+                        prev_payload,
+                        primary,
+                        &mut self.red_buf,
+                    ) {
+                        wire_pkt = &self.red_buf[..red_len];
+                        sent_red = true;
+                    }
+                }
+            }
+        }
+
+        if client.send_rtp(wire_pkt) {
+            #[cfg(test)]
+            if sent_red {
+                self.tx_red_sent = self.tx_red_sent.saturating_add(1);
+            }
+            let _ = sent_red;
             self.packetizer.commit(n, dtx);
         } else {
             // Failed send is a real packet loss, not intentional DTX silence: advance sequence.
             self.uplink_drops = self.uplink_drops.saturating_add(1);
             self.packetizer.commit(0, false);
         }
+
+        // Retain plain primary frame as n-1 for the next RED packet.
+        match &mut self.prev_tx_frame {
+            Some((ts, buf)) => {
+                *ts = hdr.timestamp;
+                buf.clear();
+                buf.extend_from_slice(primary);
+            }
+            None => {
+                self.prev_tx_frame = Some((hdr.timestamp, primary.to_vec()));
+            }
+        }
+    }
+
+    fn ingest_rtcp(&mut self, generation: u32, pkt: &[u8], client: &SigClient) {
+        if !self.rtx
+            || !self.publish_audio
+            || self.rtx_pt == 0
+            || self.rtx_ssrc == 0
+            || self.rtx_ssrc == self.packetizer.ssrc
+            || self.media_blocked.load(Ordering::Acquire)
+            || !client.media_capable()
+            || !matches!(
+                client.state(),
+                ClientState::Attached | ClientState::Handover
+            )
+        {
+            return;
+        }
+        if generation != 0 {
+            let floor = if self.draining_gen != 0 {
+                self.draining_gen
+            } else {
+                self.generation
+            };
+            if generation < floor {
+                return;
+            }
+        }
+        let local_ssrc = self.packetizer.ssrc;
+        let mut count = 0usize;
+        let mut seqs = [0u16; NACK_MAX_BATCH];
+        for_each_nack(pkt, |media_ssrc, seq| {
+            if media_ssrc == local_ssrc && count < NACK_MAX_BATCH {
+                seqs[count] = seq;
+                count += 1;
+            }
+        });
+        for &seq in &seqs[..count] {
+            let Some(frame) = self.rtx_history.get(seq) else {
+                continue;
+            };
+            let Some(rtx_len) = pack_rtx_into(
+                self.rtx_pt,
+                frame.marker,
+                self.rtx_seq,
+                frame.timestamp,
+                self.rtx_ssrc,
+                frame.seq,
+                frame.payload,
+                &mut self.rtx_buf,
+            ) else {
+                continue;
+            };
+            if client.send_rtp(&self.rtx_buf[..rtx_len]) {
+                self.rtx_seq = self.rtx_seq.wrapping_add(1);
+                #[cfg(test)]
+                {
+                    self.tx_rtx_sent = self.tx_rtx_sent.saturating_add(1);
+                }
+            }
+        }
     }
 
     fn accept_route(route: ResolvedMediaRoute) -> bool {
-        if route.is_rtx || route.is_red {
-            return false;
-        }
         if route.codec != CodecId::Opus {
             return false;
         }
@@ -1691,6 +2034,172 @@ impl AudioPipeline {
             route.track_type,
             TrackType::Audio | TrackType::ScreenShareAudio | TrackType::Unspecified
         )
+    }
+
+    fn resolve_rtx_primary_key(
+        &self,
+        rtx_ssrc: u32,
+        route: ResolvedMediaRoute,
+        pub_session_id: &str,
+        client: &SigClient,
+    ) -> Option<(u32, bool)> {
+        if route.receiver_id != 0 {
+            if let Some((&k, _)) = self
+                .rx_tracks
+                .iter()
+                .find(|(_, tr)| tr.receiver_id == route.receiver_id)
+            {
+                return Some((k, true));
+            }
+        }
+        if !pub_session_id.is_empty() {
+            if let Some((&k, _)) = self
+                .rx_tracks
+                .iter()
+                .find(|(_, tr)| tr.session_key == pub_session_id && tr.track_id == route.track_id)
+            {
+                return Some((k, true));
+            }
+        }
+        if let Some((&k, _)) = self.rx_tracks.iter().find(|(_, tr)| {
+            tr.participant_id == route.participant_id && tr.track_id == route.track_id
+        }) {
+            return Some((k, true));
+        }
+        for t in client.inbound_tracks() {
+            if t.rtx_ssrc == rtx_ssrc && t.ssrc != 0 && t.ssrc != rtx_ssrc {
+                return Some((t.ssrc, false));
+            }
+        }
+        let snap = client.snapshot();
+        for p in &snap.participants {
+            if p.participant_id != route.participant_id {
+                continue;
+            }
+            if let Some(tracks) = p.tracks.as_deref() {
+                for tr in tracks {
+                    if tr.track_id != route.track_id {
+                        continue;
+                    }
+                    for layer in &tr.layers {
+                        if layer.rtx_ssrc == rtx_ssrc && layer.ssrc != 0 && layer.ssrc != rtx_ssrc {
+                            return Some((layer.ssrc, false));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn push_rx_frame(
+        tr: &mut RxTrackState,
+        seq: u16,
+        ts: u32,
+        payload: &[u8],
+        packet_samples: usize,
+        arrival_ms: u64,
+        kind: RxFrameKind,
+    ) -> bool {
+        let ext_seq = tr.seq_unwrap.unwrap(seq);
+        let ext_ts = tr.ts_unwrap.unwrap(ts);
+        let dtx = opus_silence(payload);
+        if packet_samples != FRAME_SAMPLES && tr.var_jitter.is_none() {
+            tr.promote_to_var_jitter(packet_samples);
+        }
+        if let Some(vj) = tr.var_jitter.as_mut() {
+            let is_new = vj.next_ts.is_none_or(|n| ext_ts >= n) && !vj.buf.contains_key(&ext_ts);
+            vj.push(
+                VarPacket {
+                    ext_seq,
+                    timestamp: ext_ts,
+                    samples: packet_samples,
+                    payload: payload.to_vec(),
+                    dtx,
+                },
+                arrival_ms,
+            );
+            is_new
+        } else {
+            if tr.first_20ms_arrival_ms.is_none() {
+                tr.first_20ms_arrival_ms = Some(arrival_ms);
+            }
+            let pkt = Packet {
+                ext_seq,
+                timestamp: ext_ts,
+                payload: payload.to_vec(),
+                dtx,
+            };
+            let kept = match kind {
+                RxFrameKind::Redundant => tr.jitter.push_redundant(pkt),
+                RxFrameKind::Retransmit => {
+                    let is_new = tr.jitter.accepts(ext_ts) && !tr.jitter.has(ext_ts);
+                    tr.jitter.push_retransmit(pkt, arrival_ms);
+                    is_new
+                }
+                RxFrameKind::Primary => {
+                    tr.jitter.push(pkt, arrival_ms);
+                    true
+                }
+            };
+            if kept {
+                if tr.pending_20ms.len() >= VAR_JITTER_MAX_PACKETS {
+                    if let Some((&oldest, _)) = tr.pending_20ms.first_key_value() {
+                        tr.pending_20ms.remove(&oldest);
+                    }
+                }
+                if tr.next_20ms_ts.is_none_or(|nt| ext_ts >= nt) {
+                    tr.pending_20ms.insert(
+                        ext_ts,
+                        (
+                            VarPacket {
+                                ext_seq,
+                                timestamp: ext_ts,
+                                samples: packet_samples,
+                                payload: payload.to_vec(),
+                                dtx,
+                            },
+                            arrival_ms,
+                        ),
+                    );
+                }
+            }
+            kept
+        }
+    }
+
+    fn valid_opus_samples(payload: &[u8]) -> Option<usize> {
+        let packet_samples = opus_packet_samples(payload)?;
+        if packet_samples == 0
+            || packet_samples > MAX_OPUS_PACKET_SAMPLES
+            || packet_samples % 120 != 0
+        {
+            return None;
+        }
+        Some(packet_samples)
+    }
+
+    fn maybe_emit_nack(
+        nack_buf: &mut Vec<u8>,
+        local_ssrc: u32,
+        tr: &mut RxTrackState,
+        fallback_ssrc: u32,
+        now_ms: u64,
+        client: &SigClient,
+    ) {
+        let mut seqs = [0u16; NACK_MAX_BATCH];
+        let n = tr.nack.collect_nacks(now_ms, &mut seqs);
+        if n == 0 {
+            return;
+        }
+        let media_ssrc = if tr.primary_ssrc != 0 {
+            tr.primary_ssrc
+        } else {
+            fallback_ssrc
+        };
+        nack_buf.clear();
+        write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], nack_buf);
+        let _ = client.send_rtcp(nack_buf);
     }
 
     fn evict_lru_decoder(&mut self) {
@@ -1748,23 +2257,84 @@ impl AudioPipeline {
         {
             return;
         }
-        // Accept all valid RFC 6716 Opus packet durations (2.5 ms ..= 120 ms, multiple of 120 samples).
-        let Some(packet_samples) = opus_packet_samples(&pkt.payload) else {
-            return;
-        };
-        if packet_samples == 0
-            || packet_samples > MAX_OPUS_PACKET_SAMPLES
-            || packet_samples % 120 != 0
-        {
-            return;
-        }
-        if route.receiver_id != 0 {
-            self.has_seen_inbound = true;
-        }
         let arrival_ms = pkt.arrival.saturating_duration_since(t0).as_millis() as u64;
         let pub_session_id = client
             .publisher_session_for(route.participant_id, pkt.generation)
             .unwrap_or_default();
+
+        // Always handle inbound RFC 4588 RTX (even when publish == false or red/rtx == false).
+        // Never key rx_tracks by rtx_ssrc and never reset the primary decoder.
+        if route.is_rtx {
+            let Some((hdr, osn, orig_payload)) = unwrap_rtx(&pkt.raw) else {
+                return;
+            };
+            let Some(packet_samples) = Self::valid_opus_samples(orig_payload) else {
+                return;
+            };
+            let Some((primary_key, exists)) =
+                self.resolve_rtx_primary_key(pkt.ssrc, route, &pub_session_id, client)
+            else {
+                return;
+            };
+            if route.receiver_id != 0 {
+                self.has_seen_inbound = true;
+            }
+            if !exists {
+                if self.rx_tracks.len() >= MAX_RX_TRACKS {
+                    self.evict_lru_decoder();
+                }
+                let src_epoch = self.alloc_source_epoch();
+                self.codec.open(primary_key);
+                let mut st = RxTrackState::new(
+                    route.receiver_id,
+                    route.participant_id,
+                    route.track_id,
+                    src_epoch,
+                    now_ms,
+                );
+                st.primary_ssrc = primary_key;
+                st.session_key = pub_session_id;
+                self.rx_tracks.insert(primary_key, st);
+            }
+            let Some(tr) = self.rx_tracks.get_mut(&primary_key) else {
+                return;
+            };
+            tr.last_used_ms = now_ms;
+            tr.nack.mark_received(osn);
+            let recovered = Self::push_rx_frame(
+                tr,
+                osn,
+                hdr.timestamp,
+                orig_payload,
+                packet_samples,
+                arrival_ms,
+                RxFrameKind::Retransmit,
+            );
+            if recovered {
+                tr.packets_recovered = tr.packets_recovered.saturating_add(1);
+                #[cfg(test)]
+                {
+                    self.rx_rtx_recovered = self.rx_rtx_recovered.saturating_add(1);
+                }
+            }
+            return;
+        }
+
+        // Parse primary / RFC 2198 RED packet payloads before touching decoder state.
+        let (primary_payload, redundant_block) = if route.is_red {
+            let Some(blocks) = unpack_red(&pkt.raw) else {
+                return;
+            };
+            (blocks.primary.payload, blocks.redundant)
+        } else {
+            (pkt.payload(), None)
+        };
+        let Some(packet_samples) = Self::valid_opus_samples(primary_payload) else {
+            return;
+        };
+        if route.receiver_id != 0 {
+            self.has_seen_inbound = true;
+        }
 
         // Hitless handover continuity: resolve SSRC alias or match existing logical
         // track `(session_id, track_id)` so Opus decoder & jitter state survive
@@ -1826,66 +2396,66 @@ impl AudioPipeline {
                 src_epoch,
                 now_ms,
             );
+            st.primary_ssrc = decoder_key;
             st.session_key = pub_session_id;
             self.rx_tracks.insert(decoder_key, st);
         } else if let Some(tr) = self.rx_tracks.get_mut(&decoder_key) {
             if tr.session_key.is_empty() && !pub_session_id.is_empty() {
                 tr.session_key = pub_session_id;
             }
+            if tr.primary_ssrc == 0 {
+                tr.primary_ssrc = decoder_key;
+            }
         }
+        let is_quic = self.is_quic_transport();
+        let local_ssrc = self.packetizer.ssrc;
         let Some(tr) = self.rx_tracks.get_mut(&decoder_key) else {
             return;
         };
         tr.last_used_ms = now_ms;
-        let ext_seq = tr.seq_unwrap.unwrap(pkt.seq);
-        let ext_ts = tr.ts_unwrap.unwrap(pkt.ts);
-        let dtx = opus_silence(&pkt.payload);
-        if packet_samples != FRAME_SAMPLES && tr.var_jitter.is_none() {
-            tr.promote_to_var_jitter(packet_samples);
+        if is_quic {
+            tr.nack.record(pkt.seq, now_ms);
         }
-        if let Some(vj) = tr.var_jitter.as_mut() {
-            vj.push(
-                VarPacket {
-                    ext_seq,
-                    timestamp: ext_ts,
-                    samples: packet_samples,
-                    payload: pkt.payload,
-                    dtx,
-                },
-                arrival_ms,
-            );
-        } else {
-            if tr.first_20ms_arrival_ms.is_none() {
-                tr.first_20ms_arrival_ms = Some(arrival_ms);
-            }
-            if tr.pending_20ms.len() >= VAR_JITTER_MAX_PACKETS {
-                if let Some((&oldest, _)) = tr.pending_20ms.first_key_value() {
-                    tr.pending_20ms.remove(&oldest);
+        if let Some(red_blk) = redundant_block {
+            if let Some(red_samples) = Self::valid_opus_samples(red_blk.payload) {
+                let red_seq = pkt.seq.wrapping_sub(1);
+                let red_ts = pkt.ts.wrapping_sub(red_blk.ts_offset as u32);
+                tr.nack.mark_received(red_seq);
+                let recovered = Self::push_rx_frame(
+                    tr,
+                    red_seq,
+                    red_ts,
+                    red_blk.payload,
+                    red_samples,
+                    arrival_ms,
+                    RxFrameKind::Redundant,
+                );
+                if recovered {
+                    tr.packets_recovered = tr.packets_recovered.saturating_add(1);
+                    #[cfg(test)]
+                    {
+                        self.rx_red_recovered = self.rx_red_recovered.saturating_add(1);
+                    }
                 }
             }
-            if tr.next_20ms_ts.is_none_or(|nt| ext_ts >= nt) {
-                tr.pending_20ms.insert(
-                    ext_ts,
-                    (
-                        VarPacket {
-                            ext_seq,
-                            timestamp: ext_ts,
-                            samples: packet_samples,
-                            payload: pkt.payload.clone(),
-                            dtx,
-                        },
-                        arrival_ms,
-                    ),
-                );
-            }
-            tr.jitter.push(
-                Packet {
-                    ext_seq,
-                    timestamp: ext_ts,
-                    payload: pkt.payload,
-                    dtx,
-                },
-                arrival_ms,
+        }
+        Self::push_rx_frame(
+            tr,
+            pkt.seq,
+            pkt.ts,
+            primary_payload,
+            packet_samples,
+            arrival_ms,
+            RxFrameKind::Primary,
+        );
+        if is_quic {
+            Self::maybe_emit_nack(
+                &mut self.nack_buf,
+                local_ssrc,
+                tr,
+                decoder_key,
+                now_ms,
+                client,
             );
         }
     }
@@ -2150,6 +2720,7 @@ struct ShutdownGuard {
     events: Arc<EventQueue>,
     tokens: Arc<TokenBroker>,
     rtp_q: Arc<InboundRtpQueue>,
+    rtcp_q: Arc<InboundRtcpQueue>,
     done: Arc<DoneSignal>,
     thread_panic_closed: Arc<AtomicBool>,
 }
@@ -2177,6 +2748,7 @@ impl Drop for ShutdownGuard {
         }
         self.tokens.close();
         self.rtp_q.close();
+        self.rtcp_q.close();
         self.events.close();
         self.done.mark_done();
     }
@@ -2212,6 +2784,7 @@ pub struct Host {
     unified_session_id: String,
     codecs: Vec<CodecId>,
     local_ssrc: u32,
+    local_rtx_ssrc: u32,
     #[cfg(test)]
     active_pub_ssrc: Arc<AtomicU32>,
 }
@@ -2252,9 +2825,15 @@ impl Host {
         };
         let codec = OpusCodec::new(bitrate)?;
         let local_ssrc: u32 = rand::random::<u32>().max(1);
+        let local_rtx_ssrc: u32 = if cfg.rtx {
+            alloc_distinct_rtx_ssrc(local_ssrc)
+        } else {
+            0
+        };
         let events = EventQueue::new();
         let tokens = TokenBroker::new(cfg.initial_token, Arc::clone(&events));
         let media_blocked = Arc::new(AtomicBool::new(false));
+        let transport_is_quic = Arc::new(AtomicBool::new(false));
         let capture_muted = Arc::new(AtomicBool::new(false));
         let inbound_dirty = Arc::new(AtomicBool::new(false));
         let inbound_auth_gen = Arc::new(AtomicU64::new(0));
@@ -2267,6 +2846,7 @@ impl Host {
             events: Arc::clone(&events),
             ctl: ctl_tx.clone(),
             media_blocked: Arc::clone(&media_blocked),
+            transport_is_quic: Arc::clone(&transport_is_quic),
             inbound_dirty: Arc::clone(&inbound_dirty),
             inbound_auth_gen: Arc::clone(&inbound_auth_gen),
             has_snapshot: Arc::clone(&has_snapshot),
@@ -2291,8 +2871,10 @@ impl Host {
 
         let client = SigClient::new(sig_cfg);
         let rtp_q = InboundRtpQueue::new(Arc::clone(&inbound_dirty));
+        let rtcp_q = InboundRtcpQueue::new();
         client.set_media_sink(Some(Arc::new(HostMediaSink {
             queue: Arc::clone(&rtp_q),
+            rtcp_queue: Arc::clone(&rtcp_q),
         })));
 
         let (cap_tx, cap_rx) = rtrb::RingBuffer::new(RING);
@@ -2305,6 +2887,7 @@ impl Host {
             Arc::clone(&media_blocked),
             Arc::clone(&capture_dropped_samples),
         );
+        audio.configure_red_rtx(local_rtx_ssrc, cfg.red, cfg.rtx, transport_is_quic);
         audio.set_inbound_auth_gen(inbound_auth_gen);
         #[cfg(test)]
         let active_pub_ssrc = Arc::clone(&audio.active_pub_ssrc);
@@ -2318,6 +2901,8 @@ impl Host {
         let done_sig = Arc::clone(&done);
         let client_for_loop = client.clone();
         let publish_audio = cfg.publish_audio;
+        let pub_red = cfg.red;
+        let pub_rtx = cfg.rtx;
         let ctl_for_loop = ctl_tx.clone();
         let thread = std::thread::Builder::new()
             .name("piccolo-host".into())
@@ -2326,6 +2911,7 @@ impl Host {
                     events: Arc::clone(&ev_q),
                     tokens: Arc::clone(&tok_b),
                     rtp_q: Arc::clone(&rtp_q),
+                    rtcp_q: Arc::clone(&rtcp_q),
                     done: Arc::clone(&done_sig),
                     thread_panic_closed: Arc::clone(&closed_once),
                 };
@@ -2334,10 +2920,14 @@ impl Host {
                         client_for_loop,
                         audio,
                         local_ssrc,
+                        local_rtx_ssrc,
                         publish_audio,
+                        pub_red,
+                        pub_rtx,
                         ctl_for_loop,
                         ctl_rx,
                         rtp_q,
+                        rtcp_q,
                         inbound_dirty,
                         cap_rx,
                         ren_tx,
@@ -2382,6 +2972,7 @@ impl Host {
             unified_session_id: cfg.unified_session_id,
             codecs,
             local_ssrc,
+            local_rtx_ssrc,
             #[cfg(test)]
             active_pub_ssrc,
         })
@@ -2390,6 +2981,11 @@ impl Host {
     /// Local uplink SSRC reserved when `publish_audio` is enabled.
     pub fn local_ssrc(&self) -> u32 {
         self.local_ssrc
+    }
+
+    /// Local uplink RTX SSRC (`0` when `rtx` is disabled).
+    pub fn local_rtx_ssrc(&self) -> u32 {
+        self.local_rtx_ssrc
     }
 
     /// Returns `true` when the active signaling link supports media flows (`RTP`, `RTCP`, `QST1`)
@@ -2717,10 +3313,14 @@ async fn host_loop(
     client: SigClient,
     mut audio: AudioPipeline,
     local_ssrc: u32,
+    local_rtx_ssrc: u32,
     publish_audio: bool,
+    pub_red: bool,
+    pub_rtx: bool,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
     mut ctl: mpsc::UnboundedReceiver<Ctl>,
     rtp_q: Arc<InboundRtpQueue>,
+    rtcp_q: Arc<InboundRtcpQueue>,
     inbound_dirty: Arc<AtomicBool>,
     mut capture: rtrb::Consumer<f32>,
     mut render: rtrb::Producer<f32>,
@@ -2749,7 +3349,12 @@ async fn host_loop(
                     if !joined {
                         joined = true;
                         if publish_audio && !explicit_publish {
-                            let default_tracks = vec![default_audio_track(local_ssrc)];
+                            let default_tracks = vec![default_audio_track(
+                                local_ssrc,
+                                local_rtx_ssrc,
+                                pub_red,
+                                pub_rtx,
+                            )];
                             if client.publish(default_tracks.clone()).await.is_ok() {
                                 audio.apply_publication(&default_tracks);
                             }
@@ -2991,6 +3596,9 @@ async fn host_loop(
                 while let Some(pkt) = rtp_q.pop() {
                     audio.ingest_rtp(pkt, &client, t0, t);
                 }
+                while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
+                    audio.ingest_rtcp(gen, &rtcp_pkt, &client);
+                }
             }
             _ = tick.tick(), if joined => {
                 if client.state() == ClientState::Closed {
@@ -3015,6 +3623,9 @@ async fn host_loop(
                 }
                 while let Some(pkt) = rtp_q.pop() {
                     audio.ingest_rtp(pkt, &client, t0, t);
+                }
+                while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
+                    audio.ingest_rtcp(gen, &rtcp_pkt, &client);
                 }
                 // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
                 while capture.slots() > MAX_CAPTURE_BACKLOG_SAMPLES {
@@ -3069,7 +3680,8 @@ async fn host_loop(
     audio.close_decoders();
 }
 
-fn default_audio_track(ssrc: u32) -> Track {
+fn default_audio_track(ssrc: u32, rtx_ssrc: u32, red: bool, rtx: bool) -> Track {
+    let use_rtx = rtx && rtx_ssrc != 0 && rtx_ssrc != ssrc;
     Track {
         track_id: 1,
         track_type: TrackType::Audio,
@@ -3078,8 +3690,8 @@ fn default_audio_track(ssrc: u32) -> Track {
         encodings: vec![Encoding {
             codec: CodecId::Opus,
             payload_type: OPUS_PT as u32,
-            rtx_payload_type: 0,
-            red_payload_type: 0,
+            rtx_payload_type: if use_rtx { RTX_PAYLOAD_TYPE as u32 } else { 0 },
+            red_payload_type: if red { RED_PAYLOAD_TYPE as u32 } else { 0 },
             clock_rate: SAMPLE_RATE,
             channels: 1,
             dtx: true,
@@ -3087,7 +3699,7 @@ fn default_audio_track(ssrc: u32) -> Track {
         }],
         layers: vec![Layer {
             ssrc,
-            rtx_ssrc: 0,
+            rtx_ssrc: if use_rtx { rtx_ssrc } else { 0 },
             rid: String::new(),
             width: 0,
             height: 0,
@@ -3752,6 +4364,8 @@ mod tests {
             e2ee: false,
             publish_audio: true,
             bitrate: 24_000,
+            red: true,
+            rtx: true,
         }
     }
 
@@ -4445,15 +5059,15 @@ mod tests {
                 );
                 for f in 0..3u16 {
                     audio.ingest_rtp(
-                        InboundRtp {
-                            generation: client.generation(),
-                            arrival: t0 + Duration::from_millis(i as u64 * 100 + f as u64 * 20),
-                            pt: 96, // canonical SFU Opus PT
-                            seq: f,
-                            ts: f as u32 * FRAME_SAMPLES as u32,
+                        InboundRtp::from_parts(
+                            client.generation(),
+                            t0 + Duration::from_millis(i as u64 * 100 + f as u64 * 20),
+                            96, // canonical SFU Opus PT
+                            f,
+                            f as u32 * FRAME_SAMPLES as u32,
                             ssrc,
-                            payload: opus_pkt.clone(),
-                        },
+                            opus_pkt.clone(),
+                        ),
                         &client,
                         t0,
                         i as u64 * 100 + f as u64 * 20,
@@ -4510,15 +5124,7 @@ mod tests {
             let opus_pkt = make_opus_packet(&mut enc);
 
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 7777,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 7777, opus_pkt.clone()),
                 &client,
                 t0,
                 0,
@@ -4530,15 +5136,7 @@ mod tests {
             assert_eq!(audio.generation, 2);
 
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 1,
-                    ts: FRAME_SAMPLES as u32,
-                    ssrc: 7777,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(1, t0, 111, 1, FRAME_SAMPLES as u32, 7777, opus_pkt),
                 &client,
                 t0,
                 20,
@@ -4547,27 +5145,11 @@ mod tests {
 
             let dirty = Arc::new(AtomicBool::new(false));
             let q = InboundRtpQueue::new(dirty);
-            q.push(InboundRtp {
-                generation: 1,
-                arrival: t0,
-                pt: 96,
-                seq: 0,
-                ts: 0,
-                ssrc: 1,
-                payload: vec![1, 2, 3],
-            });
+            q.push(InboundRtp::from_parts(1, t0, 96, 0, 0, 1, vec![1, 2, 3]));
             assert_eq!(q.len(), 1);
             q.on_generation(2);
             assert_eq!(q.len(), 0);
-            q.push(InboundRtp {
-                generation: 1,
-                arrival: t0,
-                pt: 96,
-                seq: 1,
-                ts: 960,
-                ssrc: 1,
-                payload: vec![1, 2, 3],
-            });
+            q.push(InboundRtp::from_parts(1, t0, 96, 1, 960, 1, vec![1, 2, 3]));
             assert_eq!(q.len(), 0);
             let _ = client.leave(None).await;
         });
@@ -4644,31 +5226,15 @@ mod tests {
             let t0 = Instant::now();
             let opus_pkt = make_opus_packet(&mut enc);
 
-            // Mismatched PT (98) and RTX SSRC (2002) rejected.
+            // Mismatched PT (98) and truncated RTX packet on SSRC 2002 rejected.
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 98,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 2001,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 98, 0, 0, 2001, opus_pkt.clone()),
                 &client,
                 t0,
                 0,
             );
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 96,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 2002,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 96, 0, 0, 2002, vec![0x00]),
                 &client,
                 t0,
                 0,
@@ -4677,29 +5243,13 @@ mod tests {
 
             // PT 96 and PT 111 both accepted.
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 96,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 2001,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 96, 0, 0, 2001, opus_pkt.clone()),
                 &client,
                 t0,
                 0,
             );
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 3001,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 3001, opus_pkt),
                 &client,
                 t0,
                 0,
@@ -4899,15 +5449,15 @@ mod tests {
 
             // RTP from the retained generation-1 link must still be accepted.
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0 + Duration::from_millis(20),
-                    pt: 111,
-                    seq: 1,
-                    ts: FRAME_SAMPLES as u32,
-                    ssrc: 7777,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(
+                    1,
+                    t0 + Duration::from_millis(20),
+                    111,
+                    1,
+                    FRAME_SAMPLES as u32,
+                    7777,
+                    opus_pkt,
+                ),
                 &client,
                 t0,
                 20,
@@ -4975,15 +5525,7 @@ mod tests {
             let opus_pkt = make_opus_packet(&mut enc);
             audio.reconcile_inbound(&client, 0);
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 4444,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 4444, opus_pkt),
                 &client,
                 t0,
                 0,
@@ -5057,15 +5599,7 @@ mod tests {
             let opus_pkt = make_opus_packet(&mut enc);
             audio.reconcile_inbound(&client, 0);
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 8888,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 8888, opus_pkt),
                 &client,
                 t0,
                 0,
@@ -5088,6 +5622,7 @@ mod tests {
             events,
             ctl: ctl_tx,
             media_blocked: Arc::new(AtomicBool::new(false)),
+            transport_is_quic: Arc::new(AtomicBool::new(false)),
             inbound_dirty: Arc::clone(&dirty),
             inbound_auth_gen: Arc::new(AtomicU64::new(0)),
             has_snapshot: Arc::new(AtomicBool::new(false)),
@@ -5186,15 +5721,15 @@ mod tests {
             // 40 ms packets (2 packets = 80 ms = 4 x 20 ms output frames, zero loss).
             for i in 0..2u16 {
                 audio.ingest_rtp(
-                    InboundRtp {
-                        generation: 1,
-                        arrival: t0 + Duration::from_millis(i as u64 * 40),
-                        pt: 111,
-                        seq: i,
-                        ts: i as u32 * 1920,
-                        ssrc: 6040,
-                        payload: pkt40.clone(),
-                    },
+                    InboundRtp::from_parts(
+                        1,
+                        t0 + Duration::from_millis(i as u64 * 40),
+                        111,
+                        i,
+                        i as u32 * 1920,
+                        6040,
+                        pkt40.clone(),
+                    ),
                     &client,
                     t0,
                     i as u64 * 40,
@@ -5203,15 +5738,15 @@ mod tests {
             // 60 ms packets (2 packets = 120 ms = 6 x 20 ms output frames, zero loss).
             for i in 0..2u16 {
                 audio.ingest_rtp(
-                    InboundRtp {
-                        generation: 1,
-                        arrival: t0 + Duration::from_millis(i as u64 * 60),
-                        pt: 111,
-                        seq: i,
-                        ts: i as u32 * 2880,
-                        ssrc: 6060,
-                        payload: pkt60.clone(),
-                    },
+                    InboundRtp::from_parts(
+                        1,
+                        t0 + Duration::from_millis(i as u64 * 60),
+                        111,
+                        i,
+                        i as u32 * 2880,
+                        6060,
+                        pkt60.clone(),
+                    ),
                     &client,
                     t0,
                     i as u64 * 60,
@@ -5222,15 +5757,15 @@ mod tests {
             assert_eq!(opus_packet_samples(&pkt10), Some(480));
             for i in 0..8u16 {
                 audio.ingest_rtp(
-                    InboundRtp {
-                        generation: 1,
-                        arrival: t0 + Duration::from_millis(i as u64 * 10),
-                        pt: 111,
-                        seq: i,
-                        ts: i as u32 * 480,
-                        ssrc: 6010,
-                        payload: pkt10.clone(),
-                    },
+                    InboundRtp::from_parts(
+                        1,
+                        t0 + Duration::from_millis(i as u64 * 10),
+                        111,
+                        i,
+                        i as u32 * 480,
+                        6010,
+                        pkt10.clone(),
+                    ),
                     &client,
                     t0,
                     i as u64 * 10,
@@ -6181,15 +6716,7 @@ mod tests {
             let t0 = Instant::now();
             audio.reconcile_inbound(&client, 0);
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 7777,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 7777, opus_pkt.clone()),
                 &client,
                 t0,
                 0,
@@ -6216,15 +6743,15 @@ mod tests {
             // A fallback CallState route with receiver_id == 0 must NOT reopen the decoder.
             let drops_before = audio.unrouted_drops;
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0 + Duration::from_millis(20),
-                    pt: 111,
-                    seq: 1,
-                    ts: 960,
-                    ssrc: 7777,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(
+                    1,
+                    t0 + Duration::from_millis(20),
+                    111,
+                    1,
+                    960,
+                    7777,
+                    opus_pkt.clone(),
+                ),
                 &client,
                 t0,
                 20,
@@ -6246,15 +6773,15 @@ mod tests {
             audio2.reconcile_inbound(&client, 40);
             assert!(audio2.has_seen_inbound);
             audio2.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0 + Duration::from_millis(40),
-                    pt: 111,
-                    seq: 2,
-                    ts: 1920,
-                    ssrc: 7777,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(
+                    1,
+                    t0 + Duration::from_millis(40),
+                    111,
+                    2,
+                    1920,
+                    7777,
+                    opus_pkt,
+                ),
                 &client,
                 t0,
                 40,
@@ -6315,30 +6842,14 @@ mod tests {
             let t0 = Instant::now();
             // Push 20ms packet first (before playout starts), then 40ms packet.
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 8020,
-                    payload: pkt20,
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 8020, pkt20),
                 &client,
                 t0,
                 0,
             );
             assert!(audio.rx_tracks.get(&8020).unwrap().var_jitter.is_none());
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0 + Duration::from_millis(20),
-                    pt: 111,
-                    seq: 1,
-                    ts: 960,
-                    ssrc: 8020,
-                    payload: pkt40,
-                },
+                InboundRtp::from_parts(1, t0 + Duration::from_millis(20), 111, 1, 960, 8020, pkt40),
                 &client,
                 t0,
                 20,
@@ -6566,15 +7077,15 @@ mod tests {
             let opus_pkt = make_opus_packet(&mut enc);
             for i in 0u16..3 {
                 audio.ingest_rtp(
-                    InboundRtp {
-                        generation: 1,
-                        arrival: t0 + Duration::from_millis(i as u64 * 20),
-                        pt: 111,
-                        seq: i,
-                        ts: i as u32 * FRAME_SAMPLES as u32,
-                        ssrc: 0x1111,
-                        payload: opus_pkt.clone(),
-                    },
+                    InboundRtp::from_parts(
+                        1,
+                        t0 + Duration::from_millis(i as u64 * 20),
+                        111,
+                        i,
+                        i as u32 * FRAME_SAMPLES as u32,
+                        0x1111,
+                        opus_pkt.clone(),
+                    ),
                     &client,
                     t0,
                     i as u64 * 20,
@@ -6656,15 +7167,15 @@ mod tests {
             // Overlapping duplicate frame 2 + new frames 3..5 on ssrc 0x2222 & gen 2.
             for i in 2u16..6 {
                 audio.ingest_rtp(
-                    InboundRtp {
-                        generation: 2,
-                        arrival: t0 + Duration::from_millis(i as u64 * 20),
-                        pt: 111,
-                        seq: i,
-                        ts: i as u32 * FRAME_SAMPLES as u32,
-                        ssrc: 0x2222,
-                        payload: opus_pkt.clone(),
-                    },
+                    InboundRtp::from_parts(
+                        2,
+                        t0 + Duration::from_millis(i as u64 * 20),
+                        111,
+                        i,
+                        i as u32 * FRAME_SAMPLES as u32,
+                        0x2222,
+                        opus_pkt.clone(),
+                    ),
                     &client,
                     t0,
                     i as u64 * 20,
@@ -6684,15 +7195,15 @@ mod tests {
             // Interleave a late gen=1 draining packet AFTER sfu-b snapshot replaced sfu-a:
             // decoder must survive and active binding metadata must not rewind to pid=2.
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0 + Duration::from_millis(120),
-                    pt: 111,
-                    seq: 1,
-                    ts: FRAME_SAMPLES as u32,
-                    ssrc: 0x1111,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(
+                    1,
+                    t0 + Duration::from_millis(120),
+                    111,
+                    1,
+                    FRAME_SAMPLES as u32,
+                    0x1111,
+                    opus_pkt.clone(),
+                ),
                 &client,
                 t0,
                 120,
@@ -6817,15 +7328,7 @@ mod tests {
             let t0 = Instant::now();
             let opus_pkt = make_opus_packet(&mut enc);
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 1,
-                    ts: 0,
-                    ssrc: 0x1111,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 111, 1, 0, 0x1111, opus_pkt.clone()),
                 &client,
                 t0,
                 0,
@@ -6882,15 +7385,15 @@ mod tests {
             );
             audio.on_hitless_handover(1, 2);
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0 + Duration::from_millis(20),
-                    pt: 111,
-                    seq: 2,
-                    ts: FRAME_SAMPLES as u32,
-                    ssrc: 0x1111,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(
+                    1,
+                    t0 + Duration::from_millis(20),
+                    111,
+                    2,
+                    FRAME_SAMPLES as u32,
+                    0x1111,
+                    opus_pkt,
+                ),
                 &client,
                 t0,
                 20,
@@ -7065,15 +7568,7 @@ mod tests {
             let t0 = Instant::now();
             let opus_pkt = make_opus_packet(&mut enc);
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 1,
-                    arrival: t0,
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 0x1111,
-                    payload: opus_pkt.clone(),
-                },
+                InboundRtp::from_parts(1, t0, 111, 0, 0, 0x1111, opus_pkt.clone()),
                 &client,
                 t0,
                 0,
@@ -7174,15 +7669,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             audio.ingest_rtp(
-                InboundRtp {
-                    generation: 2,
-                    arrival: t0 + Duration::from_millis(40),
-                    pt: 111,
-                    seq: 0,
-                    ts: 0,
-                    ssrc: 0x2222,
-                    payload: opus_pkt,
-                },
+                InboundRtp::from_parts(2, t0 + Duration::from_millis(40), 111, 0, 0, 0x2222, opus_pkt),
                 &client,
                 t0,
                 40,
@@ -7270,6 +7757,362 @@ mod tests {
             assert!(audio.capture_processor.is_none());
             audio.capture_frame(&tone, &client);
             assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
+            let _ = client.leave(None).await;
+        });
+    }
+
+    #[test]
+    fn red_rtx_defaults_and_opt_out_advertise_expected_track() {
+        let def = HostConfig::default();
+        assert!(def.red);
+        assert!(def.rtx);
+
+        // Default on: Host advertises PT 63 (RED), PT 97 (RTX), and distinct rtx_ssrc != ssrc.
+        let conn = Arc::new(MockConnector::new());
+        let mut srv = conn.push("wss://sfu.example:4433");
+        let host = Host::new_with_connector(test_cfg("wss://sfu.example:4433", Some("jwt")), conn)
+            .unwrap();
+        assert_ne!(host.local_rtx_ssrc(), 0);
+        assert_ne!(host.local_rtx_ssrc(), host.local_ssrc());
+        host.join();
+        let SfuRequest::Attach(att) = wait_req(&mut srv.req_rx) else {
+            panic!("expected Attach");
+        };
+        let active = att.active_tracks.as_deref().unwrap();
+        assert_eq!(active[0].encodings[0].red_payload_type, 63);
+        assert_eq!(active[0].encodings[0].rtx_payload_type, 97);
+        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc());
+        assert_eq!(active[0].layers[0].rtx_ssrc, host.local_rtx_ssrc());
+        host.close();
+
+        // Explicit opt-out: advertises 0 for red/rtx PTs and rtx_ssrc.
+        let conn2 = Arc::new(MockConnector::new());
+        let mut srv2 = conn2.push("wss://sfu.example:4433");
+        let mut off_cfg = test_cfg("wss://sfu.example:4433", Some("jwt"));
+        off_cfg.red = false;
+        off_cfg.rtx = false;
+        let host2 = Host::new_with_connector(off_cfg, conn2).unwrap();
+        assert_eq!(host2.local_rtx_ssrc(), 0);
+        host2.join();
+        let SfuRequest::Attach(att2) = wait_req(&mut srv2.req_rx) else {
+            panic!("expected Attach");
+        };
+        let active2 = att2.active_tracks.as_deref().unwrap();
+        assert_eq!(active2[0].encodings[0].red_payload_type, 0);
+        assert_eq!(active2[0].encodings[0].rtx_payload_type, 0);
+        assert_eq!(active2[0].layers[0].rtx_ssrc, 0);
+        host2.close();
+    }
+
+    #[test]
+    fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let enc = OpusCodec::new(24_000).unwrap();
+            let blocked = Arc::new(AtomicBool::new(false));
+            let is_quic = Arc::new(AtomicBool::new(false));
+            let primary_ssrc = 0x1111_2222u32;
+            let rtx_ssrc = 0x3333_4444u32;
+            let mut audio = AudioPipeline::new(
+                enc,
+                primary_ssrc,
+                true,
+                blocked,
+                Arc::new(AtomicU64::new(0)),
+            );
+            audio.configure_red_rtx(rtx_ssrc, true, true, Arc::clone(&is_quic));
+
+            let conn = Arc::new(TunnelMockConnector::new("ws"));
+            let mut cfg =
+                SigClientConfig::new("wss://sfu.example:4433", "default:red-rtx", conn.clone());
+            cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
+            let client = SigClient::new(cfg);
+            let mut srv = conn.push("wss://sfu.example:4433");
+            let c = client.clone();
+            let join = tokio::spawn(async move { c.join().await });
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.req_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            attach_ok_tunnel(&srv, 9001);
+            join.await.unwrap().unwrap();
+
+            let tone: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|i| (i as f32 * 0.08).sin() * 0.4)
+                .collect();
+
+            // Non-QUIC (WS/TCP): RED is skipped, plain Opus PT 111 is emitted.
+            audio.capture_frame(&tone, &client);
+            audio.capture_frame(&tone, &client);
+            let raw0 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let raw1 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (f0, pkt0) = (raw0[0] as u64, &raw0[1..]);
+            let (f1, pkt1) = (raw1[0] as u64, &raw1[1..]);
+            assert_eq!((f0, f1), (media_signal::FLOW_RTP, media_signal::FLOW_RTP));
+            let (pt0, seq0, ts0, ssrc0, _) = decode_rtp(pkt0).unwrap();
+            let (pt1, seq1, _, ssrc1, _) = decode_rtp(pkt1).unwrap();
+            assert_eq!((pt0, ssrc0), (OPUS_PT, primary_ssrc));
+            assert_eq!((pt1, ssrc1), (OPUS_PT, primary_ssrc));
+            assert_eq!(seq1, seq0.wrapping_add(1));
+            assert_eq!(audio.tx_red_sent, 0);
+
+            // Flip to QUIC transport: next frame carries RED (PT 63) with prev frame n-1.
+            is_quic.store(true, Ordering::Release);
+            audio.capture_frame(&tone, &client);
+            let raw2 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (f2, pkt2) = (raw2[0] as u64, &raw2[1..]);
+            assert_eq!(f2, media_signal::FLOW_RTP);
+            let blocks = unpack_red(pkt2).expect("QUIC TX must emit RED PT 63");
+            assert_eq!(blocks.header.payload_type, RED_PAYLOAD_TYPE);
+            assert_eq!(blocks.header.ssrc, primary_ssrc);
+            assert_eq!(blocks.redundant.unwrap().ts_offset, FRAME_SAMPLES as u16);
+            assert_eq!(audio.tx_red_sent, 1);
+
+            // NACK targeting wrong SSRC is ignored.
+            let mut wrong_nack = Vec::new();
+            write_nack_compound(99, 0xdead_beef, &[seq0], &mut wrong_nack);
+            audio.ingest_rtcp(1, &wrong_nack, &client);
+            assert_eq!(audio.tx_rtx_sent, 0);
+
+            // NACK targeting primary SSRC for seq0 and seq1 emits RTX (PT 97, rtx_ssrc, plain payload).
+            let rtx_seq_start = audio.rtx_seq;
+            let mut nack = Vec::new();
+            write_nack_compound(99, primary_ssrc, &[seq0, seq1], &mut nack);
+            audio.ingest_rtcp(1, &nack, &client);
+            assert_eq!(audio.tx_rtx_sent, 2);
+
+            let raw_r0 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let raw_r1 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (fr0, rtx0) = (raw_r0[0] as u64, &raw_r0[1..]);
+            let (fr1, rtx1) = (raw_r1[0] as u64, &raw_r1[1..]);
+            assert_eq!((fr0, fr1), (media_signal::FLOW_RTP, media_signal::FLOW_RTP));
+
+            let (h0, osn0, pay0) = unwrap_rtx(rtx0).unwrap();
+            let (h1, osn1, pay1) = unwrap_rtx(rtx1).unwrap();
+            assert_eq!(h0.payload_type, RTX_PAYLOAD_TYPE);
+            assert_eq!(h0.ssrc, rtx_ssrc);
+            assert_eq!(h0.sequence, rtx_seq_start);
+            assert_eq!(h0.timestamp, ts0);
+            assert_eq!(osn0, seq0);
+            assert_eq!(pay0, decode_rtp(pkt0).unwrap().4);
+
+            assert_eq!(h1.payload_type, RTX_PAYLOAD_TYPE);
+            assert_eq!(h1.ssrc, rtx_ssrc);
+            assert_eq!(h1.sequence, rtx_seq_start.wrapping_add(1));
+            assert_eq!(osn1, seq1);
+            assert_eq!(pay1, decode_rtp(pkt1).unwrap().4);
+
+            let _ = client.leave(None).await;
+        });
+    }
+
+    #[test]
+    fn inbound_rtx_and_red_work_when_publish_false_and_config_disabled_without_resetting_primary() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut enc = OpusCodec::new(24_000).unwrap();
+            let dec = OpusCodec::new(24_000).unwrap();
+            let blocked = Arc::new(AtomicBool::new(false));
+            let is_quic = Arc::new(AtomicBool::new(true));
+            let mut audio = AudioPipeline::new(
+                dec,
+                5001,
+                false, // publish_audio == false
+                blocked,
+                Arc::new(AtomicU64::new(0)),
+            );
+            audio.configure_red_rtx(0, false, false, Arc::clone(&is_quic));
+
+            let conn = Arc::new(TunnelMockConnector::new("ws"));
+            let mut cfg =
+                SigClientConfig::new("wss://sfu.example:4433", "default:rx-rec", conn.clone());
+            cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
+            let client = SigClient::new(cfg);
+            let mut srv = conn.push("wss://sfu.example:4433");
+            let c = client.clone();
+            let join = tokio::spawn(async move { c.join().await });
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.req_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let primary_ssrc = 2001u32;
+            let rtx_ssrc = 2002u32;
+            srv.send_event(&SfuEvent::Attached(Attached {
+                session_id: "self-s".into(),
+                resume_token: b"res".to_vec(),
+                resume_ttl_seconds: 60,
+                self_participant_id: 1,
+                epoch: 1,
+                started_at_unix: 100,
+                e2ee_enabled: false,
+                session_update: Some(SessionUpdate {
+                    resume_token: b"res".to_vec(),
+                    resume_ttl_seconds: 60,
+                    inbound_tracks: Some(InboundTracks {
+                        is_snapshot: true,
+                        tracks: vec![InboundTrack {
+                            receiver_id: 10,
+                            participant_id: 2,
+                            track_id: 1,
+                            paused: false,
+                            ssrc: primary_ssrc,
+                            rtx_ssrc,
+                        }],
+                        removed_receiver_ids: vec![],
+                    }),
+                    ..Default::default()
+                }),
+            }));
+            srv.send_event(&SfuEvent::CallState(CallState {
+                epoch: 1,
+                version: 1,
+                is_snapshot: true,
+                participant_count: Some(ParticipantCount {
+                    total: 2,
+                    anonymous: 0,
+                }),
+                participants: vec![Participant {
+                    participant_id: 2,
+                    user_id: "peer".into(),
+                    session_id: "peer-s".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 1,
+                            track_type: TrackType::Audio,
+                            encodings: vec![Encoding {
+                                codec: CodecId::Opus,
+                                payload_type: OPUS_PT as u32,
+                                rtx_payload_type: RTX_PAYLOAD_TYPE as u32,
+                                red_payload_type: RED_PAYLOAD_TYPE as u32,
+                                clock_rate: SAMPLE_RATE,
+                                channels: 1,
+                                dtx: true,
+                                fmtp: String::new(),
+                            }],
+                            layers: vec![Layer {
+                                ssrc: primary_ssrc,
+                                rtx_ssrc,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            join.await.unwrap().unwrap();
+            let end = Instant::now() + Duration::from_secs(2);
+            while client.snapshot().participants.is_empty() && Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let t0 = Instant::now();
+            let opus_pkt = make_opus_packet(&mut enc);
+
+            // Receive primary seq 0, skip seq 1, receive primary seq 2.
+            audio.ingest_rtp(
+                InboundRtp::from_parts(1, t0, OPUS_PT, 0, 0, primary_ssrc, opus_pkt.clone()),
+                &client,
+                t0,
+                0,
+            );
+            let orig_epoch = audio.rx_tracks.get(&primary_ssrc).unwrap().source_epoch;
+            audio.ingest_rtp(
+                InboundRtp::from_parts(1, t0, OPUS_PT, 2, 1920, primary_ssrc, opus_pkt.clone()),
+                &client,
+                t0,
+                40,
+            );
+
+            // On QUIC, gap 0->2 must emit RTCP Generic NACK targeting primary_ssrc (never rtx_ssrc).
+            let raw_rtcp = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (flow, rtcp_pkt) = (raw_rtcp[0] as u64, &raw_rtcp[1..]);
+            assert_eq!(flow, media_signal::FLOW_RTCP);
+            let mut nacked = Vec::new();
+            for_each_nack(rtcp_pkt, |media, seq| nacked.push((media, seq)));
+            assert_eq!(nacked, vec![(primary_ssrc, 1)]);
+
+            // Deliver seq 1 via RFC 4588 RTX on rtx_ssrc: must NOT key rx_tracks by rtx_ssrc
+            // and must NOT reset primary decoder's source_epoch.
+            let mut rtx_wire = [0u8; 256];
+            let rtx_len = pack_rtx_into(
+                RTX_PAYLOAD_TYPE,
+                false,
+                500,
+                960,
+                rtx_ssrc,
+                1,
+                &opus_pkt,
+                &mut rtx_wire,
+            )
+            .unwrap();
+            audio.ingest_rtp(
+                InboundRtp::from_wire(1, t0, rtx_wire[..rtx_len].to_vec()),
+                &client,
+                t0,
+                50,
+            );
+            assert_eq!(audio.rx_tracks.len(), 1);
+            assert!(!audio.rx_tracks.contains_key(&rtx_ssrc));
+            let tr = audio.rx_tracks.get(&primary_ssrc).unwrap();
+            assert_eq!(tr.source_epoch, orig_epoch);
+            assert!(tr.jitter.has(960 + (1u64 << 32)));
+            assert_eq!(audio.rx_rtx_recovered, 1);
+            assert_eq!(tr.packets_recovered, 1);
+
+            // Skip seq 3, deliver RED packet seq 4 containing redundant seq 3 (offset 960).
+            let mut red_wire = [0u8; 512];
+            let red_len = pack_red_into(
+                RED_PAYLOAD_TYPE,
+                OPUS_PT,
+                false,
+                4,
+                3840,
+                primary_ssrc,
+                2880,
+                &opus_pkt,
+                &opus_pkt,
+                &mut red_wire,
+            )
+            .unwrap();
+            audio.ingest_rtp(
+                InboundRtp::from_wire(1, t0, red_wire[..red_len].to_vec()),
+                &client,
+                t0,
+                80,
+            );
+            let tr = audio.rx_tracks.get(&primary_ssrc).unwrap();
+            assert!(tr.jitter.has(2880 + (1u64 << 32)));
+            assert!(tr.jitter.has(3840 + (1u64 << 32)));
+            assert_eq!(audio.rx_red_recovered, 1);
+            assert_eq!(tr.packets_recovered, 2);
+
             let _ = client.leave(None).await;
         });
     }

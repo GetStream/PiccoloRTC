@@ -367,6 +367,8 @@ dependencies = [
  "jni",
  "media-base",
  "media-codec-opus",
+ "media-protocol",
+ "media-rtp",
  "media-signal",
  "rand 0.9.5",
  "rtrb",

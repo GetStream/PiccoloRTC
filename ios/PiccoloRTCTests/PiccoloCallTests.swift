@@ -818,4 +818,99 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertFalse(call.state.audio.canPublish)
         XCTAssertTrue(call.state.audio.mutedParticipants.isEmpty)
     }
+
+    func testAudioConfigRedRTXDefaultsAndOptOut() throws {
+        // Default AudioConfig enables RED (PT 63) and RTX (PT 97) with distinct non-zero rtxSSRC.
+        let defaultCfg = PiccoloCall.AudioConfig()
+        XCTAssertTrue(defaultCfg.red)
+        XCTAssertTrue(defaultCfg.rtx)
+
+        let defaultAdapter = MockAudioAdapter()
+        let defaultCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: defaultCfg,
+                watchNetwork: false
+            ),
+            audio: defaultAdapter
+        )
+        let spec = defaultCall.audio.makePublishTrackSpec()
+        XCTAssertEqual(spec.redPayloadType, 63)
+        XCTAssertEqual(spec.rtxPayloadType, 97)
+        XCTAssertNotEqual(spec.ssrc, 0)
+        XCTAssertNotEqual(spec.rtxSSRC, 0)
+        XCTAssertNotEqual(spec.rtxSSRC, spec.ssrc)
+        XCTAssertEqual(spec.ssrc, defaultCall.audio.localSSRC)
+        XCTAssertEqual(spec.rtxSSRC, defaultCall.audio.localRTXSSRC)
+
+        // Resetting for a new join keeps rtxSSRC distinct and non-zero.
+        defaultCall.audio.resetForJoin()
+        let rejoinSpec = defaultCall.audio.makePublishTrackSpec()
+        XCTAssertNotEqual(rejoinSpec.rtxSSRC, 0)
+        XCTAssertNotEqual(rejoinSpec.rtxSSRC, rejoinSpec.ssrc)
+
+        // Explicit opt-out sets redPayloadType, rtxPayloadType, and rtxSSRC to 0.
+        let optOutCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(red: false, rtx: false),
+                watchNetwork: false
+            ),
+            audio: MockAudioAdapter()
+        )
+        let optOutSpec = optOutCall.audio.makePublishTrackSpec()
+        XCTAssertEqual(optOutSpec.redPayloadType, 0)
+        XCTAssertEqual(optOutSpec.rtxPayloadType, 0)
+        XCTAssertEqual(optOutSpec.rtxSSRC, 0)
+        XCTAssertNotEqual(optOutSpec.ssrc, 0)
+    }
+
+    func testRedundancyConfigForwardedToAdapterOnInit() throws {
+        final class RedundancySpyAdapter: PiccoloAudioAdapter, @unchecked Sendable {
+            var calls: [(red: Bool, rtx: Bool, redPT: UInt8, rtxPT: UInt8, rtxSSRC: UInt32)] = []
+            var receivedRTCP: [Data] = []
+            func setMuted(_ muted: Bool) {}
+            func setDTX(_ enabled: Bool) {}
+            func setOutputMuted(_ muted: Bool) {}
+            func configureRedundancy(
+                red: Bool,
+                rtx: Bool,
+                redPayloadType: UInt8,
+                rtxPayloadType: UInt8,
+                rtxSSRC: UInt32,
+                isQUIC: @escaping @Sendable () -> Bool,
+                sendRTCP: @escaping @Sendable (Data) -> Void
+            ) {
+                calls.append((red, rtx, redPayloadType, rtxPayloadType, rtxSSRC))
+            }
+            func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {}
+            func stop() {}
+            func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
+            func handleInboundRTCP(_ data: Data) { receivedRTCP.append(data) }
+            func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
+        }
+
+        let spy = RedundancySpyAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                watchNetwork: false
+            ),
+            audio: spy
+        )
+        XCTAssertEqual(spy.calls.count, 1)
+        XCTAssertEqual(spy.calls[0].red, true)
+        XCTAssertEqual(spy.calls[0].rtx, true)
+        XCTAssertEqual(spy.calls[0].redPT, 63)
+        XCTAssertEqual(spy.calls[0].rtxPT, 97)
+        XCTAssertEqual(spy.calls[0].rtxSSRC, call.audio.localRTXSSRC)
+        XCTAssertNotEqual(spy.calls[0].rtxSSRC, call.audio.localSSRC)
+
+        let dummyRTCP = Data([0x80, 201, 0, 1, 0, 0, 0, 0])
+        call.audio.handleInboundRTCP(dummyRTCP)
+        XCTAssertEqual(spy.receivedRTCP, [dummyRTCP])
+    }
 }

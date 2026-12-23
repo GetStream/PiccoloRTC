@@ -16,6 +16,8 @@ internal object NativeBridge {
         includeMetadata: Boolean,
         publishAudio: Boolean,
         bitrate: Int,
+        red: Boolean,
+        rtx: Boolean,
     ): Long
 
     external fun nativeJoin(h: Long)

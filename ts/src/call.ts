@@ -1,7 +1,16 @@
 import type { PiccoloClient } from "./client.ts";
 import { PiccoloPeer, type PiccoloPeerConfig, type PublishAudioOptions } from "./peer.ts";
 import {
+  encodeNackCompound,
+  encodeRtpPacket,
+  NackTracker,
+  parseRtpPacket,
+  unpackRedPacket,
+  unwrapRtxPacket,
+} from "./rtp.ts";
+import {
   ClientState,
+  DEFAULT_OPUS_PAYLOAD_TYPE,
   TrackType,
   type AttachedInfo,
   type CallEvent,
@@ -137,6 +146,10 @@ export interface PiccoloCallAudioConfig {
   echoCancellation?: boolean;
   /** Enable Opus DTX when publishing audio (default `true`). */
   dtx?: boolean;
+  /** Enable RFC 2198 RED PT 63 (1 redundant frame) over WebTransport/QUIC (default `true`). */
+  red?: boolean;
+  /** Enable separate-SSRC RFC 4588 RTX PT 97 retransmission (default `true`). */
+  rtx?: boolean;
   /** Optional audio publish options forwarded to `peer.publishAudio`. */
   publishOptions?: PublishAudioOptions;
   /** Fallback synthetic source for `call.audio.setTone(true)`. */
@@ -204,12 +217,16 @@ export class PiccoloAudioController {
   private _outputDeviceId: string | null = null;
   private _published = false;
   private _rxPackets = 0;
+  private _packetsRecovered = 0;
+  private _rxDuplicatesDropped = 0;
   private _levels: AudioLevels = { rx: 0, tx: 0 };
   private _stateCache: AudioState | undefined;
   private lastStatsNotifyAt = 0;
   private statsNotifyTimer?: ReturnType<typeof setTimeout>;
   private readonly mutedParticipants = new Set<string>();
   private readonly ssrcToSession = new Map<number, string>();
+  private readonly rxSeqDedup = new Map<string, { maxSeq: number; hi: number; lo: number }>();
+  private readonly nackTrackers = new Map<number, NackTracker>();
   private readonly _participantLevels = new Map<string, number>();
   private readonly levelListeners = new Set<(levels: AudioLevels) => void>();
   private readonly frameListeners = new Set<(frame: InboundAudioFrame) => void>();
@@ -261,8 +278,8 @@ export class PiccoloAudioController {
 
     this.unsubFrame = this.peer.onAudioFrame((frame) => {
       if (
-        frame.route.isRtx ||
-        (frame.route.trackType !== TrackType.Unspecified && frame.route.trackType !== TrackType.Audio)
+        frame.route.trackType !== TrackType.Unspecified &&
+        frame.route.trackType !== TrackType.Audio
       ) {
         return;
       }
@@ -270,24 +287,86 @@ export class PiccoloAudioController {
       if (sid && this.mutedParticipants.has(sid)) {
         return;
       }
-      this._rxPackets++;
-      if (sid) {
-        this.ssrcToSession.set(frame.packet.ssrc >>> 0, sid);
+      const logicalKey = `${sid || `pid:${frame.route.participantId}`}:${frame.route.trackId}:${frame.route.receiverId}`;
+
+      if (frame.route.isRtx) {
+        const { primarySsrc, primaryPt } = this.resolvePrimaryMediaInfo(frame);
+        if (primarySsrc === 0) return;
+        const pt = primaryPt || DEFAULT_OPUS_PAYLOAD_TYPE;
+        const unwrapped = unwrapRtxPacket(frame.raw, primarySsrc, pt);
+        if (!unwrapped) return;
+        if (!this.allowRxSeq(logicalKey, unwrapped.origSeq)) {
+          this._rxDuplicatesDropped++;
+          return;
+        }
+        this._packetsRecovered++;
+        this.nackTrackers.get(primarySsrc >>> 0)?.markReceived(unwrapped.origSeq);
+        let packet;
+        try {
+          packet = parseRtpPacket(unwrapped.rtp);
+        } catch {
+          return;
+        }
+        const recovered: InboundAudioFrame = {
+          route: { ...frame.route, isRtx: false, isRed: false, payloadType: pt },
+          participant: frame.participant,
+          packet,
+          raw: unwrapped.rtp,
+        };
+        this.deliverAudioFrame(recovered, primarySsrc);
+        return;
       }
-      const s = this.adapter?.stats();
-      this.peer.recordRxStats({
-        trackId: frame.route.receiverId || frame.route.trackId || 1,
-        sourceEpoch: this.peer.generation || 1,
-        playedMs: s?.playedMs || this._rxPackets * 20,
-        concealedMs: 0,
-        underruns: s?.underruns ?? 0,
-        bufferMs: s?.bufferMs ?? 60,
-        packetsLost: 0,
-        packetsRecovered: 0,
-      });
-      this.adapter?.decode(frame);
-      this.scheduleStatsNotify();
-      for (const fn of this.frameListeners) fn(frame);
+
+      if (frame.route.isRed) {
+        const { primarySsrc, primaryPt } = this.resolvePrimaryMediaInfo(frame);
+        const blocks = unpackRedPacket(frame.raw, primaryPt || undefined);
+        if (!blocks) return;
+        const ssrc = (primarySsrc || frame.packet.ssrc) >>> 0;
+        for (const block of blocks) {
+          if (!this.allowRxSeq(logicalKey, block.seq)) {
+            continue;
+          }
+          if (block.isRecovered) {
+            this._packetsRecovered++;
+          }
+          if (this.peer.client.usesDatagrams) {
+            this.trackInboundGap(ssrc, block.seq);
+          }
+          const marker = !block.isRecovered && frame.packet.marker;
+          const rtp = encodeRtpPacket({
+            payloadType: block.pt,
+            sequenceNumber: block.seq,
+            timestamp: block.ts,
+            ssrc,
+            marker,
+            payload: block.payload,
+          });
+          let packet;
+          try {
+            packet = parseRtpPacket(rtp);
+          } catch {
+            continue;
+          }
+          const outFrame: InboundAudioFrame = {
+            route: { ...frame.route, isRtx: false, isRed: false, payloadType: block.pt },
+            participant: frame.participant,
+            packet,
+            raw: rtp,
+          };
+          this.deliverAudioFrame(outFrame, ssrc);
+        }
+        return;
+      }
+
+      const ssrc = frame.packet.ssrc >>> 0;
+      if (!this.allowRxSeq(logicalKey, frame.packet.sequenceNumber)) {
+        this._rxDuplicatesDropped++;
+        return;
+      }
+      if (this.peer.client.usesDatagrams) {
+        this.trackInboundGap(ssrc, frame.packet.sequenceNumber);
+      }
+      this.deliverAudioFrame(frame, ssrc);
     });
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
@@ -376,7 +455,11 @@ export class PiccoloAudioController {
   }
 
   get continuity(): { duplicatesDropped: number; sequenceGaps: number } {
-    return this.peer.continuity;
+    const base = this.peer.continuity;
+    return {
+      duplicatesDropped: base.duplicatesDropped + this._rxDuplicatesDropped,
+      sequenceGaps: base.sequenceGaps,
+    };
   }
 
   get stats(): AudioAdapterStats {
@@ -565,7 +648,15 @@ export class PiccoloAudioController {
     for (const [ssrc, sid] of this.ssrcToSession.entries()) {
       if (!activeSessions.has(sid)) {
         this.ssrcToSession.delete(ssrc);
+        this.nackTrackers.delete(ssrc);
         changed = true;
+      }
+    }
+    for (const k of [...this.rxSeqDedup.keys()]) {
+      const firstColon = k.indexOf(":");
+      const prefix = firstColon > 0 ? k.slice(0, firstColon) : k;
+      if (prefix !== "pid" && !activeSessions.has(prefix)) {
+        this.rxSeqDedup.delete(k);
       }
     }
     if (changed) this.invalidate();
@@ -576,7 +667,11 @@ export class PiccoloAudioController {
     this.clearStatsNotifyTimer();
     this.lastStatsNotifyAt = 0;
     this._rxPackets = 0;
+    this._packetsRecovered = 0;
+    this._rxDuplicatesDropped = 0;
     this.ssrcToSession.clear();
+    this.rxSeqDedup.clear();
+    this.nackTrackers.clear();
     const changed = this._participantLevels.size > 0 || this._levels.rx !== 0 || this._levels.tx !== 0;
     this._participantLevels.clear();
     this._levels = { rx: 0, tx: 0 };
@@ -651,6 +746,10 @@ export class PiccoloAudioController {
       this._levels.rx !== 0 ||
       this._levels.tx !== 0;
     this.ssrcToSession.clear();
+    this.rxSeqDedup.clear();
+    this.nackTrackers.clear();
+    this._packetsRecovered = 0;
+    this._rxDuplicatesDropped = 0;
     this._participantLevels.clear();
     this._levels = { rx: 0, tx: 0 };
     this._micEnabled = false;
@@ -660,10 +759,133 @@ export class PiccoloAudioController {
     return changed;
   }
 
+  private resolvePrimaryMediaInfo(frame: InboundAudioFrame): {
+    primarySsrc: number;
+    primaryPt: number;
+  } {
+    let primarySsrc = 0;
+    if (frame.route.receiverId !== 0) {
+      const it = this.peer.inboundTracks().find((x) => x.receiverId === frame.route.receiverId);
+      if (it?.ssrc) primarySsrc = it.ssrc >>> 0;
+    }
+    const track = frame.participant?.tracks?.find((t) => t.trackId === frame.route.trackId);
+    if (primarySsrc === 0 && track) {
+      const layer = track.layers[frame.route.layerIndex] ?? track.layers[0];
+      if (layer?.ssrc) primarySsrc = layer.ssrc >>> 0;
+    }
+    let primaryPt = 0;
+    if (track) {
+      for (const enc of track.encodings) {
+        if (enc.payloadType !== 0 && (enc.codec === frame.route.codec || primaryPt === 0)) {
+          primaryPt = enc.payloadType & 0x7f;
+          if (enc.codec === frame.route.codec) break;
+        }
+      }
+    }
+    return { primarySsrc, primaryPt };
+  }
+
+  private deliverAudioFrame(frame: InboundAudioFrame, primarySsrc: number): void {
+    const sid = frame.participant?.sessionId;
+    this._rxPackets++;
+    if (sid) {
+      this.ssrcToSession.set(primarySsrc >>> 0, sid);
+    }
+    const s = this.adapter?.stats();
+    this.peer.recordRxStats({
+      trackId: frame.route.receiverId || frame.route.trackId || 1,
+      sourceEpoch: this.peer.generation || 1,
+      playedMs: s?.playedMs || this._rxPackets * 20,
+      concealedMs: 0,
+      underruns: s?.underruns ?? 0,
+      bufferMs: s?.bufferMs ?? 60,
+      packetsLost: 0,
+      packetsRecovered: this._packetsRecovered,
+    });
+    this.adapter?.decode(frame);
+    this.scheduleStatsNotify();
+    for (const fn of this.frameListeners) fn(frame);
+  }
+
+  private trackInboundGap(primarySsrc: number, seq: number): void {
+    const ssrc = primarySsrc >>> 0;
+    if (ssrc === 0) return;
+    let tracker = this.nackTrackers.get(ssrc);
+    if (!tracker) {
+      if (this.nackTrackers.size >= 64) {
+        const oldest = this.nackTrackers.keys().next().value;
+        if (oldest !== undefined) this.nackTrackers.delete(oldest);
+      }
+      tracker = new NackTracker();
+      this.nackTrackers.set(ssrc, tracker);
+    }
+    const missing = tracker.record(seq);
+    if (missing.length === 0) return;
+    const compound = encodeNackCompound(this.peer.audioSsrc, ssrc, missing);
+    if (compound.length > 0) {
+      this.peer.client.sendRTCP(compound);
+    }
+  }
+
+  private allowRxSeq(key: string, seq: number): boolean {
+    const s = seq & 0xffff;
+    const st = this.rxSeqDedup.get(key);
+    if (!st) {
+      if (this.rxSeqDedup.size >= 256) {
+        const oldest = this.rxSeqDedup.keys().next().value;
+        if (oldest !== undefined) this.rxSeqDedup.delete(oldest);
+      }
+      this.rxSeqDedup.set(key, { maxSeq: s, hi: 0, lo: 1 });
+      return true;
+    }
+    let diff = (s - st.maxSeq) & 0xffff;
+    if (diff >= 0x8000) diff -= 0x10000;
+    if (diff > 0) {
+      if (diff > 3000) {
+        st.maxSeq = s;
+        st.hi = 0;
+        st.lo = 1;
+        return true;
+      }
+      if (diff >= 64) {
+        st.hi = 0;
+        st.lo = 1;
+      } else if (diff >= 32) {
+        st.hi = (st.lo << (diff - 32)) >>> 0;
+        st.lo = 1;
+      } else {
+        st.hi = ((st.hi << diff) | (st.lo >>> (32 - diff))) >>> 0;
+        st.lo = ((st.lo << diff) | 1) >>> 0;
+      }
+      st.maxSeq = s;
+      return true;
+    }
+    const ago = -diff;
+    if (ago > 3000) {
+      st.maxSeq = s;
+      st.hi = 0;
+      st.lo = 1;
+      return true;
+    }
+    if (ago >= 64) return false;
+    if (ago >= 32) {
+      const bit = (1 << (ago - 32)) >>> 0;
+      if ((st.hi & bit) !== 0) return false;
+      st.hi = (st.hi | bit) >>> 0;
+      return true;
+    }
+    const bit = (1 << ago) >>> 0;
+    if ((st.lo & bit) !== 0) return false;
+    st.lo = (st.lo | bit) >>> 0;
+    return true;
+  }
+
   private async ensurePublished(): Promise<void> {
     if (this._published) return;
     await this.peer.publishAudio({
       dtx: this.cfg.dtx ?? true,
+      red: this.cfg.red ?? true,
+      rtx: this.cfg.rtx ?? true,
       ...this.cfg.publishOptions,
     });
     this._published = true;

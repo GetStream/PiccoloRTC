@@ -39,6 +39,8 @@ data class PiccoloConfig(
     val includeMetadata: Boolean = false,
     val publishAudio: Boolean = true,
     val bitrate: Int = 24_000,
+    val red: Boolean = true,
+    val rtx: Boolean = true,
     val unifiedSessionId: String = "",
 )
 
@@ -380,6 +382,8 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         includeMetadata = config.includeMetadata,
         publishAudio = config.publishAudio,
         bitrate = config.bitrate,
+        red = config.red,
+        rtx = config.rtx,
     )
 
     @Volatile private var activeMediaCapable: Boolean = false

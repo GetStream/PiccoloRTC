@@ -228,3 +228,84 @@ func BenchmarkValidRED(b *testing.B) {
 		}
 	}
 }
+
+func TestPackREDAndRTXAndHistoryAndNackTracker(t *testing.T) {
+	prev := []byte{0x11, 0x22, 0x33}
+	curr := []byte{0x44, 0x55}
+	var buf [MaxRTPDatagram]byte
+
+	red, ok := PackREDInto(buf[:0], REDPayloadType, DefaultPayloadType, true, 10, 9600, 0x1234, 9600-960, prev, curr)
+	require.True(t, ok)
+	require.Equal(t, uint8(REDPayloadType), red[1]&0x7f)
+	require.NotZero(t, red[1]&0x80)
+	split := SplitRED(red, DefaultPayloadType)
+	require.Len(t, split, 2)
+	require.Equal(t, prev, split[0][12:])
+	require.Equal(t, curr, split[1][12:])
+
+	// 14-bit offset and 10-bit length limits enforced.
+	_, ok = PackREDInto(buf[:0], REDPayloadType, DefaultPayloadType, false, 11, 20000, 1, 20000-16384, prev, curr)
+	require.False(t, ok)
+	_, ok = PackREDInto(buf[:0], REDPayloadType, DefaultPayloadType, false, 11, 20000, 1, 19040, make([]byte, 1024), curr)
+	require.False(t, ok)
+
+	// RTX pack/unpack roundtrip and <2B rejection.
+	rtx, ok := PackRTXInto(buf[:0], RTXPayloadType, true, 42, 4800, 0x9999, 512, curr)
+	require.True(t, ok)
+	var out [MaxRTPDatagram]byte
+	unpacked, origSeq, ok := UnpackRTXInto(out[:0], rtx, 0x1234, DefaultPayloadType)
+	require.True(t, ok)
+	require.Equal(t, uint16(512), origSeq)
+	require.Equal(t, uint8(0x80|DefaultPayloadType), unpacked[1])
+	require.Equal(t, curr, unpacked[12:])
+	_, _, ok = UnpackRTXInto(out[:0], []byte{0x80, RTXPayloadType, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0xaa}, 0x1234, DefaultPayloadType)
+	require.False(t, ok)
+
+	// RTXHistory 64-slot ring.
+	var hist RTXHistory
+	src := []byte{1, 2, 3}
+	hist.Store(1, 960, false, src)
+	src[0] = 0xff
+	ts, marker, p, found := hist.Lookup(1)
+	require.True(t, found)
+	require.Equal(t, uint32(960), ts)
+	require.False(t, marker)
+	require.Equal(t, []byte{1, 2, 3}, p)
+	hist.Store(65, 960*65, true, []byte{9})
+	_, _, _, found = hist.Lookup(1)
+	require.False(t, found)
+	_, marker, p, found = hist.Lookup(65)
+	require.True(t, found)
+	require.True(t, marker)
+	require.Equal(t, []byte{9}, p)
+
+	// NackTracker burst cap, rate limit, MarkReceived, and BuildNACKCompound.
+	var nt NackTracker
+	t0 := time.Unix(100, 0)
+	var dst []uint16
+	dst = nt.RecordInto(dst[:0], 100, t0)
+	require.Empty(t, dst)
+	dst = nt.RecordInto(dst[:0], 125, t0)
+	require.Len(t, dst, DefaultNackMaxPerBurst)
+	// Rate limited within 20ms.
+	dst = nt.RecordInto(dst[:0], 126, t0.Add(10*time.Millisecond))
+	require.Empty(t, dst)
+	nt.MarkReceived(101)
+	dst = nt.RecordInto(dst[:0], 127, t0.Add(25*time.Millisecond))
+	require.NotEmpty(t, dst)
+	require.NotContains(t, dst, uint16(101))
+
+	compound, err := BuildNACKCompound(0xaaa, 0xbbb, []uint16{10, 11, 13, 26})
+	require.NoError(t, err)
+	pkts, err := ParseCompound(compound)
+	require.NoError(t, err)
+	require.Len(t, pkts, 2)
+	nack, ok := pkts[1].(*rtcp.TransportLayerNack)
+	require.True(t, ok)
+	require.Equal(t, uint32(0xbbb), nack.MediaSSRC)
+	var got []uint16
+	for _, pair := range nack.Nacks {
+		pair.Range(func(s uint16) bool { got = append(got, s); return true })
+	}
+	require.ElementsMatch(t, []uint16{10, 11, 13, 26}, got)
+}

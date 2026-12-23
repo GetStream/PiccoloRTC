@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/quic-go/quic-go/quicvarint"
@@ -24,6 +25,7 @@ const (
 	MaxRTPDatagram     = 1400
 	DefaultPayloadType = 96
 	REDPayloadType     = 63
+	RTXPayloadType     = 97
 
 	StatsVersion        = 1
 	StatsFlagFinal      = 1 << 0
@@ -128,6 +130,350 @@ func SplitRED(red []byte, pt uint8) [][]byte {
 	}
 	block(red[1]&0x80, body[4*n]&0x7f, 0, 0, body[at:])
 	return out
+}
+
+// PackREDInto encodes currPayload with one redundant previous frame using RFC 2198
+// RED into dst (zero-alloc when cap(dst) is sufficient). Returns (nil, false) when
+// inputs violate RFC 2198 14-bit timestamp offset (< 16384), 10-bit length (1..1023),
+// non-empty primary, valid 7-bit PTs, or MaxRTPDatagram.
+func PackREDInto(
+	dst []byte,
+	redPT, primaryPT uint8,
+	marker bool,
+	seq uint16,
+	ts, ssrc, prevTS uint32,
+	prevPayload, currPayload []byte,
+) ([]byte, bool) {
+	if redPT > 0x7f || primaryPT > 0x7f || len(prevPayload) == 0 || len(prevPayload) > 1023 || len(currPayload) == 0 {
+		return nil, false
+	}
+	offset := ts - prevTS
+	if offset >= 16384 {
+		return nil, false
+	}
+	total := MinRTP + 4 + 1 + len(prevPayload) + len(currPayload)
+	if total > MaxRTPDatagram {
+		return nil, false
+	}
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	dst[0] = 0x80
+	if marker {
+		dst[1] = 0x80 | redPT
+	} else {
+		dst[1] = redPT
+	}
+	binary.BigEndian.PutUint16(dst[2:4], seq)
+	binary.BigEndian.PutUint32(dst[4:8], ts)
+	binary.BigEndian.PutUint32(dst[8:12], ssrc)
+	hdr := (uint32(0x80|primaryPT) << 24) | ((offset & 0x3fff) << 10) | uint32(len(prevPayload)&0x3ff)
+	binary.BigEndian.PutUint32(dst[MinRTP:MinRTP+4], hdr)
+	dst[MinRTP+4] = primaryPT
+	n := copy(dst[MinRTP+5:], prevPayload)
+	copy(dst[MinRTP+5+n:], currPayload)
+	return dst, true
+}
+
+// PackRTXInto encodes an RFC 4588 RTX packet ([RTP hdr][2B BE OSN][origPayload])
+// into dst (zero-alloc when cap(dst) is sufficient).
+func PackRTXInto(
+	dst []byte,
+	rtxPT uint8,
+	marker bool,
+	rtxSeq uint16,
+	ts, rtxSSRC uint32,
+	origSeq uint16,
+	origPayload []byte,
+) ([]byte, bool) {
+	if rtxPT > 0x7f || len(origPayload) == 0 {
+		return nil, false
+	}
+	total := MinRTP + 2 + len(origPayload)
+	if total > MaxRTPDatagram {
+		return nil, false
+	}
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	dst[0] = 0x80
+	if marker {
+		dst[1] = 0x80 | rtxPT
+	} else {
+		dst[1] = rtxPT
+	}
+	binary.BigEndian.PutUint16(dst[2:4], rtxSeq)
+	binary.BigEndian.PutUint32(dst[4:8], ts)
+	binary.BigEndian.PutUint32(dst[8:12], rtxSSRC)
+	binary.BigEndian.PutUint16(dst[MinRTP:MinRTP+2], origSeq)
+	copy(dst[MinRTP+2:], origPayload)
+	return dst, true
+}
+
+// UnpackRTXInto validates an RFC 4588 RTX packet (RTP v2 header and payload >= 2 bytes),
+// extracts the 2-byte big-endian OSN, and rebuilds a clean primary RTP v2 packet into dst.
+func UnpackRTXInto(dst, pkt []byte, primarySSRC uint32, primaryPT uint8) ([]byte, uint16, bool) {
+	if primaryPT > 0x7f {
+		return nil, 0, false
+	}
+	body, ok := RTPPayload(pkt)
+	if !ok || len(body) < 2 {
+		return nil, 0, false
+	}
+	origSeq := binary.BigEndian.Uint16(body[:2])
+	origPayload := body[2:]
+	total := MinRTP + len(origPayload)
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	dst[0] = 0x80
+	dst[1] = (pkt[1] & 0x80) | primaryPT
+	binary.BigEndian.PutUint16(dst[2:4], origSeq)
+	copy(dst[4:8], pkt[4:8])
+	binary.BigEndian.PutUint32(dst[8:12], primarySSRC)
+	copy(dst[MinRTP:], origPayload)
+	return dst, origSeq, true
+}
+
+const rtxHistorySize = 64
+
+type rtxEntry struct {
+	occupied bool
+	seq      uint16
+	ts       uint32
+	marker   bool
+	length   int
+	payload  [MaxRTPDatagram]byte
+}
+
+// RTXHistory is a fixed 64-slot ring buffer storing plain primary RTP payloads
+// for RFC 4588 RTX retransmission. Zero heap allocations on Store/Lookup.
+type RTXHistory struct {
+	slots [rtxHistorySize]rtxEntry
+}
+
+// Store saves a plain primary payload into the ring keyed by seq.
+func (h *RTXHistory) Store(seq uint16, ts uint32, marker bool, payload []byte) {
+	if len(payload) == 0 || len(payload) > MaxRTPDatagram {
+		return
+	}
+	e := &h.slots[seq&(rtxHistorySize-1)]
+	e.occupied = true
+	e.seq = seq
+	e.ts = ts
+	e.marker = marker
+	e.length = copy(e.payload[:], payload)
+}
+
+// Lookup returns the cached primary payload for seq, or ok=false if absent or overwritten.
+func (h *RTXHistory) Lookup(seq uint16) (ts uint32, marker bool, payload []byte, ok bool) {
+	e := &h.slots[seq&(rtxHistorySize-1)]
+	if !e.occupied || e.seq != seq {
+		return 0, false, nil, false
+	}
+	return e.ts, e.marker, e.payload[:e.length], true
+}
+
+// Reset clears all stored entries.
+func (h *RTXHistory) Reset() {
+	for i := range h.slots {
+		h.slots[i].occupied = false
+	}
+}
+
+const (
+	// DefaultNackWindow bounds tracked missing sequence numbers per stream.
+	DefaultNackWindow = 64
+	// DefaultNackMaxPerBurst caps sequence numbers emitted in one Generic NACK.
+	DefaultNackMaxPerBurst = 16
+	// DefaultNackMinInterval rate-limits consecutive Generic NACK bursts.
+	DefaultNackMinInterval = 20 * time.Millisecond
+	// DefaultNackMaxRetries caps retransmissions requested per sequence number.
+	DefaultNackMaxRetries = 3
+)
+
+type nackSlot struct {
+	active  bool
+	seq     uint16
+	retries uint8
+}
+
+// NackTracker detects bounded RTP sequence gaps and emits rate-limited lists of
+// up to DefaultNackMaxPerBurst missing primary sequence numbers with zero heap
+// allocations.
+type NackTracker struct {
+	initialized bool
+	maxSeq      uint16
+	bitmap      uint64
+	slots       [DefaultNackWindow]nackSlot
+	lastSent    time.Time
+	minInterval time.Duration
+	maxRetries  uint8
+}
+
+func (t *NackTracker) interval() time.Duration {
+	if t.minInterval > 0 {
+		return t.minInterval
+	}
+	return DefaultNackMinInterval
+}
+
+func (t *NackTracker) retriesLimit() uint8 {
+	if t.maxRetries > 0 {
+		return t.maxRetries
+	}
+	return DefaultNackMaxRetries
+}
+
+// RecordInto records a received primary sequence number and appends any missing
+// sequence numbers due for a Generic NACK burst to dst.
+func (t *NackTracker) RecordInto(dst []uint16, seq uint16, now time.Time) []uint16 {
+	if !t.initialized {
+		t.initialized = true
+		t.maxSeq = seq
+		t.bitmap = 1
+		return dst
+	}
+	diff := int16(seq - t.maxSeq)
+	if diff > 0 {
+		if diff > 3000 {
+			t.Reset()
+			t.initialized = true
+			t.maxSeq = seq
+			t.bitmap = 1
+			return dst
+		}
+		if diff > 1 {
+			missing := min(uint16(diff-1), DefaultNackWindow)
+			start := seq - missing
+			for i := range missing {
+				m := start + i
+				slot := &t.slots[m&(DefaultNackWindow-1)]
+				if !slot.active || slot.seq != m {
+					*slot = nackSlot{active: true, seq: m, retries: 0}
+				}
+			}
+		}
+		shift := uint16(diff)
+		if shift >= 64 {
+			t.bitmap = 1
+		} else {
+			t.bitmap = (t.bitmap << shift) | 1
+		}
+		t.maxSeq = seq
+		for i := range t.slots {
+			if t.slots[i].active && uint16(t.maxSeq-t.slots[i].seq) >= DefaultNackWindow {
+				t.slots[i].active = false
+			}
+		}
+	} else {
+		ago := uint16(-diff)
+		if ago > 3000 {
+			t.Reset()
+			t.initialized = true
+			t.maxSeq = seq
+			t.bitmap = 1
+			return dst
+		}
+		if ago < 64 {
+			t.bitmap |= uint64(1) << ago
+		}
+		t.MarkReceived(seq)
+	}
+
+	if !t.lastSent.IsZero() && now.Sub(t.lastSent) < t.interval() {
+		return dst
+	}
+	maxR := t.retriesLimit()
+	startLen := len(dst)
+	for i := range t.slots {
+		if len(dst)-startLen >= DefaultNackMaxPerBurst {
+			break
+		}
+		slot := &t.slots[i]
+		if !slot.active {
+			continue
+		}
+		dst = append(dst, slot.seq)
+		slot.retries++
+		if slot.retries >= maxR {
+			slot.active = false
+		}
+	}
+	if len(dst) > startLen {
+		t.lastSent = now
+	}
+	return dst
+}
+
+// MarkReceived clears seq from pending NACK tracking (e.g. after RED/RTX recovery).
+func (t *NackTracker) MarkReceived(seq uint16) {
+	slot := &t.slots[seq&(DefaultNackWindow-1)]
+	if slot.active && slot.seq == seq {
+		slot.active = false
+	}
+	if !t.initialized {
+		return
+	}
+	diff := int16(seq - t.maxSeq)
+	if diff <= 0 {
+		if ago := uint16(-diff); ago < 64 {
+			t.bitmap |= uint64(1) << ago
+		}
+	}
+}
+
+// Reset clears all tracked sequence and pending NACK state.
+func (t *NackTracker) Reset() {
+	minInterval := t.minInterval
+	maxRetries := t.maxRetries
+	*t = NackTracker{minInterval: minInterval, maxRetries: maxRetries}
+}
+
+// BuildNACKCompound marshals a compound RTCP packet starting with an empty RR
+// followed by an RFC 4585 Generic NACK (PT=205, FMT=1) for seqs.
+func BuildNACKCompound(senderSSRC, mediaSSRC uint32, seqs []uint16) ([]byte, error) {
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	var pairs []rtcp.NackPair
+	used := make([]bool, len(seqs))
+	for i, s := range seqs {
+		if used[i] {
+			continue
+		}
+		used[i] = true
+		var blp rtcp.PacketBitmap
+		for j := i + 1; j < len(seqs); j++ {
+			if used[j] {
+				continue
+			}
+			diff := seqs[j] - s
+			if diff == 0 {
+				used[j] = true
+				continue
+			}
+			if diff >= 1 && diff <= 16 {
+				blp |= rtcp.PacketBitmap(1 << (diff - 1))
+				used[j] = true
+			}
+		}
+		pairs = append(pairs, rtcp.NackPair{PacketID: s, LostPackets: blp})
+	}
+	return rtcp.Marshal([]rtcp.Packet{
+		&rtcp.ReceiverReport{SSRC: senderSSRC},
+		&rtcp.TransportLayerNack{
+			SenderSSRC: senderSSRC,
+			MediaSSRC:  mediaSSRC,
+			Nacks:      pairs,
+		},
+	})
 }
 
 // REDPrimaryPayload returns the primary (last) block of an RFC 2198 RED payload.

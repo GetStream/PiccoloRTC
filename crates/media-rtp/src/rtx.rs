@@ -1,0 +1,756 @@
+//! RFC 4588 retransmission (RTX) and RFC 2198 redundant audio (RED) helpers,
+//! plus bounded `RtxHistory` and rate-limited `NackTracker` for unreliable transports.
+//!
+//! `#![no_std]` + `alloc`, zero-allocation hot path, Miri-clean.
+
+use crate::rtp::{RtpHeader, RtpPacket, RTP_FIXED_HEADER_LEN, RTP_VERSION};
+use alloc::vec::Vec;
+
+/// Maximum number of primary RTP frames retained for RFC 4588 retransmission.
+pub const RTX_HISTORY_CAP: usize = 64;
+
+/// Maximum 14-bit RFC 2198 timestamp offset (exclusive upper bound).
+pub const RED_MAX_TS_OFFSET: u32 = 16_384;
+
+/// Maximum 10-bit RFC 2198 redundant block payload length (inclusive upper bound).
+pub const RED_MAX_BLOCK_LEN: usize = 1_023;
+
+/// Maximum redundant blocks accepted before the final primary block in [`unpack_red`].
+pub const RED_MAX_REDUNDANT_BLOCKS: usize = 3;
+
+/// Maximum number of missing sequence numbers tracked by [`NackTracker`].
+pub const NACK_WINDOW_CAP: usize = 64;
+
+/// Maximum missing sequence numbers emitted in a single NACK call.
+pub const NACK_MAX_BATCH: usize = 16;
+
+/// One parsed RFC 2198 block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedBlock<'a> {
+    pub payload_type: u8,
+    /// 14-bit RTP timestamp offset behind the packet header timestamp (`0` for primary).
+    pub ts_offset: u16,
+    pub payload: &'a [u8],
+}
+
+/// Result of parsing an RFC 2198 RED packet via [`unpack_red`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedBlocks<'a> {
+    pub header: RtpHeader,
+    /// Most recent redundant block (`n-1`), if present.
+    pub redundant: Option<RedBlock<'a>>,
+    /// Primary block (`n`).
+    pub primary: RedBlock<'a>,
+}
+
+/// Serialize an RFC 4588 RTX packet (`[12B RTP header][2B BE OSN][orig_payload]`) into `out`.
+///
+/// Returns `None` if `rtx_pt > 127`, `payload` is empty, or `out` is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_rtx_into(
+    rtx_pt: u8,
+    marker: bool,
+    rtx_seq: u16,
+    ts: u32,
+    rtx_ssrc: u32,
+    orig_seq: u16,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if rtx_pt > 127 || payload.is_empty() {
+        return None;
+    }
+    let total = RTP_FIXED_HEADER_LEN
+        .checked_add(2)?
+        .checked_add(payload.len())?;
+    if out.len() < total {
+        return None;
+    }
+    out[0] = RTP_VERSION << 6;
+    out[1] = (u8::from(marker) << 7) | rtx_pt;
+    out[2..4].copy_from_slice(&rtx_seq.to_be_bytes());
+    out[4..8].copy_from_slice(&ts.to_be_bytes());
+    out[8..12].copy_from_slice(&rtx_ssrc.to_be_bytes());
+    out[12..14].copy_from_slice(&orig_seq.to_be_bytes());
+    out[14..total].copy_from_slice(payload);
+    Some(total)
+}
+
+/// Parse an RFC 4588 RTX packet into `(rtp_header, original_seq_num, original_payload)`.
+///
+/// Reuses [`RtpPacket::parse`] so CSRCs, RFC 8285 extensions, and RTP padding are handled
+/// cleanly. Requires `payload.len() >= 2` (for the 16-bit big-endian OSN).
+pub fn unwrap_rtx(pkt: &[u8]) -> Option<(RtpHeader, u16, &[u8])> {
+    let parsed = RtpPacket::parse(pkt).ok()?;
+    if parsed.payload.len() < 2 {
+        return None;
+    }
+    let osn = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
+    Some((parsed.header, osn, &parsed.payload[2..]))
+}
+
+/// Serialize an RFC 2198 RED packet carrying 1 redundant frame (`prev`) when
+/// `!prev.is_empty() && ts.wrapping_sub(prev_ts) < 16384 && prev.len() <= 1023`,
+/// otherwise a 0-redundant RED packet containing only `curr`.
+///
+/// Returns `None` if `red_pt > 127`, `primary_pt > 127`, `curr` is empty, or `out` is too small.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_red_into(
+    red_pt: u8,
+    primary_pt: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    prev_ts: u32,
+    prev: &[u8],
+    curr: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if red_pt > 127 || primary_pt > 127 || curr.is_empty() {
+        return None;
+    }
+    let offset = ts.wrapping_sub(prev_ts);
+    let include_prev =
+        !prev.is_empty() && offset < RED_MAX_TS_OFFSET && prev.len() <= RED_MAX_BLOCK_LEN;
+
+    let red_hdr_len = if include_prev { 5 } else { 1 };
+    let red_data_len = if include_prev { prev.len() } else { 0 };
+    let total = RTP_FIXED_HEADER_LEN
+        .checked_add(red_hdr_len)?
+        .checked_add(red_data_len)?
+        .checked_add(curr.len())?;
+    if out.len() < total {
+        return None;
+    }
+
+    out[0] = RTP_VERSION << 6;
+    out[1] = (u8::from(marker) << 7) | red_pt;
+    out[2..4].copy_from_slice(&seq.to_be_bytes());
+    out[4..8].copy_from_slice(&ts.to_be_bytes());
+    out[8..12].copy_from_slice(&ssrc.to_be_bytes());
+
+    let mut pos = RTP_FIXED_HEADER_LEN;
+    if include_prev {
+        let prev_len = prev.len();
+        out[pos] = 0x80 | primary_pt;
+        out[pos + 1] = (offset >> 6) as u8;
+        out[pos + 2] = (((offset & 0x3f) as u8) << 2) | ((prev_len >> 8) as u8 & 0x03);
+        out[pos + 3] = (prev_len & 0xff) as u8;
+        pos += 4;
+    }
+    out[pos] = primary_pt;
+    pos += 1;
+    if include_prev {
+        let end = pos + prev.len();
+        out[pos..end].copy_from_slice(prev);
+        pos = end;
+    }
+    out[pos..total].copy_from_slice(curr);
+    Some(total)
+}
+
+/// Parse an RFC 2198 RED packet supporting 0..=3 redundant blocks.
+///
+/// When more than one redundant block is present (ordered oldest-first per RFC 2198),
+/// older blocks are skipped and the most recent redundant block is returned alongside the
+/// primary block. Rejects truncated packets, >3 redundant blocks, or empty block payloads.
+pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
+    let parsed = RtpPacket::parse(pkt).ok()?;
+    let body = parsed.payload;
+    if body.is_empty() {
+        return None;
+    }
+
+    let mut hdrs = [(0u8, 0u16, 0usize); RED_MAX_REDUNDANT_BLOCKS];
+    let mut red_count = 0usize;
+    let mut hdr_pos = 0usize;
+    let primary_pt;
+
+    loop {
+        let b0 = *body.get(hdr_pos)?;
+        if b0 & 0x80 == 0 {
+            primary_pt = b0 & 0x7f;
+            hdr_pos += 1;
+            break;
+        }
+        if red_count >= RED_MAX_REDUNDANT_BLOCKS {
+            return None;
+        }
+        if hdr_pos + 4 > body.len() {
+            return None;
+        }
+        let b1 = body[hdr_pos + 1];
+        let b2 = body[hdr_pos + 2];
+        let b3 = body[hdr_pos + 3];
+        let pt = b0 & 0x7f;
+        let ts_offset = ((b1 as u16) << 6) | ((b2 as u16) >> 2);
+        let block_len = (((b2 as usize) & 0x03) << 8) | (b3 as usize);
+        if block_len == 0 {
+            return None;
+        }
+        hdrs[red_count] = (pt, ts_offset, block_len);
+        red_count += 1;
+        hdr_pos += 4;
+    }
+
+    let mut data_pos = hdr_pos;
+    let mut redundant = None;
+    for (i, &(pt, ts_offset, block_len)) in hdrs[..red_count].iter().enumerate() {
+        let end = data_pos.checked_add(block_len)?;
+        if end > body.len() {
+            return None;
+        }
+        if i + 1 == red_count {
+            redundant = Some(RedBlock {
+                payload_type: pt,
+                ts_offset,
+                payload: &body[data_pos..end],
+            });
+        }
+        data_pos = end;
+    }
+
+    let primary_payload = &body[data_pos..];
+    if primary_payload.is_empty() {
+        return None;
+    }
+
+    Some(RedBlocks {
+        header: parsed.header,
+        redundant,
+        primary: RedBlock {
+            payload_type: primary_pt,
+            ts_offset: 0,
+            payload: primary_payload,
+        },
+    })
+}
+
+/// Borrowed frame view returned by [`RtxHistory::get`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtxFrame<'a> {
+    pub seq: u16,
+    pub timestamp: u32,
+    pub marker: bool,
+    pub payload: &'a [u8],
+}
+
+#[derive(Debug, Clone, Default)]
+struct RtxSlot {
+    valid: bool,
+    seq: u16,
+    timestamp: u32,
+    marker: bool,
+    payload: Vec<u8>,
+}
+
+/// Bounded 64-slot ring buffer storing plain primary Opus payloads for RFC 4588 RTX.
+///
+/// Reuses slot buffers in place so the steady-state hot path performs zero heap allocations.
+#[derive(Debug, Clone)]
+pub struct RtxHistory {
+    slots: [RtxSlot; RTX_HISTORY_CAP],
+}
+
+impl Default for RtxHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RtxHistory {
+    pub fn new() -> Self {
+        Self {
+            slots: core::array::from_fn(|_| RtxSlot::default()),
+        }
+    }
+
+    /// Record a plain primary media frame at `seq`. Never pass RED-wrapped frames.
+    pub fn push(&mut self, seq: u16, timestamp: u32, marker: bool, payload: &[u8]) {
+        let slot = &mut self.slots[(seq as usize) % RTX_HISTORY_CAP];
+        slot.valid = true;
+        slot.seq = seq;
+        slot.timestamp = timestamp;
+        slot.marker = marker;
+        slot.payload.clear();
+        slot.payload.extend_from_slice(payload);
+    }
+
+    /// Look up a previously sent primary frame by sequence number.
+    pub fn get(&self, seq: u16) -> Option<RtxFrame<'_>> {
+        let slot = &self.slots[(seq as usize) % RTX_HISTORY_CAP];
+        if slot.valid && slot.seq == seq {
+            Some(RtxFrame {
+                seq: slot.seq,
+                timestamp: slot.timestamp,
+                marker: slot.marker,
+                payload: &slot.payload,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Drop all stored frames (e.g. on primary SSRC change).
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots {
+            slot.valid = false;
+            slot.payload.clear();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MissingEntry {
+    active: bool,
+    seq: u16,
+    last_sent_ms: Option<u64>,
+    retries: u8,
+}
+
+/// Bounded, per-SSRC rate-limited Generic NACK tracker for unreliable RX streams.
+///
+/// Zero heap allocations: stores up to [`NACK_WINDOW_CAP`] missing entries inline and
+/// emits up to [`NACK_MAX_BATCH`] sequence numbers per call.
+#[derive(Debug, Clone)]
+pub struct NackTracker {
+    initialized: bool,
+    highest_seq: u16,
+    min_interval_ms: u64,
+    retry_interval_ms: u64,
+    max_retries: u8,
+    last_emit_ms: Option<u64>,
+    missing: [MissingEntry; NACK_WINDOW_CAP],
+}
+
+impl Default for NackTracker {
+    fn default() -> Self {
+        Self::new(20, 40, 3)
+    }
+}
+
+impl NackTracker {
+    pub fn new(min_interval_ms: u64, retry_interval_ms: u64, max_retries: u8) -> Self {
+        Self {
+            initialized: false,
+            highest_seq: 0,
+            min_interval_ms,
+            retry_interval_ms,
+            max_retries,
+            last_emit_ms: None,
+            missing: [MissingEntry::default(); NACK_WINDOW_CAP],
+        }
+    }
+
+    /// Reset all tracked sequence state.
+    pub fn reset(&mut self) {
+        self.initialized = false;
+        self.highest_seq = 0;
+        self.last_emit_ms = None;
+        for entry in &mut self.missing {
+            entry.active = false;
+        }
+    }
+
+    /// Record arrival of a primary media packet sequence number.
+    ///
+    /// Gaps up to [`NACK_WINDOW_CAP`] are queued as missing; larger jumps re-anchor.
+    /// Late arrivals clear their corresponding missing entry.
+    pub fn record(&mut self, seq: u16, _now_ms: u64) {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest_seq = seq;
+            return;
+        }
+        let diff = seq.wrapping_sub(self.highest_seq) as i16;
+        if diff > 0 {
+            if diff as usize > NACK_WINDOW_CAP {
+                for entry in &mut self.missing {
+                    entry.active = false;
+                }
+            } else {
+                for d in 1..diff {
+                    let gap_seq = self.highest_seq.wrapping_add(d as u16);
+                    self.insert_missing(gap_seq);
+                }
+            }
+            self.highest_seq = seq;
+            self.evict_old();
+        } else if diff < 0 {
+            self.mark_received(seq);
+        }
+    }
+
+    /// Mark a sequence number as received/recovered (e.g. via RTX or RED) without
+    /// advancing the primary high-water mark.
+    pub fn mark_received(&mut self, seq: u16) {
+        for entry in &mut self.missing {
+            if entry.active && entry.seq == seq {
+                entry.active = false;
+            }
+        }
+    }
+
+    /// Collect up to [`NACK_MAX_BATCH`] missing sequence numbers eligible for NACKing,
+    /// ordered oldest-first for compact PID+BLP wire packing.
+    ///
+    /// Enforces both per-SSRC `min_interval_ms` and per-sequence `retry_interval_ms` /
+    /// `max_retries`. Returns the count written into `out`.
+    pub fn collect_nacks(&mut self, now_ms: u64, out: &mut [u16; NACK_MAX_BATCH]) -> usize {
+        if self.max_retries == 0 {
+            return 0;
+        }
+        if self
+            .last_emit_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < self.min_interval_ms)
+        {
+            return 0;
+        }
+
+        let mut candidates = [(0usize, 0u16, 0u16); NACK_WINDOW_CAP];
+        let mut n_cand = 0usize;
+        for (idx, entry) in self.missing.iter().enumerate() {
+            if !entry.active {
+                continue;
+            }
+            if entry.retries >= self.max_retries {
+                continue;
+            }
+            if entry
+                .last_sent_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) < self.retry_interval_ms)
+            {
+                continue;
+            }
+            let age = self.highest_seq.wrapping_sub(entry.seq);
+            candidates[n_cand] = (idx, age, entry.seq);
+            n_cand += 1;
+        }
+        if n_cand == 0 {
+            return 0;
+        }
+        // Sort oldest-first (largest distance behind highest_seq first = ascending seq order).
+        candidates[..n_cand].sort_unstable_by_key(|b| core::cmp::Reverse(b.1));
+
+        let take = n_cand.min(NACK_MAX_BATCH);
+        for (i, &(idx, _, seq)) in candidates[..take].iter().enumerate() {
+            out[i] = seq;
+            let entry = &mut self.missing[idx];
+            entry.last_sent_ms = Some(now_ms);
+            entry.retries = entry.retries.saturating_add(1);
+            if entry.retries >= self.max_retries {
+                entry.active = false;
+            }
+        }
+        self.last_emit_ms = Some(now_ms);
+        take
+    }
+
+    fn insert_missing(&mut self, seq: u16) {
+        if self.missing.iter().any(|e| e.active && e.seq == seq) {
+            return;
+        }
+        let slot = (seq as usize) % NACK_WINDOW_CAP;
+        self.missing[slot] = MissingEntry {
+            active: true,
+            seq,
+            last_sent_ms: None,
+            retries: 0,
+        };
+    }
+
+    fn evict_old(&mut self) {
+        for entry in &mut self.missing {
+            if entry.active && self.highest_seq.wrapping_sub(entry.seq) as usize > NACK_WINDOW_CAP {
+                entry.active = false;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp::{build, Extension};
+    use alloc::vec;
+
+    #[test]
+    fn rtx_roundtrip_and_wraparound() {
+        let mut buf = [0u8; 64];
+        let payload = [0xfc, 0x01, 0x02, 0x03];
+        let n = pack_rtx_into(97, true, 0, 48_000, 0x2222_3333, 65_535, &payload, &mut buf)
+            .expect("pack_rtx_into fits");
+        assert_eq!(n, 12 + 2 + payload.len());
+        let (hdr, osn, orig) = unwrap_rtx(&buf[..n]).expect("unwrap_rtx ok");
+        assert!(hdr.marker);
+        assert_eq!(hdr.payload_type, 97);
+        assert_eq!(hdr.sequence, 0);
+        assert_eq!(hdr.timestamp, 48_000);
+        assert_eq!(hdr.ssrc, 0x2222_3333);
+        assert_eq!(osn, 65_535);
+        assert_eq!(orig, &payload);
+    }
+
+    #[test]
+    fn unwrap_rtx_handles_csrc_extension_and_padding() {
+        let hdr = RtpHeader {
+            marker: false,
+            payload_type: 97,
+            sequence: 42,
+            timestamp: 9_600,
+            ssrc: 99,
+            csrcs: vec![1, 2],
+            extensions: vec![Extension {
+                id: 1,
+                data: vec![0xaa, 0xbb],
+            }],
+        };
+        let mut rtx_payload = vec![0x01, 0x2c]; // OSN = 300
+        rtx_payload.extend_from_slice(b"opus!");
+        let mut wire = Vec::new();
+        build(&hdr, &rtx_payload, &mut wire).unwrap();
+        // Add 3 bytes of valid RTP padding.
+        wire[0] |= 0x20;
+        wire.extend_from_slice(&[0x00, 0x00, 0x03]);
+
+        let (parsed, osn, orig) = unwrap_rtx(&wire).unwrap();
+        assert_eq!(parsed, hdr);
+        assert_eq!(osn, 300);
+        assert_eq!(orig, b"opus!");
+    }
+
+    #[test]
+    fn rtx_rejects_invalid_and_truncated() {
+        let mut buf = [0u8; 32];
+        assert!(pack_rtx_into(128, false, 1, 0, 1, 1, b"a", &mut buf).is_none());
+        assert!(pack_rtx_into(97, false, 1, 0, 1, 1, &[], &mut buf).is_none());
+        assert!(pack_rtx_into(97, false, 1, 0, 1, 1, b"abcd", &mut buf[..17]).is_none());
+
+        // Header only (no OSN) or only 1 byte of OSN.
+        let mut short = [0u8; 13];
+        short[0] = 0x80;
+        short[1] = 97;
+        assert!(unwrap_rtx(&short[..12]).is_none());
+        assert!(unwrap_rtx(&short[..13]).is_none());
+        // Exactly 2 bytes (OSN only, empty orig payload) is allowed.
+        let mut osn_only = [0u8; 14];
+        osn_only[0] = 0x80;
+        osn_only[1] = 97;
+        osn_only[12..14].copy_from_slice(&7u16.to_be_bytes());
+        let (_, osn, orig) = unwrap_rtx(&osn_only).unwrap();
+        assert_eq!(osn, 7);
+        assert!(orig.is_empty());
+        // Bad version.
+        osn_only[0] = 0x40;
+        assert!(unwrap_rtx(&osn_only).is_none());
+    }
+
+    #[test]
+    fn red_roundtrip_one_redundant_and_ts_boundaries() {
+        let mut buf = [0u8; 2048];
+        let prev = [0x10u8; 40];
+        let curr = [0x20u8; 32];
+
+        // Normal 20 ms offset (960 samples).
+        let n =
+            pack_red_into(63, 111, true, 10, 1920, 0xabcd, 960, &prev, &curr, &mut buf).unwrap();
+        assert_eq!(n, 12 + 5 + prev.len() + curr.len());
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.header.payload_type, 63);
+        assert!(blocks.header.marker);
+        assert_eq!(blocks.header.sequence, 10);
+        assert_eq!(blocks.header.timestamp, 1920);
+        assert_eq!(blocks.header.ssrc, 0xabcd);
+        assert_eq!(
+            blocks.redundant,
+            Some(RedBlock {
+                payload_type: 111,
+                ts_offset: 960,
+                payload: &prev,
+            })
+        );
+        assert_eq!(
+            blocks.primary,
+            RedBlock {
+                payload_type: 111,
+                ts_offset: 0,
+                payload: &curr,
+            }
+        );
+
+        // Max 14-bit offset (16383) with timestamp wraparound.
+        let prev_ts = u32::MAX - 100;
+        let curr_ts = prev_ts.wrapping_add(16_383);
+        let n = pack_red_into(
+            63, 111, false, 0, curr_ts, 1, prev_ts, &prev, &curr, &mut buf,
+        )
+        .unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.redundant.unwrap().ts_offset, 16_383);
+
+        // Offset == 16384 exceeds 14 bits -> emits 0-redundant RED.
+        let curr_ts_over = prev_ts.wrapping_add(16_384);
+        let n = pack_red_into(
+            63,
+            111,
+            false,
+            1,
+            curr_ts_over,
+            1,
+            prev_ts,
+            &prev,
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(n, 12 + 1 + curr.len());
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert!(blocks.redundant.is_none());
+        assert_eq!(blocks.primary.payload, &curr);
+
+        // prev.len() == 1023 fits; 1024 falls back to 0-redundant.
+        let max_prev = vec![0x55u8; 1023];
+        let n = pack_red_into(63, 111, false, 2, 1920, 1, 960, &max_prev, &curr, &mut buf).unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.redundant.unwrap().payload.len(), 1023);
+
+        let big_prev = vec![0x55u8; 1024];
+        let n = pack_red_into(63, 111, false, 3, 1920, 1, 960, &big_prev, &curr, &mut buf).unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert!(blocks.redundant.is_none());
+        assert_eq!(blocks.primary.payload, &curr);
+    }
+
+    #[test]
+    fn red_unpack_multi_redundant_returns_most_recent_and_rejects_corrupt() {
+        let hdr = RtpHeader {
+            payload_type: 63,
+            sequence: 50,
+            timestamp: 4800,
+            ssrc: 7,
+            ..Default::default()
+        };
+        // 3 redundant blocks (oldest-first: 2880, 1920, 960) + primary.
+        let mut body = Vec::new();
+        for (off, len) in [(2880u16, 2usize), (1920u16, 3usize), (960u16, 4usize)] {
+            body.push(0x80 | 111);
+            body.push((off >> 6) as u8);
+            body.push((((off & 0x3f) as u8) << 2) | ((len >> 8) as u8 & 0x03));
+            body.push((len & 0xff) as u8);
+        }
+        body.push(111);
+        body.extend_from_slice(&[1, 1]);
+        body.extend_from_slice(&[2, 2, 2]);
+        body.extend_from_slice(&[3, 3, 3, 3]);
+        body.extend_from_slice(&[9, 9, 9, 9, 9]);
+        let mut wire = Vec::new();
+        build(&hdr, &body, &mut wire).unwrap();
+
+        let blocks = unpack_red(&wire).unwrap();
+        assert_eq!(
+            blocks.redundant,
+            Some(RedBlock {
+                payload_type: 111,
+                ts_offset: 960,
+                payload: &[3, 3, 3, 3],
+            })
+        );
+        assert_eq!(blocks.primary.payload, &[9, 9, 9, 9, 9]);
+
+        // 4 redundant headers rejected.
+        let mut too_many = Vec::new();
+        let mut bad_body = Vec::new();
+        for _ in 0..4 {
+            bad_body.extend_from_slice(&[0x80 | 111, 0, 4, 1]);
+        }
+        bad_body.push(111);
+        bad_body.extend_from_slice(&[1, 2, 3, 4, 5]);
+        build(&hdr, &bad_body, &mut too_many).unwrap();
+        assert!(unpack_red(&too_many).is_none());
+
+        // Truncated redundant block data rejected.
+        assert!(unpack_red(&wire[..wire.len() - 6]).is_none());
+        // Empty primary payload rejected.
+        assert!(unpack_red(&wire[..wire.len() - 5]).is_none());
+        // Zero-length redundant block rejected.
+        let mut zero_len = Vec::new();
+        build(
+            &hdr,
+            &[0x80 | 111, 0x0f, 0x00, 0x00, 111, 0x01],
+            &mut zero_len,
+        )
+        .unwrap();
+        assert!(unpack_red(&zero_len).is_none());
+        // Output buffer too small / empty curr.
+        let mut small = [0u8; 16];
+        assert!(pack_red_into(63, 111, false, 1, 960, 1, 0, b"a", b"b", &mut small).is_none());
+        let mut ok_buf = [0u8; 64];
+        assert!(pack_red_into(63, 111, false, 1, 960, 1, 0, b"a", &[], &mut ok_buf).is_none());
+        assert!(pack_red_into(128, 111, false, 1, 960, 1, 0, b"a", b"b", &mut ok_buf).is_none());
+        assert!(pack_red_into(63, 128, false, 1, 960, 1, 0, b"a", b"b", &mut ok_buf).is_none());
+    }
+
+    #[test]
+    fn rtx_history_ring_eviction_and_clear() {
+        let mut hist = RtxHistory::new();
+        for seq in 0u16..64 {
+            hist.push(seq, seq as u32 * 960, seq == 0, &[seq as u8; 4]);
+        }
+        assert_eq!(hist.get(0).unwrap().payload, &[0; 4]);
+        assert!(hist.get(0).unwrap().marker);
+        assert_eq!(hist.get(63).unwrap().payload, &[63; 4]);
+
+        // Pushing seq 64 evicts seq 0.
+        hist.push(64, 64 * 960, false, &[64; 4]);
+        assert!(hist.get(0).is_none());
+        assert_eq!(hist.get(64).unwrap().seq, 64);
+        assert_eq!(hist.get(1).unwrap().seq, 1);
+
+        // Wraparound seq numbers coexist cleanly.
+        hist.clear();
+        assert!(hist.get(64).is_none());
+        hist.push(65_535, 100, false, b"hi");
+        hist.push(0, 1060, false, b"yo");
+        assert_eq!(hist.get(65_535).unwrap().payload, b"hi");
+        assert_eq!(hist.get(0).unwrap().payload, b"yo");
+    }
+
+    #[test]
+    fn nack_tracker_wraparound_batch_cap_recovery_and_rate_limit() {
+        let mut tracker = NackTracker::new(20, 40, 2);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        // Gap across u16 wraparound: 65534 -> 2 misses 65535, 0, 1.
+        tracker.record(65_534, 0);
+        tracker.record(2, 10);
+        let n = tracker.collect_nacks(10, &mut out);
+        assert_eq!(&out[..n], &[65_535, 0, 1]);
+
+        // Rate-limited within min_interval_ms (20 ms) and retry_interval_ms (40 ms).
+        assert_eq!(tracker.collect_nacks(20, &mut out), 0);
+        assert_eq!(tracker.collect_nacks(49, &mut out), 0);
+
+        // Recovered seq 0 is dropped before retry.
+        tracker.mark_received(0);
+        let n = tracker.collect_nacks(50, &mut out);
+        assert_eq!(&out[..n], &[65_535, 1]);
+
+        // max_retries = 2 reached -> no third emission.
+        assert_eq!(tracker.collect_nacks(200, &mut out), 0);
+
+        // Large burst (> 16 missing) capped at NACK_MAX_BATCH = 16.
+        let mut burst = NackTracker::new(20, 40, 2);
+        burst.record(100, 0);
+        burst.record(130, 10); // misses 101..=129 (29 packets)
+        let n = burst.collect_nacks(10, &mut out);
+        assert_eq!(n, 16);
+        assert_eq!(out[0], 101);
+        assert_eq!(out[15], 116);
+        // Remaining 13 eligible after min_interval_ms (20 ms).
+        let n = burst.collect_nacks(30, &mut out);
+        assert_eq!(n, 13);
+        assert_eq!(out[0], 117);
+        assert_eq!(out[12], 129);
+    }
+}

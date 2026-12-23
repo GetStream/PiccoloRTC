@@ -227,6 +227,14 @@ export class PiccoloClient {
     return this.activeLink?.mediaCapable === true && this._state !== ClientState.Closed;
   }
 
+  get transport() {
+    return this.activeLink?.transport;
+  }
+
+  get usesDatagrams(): boolean {
+    return this.activeLink?.usesDatagrams === true;
+  }
+
   get maxDatagramSize(): number {
     return this.activeLink?.maxDatagramSize ?? 0;
   }

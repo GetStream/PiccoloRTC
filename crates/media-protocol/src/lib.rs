@@ -24,6 +24,8 @@ pub const MAX_AUDIO_RTP: usize = 1100;
 pub const DEFAULT_PAYLOAD_TYPE: u8 = 96;
 /// RFC 2198 redundancy of a track's Opus.
 pub const RED_PAYLOAD_TYPE: u8 = 63;
+/// RFC 4588 retransmission payload type for a track's Opus.
+pub const RTX_PAYLOAD_TYPE: u8 = 97;
 pub const OPUS_CLOCK_HZ: u32 = 48_000;
 pub const SAMPLES_PER_20MS: u32 = 960;
 

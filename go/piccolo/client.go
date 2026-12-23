@@ -752,6 +752,25 @@ func (c *Client) MediaCapable() bool {
 	return c.lnk != nil && c.lnk.media != nil && c.state != StateClosed
 }
 
+// Transport returns the active connection transport ("quic", "tcp", "ws", "wss"),
+// or "" when not connected.
+func (c *Client) Transport() string {
+	c.mu.Lock()
+	lnk := c.lnk
+	closed := c.state == StateClosed
+	c.mu.Unlock()
+	if closed || lnk == nil || lnk.fc == nil {
+		return ""
+	}
+	if tr, ok := lnk.fc.(interface{ Transport() string }); ok {
+		return tr.Transport()
+	}
+	if lnk.qc != nil {
+		return "quic"
+	}
+	return ""
+}
+
 // Generation returns the committed attachment generation of the active link
 // (0 before attach). Failed handover attempts never advance it.
 func (c *Client) Generation() uint32 {

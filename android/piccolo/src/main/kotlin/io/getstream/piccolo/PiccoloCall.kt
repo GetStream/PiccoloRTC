@@ -241,6 +241,8 @@ class DeviceAudioDriver @JvmOverloads constructor(
 data class PiccoloAudioConfig(
     val publish: Boolean = true,
     val bitrate: Int = 24_000,
+    val red: Boolean = true,
+    val rtx: Boolean = true,
     val startMuted: Boolean = false,
     val startOutputMuted: Boolean = false,
     val defaultRoute: AudioRoute = AudioRoute.SPEAKER,
@@ -466,6 +468,8 @@ class PiccoloCall @JvmOverloads constructor(
             includeMetadata = config.includeMetadata,
             publishAudio = config.audio.publish,
             bitrate = config.audio.bitrate,
+            red = config.audio.red,
+            rtx = config.audio.rtx,
             unifiedSessionId = config.unifiedSessionId,
         ),
     )

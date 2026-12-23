@@ -143,6 +143,8 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
     include_metadata: jboolean,
     publish_audio: jboolean,
     bitrate: jint,
+    red: jboolean,
+    rtx: jboolean,
 ) -> jlong {
     let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<jlong> {
         let url = string_checked(&mut env, &url, "url")?
@@ -170,6 +172,8 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
             e2ee: false,
             publish_audio: publish_audio == JNI_TRUE,
             bitrate,
+            red: red == JNI_TRUE,
+            rtx: rtx == JNI_TRUE,
         })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         registry()

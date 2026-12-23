@@ -26,6 +26,7 @@ It exists because a voice call does not need all of WebRTC. A client that only e
 - **Fallback that still carries audio.** If UDP is blocked, the client falls back to TLS/TCP, then WSS, and tunnels media over that same connection.
 - **Network handover.** A Wi-Fi to cellular switch triggers a make-before-break migration instead of a dropped call.
 - **The same Opus on both platforms.** iOS and Android bundle plain `libopus 1.6.1`, so in-band FEC, packet loss concealment, and DTX come from the same codec build instead of each OS's own.
+- **RED + separate-SSRC RTX by default.** All SDKs (Rust/Android, iOS Swift, Web/TS, Go) send RFC 2198 RED (`PT 63`, 1 redundant frame `n-1`) over QUIC/WebTransport (auto-skipped on TCP/WSS fallback) and separate-SSRC RFC 4588 RTX (`PT 97`, `rtx_ssrc != ssrc`, 64-slot primary TX history + Generic NACK responder) by default — both configurable/opt-out. Inbound RTX and RED are always handled out of the box even in listener-only mode or when TX redundancy is disabled.
 - **Codec-free signaling core.** `media-signal` and `QuicAudioSignalCore` have no Opus or platform audio dependency, so you can use Piccolo with your own media engine.
 - **Fail-closed TLS 1.3.** No 0-RTT early data, and no insecure trust mode. The mobile SDKs close the call if the SFU requires E2EE, which is not supported yet.
 
@@ -297,14 +298,20 @@ cd ts && npm run test:e2e # live interop test against examples/showcase/sfu
 
 ## Binary size
 
-Measured on the `ios-arm64` slices checked into this repo. These are static archive sizes, before linking and dead-stripping, and exclude the Swift and Objective-C wrapper sources that SwiftPM compiles into your app.
+Measured on the `ios-arm64` slices checked into this repo, plus full Release builds for iOS, Android, and Web:
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols |
 |---|---:|---:|---:|---|
 | `QuicAudioSignalCore.xcframework` | 228,832 B (223.5 KiB) | 102,319 B (99.9 KiB) | 117,600 B (114.8 KiB) | 46, all `_qa_signal_*` |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` |
 
-Reproduce with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.
+Estimated app binary impact (before linker dead-stripping):
+
+- **iOS (`arm64` Release):** **872.7 KiB (0.85 MiB)** linked (`QuicAudioSignalCore` 120.4 KiB + `PiccoloOpusCore` 243.9 KiB + `PiccoloRTC` Swift 508.4 KiB; `__TEXT=761.3 KiB`, `__DATA=111.4 KiB`) — **~0.8–1.0 MB App Store install/download** (FairPlay encrypts `__TEXT`; unencrypted gzipped delta is ~669 KiB).
+- **Android (`--profile android`, `strip="symbols"`, `lto="fat"`, measured via darwin-arm64 dylib):** **3.86 MiB** (`4,052,240 B`) raw, **1.94 MiB** (`2,038,342 B`) gzipped.
+- **Web (`ts/src/*.ts`, zero WASM, zero deps):** **217.3 KiB** (`222,514 B`) raw TypeScript, **48.5 KiB** (`49,642 B`) gzipped before minification.
+
+Reproduce the XCFramework numbers with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`. CI fails if the signaling core grows past 230,400 bytes or the Opus archive past 460,800 bytes, or if either exports a symbol outside its prefix.
 
 ## Repository layout
 
@@ -372,7 +379,7 @@ PiccoloRTC is at version 0.1.0. APIs can change, and there are no tagged release
 - **Audio only.** The bundled media pipeline is Opus, 48 kHz mono. Signaling models video and screen-share tracks and subscriptions, but there is no video capture, encoding, or rendering.
 - **Client to SFU only.** No peer-to-peer mode, and no ICE, STUN, TURN, or SDP. You need an SFU that speaks Piccolo.
 - **E2EE is not wired yet.** There is no SFrame media encryption. On iOS, `PiccoloClient` throws `PiccoloError.e2eeUnsupported` when created with `e2ee: true`. On both platforms, if the SFU reports E2EE as enabled, the client emits an `e2ee_unsupported` error and closes instead of sending unencrypted media. The Rust `Client` only surfaces `e2ee_enabled` in `AttachedInfo`; acting on it is up to the caller.
-- **Android is build-from-source.** The AAR is not published to Maven Central. Default ABIs are `arm64-v8a` and `x86_64`. No measured Android binary size is published yet; `libpiccolo.so` links QUIC, TLS, and an async runtime, so expect it to be larger than the iOS core.
+- **Android is build-from-source.** The AAR is not published to Maven Central. Default ABIs are `arm64-v8a` and `x86_64`. `libpiccolo.so` links QUIC, TLS, and an async runtime (3.86 MiB raw / 1.94 MiB gzipped measured with `--profile android`).
 - **iOS slices are arm64 only**, for devices and Apple-silicon simulators. There is no x86_64 simulator slice.
 - **Rust crates are not on crates.io** (`publish = false`).
 - **No neural Opus features.** Deep PLC, DRED, and OSCE are behind an opt-in `neural` feature that is off in every shipped build.

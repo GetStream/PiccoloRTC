@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  encodeNackCompound,
   encodeRtpPacket,
   isPayloadTypeMuxSafe,
   isRtcp,
+  NackTracker,
+  packRedPacket,
+  packRtxPacket,
+  parseNacks,
   parseRtpPacket,
+  RED_PAYLOAD_TYPE,
   rewriteRtpSsrc,
+  RTX_PAYLOAD_TYPE,
   RtpAudioPacketizer,
+  RtxHistory,
+  unpackRedPacket,
+  unwrapRtxPacket,
 } from "../src/rtp.ts";
 import { decodeStatsReport, encodeStatsReport, getQuicVarint, putQuicVarint } from "../src/qst1.ts";
 import { STATS_FLAG_HAS_EXT, STATS_VERSION } from "../src/types.ts";
@@ -124,5 +134,137 @@ describe("RTP & QST1", () => {
         ],
       }),
     );
+  });
+
+  it("packs and unpacks RFC 2198 RED packets with bounds enforcement", () => {
+    assert.equal(RED_PAYLOAD_TYPE, 63);
+    const prev = new Uint8Array([0xaa, 0xbb, 0xcc]);
+    const curr = new Uint8Array([0xdd, 0xee]);
+    const red = packRedPacket({
+      primaryPt: 96,
+      marker: true,
+      seq: 10,
+      ts: 9600,
+      ssrc: 0x1122_3344,
+      prevTs: 9600 - 960,
+      prevPayload: prev,
+      currPayload: curr,
+    });
+    assert.ok(red);
+    const hdr = parseRtpPacket(red);
+    assert.equal(hdr.payloadType, RED_PAYLOAD_TYPE);
+    assert.equal(hdr.marker, true);
+    assert.equal(hdr.sequenceNumber, 10);
+
+    const blocks = unpackRedPacket(red, 96);
+    assert.ok(blocks);
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0]!.seq, 9);
+    assert.equal(blocks[0]!.ts, 9600 - 960);
+    assert.equal(blocks[0]!.pt, 96);
+    assert.equal(blocks[0]!.isRecovered, true);
+    assert.deepEqual(blocks[0]!.payload, prev);
+    assert.equal(blocks[1]!.seq, 10);
+    assert.equal(blocks[1]!.ts, 9600);
+    assert.equal(blocks[1]!.pt, 96);
+    assert.equal(blocks[1]!.isRecovered, false);
+    assert.deepEqual(blocks[1]!.payload, curr);
+
+    // Mismatched expected PT rejected.
+    assert.equal(unpackRedPacket(red, 111), null);
+    // Timestamp offset >= 16384 rejected.
+    assert.equal(
+      packRedPacket({
+        primaryPt: 96,
+        seq: 11,
+        ts: 20_000,
+        ssrc: 1,
+        prevTs: 20_000 - 16_384,
+        prevPayload: prev,
+        currPayload: curr,
+      }),
+      null,
+    );
+    // Previous payload > 1023 bytes rejected.
+    assert.equal(
+      packRedPacket({
+        primaryPt: 96,
+        seq: 12,
+        ts: 20_000,
+        ssrc: 1,
+        prevTs: 19_040,
+        prevPayload: new Uint8Array(1024).fill(1),
+        currPayload: curr,
+      }),
+      null,
+    );
+  });
+
+  it("packs and unwraps RFC 4588 RTX packets and validates length >= 2", () => {
+    assert.equal(RTX_PAYLOAD_TYPE, 97);
+    const orig = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+    const rtx = packRtxPacket({
+      marker: true,
+      rtxSeq: 7,
+      ts: 4800,
+      rtxSsrc: 0x9999_0001,
+      origSeq: 512,
+      origPayload: orig,
+    });
+    assert.ok(rtx);
+    const parsedRtx = parseRtpPacket(rtx);
+    assert.equal(parsedRtx.payloadType, RTX_PAYLOAD_TYPE);
+    assert.equal(parsedRtx.ssrc, 0x9999_0001);
+    assert.equal(parsedRtx.sequenceNumber, 7);
+
+    const unwrapped = unwrapRtxPacket(rtx, 0x1111_2222, 96);
+    assert.ok(unwrapped);
+    assert.equal(unwrapped.origSeq, 512);
+    assert.equal(unwrapped.ts, 4800);
+    assert.equal(unwrapped.marker, true);
+    assert.deepEqual(unwrapped.payload, orig);
+    const clean = parseRtpPacket(unwrapped.rtp);
+    assert.equal(clean.ssrc, 0x1111_2222);
+    assert.equal(clean.payloadType, 96);
+    assert.equal(clean.sequenceNumber, 512);
+    assert.deepEqual(clean.payload, orig);
+
+    // Payload < 2 bytes rejected.
+    const tooShort = encodeRtpPacket({
+      payloadType: RTX_PAYLOAD_TYPE,
+      sequenceNumber: 8,
+      timestamp: 4800,
+      ssrc: 0x9999_0001,
+      payload: new Uint8Array([0x01]),
+    });
+    assert.equal(unwrapRtxPacket(tooShort, 0x1111_2222, 96), null);
+  });
+
+  it("roundtrips RTCP Generic NACK compounds, RtxHistory ring, and rate-limited NackTracker", () => {
+    const compound = encodeNackCompound(0xaaa, 0xbbb, [10, 11, 13, 26, 40]);
+    assert.equal(isRtcp(compound), true);
+    assert.equal(compound[1], 201); // starts with empty RR
+    assert.deepEqual(
+      parseNacks(compound).map((n) => ({ mediaSsrc: n.mediaSsrc, seq: n.seq })).sort((a, b) => a.seq - b.seq),
+      [10, 11, 13, 26, 40].map((seq) => ({ mediaSsrc: 0xbbb, seq })),
+    );
+
+    const hist = new RtxHistory();
+    const buf = new Uint8Array([9, 8, 7]);
+    hist.store(1, 960, false, buf);
+    buf[0] = 0xff; // history must own a copy
+    assert.deepEqual(hist.lookup(1)?.payload, new Uint8Array([9, 8, 7]));
+    hist.store(65, 960 * 65, true, new Uint8Array([4, 5])); // overwrites slot 1
+    assert.equal(hist.lookup(1), undefined);
+    assert.deepEqual(hist.lookup(65)?.payload, new Uint8Array([4, 5]));
+
+    const tracker = new NackTracker({ minIntervalMs: 20, maxSeqsPerNack: 16 });
+    assert.deepEqual(tracker.record(100, 1000), []);
+    assert.deepEqual(tracker.record(125, 1000).length, 16); // capped at 16 seqs/NACK
+    assert.deepEqual(tracker.record(126, 1010), []); // rate-limited within 20ms
+    const retry = tracker.record(127, 1025);
+    assert.ok(retry.length > 0 && retry.length <= 16);
+    tracker.markReceived(101);
+    assert.equal(tracker.record(128, 1050).includes(101), false);
   });
 });

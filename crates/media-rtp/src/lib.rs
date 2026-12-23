@@ -10,6 +10,7 @@ extern crate std;
 
 pub mod rtcp;
 pub mod rtp;
+pub mod rtx;
 pub mod source;
 
 pub use rtp::{RtpHeader, RtpPacket};

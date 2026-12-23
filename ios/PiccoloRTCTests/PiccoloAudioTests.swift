@@ -736,4 +736,433 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(audio.receivers[42]?.sessionKey, "carol-sess-1")
         audio.stop()
     }
+
+    // MARK: - RFC 2198 RED & RFC 4588 RTX / Generic NACK
+
+    private func makeRTPBytes(pt: UInt8 = 96, seq: UInt16, ts: UInt32, ssrc: UInt32, payload: [UInt8]) -> Data {
+        var buf = [UInt8](repeating: 0, count: 12 + payload.count)
+        let n = payload.withUnsafeBufferPointer { src in
+            buf.withUnsafeMutableBufferPointer { dst in
+                qa_signal_pack_rtp(pt, false, seq, ts, ssrc, src.baseAddress, src.count, dst.baseAddress, dst.count)
+            }
+        }
+        return Data(buf.prefix(max(0, n)))
+    }
+
+    private func makeRTXBytes(pt: UInt8 = 97, rtxSeq: UInt16, origSeq: UInt16, ts: UInt32, rtxSSRC: UInt32, payload: [UInt8]) -> Data {
+        var rtxPayload: [UInt8] = [
+            UInt8(truncatingIfNeeded: origSeq >> 8),
+            UInt8(truncatingIfNeeded: origSeq),
+        ]
+        rtxPayload.append(contentsOf: payload)
+        return makeRTPBytes(pt: pt, seq: rtxSeq, ts: ts, ssrc: rtxSSRC, payload: rtxPayload)
+    }
+
+    func testRTXRecoveryPreservesPrimaryReceiverStateAndRejectsTruncated() throws {
+        let frames = try encodeSineOpusFrames(count: 4, dtx: false)
+        let audio = AudioEngine()
+        // Inbound RTX must work out-of-the-box even when local rtx is disabled.
+        audio.workQueue.sync {
+            audio.rtxEnabled = false
+            audio.redEnabled = false
+        }
+        let primarySSRC: UInt32 = 0x1122_3344
+        let rtxSSRC: UInt32 = 0x9988_7766
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        // Packet 0 and Packet 2 arrive (Packet 1 is missing).
+        audio.workQueue.sync {
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 96,
+                participantID: 2, trackID: 10, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "peer-1",
+                data: makeRTPBytes(seq: 0, ts: 0, ssrc: primarySSRC, payload: frames[0])
+            ))
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 96,
+                participantID: 2, trackID: 10, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "peer-1",
+                data: makeRTPBytes(seq: 2, ts: 2 * frameTS, ssrc: primarySSRC, payload: frames[2])
+            ))
+        }
+
+        let (origRx, origDecoder) = try audio.workQueue.sync {
+            let rx = try XCTUnwrap(audio.receivers[5])
+            return (rx, rx.decoder)
+        }
+
+        // RTX arriving with no matching primary receiver must be ignored without creating a bogus receiver.
+        audio.workQueue.sync {
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: rtxSSRC, payloadType: 97,
+                participantID: 9, trackID: 99, receiverID: 0, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: true, isRED: false,
+                publisherSessionID: "unknown-peer",
+                data: makeRTXBytes(rtxSeq: 1, origSeq: 0, ts: 0, rtxSSRC: rtxSSRC, payload: frames[0])
+            ))
+        }
+        XCTAssertEqual(audio.receivers.count, 1)
+
+        // Truncated RTX payload (< 2B OSN) and OSN-only (2B, empty payload) must be rejected cleanly.
+        let truncated = makeRTPBytes(pt: 97, seq: 10, ts: frameTS, ssrc: rtxSSRC, payload: [0x00])
+        let osnOnly = makeRTPBytes(pt: 97, seq: 11, ts: frameTS, ssrc: rtxSSRC, payload: [0x00, 0x01])
+        audio.workQueue.sync {
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: rtxSSRC, payloadType: 97,
+                participantID: 2, trackID: 10, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: true, isRED: false,
+                publisherSessionID: "peer-1",
+                data: truncated
+            ))
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: rtxSSRC, payloadType: 97,
+                participantID: 2, trackID: 10, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: true, isRED: false,
+                publisherSessionID: "peer-1",
+                data: osnOnly
+            ))
+        }
+        XCTAssertNil(origRx.jitter[frameTS])
+
+        // Valid RTX packet carrying OSN=1 inside a non-zero startIndex Data slice recovers frame 1.
+        let rawRTX = makeRTXBytes(rtxSeq: 500, origSeq: 1, ts: frameTS, rtxSSRC: rtxSSRC, payload: frames[1])
+        let outer = Data(repeating: 0xEE, count: 9) + rawRTX + Data(repeating: 0xDD, count: 4)
+        let rtxSlice = outer[9..<(9 + rawRTX.count)]
+        audio.workQueue.sync {
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: rtxSSRC, payloadType: 97,
+                participantID: 2, trackID: 10, receiverID: 5, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: true, isRED: false,
+                publisherSessionID: "peer-1",
+                data: rtxSlice
+            ))
+        }
+
+        // Primary ReceiverState identity, decoder, and SSRC must remain completely intact.
+        audio.workQueue.sync {
+            let rx = audio.receivers[5]
+            XCTAssertTrue(rx === origRx)
+            XCTAssertEqual(rx?.decoder, origDecoder)
+            XCTAssertEqual(rx?.ssrc, primarySSRC, "RTX packet must NEVER overwrite primary rx.ssrc")
+            XCTAssertEqual(rx?.jitter.count, 3)
+
+            var pcm = [Float](repeating: 0, count: AudioEngine.frameSamples)
+            for _ in 0..<3 {
+                XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { origRx.popNextFrame(into: $0.baseAddress!) })
+            }
+            XCTAssertEqual(origRx.playedMs, 60)
+            XCTAssertEqual(origRx.concealedMs, 0)
+            XCTAssertEqual(origRx.packetsLost, 0)
+            XCTAssertEqual(origRx.packetsRecovered, 1)
+        }
+        audio.stop()
+    }
+
+    func testGenericNACKTriggersRTXRetransmitFromPrimaryRingAndIgnoresUnknown() throws {
+        final class PacketSink: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var packets: [Data] = []
+            func append(_ d: Data) {
+                os_unfair_lock_lock(&lock)
+                packets.append(d)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [Data] {
+                os_unfair_lock_lock(&lock)
+                let copy = packets
+                os_unfair_lock_unlock(&lock)
+                return copy
+            }
+            func clear() {
+                os_unfair_lock_lock(&lock)
+                packets.removeAll()
+                os_unfair_lock_unlock(&lock)
+            }
+        }
+
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        let enc = try XCTUnwrap(AudioEngine.makeOpusEncoder())
+        let sink = PacketSink()
+        let primarySSRC: UInt32 = 0x1020_3040
+        let rtxSSRC: UInt32 = 0x5060_7080
+
+        audio.workQueue.sync {
+            audio.encoder = enc
+            audio.sendSSRC = primarySSRC
+            audio.sendPT = 96
+            audio.sendSeq = 0
+            audio.sendTS = 0
+            audio.redEnabled = true
+            audio.rtxEnabled = true
+            audio.redPayloadType = 63
+            audio.rtxPayloadType = 97
+            audio.rtxSSRC = rtxSSRC
+            audio.isQUICTransport = { true }
+            audio.onRTP = { sink.append($0) }
+
+            // Emit 4 frames over QUIC (seq 0 plain PT 96; seq 1..3 RED PT 63).
+            for f in 0..<4 {
+                for i in 0..<AudioEngine.frameSamples {
+                    let t = Double(f * AudioEngine.frameSamples + i) / AudioEngine.sampleRate
+                    audio.encodeScratch[i] = 0.4 * Float(sin(2.0 * .pi * 440.0 * t))
+                }
+                audio.encodeFrame()
+            }
+        }
+
+        let sent = sink.all()
+        XCTAssertEqual(sent.count, 4)
+
+        // Extract plain primary payload of seq=2 from the RED packet for byte-exact comparison.
+        var ppt: UInt8 = 0
+        var primOff = 0
+        var primLen = 0
+        var rpt: UInt8 = 0
+        var rtsOff: UInt16 = 0
+        var redOff = 0
+        var redLen = 0
+        let blockCount = sent[2].withUnsafeBytes { raw -> Int in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return qa_signal_unpack_red(base, raw.count, &ppt, &primOff, &primLen, &rpt, &rtsOff, &redOff, &redLen)
+        }
+        XCTAssertEqual(blockCount, 2)
+        let expectedPrimary2 = Data(sent[2][primOff..<(primOff + primLen)])
+
+        sink.clear()
+
+        // 1. NACK for an unrelated SSRC must be ignored.
+        let wrongSSRCNack = try XCTUnwrap(AudioEngine.buildCompoundGenericNACK(
+            senderSSRC: 0xDEAD_BEEF,
+            mediaSSRC: 0xCAFE_BABE,
+            missingSeqs: [1, 2]
+        ))
+        audio.workQueue.sync { audio.handleInboundRTCP(wrongSSRCNack) }
+        XCTAssertTrue(sink.all().isEmpty)
+
+        // 2. NACK for seq 2 and unknown seq 55 sends RTX ONLY for seq 2 (plain primary, NOT RED-wrapped).
+        let nack = try XCTUnwrap(AudioEngine.buildCompoundGenericNACK(
+            senderSSRC: 0xDEAD_BEEF,
+            mediaSSRC: primarySSRC,
+            missingSeqs: [2, 55]
+        ))
+        audio.workQueue.sync { audio.handleInboundRTCP(nack) }
+
+        let rtxPackets = sink.all()
+        XCTAssertEqual(rtxPackets.count, 1)
+        var pt: UInt8 = 0
+        var marker = false
+        var seq: UInt16 = 0
+        var ts: UInt32 = 0
+        var ssrc: UInt32 = 0
+        var pOff = 0
+        var pLen = 0
+        let parsed = rtxPackets[0].withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return qa_signal_parse_rtp(base, raw.count, &pt, &marker, &seq, &ts, &ssrc, &pOff, &pLen)
+        }
+        XCTAssertTrue(parsed)
+        XCTAssertEqual(pt, 97)
+        XCTAssertEqual(ssrc, rtxSSRC)
+        XCTAssertEqual(seq, 0, "RTX must use its own independent incrementing sequence number")
+        XCTAssertEqual(ts, UInt32(2 * AudioEngine.frameSamples))
+        XCTAssertEqual(pLen, 2 + expectedPrimary2.count)
+        let osn = (UInt16(rtxPackets[0][pOff]) << 8) | UInt16(rtxPackets[0][pOff + 1])
+        XCTAssertEqual(osn, 2)
+        XCTAssertEqual(Data(rtxPackets[0][(pOff + 2)..<(pOff + pLen)]), expectedPrimary2)
+
+        // 3. Roundtrip the generated RTX packet into a second AudioEngine receiver.
+        let rxEngine = AudioEngine()
+        defer { rxEngine.stop() }
+        rxEngine.workQueue.sync {
+            rxEngine.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 63,
+                participantID: 1, trackID: 1, receiverID: 1, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "tx",
+                data: sent[0]
+            ))
+            rxEngine.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: rtxSSRC, payloadType: 97,
+                participantID: 1, trackID: 1, receiverID: 1, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: true, isRED: false,
+                publisherSessionID: "tx",
+                data: rtxPackets[0]
+            ))
+            XCTAssertEqual(rxEngine.receivers[1]?.ssrc, primarySSRC)
+            XCTAssertNotNil(rxEngine.receivers[1]?.jitter[UInt32(2 * AudioEngine.frameSamples)])
+        }
+
+        // 4. Sending past the 64-slot ring evicts seq=0 so a NACK for seq=0 is ignored.
+        sink.clear()
+        audio.workQueue.sync {
+            for _ in 0..<64 {
+                audio.encodeFrame()
+            }
+        }
+        sink.clear()
+        let evictedNack = try XCTUnwrap(AudioEngine.buildCompoundGenericNACK(
+            senderSSRC: 0xDEAD_BEEF,
+            mediaSSRC: primarySSRC,
+            missingSeqs: [0]
+        ))
+        audio.workQueue.sync { audio.handleInboundRTCP(evictedNack) }
+        XCTAssertTrue(sink.all().isEmpty, "Evicted seq=0 must not be retransmitted from overwritten ring slot")
+    }
+
+    func testREDEnabledOnQUICAndSkippedOnTCPWSSFallback() throws {
+        final class PacketSink: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var packets: [Data] = []
+            func append(_ d: Data) {
+                os_unfair_lock_lock(&lock)
+                packets.append(d)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [Data] {
+                os_unfair_lock_lock(&lock)
+                let copy = packets
+                os_unfair_lock_unlock(&lock)
+                return copy
+            }
+        }
+
+        final class BoolBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value: Bool
+            init(_ value: Bool) { self._value = value }
+            func get() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return _value
+            }
+            func set(_ v: Bool) {
+                lock.lock()
+                _value = v
+                lock.unlock()
+            }
+        }
+
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        let enc = try XCTUnwrap(AudioEngine.makeOpusEncoder())
+        let sink = PacketSink()
+        let isQUICBox = BoolBox(true)
+
+        audio.workQueue.sync {
+            audio.encoder = enc
+            audio.sendSSRC = 0xAABB_CCDD
+            audio.sendPT = 96
+            audio.sendSeq = 0
+            audio.sendTS = 0
+            audio.redEnabled = true
+            audio.redPayloadType = 63
+            audio.isQUICTransport = { isQUICBox.get() }
+            audio.onRTP = { sink.append($0) }
+
+            for _ in 0..<2 {
+                audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+                audio.encodeFrame()
+            }
+            isQUICBox.set(false)
+            for _ in 0..<2 {
+                audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+                audio.encodeFrame()
+            }
+        }
+
+        func readPT(_ data: Data) -> UInt8 {
+            var pt: UInt8 = 0
+            var marker = false
+            var seq: UInt16 = 0
+            var ts: UInt32 = 0
+            var ssrc: UInt32 = 0
+            var pOff = 0
+            var pLen = 0
+            let ok = data.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+                return qa_signal_parse_rtp(base, raw.count, &pt, &marker, &seq, &ts, &ssrc, &pOff, &pLen)
+            }
+            XCTAssertTrue(ok)
+            return pt
+        }
+
+        let packets = sink.all()
+        XCTAssertEqual(packets.count, 4)
+        XCTAssertEqual(readPT(packets[0]), 96, "First frame has no previous frame so sends plain primary PT")
+        XCTAssertEqual(readPT(packets[1]), 63, "Second frame on QUIC packs RED on PT 63")
+        XCTAssertEqual(readPT(packets[2]), 96, "TCP/WSS fallback must skip RED and send plain primary PT")
+        XCTAssertEqual(readPT(packets[3]), 96, "TCP/WSS fallback must skip RED and send plain primary PT")
+    }
+
+    func testReceiverEmitsCompoundGenericNACKTargetingPrimarySSRCOnQUICGap() throws {
+        final class RTCPSink: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var packets: [Data] = []
+            func append(_ d: Data) {
+                os_unfair_lock_lock(&lock)
+                packets.append(d)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [Data] {
+                os_unfair_lock_lock(&lock)
+                let copy = packets
+                os_unfair_lock_unlock(&lock)
+                return copy
+            }
+        }
+
+        let frames = try encodeSineOpusFrames(count: 5, dtx: false)
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        let rtcpSink = RTCPSink()
+        let primarySSRC: UInt32 = 0x2233_4455
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        audio.workQueue.sync {
+            audio.isQUICTransport = { true }
+            audio.sendRTCP = { rtcpSink.append($0) }
+
+            // Seq 0 then seq 2 -> gap at seq 1 triggers compound RR + Generic NACK.
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 96,
+                participantID: 3, trackID: 1, receiverID: 9, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "speaker-1",
+                data: makeRTPBytes(seq: 0, ts: 0, ssrc: primarySSRC, payload: frames[0])
+            ))
+            audio.handleInboundRTP(InboundRTPPacket(
+                generation: 1, ssrc: primarySSRC, payloadType: 96,
+                participantID: 3, trackID: 1, receiverID: 9, layerIndex: 0,
+                trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+                publisherSessionID: "speaker-1",
+                data: makeRTPBytes(seq: 2, ts: 2 * frameTS, ssrc: primarySSRC, payload: frames[2])
+            ))
+        }
+
+        let nacks = rtcpSink.all()
+        XCTAssertEqual(nacks.count, 1)
+        let compound = nacks[0]
+        let valid = compound.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return qa_signal_validate_rtcp(base, raw.count)
+        }
+        XCTAssertTrue(valid, "Emitted compound RR + Generic NACK must pass qa_signal_validate_rtcp")
+        XCTAssertEqual(compound.count, 24)
+        // First sub-packet: Empty RR (PT=201, RC=0, len=1).
+        XCTAssertEqual(compound[0], 0x80)
+        XCTAssertEqual(compound[1], 201)
+        // Second sub-packet: Generic NACK (PT=205, FMT=1) targeting primarySSRC with PID=1, BLP=0.
+        XCTAssertEqual(compound[8], 0x81)
+        XCTAssertEqual(compound[9], 205)
+        let mediaSSRC = (UInt32(compound[16]) << 24) | (UInt32(compound[17]) << 16)
+            | (UInt32(compound[18]) << 8) | UInt32(compound[19])
+        XCTAssertEqual(mediaSSRC, primarySSRC)
+        let pid = (UInt16(compound[20]) << 8) | UInt16(compound[21])
+        let blp = (UInt16(compound[22]) << 8) | UInt16(compound[23])
+        XCTAssertEqual(pid, 1)
+        XCTAssertEqual(blp, 0)
+    }
 }

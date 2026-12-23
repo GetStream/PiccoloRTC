@@ -823,3 +823,241 @@ func TestCallSessionUpdateAppliesRemoteMuteAndPause(t *testing.T) {
 	}})
 	require.Eventually(t, func() bool { return !call.Audio.Muted() }, 2*time.Second, 5*time.Millisecond)
 }
+
+type quicLabelConn struct {
+	ReliableConn
+}
+
+func (quicLabelConn) Transport() string { return "quic" }
+
+func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:red-rtx-go",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true, DTX: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 20, &piccolopb.CallGrants{CanPublishAudio: true})
+	pub := srv.nextReq(t).GetPublish()
+	require.NotNil(t, pub)
+	tr := pub.Tracks[0]
+	require.Equal(t, uint32(quicmedia.REDPayloadType), tr.Encodings[0].RedPayloadType)
+	require.Equal(t, uint32(quicmedia.RTXPayloadType), tr.Encodings[0].RtxPayloadType)
+	primarySSRC := tr.Layers[0].Ssrc
+	rtxSSRC := tr.Layers[0].RtxSsrc
+	require.NotZero(t, primarySSRC)
+	require.NotZero(t, rtxSSRC)
+	require.NotEqual(t, primarySSRC, rtxSSRC)
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	// Frame 0 plain, frame 1 packed as RED PT 63 over QUIC.
+	require.True(t, call.Audio.WriteOpus([]byte{0x01, 0x02}, 960))
+	require.True(t, call.Audio.WriteOpus([]byte{0x03, 0x04}, 960))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	p0, p1 := srv.rtps[0], srv.rtps[1]
+	srv.mu.Unlock()
+	require.Equal(t, uint8(quicmedia.DefaultPayloadType), p0[1]&0x7f)
+	require.Equal(t, uint8(quicmedia.REDPayloadType), p1[1]&0x7f)
+	split := quicmedia.SplitRED(p1, quicmedia.DefaultPayloadType)
+	require.Len(t, split, 2)
+	require.Equal(t, []byte{0x01, 0x02}, split[0][12:])
+	require.Equal(t, []byte{0x03, 0x04}, split[1][12:])
+
+	// Send RTCP Generic NACK for primary seq 1 -> expect RTX PT 97 on rtxSSRC with OSN=1.
+	nackCompound, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{1})
+	require.NoError(t, err)
+	require.True(t, srv.mc.SendRTCP(nackCompound))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 3
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	rtxPkt := srv.rtps[2]
+	srv.mu.Unlock()
+	require.Equal(t, uint8(quicmedia.RTXPayloadType), rtxPkt[1]&0x7f)
+	require.Equal(t, rtxSSRC, binary.BigEndian.Uint32(rtxPkt[8:12]))
+	var unpackedBuf [quicmedia.MaxRTPDatagram]byte
+	unpacked, origSeq, ok := quicmedia.UnpackRTXInto(unpackedBuf[:0], rtxPkt, primarySSRC, quicmedia.DefaultPayloadType)
+	require.True(t, ok)
+	require.Equal(t, uint16(1), origSeq)
+	require.Equal(t, []byte{0x03, 0x04}, unpacked[12:])
+
+	// Opt-out disables advertising and RED packing.
+	cliFC2, cliMC2, srv2 := newCallTestServer(t)
+	call2 := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:red-rtx-off",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true, DisableRED: true, DisableRTX: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC2}, cliMC2, nil
+		}),
+	})
+	joinErr2 := make(chan error, 1)
+	go func() { joinErr2 <- call2.Join(ctx) }()
+	srv2.acceptJoin(t, 21, &piccolopb.CallGrants{CanPublishAudio: true})
+	pub2 := srv2.nextReq(t).GetPublish()
+	require.NotNil(t, pub2)
+	require.Zero(t, pub2.Tracks[0].Encodings[0].RedPayloadType)
+	require.Zero(t, pub2.Tracks[0].Encodings[0].RtxPayloadType)
+	require.Zero(t, pub2.Tracks[0].Layers[0].RtxSsrc)
+	require.NoError(t, <-joinErr2)
+	defer call2.Leave(context.Background())
+	require.True(t, call2.Audio.WriteOpus([]byte{0xaa}, 960))
+	require.True(t, call2.Audio.WriteOpus([]byte{0xbb}, 960))
+	require.Eventually(t, func() bool {
+		srv2.mu.Lock()
+		defer srv2.mu.Unlock()
+		return len(srv2.rtps) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	srv2.mu.Lock()
+	require.Equal(t, uint8(quicmedia.DefaultPayloadType), srv2.rtps[1][1]&0x7f)
+	srv2.mu.Unlock()
+}
+
+type rtcpCaptureSink struct {
+	mu   sync.Mutex
+	nack []uint16
+}
+
+func (s *rtcpCaptureSink) OnRTP([]byte)                    {}
+func (s *rtcpCaptureSink) OnStats(quicmedia.StatsSnapshot) {}
+func (s *rtcpCaptureSink) OnRTCP(pkts []rtcp.Packet) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range pkts {
+		n, ok := p.(*rtcp.TransportLayerNack)
+		if !ok {
+			continue
+		}
+		for _, pair := range n.Nacks {
+			pair.Range(func(seq uint16) bool {
+				s.nack = append(s.nack, seq)
+				return true
+			})
+		}
+	}
+}
+
+func TestCallInboundRTXAndREDAlwaysActiveWhenListenerOnly(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	rtcpCap := &rtcpCaptureSink{}
+	srv.mc.SetSink(rtcpCap, 1)
+
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:rx-always-on",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: false, DisableRED: true, DisableRTX: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
+		}),
+	})
+
+	var rxMu sync.Mutex
+	var got []InboundAudioPacket
+	call.Audio.OnAudio(func(p InboundAudioPacket) {
+		rxMu.Lock()
+		got = append(got, p)
+		rxMu.Unlock()
+	})
+
+	const primarySSRC uint32 = 0x11223344
+	const rtxSSRC uint32 = 0x11223345
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 30, nil, &piccolopb.InboundTrack{
+		ReceiverId: 10, ParticipantId: 2, TrackId: 1, Ssrc: primarySSRC, RtxSsrc: rtxSSRC,
+	})
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 30, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "aria", SessionId: "aria-sess",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:          piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType:    uint32(quicmedia.DefaultPayloadType),
+					RedPayloadType: uint32(quicmedia.REDPayloadType),
+					RtxPayloadType: uint32(quicmedia.RTXPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: primarySSRC, RtxSsrc: rtxSSRC}},
+			}}},
+		}},
+	}})
+	require.Eventually(t, func() bool {
+		_, ok := call.Client().ResolveSSRCMedia(rtxSSRC, quicmedia.RTXPayloadType)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Send seq 1 and seq 3 -> triggers NACK for primary seq 2 over QUIC.
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(primarySSRC, 1, 960, false, []byte{1})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(primarySSRC, 3, 2880, false, []byte{3})))
+	require.Eventually(t, func() bool {
+		rtcpCap.mu.Lock()
+		defer rtcpCap.mu.Unlock()
+		return len(rtcpCap.nack) > 0
+	}, 2*time.Second, 5*time.Millisecond)
+	rtcpCap.mu.Lock()
+	require.Equal(t, []uint16{2}, rtcpCap.nack)
+	rtcpCap.mu.Unlock()
+
+	// Deliver RTX for seq 2 twice -> unwrapped once, duplicate dropped.
+	var rtxBuf [quicmedia.MaxRTPDatagram]byte
+	rtx2, ok := quicmedia.PackRTXInto(rtxBuf[:0], quicmedia.RTXPayloadType, false, 50, 1920, rtxSSRC, 2, []byte{2})
+	require.True(t, ok)
+	require.True(t, srv.mc.SendRTP(rtx2))
+	require.True(t, srv.mc.SendRTP(rtx2))
+
+	// Deliver RED carrying recovered seq 4 + primary seq 5 twice -> delivered once each.
+	var redBuf [quicmedia.MaxRTPDatagram]byte
+	red5, ok := quicmedia.PackREDInto(redBuf[:0], quicmedia.REDPayloadType, quicmedia.DefaultPayloadType, false, 5, 4800, primarySSRC, 3840, []byte{4}, []byte{5})
+	require.True(t, ok)
+	require.True(t, srv.mc.SendRTP(red5))
+	require.True(t, srv.mc.SendRTP(red5))
+
+	require.Eventually(t, func() bool {
+		rxMu.Lock()
+		defer rxMu.Unlock()
+		return len(got) == 5 && call.Stats().DuplicatesDropped >= 2
+	}, 2*time.Second, 5*time.Millisecond)
+
+	rxMu.Lock()
+	seqs := make([]uint16, 0, len(got))
+	for _, p := range got {
+		require.Equal(t, primarySSRC, p.SSRC)
+		require.False(t, p.Route.IsRTX)
+		require.False(t, p.Route.IsRED)
+		seqs = append(seqs, p.Seq)
+	}
+	rxMu.Unlock()
+	require.Equal(t, []uint16{1, 3, 2, 4, 5}, seqs)
+	// No spurious NACK for RED-recovered seq 4.
+	rtcpCap.mu.Lock()
+	require.Equal(t, []uint16{2}, rtcpCap.nack)
+	rtcpCap.mu.Unlock()
+}

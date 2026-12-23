@@ -16,9 +16,19 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func setRoute(_ route: AudioRoute)
     func setEchoCancellation(_ enabled: Bool)
     func setProcessor(_ processor: AudioEngine.AudioProcessor?)
+    func configureRedundancy(
+        red: Bool,
+        rtx: Bool,
+        redPayloadType: UInt8,
+        rtxPayloadType: UInt8,
+        rtxSSRC: UInt32,
+        isQUIC: @escaping @Sendable () -> Bool,
+        sendRTCP: @escaping @Sendable (Data) -> Void
+    )
     func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws
     func stop()
     func enqueueInboundRTP(_ pkt: InboundRTPPacket)
+    func handleInboundRTCP(_ data: Data)
     func dropReceiver(sessionID: String)
     func qst1Snapshot() -> ([RxStats], AudioHealth)
 }
@@ -32,6 +42,16 @@ public extension PiccoloAudioAdapter {
     func setOutputDevice(_ id: String?) {}
     func setEchoCancellation(_ enabled: Bool) {}
     func setProcessor(_ processor: AudioEngine.AudioProcessor?) {}
+    func configureRedundancy(
+        red: Bool,
+        rtx: Bool,
+        redPayloadType: UInt8,
+        rtxPayloadType: UInt8,
+        rtxSSRC: UInt32,
+        isQUIC: @escaping @Sendable () -> Bool,
+        sendRTCP: @escaping @Sendable (Data) -> Void
+    ) {}
+    func handleInboundRTCP(_ data: Data) {}
     func dropReceiver(sessionID: String) {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
@@ -58,11 +78,31 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func setRoute(_ route: AudioRoute) { engine.setRoute(route) }
     public func setEchoCancellation(_ enabled: Bool) { engine.setEchoCancellation(enabled) }
     public func setProcessor(_ processor: AudioEngine.AudioProcessor?) { engine.setProcessor(processor) }
+    public func configureRedundancy(
+        red: Bool,
+        rtx: Bool,
+        redPayloadType: UInt8,
+        rtxPayloadType: UInt8,
+        rtxSSRC: UInt32,
+        isQUIC: @escaping @Sendable () -> Bool,
+        sendRTCP: @escaping @Sendable (Data) -> Void
+    ) {
+        engine.configureRedundancy(
+            red: red,
+            rtx: rtx,
+            redPayloadType: redPayloadType,
+            rtxPayloadType: rtxPayloadType,
+            rtxSSRC: rtxSSRC,
+            isQUIC: isQUIC,
+            sendRTCP: sendRTCP
+        )
+    }
     public func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
         try engine.start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
     }
     public func stop() { engine.stop() }
     public func enqueueInboundRTP(_ pkt: InboundRTPPacket) { engine.enqueueInboundRTP(pkt) }
+    public func handleInboundRTCP(_ data: Data) { engine.enqueueInboundRTCP(data) }
     public func dropReceiver(sessionID: String) { engine.dropReceiver(sessionID: sessionID) }
     public func qst1Snapshot() -> ([RxStats], AudioHealth) { engine.qst1Snapshot() }
 }
@@ -191,8 +231,20 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var _isPublished = false
     private var _playedMs: UInt32 = 0
     private var _underruns: UInt32 = 0
-    private var _localSSRC: UInt32 = .random(in: 1...UInt32.max)
+    private var _localSSRC: UInt32
+    private var _localRTXSSRC: UInt32
     private var _mutedParticipants: Set<String> = []
+
+    var localSSRC: UInt32 { withLock { _localSSRC } }
+    var localRTXSSRC: UInt32 { withLock { _localRTXSSRC } }
+
+    private static func allocateDistinctSSRC(avoiding primary: UInt32) -> UInt32 {
+        var candidate = UInt32.random(in: 1...UInt32.max)
+        while candidate == primary {
+            candidate = UInt32.random(in: 1...UInt32.max)
+        }
+        return candidate
+    }
 
     init(
         client: PiccoloClient,
@@ -209,11 +261,32 @@ public final class PiccoloAudioController: @unchecked Sendable {
         self._isMuted = config.startMuted
         self._isOutputMuted = config.startOutputMuted
         self._isEchoCancellationEnabled = config.echoCancellation
+        let primarySSRC = UInt32.random(in: 1...UInt32.max)
+        self._localSSRC = primarySSRC
+        self._localRTXSSRC = config.rtx ? Self.allocateDistinctSSRC(avoiding: primarySSRC) : 0
 
         adapter.setDTX(config.dtx)
         adapter.setEchoCancellation(config.echoCancellation)
         adapter.setMuted(true)
         adapter.setOutputMuted(config.startOutputMuted)
+        configureAdapterRedundancy(rtxSSRC: self._localRTXSSRC)
+    }
+
+    private func configureAdapterRedundancy(rtxSSRC: UInt32) {
+        let cli = client
+        adapter.configureRedundancy(
+            red: config.red,
+            rtx: config.rtx,
+            redPayloadType: AudioEngine.defaultREDPayloadType,
+            rtxPayloadType: AudioEngine.defaultRTXPayloadType,
+            rtxSSRC: rtxSSRC,
+            isQUIC: { [weak cli] in cli?.capabilities.transport == .quic },
+            sendRTCP: { [weak cli] data in _ = cli?.sendRTCP(data) }
+        )
+    }
+
+    func handleInboundRTCP(_ data: Data) {
+        adapter.handleInboundRTCP(data)
     }
 
     public var canPublish: Bool { withLock { _canPublish } }
@@ -323,14 +396,18 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func resetForJoin() {
-        withLock {
+        let rtxSSRC = withLock { () -> UInt32 in
             _isPublished = false
             _canPublish = false
             _playedMs = 0
             _underruns = 0
-            _localSSRC = .random(in: 1...UInt32.max)
+            let primary = UInt32.random(in: 1...UInt32.max)
+            _localSSRC = primary
+            _localRTXSSRC = config.rtx ? Self.allocateDistinctSSRC(avoiding: primary) : 0
             _mutedParticipants.removeAll()
+            return _localRTXSSRC
         }
+        configureAdapterRedundancy(rtxSSRC: rtxSSRC)
     }
 
     func stopAndReset() {
@@ -395,8 +472,30 @@ public final class PiccoloAudioController: @unchecked Sendable {
         }
     }
 
+    func makePublishTrackSpec() -> TrackSpec {
+        let (ssrc, rtxSSRC, muted) = withLock { (_localSSRC, _localRTXSSRC, _isMuted) }
+        return TrackSpec(
+            trackID: config.trackID,
+            trackType: .audio,
+            muted: muted,
+            paused: false,
+            codec: .opus,
+            payloadType: UInt32(config.payloadType),
+            rtxPayloadType: config.rtx ? UInt32(AudioEngine.defaultRTXPayloadType) : 0,
+            redPayloadType: config.red ? UInt32(AudioEngine.defaultREDPayloadType) : 0,
+            clockRate: 48_000,
+            channels: 1,
+            dtx: config.dtx,
+            ssrc: ssrc,
+            rtxSSRC: config.rtx ? rtxSSRC : 0
+        )
+    }
+
     func ensureStartedAndPublished() async {
-        let (running, ssrc, muted, allowed) = withLock { (_isRunning, _localSSRC, _isMuted, _canPublish) }
+        let (running, ssrc, rtxSSRC, muted, allowed) = withLock {
+            (_isRunning, _localSSRC, _localRTXSSRC, _isMuted, _canPublish)
+        }
+        configureAdapterRedundancy(rtxSSRC: rtxSSRC)
         if !running {
             let ok = await requestRecordPermission()
             guard ok else {
@@ -416,18 +515,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         guard config.autoPublishWhenGranted else { return }
         let shouldPublish = withLock { _canPublish && !_isPublished }
         guard shouldPublish else { return }
-        let spec = TrackSpec(
-            trackID: config.trackID,
-            trackType: .audio,
-            muted: isMuted,
-            paused: false,
-            codec: .opus,
-            payloadType: UInt32(config.payloadType),
-            clockRate: 48_000,
-            channels: 1,
-            dtx: config.dtx,
-            ssrc: ssrc
-        )
+        let spec = makePublishTrackSpec()
         do {
             try await client.publish(tracks: [spec])
             withLock { _isPublished = true }
@@ -485,6 +573,8 @@ public final class PiccoloCall: @unchecked Sendable {
         public var echoCancellation: Bool
         public var autoPublishWhenGranted: Bool
         public var managesAudioSession: Bool
+        public var red: Bool
+        public var rtx: Bool
 
         public init(
             trackID: UInt32 = 1,
@@ -494,7 +584,9 @@ public final class PiccoloCall: @unchecked Sendable {
             startOutputMuted: Bool = false,
             echoCancellation: Bool = true,
             autoPublishWhenGranted: Bool = true,
-            managesAudioSession: Bool = true
+            managesAudioSession: Bool = true,
+            red: Bool = true,
+            rtx: Bool = true
         ) {
             self.trackID = trackID
             self.payloadType = payloadType
@@ -504,6 +596,8 @@ public final class PiccoloCall: @unchecked Sendable {
             self.echoCancellation = echoCancellation
             self.autoPublishWhenGranted = autoPublishWhenGranted
             self.managesAudioSession = managesAudioSession
+            self.red = red
+            self.rtx = rtx
         }
     }
 
@@ -593,6 +687,13 @@ public final class PiccoloCall: @unchecked Sendable {
                     call.handleInboundRTP(pkt)
                 } else {
                     audio.enqueueInboundRTP(pkt)
+                }
+            },
+            onInboundRTCP: { [audio] pkt in
+                if let call = ref.get() {
+                    call.audio.handleInboundRTCP(pkt)
+                } else {
+                    audio.handleInboundRTCP(pkt)
                 }
             },
             tokenProvider: { reason, done in

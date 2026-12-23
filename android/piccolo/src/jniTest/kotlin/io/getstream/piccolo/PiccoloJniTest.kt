@@ -1190,6 +1190,53 @@ object PiccoloJniTest {
             }
         }
 
+        // RED/RTX config defaults ON and opt-out round-trip through real JNI.
+        test("red_rtx_config_defaults_and_opt_out") {
+            val defaultAudio = PiccoloAudioConfig()
+            checkTrue(defaultAudio.red, "PiccoloAudioConfig.red defaults to true")
+            checkTrue(defaultAudio.rtx, "PiccoloAudioConfig.rtx defaults to true")
+
+            val defaultClientCfg = PiccoloConfig(
+                url = "wss://sfu.example:4433",
+                callCid = "default:red-rtx-default",
+            )
+            checkTrue(defaultClientCfg.red, "PiccoloConfig.red defaults to true")
+            checkTrue(defaultClientCfg.rtx, "PiccoloConfig.rtx defaults to true")
+
+            val callDefault = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:red-rtx-on",
+                    auth = PiccoloAuth.token("dummy-jwt"),
+                    watchNetwork = false,
+                ),
+            )
+            try {
+                checkTrue(callDefault.client.currentHandleForTest() != 0L, "default RED/RTX handle created")
+            } finally {
+                callDefault.close()
+            }
+
+            val optOutAudio = PiccoloAudioConfig(red = false, rtx = false)
+            checkTrue(!optOutAudio.red, "PiccoloAudioConfig.red opt-out is false")
+            checkTrue(!optOutAudio.rtx, "PiccoloAudioConfig.rtx opt-out is false")
+
+            val callOptOut = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:red-rtx-off",
+                    auth = PiccoloAuth.token("dummy-jwt"),
+                    watchNetwork = false,
+                    audio = optOutAudio,
+                ),
+            )
+            try {
+                checkTrue(callOptOut.client.currentHandleForTest() != 0L, "opt-out RED/RTX handle created")
+            } finally {
+                callOptOut.close()
+            }
+        }
+
         println("ALL $passed ANDROID JNI TESTS PASSED")
     }
 }
