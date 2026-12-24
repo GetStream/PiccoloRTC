@@ -77,7 +77,14 @@ describe("Web showcase sample end-to-end", () => {
       const appResp = await fetch(`${web.url}/app.ts`);
       assert.equal(appResp.status, 200);
       assert.match(appResp.headers.get("content-type") ?? "", /javascript/);
-      assert.match(await appResp.text(), /createBrowserCall|PiccoloCall|createBrowserPeer|PiccoloPeer/);
+      const appCode = await appResp.text();
+      assert.match(appCode, /createBrowserCall|PiccoloCall|createBrowserPeer|PiccoloPeer/);
+      const { spawnSync } = await import("node:child_process");
+      const syntax = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+        input: appCode,
+        stdio: "pipe",
+      });
+      assert.equal(syntax.status, 0, syntax.stderr?.toString() || "app.ts syntax check failed");
 
       const sdkResp = await fetch(`${web.url}/ts/src/browser.ts`);
       assert.equal(sdkResp.status, 200);
@@ -102,17 +109,29 @@ describe("Web showcase sample end-to-end", () => {
         }
       });
       let ariaReply: string | undefined;
+      let gotPong = false;
+      const states: string[] = [];
+      peer.on("state_changed", (ev) => states.push(ev.to));
       peer.on("custom_event", (ev) => {
         if (ev.event.name === "aria.reply") {
           ariaReply = new TextDecoder().decode(ev.event.data);
+        } else if (ev.event.name === "metrics.pong") {
+          gotPong = true;
         }
       });
 
       const info = await peer.join();
       assert.equal(info.transport, TransportKind.Ws);
       assert.equal(info.mediaCapable, true);
+      const genBeforeDrop = peer.generation;
 
       await waitFor(5_000, "live Aria Opus RTP over web bridge", () => rtpCount >= 5 && sawOpus);
+
+      assert.equal(
+        peer.sendUnreliableEvent("metrics.ping", new TextEncoder().encode(JSON.stringify({ seq: 1 }))),
+        true,
+      );
+      await waitFor(3_000, "metrics.pong over web bridge", () => gotPong);
 
       await peer.sendEvent(
         "chat.message",
@@ -120,6 +139,22 @@ describe("Web showcase sample end-to-end", () => {
       );
       await waitFor(5_000, "aria.reply over web bridge", () => ariaReply !== undefined);
       assert.match(ariaReply!, /hello from web/);
+
+      // Abruptly cut the active transport via POST /api/drop and verify automatic 1-RTT Resume recovery.
+      const dropResp = await fetch(`${web.url}/api/drop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: peer.sessionId }),
+      });
+      assert.equal(dropResp.status, 200);
+      await waitFor(
+        5_000,
+        "peer reconnected with incremented generation",
+        () => peer.state === "attached" && peer.generation > genBeforeDrop,
+      );
+      assert.ok(states.includes("reconnecting"), `expected reconnecting state transition, got ${states.join(",")}`);
+      const rtpAfterDrop = rtpCount;
+      await waitFor(5_000, "Aria Opus RTP continues after reconnect", () => rtpCount >= rtpAfterDrop + 3);
 
       await peer.leave();
     } finally {

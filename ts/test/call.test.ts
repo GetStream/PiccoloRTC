@@ -27,12 +27,14 @@ import {
 } from "../src/rtp.ts";
 import { WebSocketConnector, type WebSocketLike } from "../src/transports/websocket.ts";
 import {
+  CloseCode,
   CodecId,
   FRAME_SERVER_EVENT,
   TrackType,
   TransportKind,
   type Connector,
   type InboundAudioFrame,
+  type TransportLink,
   type TransportLink,
 } from "../src/types.ts";
 import { encodeCustomEventFrame } from "../src/wire.ts";
@@ -1839,5 +1841,159 @@ describe("PiccoloCall", () => {
       g.AudioEncoder = savedEncoder;
       g.EncodedAudioChunk = savedChunk;
     }
+  });
+
+  it("tracks peer.mediaCounters on RX/TX and resets RX dedup on cold re-join sessionId change", async () => {
+    const makeManualLink = (): TransportLink => ({
+      transport: TransportKind.Ws,
+      mediaCapable: true,
+      maxDatagramSize: 1200,
+      usesDatagrams: false,
+      onFrame: undefined,
+      onRTP: undefined,
+      onRTCP: undefined,
+      onStats: undefined,
+      onEphemeral: undefined,
+      onClose: undefined,
+      sendFrame: async () => {},
+      sendRTP: () => true,
+      sendRTCP: () => true,
+      sendStats: () => true,
+      sendEphemeral: () => true,
+      close: () => {},
+    });
+    const waitTick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+    const link = makeManualLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://sfu.example/signal/v2",
+      callCid: "default:counters",
+      connector: { connect: async () => link },
+      auth: { user_id: "u1" },
+      audio: { adapter: audio },
+      statsIntervalMs: 0,
+    });
+
+    const joinP = call.join();
+    await waitTick();
+    link.onFrame?.(
+      encodeEvent({
+        type: "attached",
+        attached: {
+          sessionId: "sess-1",
+          resumeToken: new Uint8Array([1]),
+          resumeTtlSeconds: 60,
+          selfParticipantId: 1,
+          epoch: 1,
+          startedAtUnix: 1,
+          e2eeEnabled: false,
+          sessionUpdate: {
+            grants: { canPublishAudio: true, canPublishVideo: false, canScreenshare: false },
+            remoteMutes: [],
+            inboundTracks: {
+              isSnapshot: true,
+              tracks: [{ receiverId: 1, participantId: 2, trackId: 1, paused: false, ssrc: 0x11112222, rtxSsrc: 0 }],
+              removedReceiverIds: [],
+            },
+          },
+        },
+      }),
+    );
+    await joinP;
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 1,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 2, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            { participantId: 1, backstage: false, userId: "u1", sessionId: "sess-1", tracks: [] },
+            {
+              participantId: 2,
+              backstage: false,
+              userId: "aria",
+              sessionId: "aria-sess",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  encodings: [{ codec: CodecId.Opus, payloadType: 111, clockRate: 48000, channels: 1 }],
+                  layers: [{ ssrc: 0x11112222 }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    // Publish local audio and emit one TX frame.
+    await call.audio.setTone(true, {
+      sampleRate: 48000,
+      frameSamples: 960,
+      nextFrame: (out) => out.fill(0.1),
+    });
+    assert.equal(call.peer.sendAudioFrame(new Uint8Array([0xf8, 1, 2, 3, 4]), 960), true);
+    assert.equal(call.peer.mediaCounters.txPackets, 1);
+    assert.ok(call.peer.mediaCounters.txBytes > 12);
+
+    // Receive seq=500 from Aria on sess-1.
+    const rxPkt = encodeRtpPacket({
+      ssrc: 0x11112222,
+      sequenceNumber: 500,
+      timestamp: 48000,
+      payloadType: 111,
+      payload: new Uint8Array([0xf8, 5, 6, 7, 8]),
+    });
+    link.onRTP?.(rxPkt);
+    assert.equal(call.peer.mediaCounters.rxPackets, 1);
+    assert.equal(call.peer.mediaCounters.rxBytes, rxPkt.byteLength);
+    assert.equal(audio.decoded, 1);
+
+    // Duplicate seq=500 within same session is dropped.
+    link.onRTP?.(rxPkt);
+    assert.equal(audio.decoded, 1);
+
+    // Simulate cold re-join returning a NEW sessionId ("sess-2") while keeping same publisher SSRC & seq=500.
+    // Dedup windows must reset so audio decodes immediately without stopping local source capture.
+    const link2 = makeManualLink();
+    (call.peer.client as unknown as { cfg: { connector: { connect: () => Promise<TransportLink> } } }).cfg.connector.connect = async () => link2;
+    link.onFrame?.(encodeEvent({ type: "close", code: CloseCode.ResumeExpired }));
+    await waitTick(30);
+    link2.onFrame?.(
+      encodeEvent({
+        type: "attached",
+        attached: {
+          sessionId: "sess-2",
+          resumeToken: new Uint8Array([2]),
+          resumeTtlSeconds: 60,
+          selfParticipantId: 1,
+          epoch: 2,
+          startedAtUnix: 2,
+          e2eeEnabled: false,
+          sessionUpdate: {
+            grants: { canPublishAudio: true, canPublishVideo: false, canScreenshare: false },
+            remoteMutes: [],
+            inboundTracks: {
+              isSnapshot: true,
+              tracks: [{ receiverId: 1, participantId: 2, trackId: 1, paused: false, ssrc: 0x11112222, rtxSsrc: 0 }],
+              removedReceiverIds: [],
+            },
+          },
+        },
+      }),
+    );
+    await waitTick(20);
+    assert.equal(call.audio.sourceEnabled, true, "local source capture must stay active across cold re-join");
+    link2.onRTP?.(rxPkt);
+    assert.equal(audio.decoded, 2, "seq=500 must decode after sessionId changed on cold re-join");
+    await call.leave();
+    call.close();
   });
 });

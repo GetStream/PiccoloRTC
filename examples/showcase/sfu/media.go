@@ -30,6 +30,7 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 	srcSSRC, pt := binary.BigEndian.Uint32(pkt[8:12]), pkt[1]&0x7f
 	type fwd struct {
 		mc      *quicmedia.Conn
+		peer    *Session
 		dstSSRC uint32
 	}
 	h := s.hub
@@ -83,10 +84,10 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 			for _, it := range peer.inbound {
 				if it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused {
 					if peer.conn != nil && peer.conn.mc != nil {
-						targets = append(targets, fwd{peer.conn.mc, it.Ssrc})
+						targets = append(targets, fwd{peer.conn.mc, peer, it.Ssrc})
 					}
 					if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
-						targets = append(targets, fwd{peer.drainingConn.mc, it.Ssrc})
+						targets = append(targets, fwd{peer.drainingConn.mc, peer, it.Ssrc})
 					}
 					break
 				}
@@ -113,19 +114,54 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 			return
 		}
 	}
+	s.sess.txPackets.Add(1)
+	s.sess.txBytes.Add(uint64(len(pkt)))
+	s.sess.updateUplinkJitter(binary.BigEndian.Uint32(pkt[4:8]), time.Now().UnixNano())
 	if isOpus {
 		s.sess.updateOpusLevel(payload)
 	}
 	var scratch [quicmedia.MaxRTPDatagram]byte
 	for _, t := range targets {
+		sent := false
 		if t.dstSSRC != 0 && t.dstSSRC != srcSSRC && len(pkt) <= len(scratch) {
 			copy(scratch[:len(pkt)], pkt)
 			binary.BigEndian.PutUint32(scratch[8:12], t.dstSSRC)
-			t.mc.SendRTP(scratch[:len(pkt)])
+			sent = t.mc.SendRTP(scratch[:len(pkt)])
 		} else {
-			t.mc.SendRTP(pkt)
+			sent = t.mc.SendRTP(pkt)
+		}
+		if sent && t.peer != nil {
+			t.peer.rxPackets.Add(1)
+			t.peer.rxBytes.Add(uint64(len(pkt)))
 		}
 	}
+}
+
+func (s *Session) updateUplinkJitter(rtpTS uint32, arrivalUnixNano int64) {
+	transit := float64(arrivalUnixNano)/1e6 - float64(rtpTS)/48.0
+	s.jitterMu.Lock()
+	if !s.hasLastRTP {
+		s.hasLastRTP = true
+		s.lastRTPTransit = transit
+		s.jitterMu.Unlock()
+		return
+	}
+	d := math.Abs(transit - s.lastRTPTransit)
+	if d > 5000 {
+		s.lastRTPTransit = transit
+		s.jitterMu.Unlock()
+		return
+	}
+	s.lastRTPTransit = transit
+	s.uplinkJitter += (d - s.uplinkJitter) / 16.0
+	s.jitterMu.Unlock()
+}
+
+func (s *Session) currentUplinkJitterMs() float64 {
+	s.jitterMu.Lock()
+	j := s.uplinkJitter
+	s.jitterMu.Unlock()
+	return math.Round(j*10) / 10
 }
 
 func (s *sessionMediaSink) OnRTCP([]rtcp.Packet) {}

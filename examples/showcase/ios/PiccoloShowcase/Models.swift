@@ -64,6 +64,11 @@ struct ControlSession: Decodable, Sendable, Identifiable, Equatable {
     var audioLevel: UInt8?
     var isSpeaking: Bool?
     var connQuality: UInt8?
+    var rxBytes: UInt64?
+    var txBytes: UInt64?
+    var rxPackets: UInt64?
+    var txPackets: UInt64?
+    var uplinkJitterMs: Double?
     var lastQst1: ControlQST1?
     var id: String { sessionId }
 }
@@ -124,6 +129,7 @@ struct ChatMsg: Identifiable, Sendable, Equatable {
 
 struct LogEntry: Identifiable, Sendable, Equatable {
     let id = UUID()
+    let timestamp: String
     let tag: String
     let text: String
     let tint: Color

@@ -41,6 +41,11 @@ type sessionStatusJSON struct {
 	AudioLevel      uint8                `json:"audio_level"`
 	IsSpeaking      bool                 `json:"is_speaking"`
 	ConnQuality     uint8                `json:"conn_quality"`
+	RxBytes         uint64               `json:"rx_bytes"`
+	TxBytes         uint64               `json:"tx_bytes"`
+	RxPackets       uint64               `json:"rx_packets"`
+	TxPackets       uint64               `json:"tx_packets"`
+	UplinkJitterMs  float64              `json:"uplink_jitter_ms"`
 	PublishedTracks []publishedTrackJSON `json:"published_tracks"`
 	LastQST1        *QST1Snapshot        `json:"last_qst1"`
 }
@@ -92,7 +97,9 @@ func (h *Hub) StatusSnapshot() statusResponseJSON {
 			s.sessionID, s.participantID, s.userID, s.name, slices.Clone(s.roles),
 			s.nodeID, s.transport, s.generation, s.backstage, s.muted,
 			slices.Contains(h.pins, s.participantID), s.canPublishAudio,
-			level, speaking, connQ, pubTracks, qstCopy,
+			level, speaking, connQ,
+			s.rxBytes.Load(), s.txBytes.Load(), s.rxPackets.Load(), s.txPackets.Load(), s.currentUplinkJitterMs(),
+			pubTracks, qstCopy,
 		})
 	}
 	slices.SortFunc(sessions, func(a, b sessionStatusJSON) int { return cmp.Compare(a.ParticipantID, b.ParticipantID) })
@@ -198,6 +205,21 @@ func newControlHandler(hub *Hub, ca *devCA) http.Handler {
 	})
 	jsonPost("POST /moderate", sessionAction(hub.ModerateSession))
 	jsonPost("POST /permission", sessionAction(hub.HandlePermission))
+	jsonPost("POST /drop", func(r *http.Request) (any, error) {
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		if req.SessionID == "" {
+			return nil, errMissingSessionID
+		}
+		if err := hub.DropSession(req.SessionID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "session_id": req.SessionID}, nil
+	})
 	jsonPost("POST /quality", func(r *http.Request) (any, error) {
 		var req struct {
 			Level string `json:"level"`
@@ -219,6 +241,7 @@ func (e staticErr) Error() string { return string(e) }
 
 const (
 	errInvalidJSON          staticErr = "invalid json"
+	errMissingSessionID     staticErr = "session_id is required"
 	errMissingSessionAction staticErr = "session_id and action are required"
 	errMissingSessionTarget staticErr = "session_id and target are required"
 	errMissingNode          staticErr = "node is required"

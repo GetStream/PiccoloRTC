@@ -845,3 +845,62 @@ func TestSpeakerRoleCanPublishAndLeaveCleansReplicatedTracks(t *testing.T) {
 		return !exists
 	})
 }
+
+func TestMetricsPingEchoesOnlyToSenderAndStatusTracksMediaCounters(t *testing.T) {
+	env := startShowcaseEnv(t)
+	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")
+	bob := joinTestPeer(t, env, "bob", "Bob", "sfu-a", "wss")
+
+	pingPayload := []byte(`{"seq":42,"t":123.5}`)
+	if !alice.client.SendUnreliableEvent("metrics.ping", pingPayload) {
+		t.Fatal("SendUnreliableEvent metrics.ping returned false")
+	}
+
+	waitUntil(t, 3*time.Second, "alice received metrics.pong", func() bool {
+		alice.mu.Lock()
+		defer alice.mu.Unlock()
+		for _, ev := range alice.customs {
+			if ev.Name == "metrics.pong" && bytes.Equal(ev.Data, pingPayload) {
+				return true
+			}
+		}
+		return false
+	})
+	bob.mu.Lock()
+	for _, ev := range bob.customs {
+		if ev.Name == "metrics.ping" || ev.Name == "metrics.pong" {
+			bob.mu.Unlock()
+			t.Fatalf("bob unexpectedly received %s", ev.Name)
+		}
+	}
+	bob.mu.Unlock()
+
+	// Wait for Aria's live Opus RTP to be forwarded to alice and counted in /status.
+	waitUntil(t, 3*time.Second, "status reports non-zero rx_bytes/rx_packets and aria tx/jitter", func() bool {
+		st := env.getStatus(t)
+		a, aOK := findSession(st, alice.sessionID())
+		aria, ariaOK := findSession(st, env.aria.SessionID())
+		return aOK && ariaOK && a.RxPackets >= 5 && a.RxBytes > 100 && aria.TxPackets >= 5 && aria.TxBytes > 100 && aria.UplinkJitterMs >= 0
+	})
+}
+
+func TestDropEndpointCutsTransportAndClientResumesSession(t *testing.T) {
+	env := startShowcaseEnv(t)
+	peer := joinTestPeer(t, env, "drop-u", "Drop User", "sfu-a", "wss")
+	sid := peer.sessionID()
+	st0, ok := findSession(env.getStatus(t), sid)
+	if !ok {
+		t.Fatalf("missing session %s", sid)
+	}
+	gen0 := st0.Generation
+
+	env.postJSON(t, "/drop", map[string]any{"session_id": sid})
+	waitUntil(t, 5*time.Second, "session resumed with incremented generation after /drop", func() bool {
+		s, ok := findSession(env.getStatus(t), sid)
+		return ok && s.Generation > gen0
+	})
+	before := peer.rtpCount.Load()
+	waitUntil(t, 3*time.Second, "RTP continues flowing after /drop resume", func() bool {
+		return peer.rtpCount.Load() >= before+3
+	})
+}

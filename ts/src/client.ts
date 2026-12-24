@@ -175,6 +175,7 @@ export class PiccoloClient {
   private handoverSeq = 0;
   private handoverAbort: AbortController | undefined;
   private reconnecting = false;
+  private reconnectWake: AbortController | undefined;
   private lastNetworkChangedAt = 0;
   private terminalClosed = false;
   private fragChain: Promise<void> = Promise.resolve();
@@ -408,6 +409,8 @@ export class PiccoloClient {
     this.lastNetworkChangedAt = now;
     if (this._state === ClientState.Attached && this.resumeToken) {
       await this.performHandover(this.activeUrl, this.resumeToken, DEFAULT_MIGRATE_DEADLINE_MS, true);
+    } else if (this._state === ClientState.Reconnecting && this.reconnectWake) {
+      this.reconnectWake.abort();
     }
   }
 
@@ -1136,8 +1139,20 @@ export class PiccoloClient {
         if (this._state === ClientState.Closed || this.lifeAbort.signal.aborted) return;
         if (attempt > 0) {
           const jitter = Math.floor(Math.random() * Math.max(1, backoff / 4));
-          await sleep(backoff + jitter, this.lifeAbort.signal);
-          backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
+          const wake = new AbortController();
+          this.reconnectWake = wake;
+          const combined = this.combineSignals(this.lifeAbort.signal, wake.signal);
+          try {
+            await sleep(backoff + jitter, combined.signal);
+          } finally {
+            combined.dispose();
+            if (this.reconnectWake === wake) this.reconnectWake = undefined;
+          }
+          if (wake.signal.aborted && !this.lifeAbort.signal.aborted) {
+            backoff = this.cfg.reconnectBackoffMs;
+          } else {
+            backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
+          }
         }
         if (this._state === ClientState.Closed || this.lifeAbort.signal.aborted) return;
         try {
@@ -1173,6 +1188,7 @@ export class PiccoloClient {
       }
       this.finishClosed(CloseCode.Unavailable);
     } finally {
+      this.reconnectWake = undefined;
       this.reconnecting = false;
     }
   }
@@ -1187,6 +1203,8 @@ export class PiccoloClient {
   private finishClosed(code: CloseCode): void {
     if (this._state === ClientState.Closed) return;
     this._state = ClientState.Closed;
+    this.reconnectWake?.abort();
+    this.reconnectWake = undefined;
     this.lifeAbort.abort();
     if (this.pendingAttach) {
       clearTimeout(this.pendingAttach.timer);

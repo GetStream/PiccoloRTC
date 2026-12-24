@@ -21,6 +21,11 @@ interface SessionStatus {
   audio_level: number;
   is_speaking: boolean;
   conn_quality: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_packets: number;
+  tx_packets: number;
+  uplink_jitter_ms: number;
   last_qst1: { seq: number; rtt_ms: number; max_glitch_ms: number } | null;
 }
 interface StatusResp {
@@ -46,7 +51,13 @@ const NAMED_EVENTS = new Set([
   "chat.message",
   "aria.reaction",
   "reaction.burst",
+  "metrics.ping",
+  "metrics.pong",
 ]);
+const SPARK_CAP = 40;
+const SPARK_W = 180;
+const SPARK_H = 34;
+
 const tabId = Array.from(crypto.getRandomValues(new Uint8Array(2)), (b) =>
   b.toString(16).padStart(2, "0"),
 ).join("");
@@ -81,6 +92,15 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return n;
 }
 
+const fmtTime = (d = new Date()): string =>
+  `${d.toTimeString().slice(0, 8)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+
+const pctToDb = (pct: number): string => {
+  if (pct <= 0) return "-∞ dB";
+  const db = 20 * Math.log10(Math.min(100, pct) / 100);
+  return `${db.toFixed(1)} dB`;
+};
+
 const stateDot = $("state-dot");
 const connPill = $("conn-pill");
 const continuityPill = $("continuity-pill");
@@ -94,7 +114,30 @@ const txDot = $("tx-dot");
 const toneBtn = $<HTMLButtonElement>("tone-btn");
 const muteBtn = $<HTMLButtonElement>("mute-btn");
 const netSwitchBtn = $<HTMLButtonElement>("net-switch-btn");
+const dropBtn = $<HTMLButtonElement>("drop-btn");
 const rxMeter = $("rx-meter");
+
+const hudRttVal = $("hud-rtt-val");
+const hudRttBadge = $("hud-rtt-badge");
+const hudRttSub = $("hud-rtt-sub");
+const sparkRtt = $("spark-rtt");
+const hudJitterVal = $("hud-jitter-val");
+const hudJitterBadge = $("hud-jitter-badge");
+const hudJitterSub = $("hud-jitter-sub");
+const sparkJitter = $("spark-jitter");
+const hudRxKbps = $("hud-rx-kbps");
+const hudTxKbps = $("hud-tx-kbps");
+const hudBitrateSub = $("hud-bitrate-sub");
+const sparkRxLine = $("spark-rx-line");
+const sparkTxLine = $("spark-tx-line");
+const sparkBitrateArea = document.querySelector("#spark-bitrate .spark-area");
+const hudAudioBadge = $("hud-audio-badge");
+const hudAudioSub = $("hud-audio-sub");
+const vuRx = $("vu-rx");
+const vuTx = $("vu-tx");
+const vuRxDb = $("vu-rx-db");
+const vuTxDb = $("vu-tx-db");
+
 const participantsList = $("participants-list");
 const participantCount = $("participant-count");
 const nodesList = $("nodes-list");
@@ -113,12 +156,38 @@ nameInput.value = `Web #${tabId}`;
 let call: PiccoloCall | undefined;
 let status: StatusResp | undefined;
 let idleState = "idle";
+let joining = false;
 let listenOnly = false;
 let speakerPref = true;
 let micPending = false;
 let logTotal = 0;
 let activeFilter = "all";
 let unloaded = false;
+let disconnectStartedAt = 0;
+let pingSeq = 0;
+let lastPongAt = 0;
+let pingTimer: ReturnType<typeof setInterval> | undefined;
+let sampleTimer: ReturnType<typeof setInterval> | undefined;
+let lastSampleAt = 0;
+let prevRxBytes = 0;
+let prevTxBytes = 0;
+let prevStatusAt = 0;
+let latestRttMs: number | undefined;
+let rttMin = Infinity;
+let rttMax = 0;
+let rttSum = 0;
+let rttCount = 0;
+let rxKbps = 0;
+let txKbps = 0;
+let rxJitterMs = 0;
+let hasJitter = false;
+
+const rttHist: number[] = [];
+const jitterHist: number[] = [];
+const rxRateHist: number[] = [];
+const txRateHist: number[] = [];
+const jitterBySsrc = new Map<number, { has: boolean; lastTransit: number; jitter: number }>();
+const prevPeerCounters = new Map<string, { rxBytes: number; txBytes: number; rxKbps: number; txKbps: number }>();
 const openMenus = new Set<string>();
 const liveTelemetry = new Map<
   number,
@@ -126,7 +195,7 @@ const liveTelemetry = new Map<
 >();
 
 const isActive = (c = call?.state.connection) =>
-  c === "attached" || c === "handover" || c === "reconnecting";
+  c === "connecting" || c === "attached" || c === "handover" || c === "reconnecting";
 const bridgeUrl = (t: string) =>
   `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws?target=${encodeURIComponent(t)}`;
 
@@ -138,13 +207,179 @@ function log(cat: LogCat, tag: string, detail: string): void {
       dataset: { cat },
       hidden: activeFilter !== "all" && activeFilter !== cat,
     },
-    el("span", { cls: "tl-time", text: new Date().toTimeString().slice(0, 8) }),
+    el("span", { cls: "tl-time", text: fmtTime() }),
     el("span", { cls: `tl-tag cat-${cat}`, text: tag }),
     el("span", { cls: "tl-detail", text: detail }),
   );
   timeline.prepend(row);
-  while (timeline.children.length > 120) timeline.lastElementChild?.remove();
+  while (timeline.children.length > 200) timeline.lastElementChild?.remove();
   logCount.textContent = String(++logTotal);
+}
+
+function pushHist(arr: number[], v: number): void {
+  arr.push(v);
+  if (arr.length > SPARK_CAP) arr.shift();
+}
+
+function polyPoints(vals: readonly number[], maxVal: number): { line: string; area: string } {
+  if (vals.length === 0) return { line: "", area: "" };
+  const denom = Math.max(1, vals.length - 1);
+  const top = Math.max(maxVal, 1e-3);
+  const coords: string[] = [];
+  for (let i = 0; i < vals.length; i++) {
+    const x = vals.length === 1 ? SPARK_W : (i / denom) * SPARK_W;
+    const y = SPARK_H - 3 - Math.min(1, Math.max(0, vals[i]! / top)) * (SPARK_H - 6);
+    coords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+  }
+  const line = coords.join(" ");
+  const lastX = SPARK_W.toFixed(1);
+  const area = `0.0,${SPARK_H} ${line} ${lastX},${SPARK_H}`;
+  return { line, area };
+}
+
+function drawSingleSpark(svg: HTMLElement, vals: readonly number[], minScale: number): void {
+  let maxVal = minScale;
+  for (const v of vals) {
+    if (v > maxVal) maxVal = v;
+  }
+  const { line, area } = polyPoints(vals, maxVal * 1.15);
+  svg.querySelector("polyline")?.setAttribute("points", line);
+  svg.querySelector("polygon")?.setAttribute("points", area);
+}
+
+function drawBitrateSpark(): void {
+  let maxVal = 40;
+  for (const v of rxRateHist) if (v > maxVal) maxVal = v;
+  for (const v of txRateHist) if (v > maxVal) maxVal = v;
+  const rx = polyPoints(rxRateHist, maxVal * 1.15);
+  const tx = polyPoints(txRateHist, maxVal * 1.15);
+  sparkRxLine.setAttribute("points", rx.line);
+  sparkBitrateArea?.setAttribute("points", rx.area);
+  sparkTxLine.setAttribute("points", tx.line);
+}
+
+function resetTelemetry(): void {
+  latestRttMs = undefined;
+  rttMin = Infinity;
+  rttMax = 0;
+  rttSum = 0;
+  rttCount = 0;
+  lastPongAt = 0;
+  rxKbps = 0;
+  txKbps = 0;
+  rxJitterMs = 0;
+  hasJitter = false;
+  lastSampleAt = 0;
+  prevRxBytes = 0;
+  prevTxBytes = 0;
+  disconnectStartedAt = 0;
+  rttHist.length = 0;
+  jitterHist.length = 0;
+  rxRateHist.length = 0;
+  txRateHist.length = 0;
+  jitterBySsrc.clear();
+  renderHud();
+}
+
+function stopMetricLoops(): void {
+  if (pingTimer !== undefined) {
+    clearInterval(pingTimer);
+    pingTimer = undefined;
+  }
+  if (sampleTimer !== undefined) {
+    clearInterval(sampleTimer);
+    sampleTimer = undefined;
+  }
+}
+
+function startMetricLoops(cur: PiccoloCall): void {
+  stopMetricLoops();
+  lastSampleAt = performance.now();
+  const c0 = cur.peer.mediaCounters;
+  prevRxBytes = c0.rxBytes;
+  prevTxBytes = c0.txBytes;
+
+  pingTimer = setInterval(() => {
+    if (call !== cur || cur.state.connection !== "attached") return;
+    if (lastPongAt > 0 && performance.now() - lastPongAt > 3000) {
+      hudRttBadge.textContent = "stale";
+    }
+    cur.send(
+      "metrics.ping",
+      { seq: ++pingSeq, t: performance.now() },
+      { reliable: false },
+    );
+  }, 1000);
+
+  sampleTimer = setInterval(() => {
+    if (call !== cur) return;
+    const now = performance.now();
+    const dtMs = Math.max(1, now - lastSampleAt);
+    lastSampleAt = now;
+    const mc = cur.peer.mediaCounters;
+    const dRx = mc.rxBytes >= prevRxBytes ? mc.rxBytes - prevRxBytes : 0;
+    const dTx = mc.txBytes >= prevTxBytes ? mc.txBytes - prevTxBytes : 0;
+    prevRxBytes = mc.rxBytes;
+    prevTxBytes = mc.txBytes;
+    rxKbps = (dRx * 8) / dtMs;
+    txKbps = (dTx * 8) / dtMs;
+    pushHist(rxRateHist, rxKbps);
+    pushHist(txRateHist, txKbps);
+    if (hasJitter) {
+      pushHist(jitterHist, rxJitterMs);
+    }
+    renderHud(cur.state);
+  }, 500);
+}
+
+function renderHud(s = call?.state): void {
+  const on = isActive(s?.connection);
+  const tr = s?.transport ? s.transport.toUpperCase() : "—";
+  const gen = s?.generation ?? 0;
+
+  if (latestRttMs !== undefined && on) {
+    hudRttVal.innerHTML = `${latestRttMs.toFixed(1)} <span class="hud-unit">ms</span>`;
+    hudRttBadge.textContent = `${tr} · g${gen}`;
+    const avg = rttCount > 0 ? rttSum / rttCount : latestRttMs;
+    hudRttSub.textContent = `avg ${avg.toFixed(1)} · ${rttMin.toFixed(1)}/${rttMax.toFixed(1)} ms`;
+  } else {
+    hudRttVal.innerHTML = `— <span class="hud-unit">ms</span>`;
+    hudRttBadge.textContent = on ? `${tr} · g${gen}` : "idle";
+    hudRttSub.textContent = "avg — · min/max —";
+  }
+  drawSingleSpark(sparkRtt, rttHist, 20);
+
+  const bufMs = s?.stats.bufferMs ?? 0;
+  const underruns = s?.stats.underruns ?? 0;
+  const gaps = s?.stats.sequenceGaps ?? 0;
+  if (hasJitter && on) {
+    hudJitterVal.innerHTML = `${rxJitterMs.toFixed(1)} <span class="hud-unit">ms</span>`;
+  } else {
+    hudJitterVal.innerHTML = `— <span class="hud-unit">ms</span>`;
+  }
+  hudJitterBadge.textContent = on ? `buf ${bufMs}ms` : "buf —";
+  hudJitterSub.textContent = `${underruns} underrun · ${gaps} gaps`;
+  drawSingleSpark(sparkJitter, jitterHist, 5);
+
+  hudRxKbps.textContent = rxKbps.toFixed(1);
+  hudTxKbps.textContent = txKbps.toFixed(1);
+  const mc = call?.peer.mediaCounters;
+  const dup = s?.stats.duplicatesDropped ?? 0;
+  hudBitrateSub.textContent = `${mc?.rxPackets ?? 0}/${mc?.txPackets ?? 0} pkt · ${dup} dup`;
+  drawBitrateSpark();
+
+  const rx = s?.audio.levels.rx ?? 0;
+  const tx = s?.audio.levels.tx ?? 0;
+  const spkOn = s ? !s.audio.outputMuted : speakerPref;
+  vuRx.style.width = `${rx}%`;
+  vuRx.classList.toggle("muted", !spkOn);
+  vuRx.parentElement?.setAttribute("aria-valuenow", String(rx));
+  vuRxDb.textContent = pctToDb(rx);
+  vuTx.style.width = `${tx}%`;
+  vuTx.parentElement?.setAttribute("aria-valuenow", String(tx));
+  vuTxDb.textContent = pctToDb(tx);
+  hudAudioBadge.textContent = tx > 8 ? "tx live" : rx > 8 ? "rx live" : "silent";
+  hudAudioSub.textContent = `rx ${rx}% · tx ${tx}% · 48kHz Opus`;
 }
 
 function addBubble(author: string, text: string, cls: "self" | "aria" | "peer"): void {
@@ -195,6 +430,7 @@ function setBtn(
 function syncUI(s = call?.state): void {
   const conn = s?.connection ?? idleState;
   const on = isActive(conn);
+  const attached = conn === "attached";
   const audio = s?.audio;
   const spkOn = audio ? !audio.outputMuted : speakerPref;
   const rx = audio?.levels.rx ?? 0;
@@ -208,8 +444,15 @@ function syncUI(s = call?.state): void {
   if (granted) micPending = false;
 
   stateDot.className = `dot ${conn}`;
-  joinBtn.textContent = on ? "Leave" : "Join Call";
-  joinBtn.className = on ? "danger" : "primary";
+  if (joining && conn === "connecting") {
+    joinBtn.textContent = "Connecting…";
+    joinBtn.className = "dock-btn warn";
+    joinBtn.disabled = true;
+  } else {
+    joinBtn.disabled = false;
+    joinBtn.textContent = on ? "Leave" : conn === "closed" ? "Reconnect" : "Join Call";
+    joinBtn.className = on ? "danger" : "primary";
+  }
   nameInput.disabled = on;
   listenOnlyBtn.disabled = on;
   listenOnlyBtn.classList.toggle("active", listenOnly);
@@ -222,7 +465,8 @@ function syncUI(s = call?.state): void {
   rxMeter.style.width = `${rx}%`;
   rxMeter.parentElement?.setAttribute("aria-valuenow", String(rx));
   if (s) {
-    continuityPill.textContent = `${s.stats.rxPackets} pkt · ${s.stats.sequenceGaps} gaps · ${s.stats.duplicatesDropped} dup`;
+    continuityPill.textContent =
+      `${s.stats.rxPackets} pkt · ${s.stats.sequenceGaps} gaps · ${s.stats.duplicatesDropped} dup · ${s.stats.underruns} underrun`;
   }
 
   if (!on || !audio?.supported) {
@@ -256,7 +500,8 @@ function syncUI(s = call?.state): void {
   muteBtn.textContent = audio?.muted ? "Unmute" : "Mute";
   muteBtn.className = audio?.muted ? "dock-btn warn" : "dock-btn";
 
-  netSwitchBtn.disabled = conn !== "attached";
+  netSwitchBtn.disabled = !attached;
+  dropBtn.disabled = !(attached && s?.sessionId);
   chatInput.disabled = !on;
   chatBtn.disabled = !on;
   largeEvBtn.disabled = !on;
@@ -270,8 +515,27 @@ function syncUI(s = call?.state): void {
   });
 
   const self = s?.sessionId ? status?.sessions.find((p) => p.session_id === s.sessionId) : undefined;
-  connPill.textContent =
-    on && self ? `${self.node} · ${self.transport.toUpperCase()} · g${self.generation}` : conn;
+  if (conn === "reconnecting" || conn === "handover") {
+    connPill.textContent = `${conn.toUpperCase()} · g${s?.generation ?? 0}`;
+    connPill.className = "pill warn mono tabular";
+  } else if (conn === "connecting") {
+    connPill.textContent = "CONNECTING…";
+    connPill.className = "pill warn mono tabular";
+  } else if (attached && self) {
+    connPill.textContent = `${self.node} · ${self.transport.toUpperCase()} · g${self.generation}`;
+    connPill.className = "pill ok mono tabular";
+  } else if (attached) {
+    connPill.textContent = `attached · ${(s?.transport ?? "ws").toUpperCase()} · g${s?.generation ?? 0}`;
+    connPill.className = "pill ok mono tabular";
+  } else if (conn === "closed") {
+    connPill.textContent = "closed";
+    connPill.className = "pill bad mono tabular";
+  } else {
+    connPill.textContent = conn;
+    connPill.className = "pill mono tabular";
+  }
+
+  renderHud(s);
   if (status) renderCluster(status, s);
 }
 
@@ -294,6 +558,9 @@ function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
   const liveSids = new Set(st.sessions.map((p) => p.session_id));
   for (const id of [...openMenus]) {
     if (!liveSids.has(id)) openMenus.delete(id);
+  }
+  for (const id of [...prevPeerCounters.keys()]) {
+    if (!liveSids.has(id)) prevPeerCounters.delete(id);
   }
 
   participantCount.textContent = `${st.sessions.length} online`;
@@ -319,7 +586,12 @@ function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
           el("span"),
         );
         const subParts = [`${p.node} · ${p.transport.toUpperCase()} · g${p.generation}`];
-        if (p.last_qst1) subParts.push(`${p.last_qst1.rtt_ms.toFixed(1)} ms`);
+        if (isSelf && latestRttMs !== undefined) subParts.push(`${latestRttMs.toFixed(1)} ms`);
+        else if (p.last_qst1) subParts.push(`${p.last_qst1.rtt_ms.toFixed(1)} ms`);
+        const rates = prevPeerCounters.get(p.session_id);
+        const rateLine = isSelf
+          ? `rx ${rxKbps.toFixed(1)}k · tx ${txKbps.toFixed(1)}k · jit ${rxJitterMs.toFixed(1)}ms`
+          : `rx ${(rates?.rxKbps ?? 0).toFixed(1)}k · tx ${(rates?.txKbps ?? 0).toFixed(1)}k · jit ${p.uplink_jitter_ms.toFixed(1)}ms`;
 
         const badges: (Node | string)[] = [el("span", { text: p.name })];
         const badge = (cls: string, text: string) => badges.push(el("span", { cls: `pill ${cls}`, text }));
@@ -345,6 +617,11 @@ function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
           mod(p.muted ? "unmute" : "mute", p.muted ? "Unmute" : "Mute"),
           mod(p.pinned ? "unpin" : "pin", p.pinned ? "Unpin" : "Pin"),
           mod(p.backstage ? "backstage_off" : "backstage_on", p.backstage ? "Move to Stage" : "Move Backstage"),
+          item(
+            "Drop Link",
+            () => void postApi("/drop", { session_id: p.session_id }, `drop ${p.name}`),
+            "menu-item danger",
+          ),
         ];
         const others = st.nodes.filter((n) => n.id !== p.node);
         if (others.length) {
@@ -408,6 +685,7 @@ function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
               { cls: "tile-info" },
               el("div", { cls: "tile-name" }, ...badges),
               el("div", { cls: "tile-meta mono tabular" }, qBars, el("span", { text: subParts.join(" · ") })),
+              el("div", { cls: "tile-rates mono tabular", text: rateLine }),
             ),
             menu,
           ),
@@ -487,35 +765,69 @@ function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
 async function refreshStatus(): Promise<void> {
   try {
     const r = await fetch("/api/status");
-    if (r.ok) {
-      status = (await r.json()) as StatusResp;
-      syncUI();
+    if (!r.ok) return;
+    const next = (await r.json()) as StatusResp;
+    const now = performance.now();
+    const dtMs = prevStatusAt > 0 ? Math.max(1, now - prevStatusAt) : 0;
+    prevStatusAt = now;
+    for (const p of next.sessions) {
+      const prev = prevPeerCounters.get(p.session_id);
+      if (prev && dtMs > 0) {
+        const dRx = p.rx_bytes >= prev.rxBytes ? p.rx_bytes - prev.rxBytes : 0;
+        const dTx = p.tx_bytes >= prev.txBytes ? p.tx_bytes - prev.txBytes : 0;
+        prevPeerCounters.set(p.session_id, {
+          rxBytes: p.rx_bytes,
+          txBytes: p.tx_bytes,
+          rxKbps: (dRx * 8) / dtMs,
+          txKbps: (dTx * 8) / dtMs,
+        });
+      } else {
+        prevPeerCounters.set(p.session_id, {
+          rxBytes: p.rx_bytes,
+          txBytes: p.tx_bytes,
+          rxKbps: 0,
+          txKbps: 0,
+        });
+      }
     }
+    status = next;
+    syncUI();
   } catch {
     /* ignore */
   }
 }
 
 function resetLocal(next: string): PiccoloCall | undefined {
+  stopMetricLoops();
   micPending = false;
+  joining = false;
   openMenus.clear();
   const old = call;
   call = undefined;
   idleState = next;
+  resetTelemetry();
   syncUI();
   return old;
 }
 
 async function joinCall(): Promise<void> {
+  if (joining) return;
+  if (call) {
+    const prev = resetLocal("connecting");
+    prev?.close();
+  }
   unloaded = false;
+  joining = true;
   liveTelemetry.clear();
-  continuityPill.textContent = "0 pkt · 0 gaps · 0 dup";
+  continuityPill.textContent = "0 pkt · 0 gaps · 0 dup · 0 underrun";
+  resetTelemetry();
   idleState = "connecting";
   syncUI();
   await refreshStatus();
 
   const firstWss = status?.nodes[0]?.wss_url ?? "";
   if (!firstWss) {
+    joining = false;
     idleState = "idle";
     syncUI();
     log("errors", "join", "No SFU node available");
@@ -526,6 +838,7 @@ async function joinCall(): Promise<void> {
     url: firstWss,
     transformUrl: bridgeUrl,
     callCid: status?.call_cid ?? "default:piccolo-showcase",
+    maxRetries: 0,
     auth: {
       user_id: `web-${tabId}`,
       name: nameInput.value.trim() || `Web #${tabId}`,
@@ -535,39 +848,88 @@ async function joinCall(): Promise<void> {
   });
   call = cur;
 
-  let prevConn = cur.state.connection;
-  let prevGrant = cur.state.grants?.canPublishAudio;
   cur.subscribe((s) => {
     if (call !== cur) return;
-    if (s.connection !== prevConn) {
-      log("lifecycle", "state", `${prevConn} → ${s.connection}`);
-      prevConn = s.connection;
-    }
-    if (s.grants?.canPublishAudio !== prevGrant) {
-      prevGrant = s.grants?.canPublishAudio;
-      if (prevGrant !== undefined) log("state", "grants", `mic=${prevGrant}`);
-    }
     syncUI(s);
+  });
+
+  cur.on("state_changed", (e) => {
+    if (call !== cur) return;
+    if (e.to === "reconnecting" || e.to === "handover") {
+      if (disconnectStartedAt === 0) disconnectStartedAt = performance.now();
+    }
+    log("lifecycle", "state", `${e.from} → ${e.to}`);
+    syncUI(cur.state);
   });
 
   cur.on("attached", (e) => {
     if (call !== cur) return;
-    log("lifecycle", "attached", `${e.info.transport} g${e.info.generation}`);
+    const elapsed = disconnectStartedAt > 0 ? Math.round(performance.now() - disconnectStartedAt) : 0;
+    disconnectStartedAt = 0;
+    log(
+      "lifecycle",
+      "attached",
+      elapsed > 0
+        ? `reconnected in ${elapsed}ms · ${e.info.transport} g${e.info.generation}`
+        : `${e.info.transport} g${e.info.generation} · ${e.info.sessionId}`,
+    );
     void refreshStatus();
   });
+
+  cur.on("session_update", (e) => {
+    if (call !== cur) return;
+    if (e.update.grants) log("state", "grants", `mic=${e.update.grants.canPublishAudio}`);
+    if (e.update.remoteMutes.length > 0) {
+      log("state", "mute", `remote_mutes=${e.update.remoteMutes.length}`);
+    }
+  });
+
   cur.on("state_updated", (e) => {
     if (call !== cur) return;
     log("state", "state", `v${e.delta.version} · ${e.snapshot.total} online`);
     void refreshStatus();
   });
+
   cur.on("error", (e) => {
     if (call === cur) log("errors", "call", e.error.message);
   });
+
   cur.on("closed", (e) => {
     if (call !== cur) return;
     resetLocal("closed");
     log("lifecycle", "closed", `code=${e.code}`);
     void refreshStatus();
+  });
+
+  cur.audio.onFrame((frame) => {
+    if (call !== cur) return;
+    const ssrc = frame.packet.ssrc >>> 0;
+    const transit = performance.now() - frame.packet.timestamp / 48;
+    let st = jitterBySsrc.get(ssrc);
+    if (!st) {
+      st = { has: true, lastTransit: transit, jitter: 0 };
+      jitterBySsrc.set(ssrc, st);
+      return;
+    }
+    const d = Math.abs(transit - st.lastTransit);
+    st.lastTransit = transit;
+    if (d > 5000) return;
+    st.jitter += (d - st.jitter) / 16;
+    rxJitterMs = st.jitter;
+    hasJitter = true;
+  });
+
+  cur.onEvent<{ seq?: number; t?: number }>("metrics.pong", (msg) => {
+    if (call !== cur || typeof msg?.t !== "number") return;
+    const rtt = Math.max(0.1, performance.now() - msg.t);
+    latestRttMs = rtt;
+    lastPongAt = performance.now();
+    rttCount++;
+    rttSum += rtt;
+    if (rtt < rttMin) rttMin = rtt;
+    if (rtt > rttMax) rttMax = rtt;
+    pushHist(rttHist, rtt);
+    renderHud(cur.state);
   });
 
   cur.onEvent<{
@@ -620,6 +982,7 @@ async function joinCall(): Promise<void> {
       largeEvStatus.textContent = `rx ${(e.event.data.length / 1024).toFixed(0)} KiB`;
       largeEvStatus.className = "pill ok mono";
       largeEvStatus.hidden = false;
+      log("events", "large_rx", `${(e.event.data.length / 1024).toFixed(0)} KiB`);
     } else if (!NAMED_EVENTS.has(e.event.name) && !e.event.name.startsWith("permission.")) {
       log(
         "events",
@@ -629,9 +992,16 @@ async function joinCall(): Promise<void> {
     }
   });
 
+  startMetricLoops(cur);
+  log("lifecycle", "join", `dialing ${firstWss}`);
   try {
     await cur.join();
+    if (call === cur) {
+      joining = false;
+      syncUI(cur.state);
+    }
   } catch (err) {
+    joining = false;
     cur.close();
     if (call === cur) resetLocal("idle");
     log("errors", "join", err instanceof Error ? err.message : String(err));
@@ -673,6 +1043,7 @@ speakerBtn.addEventListener("click", () => {
   speakerPref = call ? call.state.audio.outputMuted : !speakerPref;
   if (call) {
     call.audio.setOutputMuted(!speakerPref);
+    log("state", "speaker", speakerPref ? "on" : "off");
   } else {
     syncUI();
   }
@@ -681,6 +1052,7 @@ speakerBtn.addEventListener("click", () => {
 netSwitchBtn.addEventListener("click", () => {
   if (!call || call.state.connection !== "attached") return;
   netSwitchBtn.disabled = true;
+  log("lifecycle", "handover", "networkChanged() triggered");
   void call
     .networkChanged()
     .catch((e) => log("errors", "network", String(e)))
@@ -690,11 +1062,20 @@ netSwitchBtn.addEventListener("click", () => {
     });
 });
 
+dropBtn.addEventListener("click", () => {
+  if (!call || !call.sessionId) return;
+  const sid = call.sessionId;
+  log("lifecycle", "drop", `cutting transport for ${sid}`);
+  void postApi("/drop", { session_id: sid }, `drop ${sid}`);
+});
+
 micBtn.addEventListener("click", () => {
   void (async () => {
     if (!call || !isActive()) return;
     if (call.state.grants?.canPublishAudio) {
-      await call.audio.setMic(!call.state.audio.micEnabled);
+      const next = !call.state.audio.micEnabled;
+      await call.audio.setMic(next);
+      log("state", "mic", next ? "started" : "stopped");
       void refreshStatus();
       return;
     }
@@ -714,8 +1095,9 @@ micBtn.addEventListener("click", () => {
 toneBtn.addEventListener("click", () => {
   void (async () => {
     if (!call || !isActive() || !call.state.grants?.canPublishAudio) return;
-    await call.audio.setTone(!call.state.audio.sourceEnabled);
-    if (call.state.audio.sourceEnabled) log("events", "tone", "Publishing Opus test chime");
+    const next = !call.state.audio.sourceEnabled;
+    await call.audio.setTone(next);
+    log("events", "tone", next ? "Publishing Opus test chime" : "Stopped test chime");
     void refreshStatus();
   })().catch((e) => {
     syncUI();
@@ -725,7 +1107,11 @@ toneBtn.addEventListener("click", () => {
 
 muteBtn.addEventListener("click", () => {
   if (call && (call.state.audio.micEnabled || call.state.audio.sourceEnabled)) {
-    void call.audio.setMuted(!call.state.audio.muted).then(() => void refreshStatus());
+    const next = !call.state.audio.muted;
+    void call.audio.setMuted(next).then(() => {
+      log("state", "mute", next ? "muted" : "unmuted");
+      void refreshStatus();
+    });
   }
 });
 
@@ -736,6 +1122,7 @@ chatForm.addEventListener("submit", (e) => {
   chatInput.value = "";
   const from = nameInput.value.trim() || `Web #${tabId}`;
   addBubble(`${from} (You)`, text, "self");
+  log("events", "chat.tx", text);
   void call.send("chat.message", { text, from }).catch((err) => log("errors", "chat", String(err)));
 });
 
@@ -764,12 +1151,15 @@ largeEvBtn.addEventListener("click", () => {
   void call
     .send("large.from-web", payload)
     .then(() => {
-      largeEvStatus.textContent = `48 KiB · ${Math.max(1, Math.round(performance.now() - t0))}ms`;
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      largeEvStatus.textContent = `48 KiB · ${ms}ms`;
       largeEvStatus.className = "pill ok mono";
+      log("events", "large_tx", `48 KiB in ${ms}ms`);
     })
     .catch(() => {
       largeEvStatus.textContent = "failed";
       largeEvStatus.className = "pill bad mono";
+      log("errors", "large_tx", "failed");
     })
     .finally(() => {
       largeEvBtn.disabled = !isActive();
@@ -806,6 +1196,9 @@ $("clear-log-btn").addEventListener("click", () => {
   logCount.textContent = "0";
 });
 
+window.addEventListener("online", () => log("lifecycle", "network", "browser online"));
+window.addEventListener("offline", () => log("lifecycle", "network", "browser offline"));
+
 const cleanup = () => {
   if (unloaded) return;
   unloaded = true;
@@ -817,6 +1210,7 @@ const cleanup = () => {
 };
 window.addEventListener("pagehide", cleanup);
 window.addEventListener("beforeunload", cleanup);
-setInterval(() => void refreshStatus(), 2_000);
+setInterval(() => void refreshStatus(), 1_500);
 syncUI();
 void refreshStatus();
+log("lifecycle", "init", `tab=${tabId} ready`);

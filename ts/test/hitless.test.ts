@@ -877,3 +877,80 @@ test("handover Resume Unauthorized with failing token refresh rolls back instead
   assert.equal(cli.state, ClientState.Attached, "must roll back cleanly to incumbent Attached state");
   await cli.leave();
 });
+
+test("networkChanged() wakes a sleeping reconnectLoop backoff immediately", async () => {
+  const linkA = new MockMediaLink(true);
+  const linkB = new MockMediaLink(true);
+  let attempt = 0;
+  let secondAttemptAt = 0;
+  let firstFailAt = 0;
+  const cli = new PiccoloClient({
+    url: "wss://sfu-a.example/signal/v2",
+    callCid: "default:wake",
+    tokens: () => "tok",
+    reconnectBackoffMs: 2_000,
+    maxBackoffMs: 5_000,
+    maxRetries: 5,
+    connector: {
+      connect: async () => {
+        attempt++;
+        if (attempt === 1) return linkA;
+        if (attempt === 2) {
+          firstFailAt = Date.now();
+          throw new Error("offline");
+        }
+        secondAttemptAt = Date.now();
+        return linkB;
+      },
+    },
+  });
+
+  const joinP = cli.join();
+  await new Promise((r) => setTimeout(r, 10));
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "attached",
+      attached: {
+        sessionId: "s-wake",
+        resumeToken: new Uint8Array([1]),
+        resumeTtlSeconds: 60,
+        selfParticipantId: 1,
+        epoch: 1,
+        startedAtUnix: 1,
+        e2eeEnabled: false,
+      },
+    }),
+  );
+  await joinP;
+  assert.equal(cli.state, ClientState.Attached);
+
+  // Drop linkA -> attempt 2 fails immediately -> attempt 3 sleeps 2000ms.
+  linkA.onClose?.(new Error("cut"));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(cli.state, ClientState.Reconnecting);
+  assert.equal(attempt, 2);
+
+  // Trigger networkChanged() -> must wake attempt 3 well before the 2000ms backoff!
+  await cli.networkChanged();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(attempt, 3);
+  assert.ok(secondAttemptAt - firstFailAt < 500, `expected early wake, took ${secondAttemptAt - firstFailAt}ms`);
+
+  linkB.onFrame?.(
+    encodeEvent({
+      type: "attached",
+      attached: {
+        sessionId: "s-wake",
+        resumeToken: new Uint8Array([2]),
+        resumeTtlSeconds: 60,
+        selfParticipantId: 1,
+        epoch: 1,
+        startedAtUnix: 1,
+        e2eeEnabled: false,
+      },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cli.state, ClientState.Attached);
+  await cli.leave();
+});

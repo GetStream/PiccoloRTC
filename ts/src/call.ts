@@ -694,6 +694,17 @@ export class PiccoloAudioController {
   }
 
   /** @internal */
+  resetRxForNewSession(): void {
+    this.ssrcToSession.clear();
+    this.rxSeqDedup.clear();
+    this.rxTrackStats.clear();
+    this.nackTrackers.clear();
+    this._participantLevels.clear();
+    this.adapter?.reset();
+    this.invalidate();
+  }
+
+  /** @internal */
   prepareJoin(): void {
     this.clearStatsNotifyTimer();
     this.lastStatsNotifyAt = 0;
@@ -1076,6 +1087,7 @@ export class PiccoloCall {
   private readonly watcherFactory?: (client: PiccoloClient) => NetworkWatcherLike;
   private watcher?: NetworkWatcherLike;
   private _transport: TransportKind | undefined;
+  private lastSessionId = "";
   private _stateCache: PiccoloCallState | undefined;
   private qualityBaselineUnderruns = 0;
   private readonly qualityWindow: Array<{ at: number; underruns: number }> = [];
@@ -1115,6 +1127,10 @@ export class PiccoloCall {
     });
 
     this.unsubAttached = this.peer.on("attached", (ev) => {
+      if (this.lastSessionId !== "" && ev.info.sessionId !== this.lastSessionId) {
+        this.audio.resetRxForNewSession();
+      }
+      this.lastSessionId = ev.info.sessionId;
       this._transport = ev.info.transport;
       this.audio.invalidate();
       this.notifyState();
@@ -1319,6 +1335,7 @@ export class PiccoloCall {
   async join(): Promise<AttachedInfo> {
     this.qualityWindow.length = 0;
     this.qualityBaselineUnderruns = 0;
+    this.lastSessionId = "";
     this.audio.prepareJoin();
     if (this.watcherFactory && !this.watcher) {
       this.watcher = this.watcherFactory(this.peer.client);
@@ -1340,6 +1357,7 @@ export class PiccoloCall {
   async leave(): Promise<void> {
     this.qualityWindow.length = 0;
     this.qualityBaselineUnderruns = 0;
+    this.lastSessionId = "";
     this.audio.stopLocal();
     this.watcher?.stop();
     this.watcher = undefined;
@@ -1349,6 +1367,7 @@ export class PiccoloCall {
   close(): void {
     this.watcher?.stop();
     this.watcher = undefined;
+    this.lastSessionId = "";
     this.unsubStateChanged();
     this.unsubAttached();
     this.unsubStateUpdated();

@@ -33,14 +33,32 @@ final class ShowcaseViewModel {
     var largeEvStatus: String?
     var logs: [LogEntry] = []
 
+    var rttMs: Double?
+    var jitterMs: Double?
+    var rxKbps: Double = 0
+    var txKbps: Double = 0
+
     private var call: PiccoloCall?
     private var stateTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var pingSeq: UInt64 = 0
+    private var pendingPings: [UInt64: Date] = [:]
+    private var disconnectStartedAt: Date?
+    private var prevRxBytes: UInt64?
+    private var prevTxBytes: UInt64?
+    private var prevSampleAt: Date?
     private static let handledEvents: Set<String> = [
         "call.telemetry", "aria.reply", "chat.message", "aria.reaction", "reaction.burst",
         "permission.requested", "permission.granted", "permission.denied",
+        "metrics.ping", "metrics.pong",
     ]
+    private static let logFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
 
     var fsmState: ConnectionState { callState?.connection ?? .idle }
     var activeTransport: TransportKind? { callState?.transport }
@@ -51,11 +69,17 @@ final class ShowcaseViewModel {
     var isMicMuted: Bool { callState?.audio.isMuted ?? false }
     var playedMs: UInt32 { callState?.stats.playedMs ?? 0 }
     var underruns: UInt32 { callState?.stats.underruns ?? 0 }
+    var rxLevel: Float { callState?.audio.levels.rx ?? 0 }
+    var txLevel: Float { callState?.audio.levels.tx ?? 0 }
     var isActive: Bool { [.connecting, .attached, .handover, .reconnecting].contains(fsmState) }
     var selfPending: Bool { micPending || (!selfSessionId.isEmpty && pendingPerms.contains { $0.sessionId == selfSessionId }) }
     var sfuRttMs: Double? { sessions.first { $0.sessionId == selfSessionId }?.lastQst1?.rttMs }
+    var displayRttMs: Double? { rttMs ?? sfuRttMs }
     var statusPill: String {
         guard isActive else { return fsmState.label }
+        if fsmState == .reconnecting || fsmState == .handover {
+            return "\(fsmState.label.uppercased()) · g\(generation)"
+        }
         return generation > 0 ? "\(activeNode) · \(activeTransport?.displayLabel ?? transportMode.label) · g\(generation)" : fsmState.label
     }
 
@@ -152,8 +176,24 @@ final class ShowcaseViewModel {
         pendingPerms = st.pendingPermissions ?? []
         continuity = st.continuity ?? ControlContinuity()
         quality = QualityLevel(rawValue: (st.qualityOverride ?? "").lowercased()) ?? .auto
-        if let n = sessions.first(where: { $0.sessionId == selfSessionId })?.node?.nonEmpty {
-            activeNode = n
+        if let selfSess = sessions.first(where: { $0.sessionId == selfSessionId }) {
+            if let n = selfSess.node?.nonEmpty {
+                activeNode = n
+            }
+            jitterMs = selfSess.uplinkJitterMs
+            let now = Date()
+            if let rx = selfSess.rxBytes, let tx = selfSess.txBytes {
+                if let prevAt = prevSampleAt, let pRx = prevRxBytes, let pTx = prevTxBytes {
+                    let dtMs = max(1, now.timeIntervalSince(prevAt) * 1000)
+                    let dRx = rx >= pRx ? rx - pRx : 0
+                    let dTx = tx >= pTx ? tx - pTx : 0
+                    rxKbps = Double(dRx * 8) / dtMs
+                    txKbps = Double(dTx * 8) / dtMs
+                }
+                prevRxBytes = rx
+                prevTxBytes = tx
+                prevSampleAt = now
+            }
         }
     }
 
@@ -221,12 +261,21 @@ final class ShowcaseViewModel {
                 let prev = self.callState
                 self.callState = s
                 if let prev, prev.connection != s.connection {
+                    if s.connection == .reconnecting || s.connection == .handover {
+                        if self.disconnectStartedAt == nil { self.disconnectStartedAt = Date() }
+                    }
                     self.log("STATE", "\(prev.connection.label) → \(s.connection.label)", .blue)
                 }
                 if s.audio.canPublish, !(prev?.audio.canPublish ?? false) {
                     self.micPending = false
                     self.log("GRANT", "Mic granted", .green)
                 }
+            }
+        }
+        c.onEvent("metrics.pong", as: PingEvent.self, decoder: snakeDecoder) { [weak self] m in
+            self?.dispatch(c) { vm in
+                guard let sentAt = vm.pendingPings.removeValue(forKey: m.seq) else { return }
+                vm.rttMs = max(0.1, Date().timeIntervalSince(sentAt) * 1000)
             }
         }
         c.onEvent("call.telemetry", as: CallTelemetry.self, decoder: snakeDecoder) { [weak self] t in
@@ -270,12 +319,23 @@ final class ShowcaseViewModel {
                 switch ev {
                 case let .attached(info):
                     self.activeNode = self.inferNode(info.url)
-                    self.log("ATTACH", "\(self.activeNode) · \(info.transport.displayLabel) · g\(info.generation)", .indigo)
+                    if let started = self.disconnectStartedAt {
+                        let ms = Int(Date().timeIntervalSince(started) * 1000)
+                        self.disconnectStartedAt = nil
+                        self.log("RECONN", "\(ms)ms → \(self.activeNode) · \(info.transport.displayLabel) · g\(info.generation)", .green)
+                    } else {
+                        self.log("ATTACH", "\(self.activeNode) · \(info.transport.displayLabel) · g\(info.generation)", .indigo)
+                    }
+                    self.startPingLoop(for: c)
                     await self.refreshStatus()
                 case let .callState(s):
                     let alive = Set(s.participants.map(\.participantID))
                     self.pinnedIds = Set(s.pins)
                     self.liveTelemetry = self.liveTelemetry.filter { alive.contains($0.key) }
+                case let .grantsChanged(g):
+                    self.log("GRANT", "audio=\(g.canPublishAudio)", .green)
+                case let .remoteMuted(m):
+                    self.log("MUTE", "track=\(m.trackID) reason=\(m.reason)", .orange)
                 case let .customEvent(name, data) where data.count > 4096 || !Self.handledEvents.contains(name):
                     if data.count > 4096 {
                         self.largeEvStatus = "rx \(data.count / 1024) KiB"
@@ -313,12 +373,38 @@ final class ShowcaseViewModel {
         log("NET", "networkChanged()", .teal)
     }
 
+    func dropLink() async {
+        guard !selfSessionId.isEmpty else { return }
+        log("DROP", "cutting transport for \(selfSessionId)", .orange)
+        await post("/drop", ["session_id": selfSessionId], "Drop \(selfSessionId)")
+    }
+
     func toggleSpeaker() {
         isSpeakerOn.toggle()
         call?.audio.setOutputMuted(!isSpeakerOn)
     }
 
+    private func startPingLoop(for c: PiccoloCall) {
+        pingTask?.cancel()
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled, let self, self.call === c {
+                if c.state.connection == .attached {
+                    self.pingSeq &+= 1
+                    let seq = self.pingSeq
+                    self.pendingPings[seq] = Date()
+                    if self.pendingPings.count > 16, let oldest = self.pendingPings.keys.min() {
+                        self.pendingPings.removeValue(forKey: oldest)
+                    }
+                    _ = try? c.sendUnreliable("metrics.ping", json: ["seq": seq])
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
     private func teardown() async {
+        pingTask?.cancel()
+        pingTask = nil
         stateTask?.cancel()
         stateTask = nil
         eventTask?.cancel()
@@ -332,6 +418,15 @@ final class ShowcaseViewModel {
         pinnedIds = []
         liveTelemetry = [:]
         micPending = false
+        rttMs = nil
+        jitterMs = nil
+        rxKbps = 0
+        txKbps = 0
+        pendingPings = [:]
+        disconnectStartedAt = nil
+        prevRxBytes = nil
+        prevTxBytes = nil
+        prevSampleAt = nil
     }
 
     func toggleMic() async {
@@ -457,11 +552,16 @@ final class ShowcaseViewModel {
     }
 
     private func log(_ tag: String, _ text: String, _ tint: Color) {
-        logs.insert(LogEntry(tag: tag, text: text, tint: tint), at: 0)
-        if logs.count > 60 {
-            logs.removeLast(logs.count - 60)
+        let ts = Self.logFormatter.string(from: Date())
+        logs.insert(LogEntry(timestamp: ts, tag: tag, text: text, tint: tint), at: 0)
+        if logs.count > 100 {
+            logs.removeLast(logs.count - 100)
         }
     }
+}
+
+private struct PingEvent: Decodable, Sendable {
+    var seq: UInt64
 }
 
 private struct TextEvent: Decodable, Sendable {

@@ -12,7 +12,7 @@
         <span class="dot idle" id="state-dot" aria-hidden="true"></span>
         <h1>PiccoloRTC Web</h1>
         <span class="pill mono tabular" id="conn-pill">idle</span>
-        <span class="pill subtle mono tabular" id="continuity-pill">0 pkt · 0 gaps · 0 dup</span>
+        <span class="pill subtle mono tabular" id="continuity-pill">0 pkt · 0 gaps · 0 dup · 0 underrun</span>
       </div>
       <div class="join-bar">
         <input id="name-input" type="text" placeholder="Display name" aria-label="Display name" />
@@ -23,13 +23,74 @@
 
     <main class="workspace">
       <div class="stage">
-        <section class="card stage-card" aria-labelledby="participants-heading">
-          <div class="card-head">
-            <h2 id="participants-heading">Participants</h2>
-            <span class="pill subtle tabular" id="participant-count">0 online</span>
+        <section class="hud-grid" aria-label="Live telemetry metrics">
+          <div class="hud-card" id="hud-rtt">
+            <div class="hud-top">
+              <span class="hud-label">Latency (RTT)</span>
+              <span class="hud-badge mono tabular" id="hud-rtt-badge">—</span>
+            </div>
+            <div class="hud-value mono tabular" id="hud-rtt-val">— <span class="hud-unit">ms</span></div>
+            <div class="hud-sub mono tabular" id="hud-rtt-sub">avg — · min/max —</div>
+            <svg class="spark" id="spark-rtt" viewBox="0 0 180 34" preserveAspectRatio="none" aria-hidden="true">
+              <polygon class="spark-area c-cyan" points="" />
+              <polyline class="spark-line c-cyan" points="" />
+            </svg>
           </div>
-          <div id="participants-list" class="tile-grid">
-            <div class="empty">Connecting to SFU cluster…</div>
+
+          <div class="hud-card" id="hud-jitter">
+            <div class="hud-top">
+              <span class="hud-label">Jitter / Buffer</span>
+              <span class="hud-badge mono tabular" id="hud-jitter-badge">buf —</span>
+            </div>
+            <div class="hud-value mono tabular" id="hud-jitter-val">— <span class="hud-unit">ms</span></div>
+            <div class="hud-sub mono tabular" id="hud-jitter-sub">0 underrun · 0 gaps</div>
+            <svg class="spark" id="spark-jitter" viewBox="0 0 180 34" preserveAspectRatio="none" aria-hidden="true">
+              <polygon class="spark-area c-amber" points="" />
+              <polyline class="spark-line c-amber" points="" />
+            </svg>
+          </div>
+
+          <div class="hud-card" id="hud-bitrate">
+            <div class="hud-top">
+              <span class="hud-label">Bitrate RX / TX</span>
+              <span class="hud-badge mono tabular">
+                <span class="legend-dot rx"></span>RX <span class="legend-dot tx"></span>TX
+              </span>
+            </div>
+            <div class="hud-dual mono tabular">
+              <span class="c-rx"><small>RX</small> <strong id="hud-rx-kbps">0.0</strong><span class="hud-unit">k</span></span>
+              <span class="c-tx"><small>TX</small> <strong id="hud-tx-kbps">0.0</strong><span class="hud-unit">k</span></span>
+            </div>
+            <div class="hud-sub mono tabular" id="hud-bitrate-sub">0/0 pkt · 0 dup</div>
+            <svg class="spark" id="spark-bitrate" viewBox="0 0 180 34" preserveAspectRatio="none" aria-hidden="true">
+              <polygon class="spark-area c-green" points="" />
+              <polyline class="spark-line c-green" id="spark-rx-line" points="" />
+              <polyline class="spark-line c-cyan" id="spark-tx-line" points="" />
+            </svg>
+          </div>
+
+          <div class="hud-card" id="hud-audio">
+            <div class="hud-top">
+              <span class="hud-label">Audio Level</span>
+              <span class="hud-badge mono tabular" id="hud-audio-badge">silent</span>
+            </div>
+            <div class="vu-stack">
+              <div class="vu-row">
+                <span class="vu-tag mono c-rx">RX</span>
+                <div class="vu-track" role="meter" aria-label="Downlink audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div class="vu-fill rx" id="vu-rx"></div>
+                </div>
+                <span class="vu-db mono tabular" id="vu-rx-db">-∞ dB</span>
+              </div>
+              <div class="vu-row">
+                <span class="vu-tag mono c-tx">TX</span>
+                <div class="vu-track" role="meter" aria-label="Uplink audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div class="vu-fill tx" id="vu-tx"></div>
+                </div>
+                <span class="vu-db mono tabular" id="vu-tx-db">-∞ dB</span>
+              </div>
+            </div>
+            <div class="hud-sub mono tabular" id="hud-audio-sub">rx 0% · tx 0% · 48kHz Opus</div>
           </div>
         </section>
 
@@ -42,11 +103,22 @@
           <button id="mute-btn" class="dock-btn" type="button" hidden>Mute</button>
           <div class="dock-speaker">
             <button id="speaker-btn" class="dock-btn active" type="button" aria-pressed="true">Speaker On</button>
-            <div class="inline-meter" role="meter" aria-label="Downlink audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="inline-meter" role="meter" aria-label="Downlink speaker level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
               <div id="rx-meter" class="meter-fill"></div>
             </div>
           </div>
           <button id="net-switch-btn" class="dock-btn" type="button" disabled title="Trigger make-before-break handover via networkChanged()">Handover</button>
+          <button id="drop-btn" class="dock-btn danger" type="button" disabled title="Abruptly cut the active transport to test automatic reconnection (1-RTT Resume)">Drop Link</button>
+        </section>
+
+        <section class="card stage-card" aria-labelledby="participants-heading">
+          <div class="card-head">
+            <h2 id="participants-heading">Participants</h2>
+            <span class="pill subtle mono tabular" id="participant-count">0 online</span>
+          </div>
+          <div id="participants-list" class="tile-grid">
+            <div class="empty">Connecting to SFU cluster…</div>
+          </div>
         </section>
 
         <section class="card" aria-labelledby="cluster-heading">
@@ -68,6 +140,26 @@
       </div>
 
       <aside class="sidebar">
+        <section class="card log-card" aria-labelledby="log-heading">
+          <div class="card-head">
+            <div class="row">
+              <h2 id="log-heading">Event Log</h2>
+              <span class="pill subtle mono tabular" id="log-count">0</span>
+            </div>
+            <button id="clear-log-btn" class="small" type="button">Clear</button>
+          </div>
+          <div class="log-toolbar">
+            <div class="row">
+              <button class="filter-pill active" data-filter="all" type="button">All</button>
+              <button class="filter-pill" data-filter="lifecycle" type="button">Conn</button>
+              <button class="filter-pill" data-filter="state" type="button">State</button>
+              <button class="filter-pill" data-filter="events" type="button">Events</button>
+              <button class="filter-pill" data-filter="errors" type="button">Errors</button>
+            </div>
+          </div>
+          <div id="timeline" class="timeline mono" aria-live="off"></div>
+        </section>
+
         <section class="card chat-card" aria-labelledby="chat-heading">
           <div class="card-head">
             <h2 id="chat-heading">Live Chat</h2>
@@ -92,24 +184,6 @@
             </div>
           </div>
         </section>
-
-        <details class="card log-drawer" id="log-drawer">
-          <summary class="card-head log-summary">
-            <span>Protocol Log</span>
-            <span class="pill subtle tabular" id="log-count">0</span>
-          </summary>
-          <div class="log-toolbar">
-            <div class="row">
-              <button class="filter-pill active" data-filter="all" type="button">All</button>
-              <button class="filter-pill" data-filter="lifecycle" type="button">Lifecycle</button>
-              <button class="filter-pill" data-filter="state" type="button">State</button>
-              <button class="filter-pill" data-filter="events" type="button">Events</button>
-              <button class="filter-pill" data-filter="errors" type="button">Errors</button>
-            </div>
-            <button id="clear-log-btn" class="small" type="button">Clear</button>
-          </div>
-          <div id="timeline" class="timeline mono" aria-live="off"></div>
-        </details>
       </aside>
     </main>
 

@@ -4,7 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @State private var vm = ShowcaseViewModel()
     @State private var showCluster = false
-    @State private var showLogs = false
+    @State private var showLogs = true
 
     var body: some View {
         NavigationStack {
@@ -77,11 +77,49 @@ struct ContentView: View {
     }
 
     private var callView: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             statusHeader
+            telemetryCard
             participantsCard
             chatCard
+            inlineLogCard
             callDock
+        }
+    }
+
+    private var telemetryCard: some View {
+        Card {
+            HStack(spacing: 8) {
+                stat("RTT", vm.displayRttMs.map { String(format: "%.1fms", $0) } ?? "—", .cyan)
+                stat("JITTER", vm.jitterMs.map { String(format: "%.1fms", $0) } ?? "—", .orange)
+                stat("RX", String(format: "%.1fk", vm.rxKbps), .green)
+                stat("TX", String(format: "%.1fk", vm.txKbps), .cyan)
+            }
+            HStack(spacing: 8) {
+                levelBar("RX", vm.rxLevel, .green)
+                levelBar("TX", vm.txLevel, .cyan)
+            }
+        }
+    }
+
+    private var inlineLogCard: some View {
+        Card {
+            DisclosureGroup("Event Log (\(vm.logs.count))", isExpanded: $showLogs) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(vm.logs.prefix(30)) { e in
+                            HStack(alignment: .top, spacing: 5) {
+                                Text(e.timestamp).font(.system(size: 8.5, design: .monospaced)).foregroundStyle(.tertiary)
+                                Text(e.tag).font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(e.tint).frame(width: 44, alignment: .leading)
+                                Text(e.text).font(.caption2.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 96)
+            }
+            .font(.caption.weight(.semibold).monospaced())
         }
     }
 
@@ -146,6 +184,8 @@ struct ContentView: View {
                     Button(p.isMuted ? "Unmute" : "Mute") { Task { await vm.moderate(p.sessionId, p.isMuted ? "unmute" : "mute") } }
                     Button(p.isPinned ? "Unpin" : "Pin") { Task { await vm.moderate(p.sessionId, p.isPinned ? "unpin" : "pin") } }
                     Button(p.backstage ? "Stage" : "Backstage") { Task { await vm.moderate(p.sessionId, p.backstage ? "backstage_off" : "backstage_on") } }
+                    Button("Drop Link", role: .destructive) { Task { await vm.dropLink() } }
+                        .disabled(!p.isSelf)
                     let others = vm.nodes.filter { $0.id != p.node }
                     if !others.isEmpty {
                         Divider()
@@ -259,6 +299,13 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .accessibilityLabel("Handover")
 
+                Button { Task { await vm.dropLink() } } label: {
+                    Image(systemName: "bolt.slash.fill")
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .accessibilityLabel("Drop Link")
+
                 Button { Task { await vm.leaveCall() } } label: {
                     Label("Leave", systemImage: "phone.down.fill")
                 }
@@ -331,11 +378,26 @@ struct ContentView: View {
             .background(tint.opacity(0.14), in: Capsule()).foregroundStyle(tint)
     }
 
-    private func stat(_ label: String, _ value: String) -> some View {
+    private func stat(_ label: String, _ value: String, _ tint: Color = .primary) -> some View {
         VStack(spacing: 1) {
-            Text(value).font(.caption.weight(.semibold).monospacedDigit())
-            Text(label).font(.system(size: 9)).foregroundStyle(.secondary)
+            Text(value).font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(tint)
+            Text(label).font(.system(size: 9, weight: .semibold, design: .monospaced)).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity)
+    }
+
+    private func levelBar(_ label: String, _ level: Float, _ tint: Color) -> some View {
+        let pct = max(0, min(1, level))
+        return HStack(spacing: 5) {
+            Text(label).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(tint)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 2).fill(Color(.tertiarySystemGroupedBackground))
+                    RoundedRectangle(cornerRadius: 2).fill(tint).frame(width: geo.size.width * CGFloat(pct))
+                }
+            }
+            .frame(height: 6)
+            Text("\(Int(pct * 100))%").font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary).frame(width: 28, alignment: .trailing)
+        }
     }
 }
 

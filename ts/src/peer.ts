@@ -111,6 +111,11 @@ export class PiccoloPeer {
   private readonly maxSeqDedupEntries = 256;
   private _duplicatesDropped = 0;
   private _sequenceGaps = 0;
+  private _rxPackets = 0;
+  private _rxBytes = 0;
+  private _txPackets = 0;
+  private _txBytes = 0;
+  private lastAttachedSessionId = "";
   private readonly audioListeners = new Set<(frame: InboundAudioFrame) => void>();
   private readonly grantsListeners = new Set<(grants: CallGrants) => void>();
   private readonly muteListeners = new Set<(mute: RemoteMute) => void>();
@@ -132,6 +137,10 @@ export class PiccoloPeer {
       onRTCP: (raw) => this.handleInboundRtcp(raw),
     });
     this.client.on("attached", (ev) => {
+      if (this.lastAttachedSessionId !== "" && ev.info.sessionId !== this.lastAttachedSessionId) {
+        this.seqDedup.clear();
+      }
+      this.lastAttachedSessionId = ev.info.sessionId;
       if (ev.info.sessionUpdate) this.applySessionUpdate(ev.info.sessionUpdate);
     });
     this.client.on("session_update", (ev) => this.applySessionUpdate(ev.update));
@@ -210,6 +219,16 @@ export class PiccoloPeer {
     return { duplicatesDropped: this._duplicatesDropped, sequenceGaps: this._sequenceGaps };
   }
 
+  /** Zero-alloc wire-level RTP packet and byte counters for the current call. */
+  get mediaCounters(): { rxPackets: number; rxBytes: number; txPackets: number; txBytes: number } {
+    return {
+      rxPackets: this._rxPackets,
+      rxBytes: this._rxBytes,
+      txPackets: this._txPackets,
+      txBytes: this._txBytes,
+    };
+  }
+
   onAudioFrame(handler: (frame: InboundAudioFrame) => void): () => void {
     this.audioListeners.add(handler);
     return () => this.audioListeners.delete(handler);
@@ -238,6 +257,11 @@ export class PiccoloPeer {
 
   async join(): Promise<AttachedInfo> {
     this.rxStats.clear();
+    this._rxPackets = 0;
+    this._rxBytes = 0;
+    this._txPackets = 0;
+    this._txBytes = 0;
+    this.lastAttachedSessionId = "";
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     const info = await this.client.join();
     this.startStatsLoop();
@@ -366,7 +390,12 @@ export class PiccoloPeer {
     }
 
     const ok = this.client.sendRTP(outPkt);
-    if (!ok) this.health.uplinkDrops++;
+    if (ok) {
+      this._txPackets++;
+      this._txBytes += outPkt.byteLength;
+    } else {
+      this.health.uplinkDrops++;
+    }
     return ok;
   }
 
@@ -473,6 +502,11 @@ export class PiccoloPeer {
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
     this.rxStats.clear();
+    this._rxPackets = 0;
+    this._rxBytes = 0;
+    this._txPackets = 0;
+    this._txBytes = 0;
+    this.lastAttachedSessionId = "";
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     await this.client.leave(finalReport);
   }
@@ -484,6 +518,11 @@ export class PiccoloPeer {
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
     this.rxStats.clear();
+    this._rxPackets = 0;
+    this._rxBytes = 0;
+    this._txPackets = 0;
+    this._txBytes = 0;
+    this.lastAttachedSessionId = "";
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     this.client.close();
   }
@@ -539,7 +578,10 @@ export class PiccoloPeer {
       });
       if (!rtxPkt) continue;
       this.rtxSeq = (this.rtxSeq + 1) & 0xffff;
-      this.client.sendRTP(rtxPkt);
+      if (this.client.sendRTP(rtxPkt)) {
+        this._txPackets++;
+        this._txBytes += rtxPkt.byteLength;
+      }
     }
   }
 
@@ -552,6 +594,8 @@ export class PiccoloPeer {
     }
     const route = this.client.resolveSSRCMedia(packet.ssrc, packet.payloadType);
     if (!route) return;
+    this._rxPackets++;
+    this._rxBytes += raw.byteLength;
     // Never feed RTX sequence numbers into the primary stream deduplicator.
     if (!route.isRtx) {
       const pubSid = this.client.publisherSessionFor(route.participantId, packet.ssrc);

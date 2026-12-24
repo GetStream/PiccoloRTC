@@ -154,6 +154,16 @@ type Session struct {
 	pcmBuf      []float32
 	audioLevel  atomic.Uint32
 	lastAudioNs atomic.Int64
+
+	txBytes   atomic.Uint64
+	txPackets atomic.Uint64
+	rxBytes   atomic.Uint64
+	rxPackets atomic.Uint64
+
+	jitterMu       sync.Mutex
+	hasLastRTP     bool
+	lastRTPTransit float64
+	uplinkJitter   float64
 }
 
 func NewHub(callCID, addrA, addrB string, ca *devCA, extraAddrs ...string) (*Hub, error) {
@@ -447,6 +457,26 @@ func (h *Hub) handleSubscribe(sess *Session, ac *activeConn, sub *piccolopb.Subs
 
 func (h *Hub) handleCustomEvent(sender *Session, ev piccolo.CustomEvent, reliable bool) {
 	if piccolo.ValidateCustomEvent(ev.Name, ev.Data, reliable) != nil {
+		return
+	}
+	if ev.Name == "metrics.ping" {
+		h.mu.Lock()
+		var conn *activeConn
+		if !sender.closed {
+			conn = sender.conn
+		}
+		h.mu.Unlock()
+		if conn == nil {
+			return
+		}
+		if reliable {
+			conn.sendReliableCustomEvent("metrics.pong", ev.Data)
+			return
+		}
+		raw, err := piccolo.EncodeCustomEventPayloadInto(nil, "metrics.pong", ev.Data, false)
+		if err == nil && conn.mc != nil {
+			_ = conn.mc.SendEphemeral(raw)
+		}
 		return
 	}
 	if reliable && ev.Name == "permission.request" {
@@ -849,6 +879,23 @@ func (h *Hub) DrainNode(nodeID, transport string) (map[string]string, error) {
 		}
 	}
 	return plan.Assignments, nil
+}
+
+func (h *Hub) DropSession(sessionID string) error {
+	h.mu.Lock()
+	sess := h.sessions[sessionID]
+	if sess == nil || sess.closed || sess.conn == nil {
+		h.mu.Unlock()
+		return fmt.Errorf("session %q not attached", sessionID)
+	}
+	conn, drain := sess.conn, sess.drainingConn
+	h.mu.Unlock()
+	if drain != nil && drain != conn {
+		drain.closeNow()
+	}
+	conn.closeNow()
+	slog.Info("drop", "session", sessionID)
+	return nil
 }
 
 func (h *Hub) ModerateSession(sessionID, action string) error {
