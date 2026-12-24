@@ -24,6 +24,99 @@ pub const NACK_WINDOW_CAP: usize = 64;
 /// Maximum missing sequence numbers emitted in a single NACK call.
 pub const NACK_MAX_BATCH: usize = 16;
 
+/// Adaptive RFC 2198 RED depth controller (`0 -> 1 -> 2` redundant prior frames).
+///
+/// Starts at `0` (plain primary Opus on clean links), escalates immediately on
+/// NACK, RTCP Receiver Report `fraction_lost`, or local uplink drops, and steps
+/// down one level per clean `HOLD_MS` window. `#![no_std]`, zero allocations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdaptiveRed {
+    depth: u8,
+    has_loss: bool,
+    last_nack_ms: u64,
+    last_loss_ms: u64,
+    last_step_down_ms: u64,
+}
+
+impl AdaptiveRed {
+    pub const MAX_DEPTH: u8 = 2;
+    pub const BURST_WINDOW_MS: u64 = 1_000;
+    pub const HOLD_MS: u64 = 5_000;
+    /// RFC 3550 `fraction_lost` threshold (`13/256 ≈ 5.1%`) that escalates directly to depth 2.
+    pub const HIGH_LOSS_FRAC: u8 = 13;
+
+    pub const fn new() -> Self {
+        Self {
+            depth: 0,
+            has_loss: false,
+            last_nack_ms: 0,
+            last_loss_ms: 0,
+            last_step_down_ms: 0,
+        }
+    }
+
+    pub fn on_nack(&mut self, lost_count: usize, now_ms: u64) {
+        if lost_count == 0 {
+            return;
+        }
+        let target = if lost_count >= 2
+            || (self.has_loss && now_ms.saturating_sub(self.last_nack_ms) <= Self::BURST_WINDOW_MS)
+        {
+            Self::MAX_DEPTH
+        } else {
+            1
+        };
+        if target > self.depth {
+            self.depth = target.min(Self::MAX_DEPTH);
+        }
+        self.has_loss = true;
+        self.last_nack_ms = now_ms;
+        self.last_loss_ms = now_ms;
+        self.last_step_down_ms = now_ms;
+    }
+
+    pub fn on_receiver_report(&mut self, fraction_lost: u8, now_ms: u64) {
+        if fraction_lost == 0 {
+            return;
+        }
+        let target = if fraction_lost >= Self::HIGH_LOSS_FRAC {
+            Self::MAX_DEPTH
+        } else {
+            1
+        };
+        if target > self.depth {
+            self.depth = target.min(Self::MAX_DEPTH);
+        }
+        self.has_loss = true;
+        self.last_loss_ms = now_ms;
+        self.last_step_down_ms = now_ms;
+    }
+
+    pub fn on_uplink_drop(&mut self, now_ms: u64) {
+        self.on_nack(1, now_ms);
+    }
+
+    pub fn depth(&mut self, now_ms: u64) -> u8 {
+        if self.depth > 0
+            && self.has_loss
+            && now_ms.saturating_sub(self.last_loss_ms) >= Self::HOLD_MS
+            && now_ms.saturating_sub(self.last_step_down_ms) >= Self::HOLD_MS
+        {
+            let elapsed = now_ms.saturating_sub(self.last_step_down_ms);
+            let steps = (elapsed / Self::HOLD_MS).min(self.depth as u64) as u8;
+            self.depth -= steps;
+            self.last_step_down_ms = self
+                .last_step_down_ms
+                .saturating_add(steps as u64 * Self::HOLD_MS);
+        }
+        self.depth
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// One parsed RFC 2198 block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedBlock<'a> {
@@ -982,5 +1075,52 @@ mod tests {
         assert_eq!(n, 13);
         assert_eq!(out[0], 117);
         assert_eq!(out[12], 129);
+    }
+
+    #[test]
+    fn adaptive_red_escalates_on_loss_and_decays_cleanly() {
+        let mut ar = AdaptiveRed::new();
+        assert_eq!(ar.depth(0), 0);
+
+        // Clean RR leaves depth at 0.
+        ar.on_receiver_report(0, 100);
+        assert_eq!(ar.depth(100), 0);
+
+        // Single NACK steps to 1; clean hold keeps 1 until 5 s, then returns to 0.
+        ar.on_nack(1, 1_000);
+        assert_eq!(ar.depth(1_000), 1);
+        assert_eq!(ar.depth(5_999), 1);
+        assert_eq!(ar.depth(6_000), 0);
+
+        // Repeated single NACK within 1 s escalates directly to 2.
+        ar.on_nack(1, 10_000);
+        assert_eq!(ar.depth(10_000), 1);
+        ar.on_nack(1, 10_800);
+        assert_eq!(ar.depth(10_800), 2);
+        // Decay 2 -> 1 at +5 s, 1 -> 0 at +10 s.
+        assert_eq!(ar.depth(15_799), 2);
+        assert_eq!(ar.depth(15_800), 1);
+        assert_eq!(ar.depth(20_799), 1);
+        assert_eq!(ar.depth(20_800), 0);
+
+        // Burst NACK (>= 2) jumps straight to 2.
+        ar.on_nack(2, 30_000);
+        assert_eq!(ar.depth(30_000), 2);
+        // Clock going backwards never underflows or drops depth early.
+        assert_eq!(ar.depth(29_000), 2);
+        // Jump far ahead collapses directly to 0.
+        assert_eq!(ar.depth(50_000), 0);
+
+        // Receiver Report fraction_lost: 1..=12 -> 1, >= 13 -> 2.
+        ar.on_receiver_report(12, 60_000);
+        assert_eq!(ar.depth(60_000), 1);
+        ar.on_receiver_report(13, 61_000);
+        assert_eq!(ar.depth(61_000), 2);
+        ar.reset();
+        assert_eq!(ar.depth(61_000), 0);
+
+        // Uplink drop escalates like a single NACK.
+        ar.on_uplink_drop(70_000);
+        assert_eq!(ar.depth(70_000), 1);
     }
 }

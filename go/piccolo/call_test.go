@@ -868,7 +868,7 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	require.NoError(t, <-joinErr)
 	defer call.Leave(context.Background())
 
-	// Frame 0 plain, frame 1 has 1 redundant block, frame 2 has 2 redundant blocks (n-2, n-1, n) over QUIC.
+	// Clean QUIC link emits plain primary Opus (adaptive RED depth 0).
 	require.True(t, call.Audio.WriteOpus([]byte{0x01, 0x02}, 960))
 	require.True(t, call.Audio.WriteOpus([]byte{0x03, 0x04}, 960))
 	require.True(t, call.Audio.WriteOpus([]byte{0x05, 0x06}, 960))
@@ -881,19 +881,11 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	p0, p1, p2 := srv.rtps[0], srv.rtps[1], srv.rtps[2]
 	srv.mu.Unlock()
 	require.Equal(t, uint8(quicmedia.DefaultPayloadType), p0[1]&0x7f)
-	require.Equal(t, uint8(quicmedia.REDPayloadType), p1[1]&0x7f)
-	require.Equal(t, uint8(quicmedia.REDPayloadType), p2[1]&0x7f)
-	split := quicmedia.SplitRED(p1, quicmedia.DefaultPayloadType)
-	require.Len(t, split, 2)
-	require.Equal(t, []byte{0x01, 0x02}, split[0][12:])
-	require.Equal(t, []byte{0x03, 0x04}, split[1][12:])
-	split2 := quicmedia.SplitRED(p2, quicmedia.DefaultPayloadType)
-	require.Len(t, split2, 3)
-	require.Equal(t, []byte{0x01, 0x02}, split2[0][12:])
-	require.Equal(t, []byte{0x03, 0x04}, split2[1][12:])
-	require.Equal(t, []byte{0x05, 0x06}, split2[2][12:])
+	require.Equal(t, uint8(quicmedia.DefaultPayloadType), p1[1]&0x7f)
+	require.Equal(t, uint8(quicmedia.DefaultPayloadType), p2[1]&0x7f)
 
-	// Send RTCP Generic NACK for primary seq 1 -> expect RTX PT 112 on rtxSSRC with OSN=1.
+	// Send single RTCP Generic NACK for primary seq 1 -> expect RTX PT 112 on rtxSSRC with OSN=1
+	// and adaptive RED depth 1 on the next frame.
 	nackCompound, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{1})
 	require.NoError(t, err)
 	require.True(t, srv.mc.SendRTCP(nackCompound))
@@ -912,6 +904,47 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, uint16(1), origSeq)
 	require.Equal(t, []byte{0x03, 0x04}, unpacked[12:])
+
+	// Next frame packs RED depth 1 (n-1, n).
+	require.True(t, call.Audio.WriteOpus([]byte{0x07, 0x08}, 960))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 5
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	p3 := srv.rtps[4]
+	srv.mu.Unlock()
+	require.Equal(t, uint8(quicmedia.REDPayloadType), p3[1]&0x7f)
+	split1 := quicmedia.SplitRED(p3, quicmedia.DefaultPayloadType)
+	require.Len(t, split1, 2)
+	require.Equal(t, []byte{0x05, 0x06}, split1[0][12:])
+	require.Equal(t, []byte{0x07, 0x08}, split1[1][12:])
+
+	// Burst NACK (2 seqs) escalates RED to depth 2 (n-2, n-1, n).
+	burstNack, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{0, 2})
+	require.NoError(t, err)
+	require.True(t, srv.mc.SendRTCP(burstNack))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 7
+	}, 2*time.Second, 5*time.Millisecond)
+	require.True(t, call.Audio.WriteOpus([]byte{0x09, 0x0a}, 960))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 8
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	p4 := srv.rtps[7]
+	srv.mu.Unlock()
+	require.Equal(t, uint8(quicmedia.REDPayloadType), p4[1]&0x7f)
+	split2 := quicmedia.SplitRED(p4, quicmedia.DefaultPayloadType)
+	require.Len(t, split2, 3)
+	require.Equal(t, []byte{0x05, 0x06}, split2[0][12:])
+	require.Equal(t, []byte{0x07, 0x08}, split2[1][12:])
+	require.Equal(t, []byte{0x09, 0x0a}, split2[2][12:])
 
 	// Opt-out disables advertising and RED packing.
 	cliFC2, cliMC2, srv2 := newCallTestServer(t)

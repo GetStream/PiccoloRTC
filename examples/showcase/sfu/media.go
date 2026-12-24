@@ -209,7 +209,13 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		mc   *quicmedia.Conn
 		nack rtcp.TransportLayerNack
 	}
+	type rrFwd struct {
+		mc         *quicmedia.Conn
+		senderSSRC uint32
+		block      rtcp.ReceptionReport
+	}
 	var fwds []nackFwd
+	var rrFwds []rrFwd
 	h := s.hub
 	h.mu.Lock()
 	active := !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID
@@ -218,16 +224,13 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		h.mu.Unlock()
 		return
 	}
-	for _, p := range pkts {
-		nack, ok := p.(*rtcp.TransportLayerNack)
-		if !ok || nack == nil || nack.MediaSSRC == 0 {
-			continue
+	resolvePublisher := func(mediaSSRC uint32) (*Session, uint32) {
+		if mediaSSRC == 0 {
+			return nil, 0
 		}
-		var pub *Session
-		var pubSSRC uint32
 		// 1. Check subscriber inbound mapping (it.Ssrc -> publisher primary l.Ssrc).
 		for _, it := range s.sess.inbound {
-			if it == nil || it.Ssrc != nack.MediaSSRC {
+			if it == nil || it.Ssrc != mediaSSRC {
 				continue
 			}
 			for _, peer := range h.sessions {
@@ -240,52 +243,55 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 					}
 					for _, l := range tr.Layers {
 						if l != nil && l.Ssrc != 0 {
-							pub, pubSSRC = peer, l.Ssrc
-							break
+							return peer, l.Ssrc
 						}
 					}
-					if pub != nil {
-						break
-					}
 				}
-				if pub != nil {
-					break
-				}
-			}
-			if pub != nil {
-				break
 			}
 		}
 		// 2. Fallback: direct publisher primary l.Ssrc match.
-		if pub == nil {
-			for _, peer := range h.sessions {
-				if peer.closed || peer.sessionID == s.sess.sessionID {
+		for _, peer := range h.sessions {
+			if peer.closed || peer.sessionID == s.sess.sessionID {
+				continue
+			}
+			for _, tr := range peer.tracks {
+				if tr == nil {
 					continue
 				}
-				for _, tr := range peer.tracks {
-					if tr == nil {
-						continue
+				for _, l := range tr.Layers {
+					if l != nil && l.Ssrc == mediaSSRC {
+						return peer, l.Ssrc
 					}
-					for _, l := range tr.Layers {
-						if l != nil && l.Ssrc == nack.MediaSSRC {
-							pub, pubSSRC = peer, l.Ssrc
-							break
-						}
-					}
-					if pub != nil {
-						break
-					}
-				}
-				if pub != nil {
-					break
 				}
 			}
 		}
-		if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
-			fwd := *nack
-			fwd.MediaSSRC = pubSSRC
-			fwd.Nacks = append([]rtcp.NackPair(nil), nack.Nacks...)
-			fwds = append(fwds, nackFwd{mc: pub.conn.mc, nack: fwd})
+		return nil, 0
+	}
+	for _, p := range pkts {
+		switch msg := p.(type) {
+		case *rtcp.TransportLayerNack:
+			if msg == nil || msg.MediaSSRC == 0 {
+				continue
+			}
+			pub, pubSSRC := resolvePublisher(msg.MediaSSRC)
+			if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
+				fwd := *msg
+				fwd.MediaSSRC = pubSSRC
+				fwd.Nacks = append([]rtcp.NackPair(nil), msg.Nacks...)
+				fwds = append(fwds, nackFwd{mc: pub.conn.mc, nack: fwd})
+			}
+		case *rtcp.ReceiverReport:
+			if msg == nil {
+				continue
+			}
+			for _, rb := range msg.Reports {
+				pub, pubSSRC := resolvePublisher(rb.SSRC)
+				if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
+					fwdBlock := rb
+					fwdBlock.SSRC = pubSSRC
+					rrFwds = append(rrFwds, rrFwd{mc: pub.conn.mc, senderSSRC: msg.SSRC, block: fwdBlock})
+				}
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -297,6 +303,17 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		})
 		if err == nil && len(raw) <= quicmedia.MaxRTPDatagram {
 			fwds[i].mc.SendRTCP(raw)
+		}
+	}
+	for i := range rrFwds {
+		raw, err := rtcp.Marshal([]rtcp.Packet{
+			&rtcp.ReceiverReport{
+				SSRC:    rrFwds[i].senderSSRC,
+				Reports: []rtcp.ReceptionReport{rrFwds[i].block},
+			},
+		})
+		if err == nil && len(raw) <= quicmedia.MaxRTPDatagram {
+			rrFwds[i].mc.SendRTCP(raw)
 		}
 	}
 }

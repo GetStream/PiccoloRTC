@@ -1,9 +1,11 @@
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
 import { encodeStatsReport } from "./qst1.ts";
 import {
+  AdaptiveRed,
   packRedMultiPacket,
   packRtxPacket,
   parseNacks,
+  parseReceiverReportLoss,
   parseRtpPacket,
   RED_PAYLOAD_TYPE,
   RTX_PAYLOAD_TYPE,
@@ -104,6 +106,7 @@ export class PiccoloPeer {
   private rtxSsrc = 0;
   private rtxSeq = 0;
   private readonly rtxHistory = new RtxHistory();
+  private readonly adaptiveRed = new AdaptiveRed();
   private prev2Opus: { seq: number; ts: number; payload: Uint8Array } | undefined;
   private prev1Opus: { seq: number; ts: number; payload: Uint8Array } | undefined;
   private _grants: CallGrants | undefined;
@@ -331,6 +334,7 @@ export class PiccoloPeer {
   async unpublishAudio(): Promise<void> {
     this.publishedTrack = undefined;
     this.rtxHistory.clear();
+    this.adaptiveRed.reset();
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
     await this.client.publish([]);
@@ -356,11 +360,13 @@ export class PiccoloPeer {
     const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, marker);
     this.rtxHistory.store(seq, ts, marker, opusPayload);
 
+    const nowMs = Date.now();
+    const targetDepth = this.adaptiveRed.depth(nowMs);
     let outPkt = primaryPkt;
-    if (this.redEnabled && this.client.usesDatagrams && this.prev1Opus) {
+    if (this.redEnabled && this.client.usesDatagrams && targetDepth > 0 && this.prev1Opus) {
       if (seq === ((this.prev1Opus.seq + 1) & 0xffff)) {
         const prev: Array<{ ts: number; payload: Uint8Array }> = [];
-        if (this.prev2Opus && this.prev1Opus.seq === ((this.prev2Opus.seq + 1) & 0xffff)) {
+        if (targetDepth >= 2 && this.prev2Opus && this.prev1Opus.seq === ((this.prev2Opus.seq + 1) & 0xffff)) {
           prev.push({ ts: this.prev2Opus.ts, payload: this.prev2Opus.payload });
         }
         prev.push({ ts: this.prev1Opus.ts, payload: this.prev1Opus.payload });
@@ -400,6 +406,7 @@ export class PiccoloPeer {
       this._txBytes += outPkt.byteLength;
     } else {
       this.health.uplinkDrops++;
+      this.adaptiveRed.onUplinkDrop(nowMs);
     }
     return ok;
   }
@@ -520,6 +527,7 @@ export class PiccoloPeer {
     }
     this.seqDedup.clear();
     this.rtxHistory.clear();
+    this.adaptiveRed.reset();
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
     this.rxStats.clear();
@@ -536,6 +544,7 @@ export class PiccoloPeer {
     this.stopStatsLoop();
     this.seqDedup.clear();
     this.rtxHistory.clear();
+    this.adaptiveRed.reset();
     this.prev2Opus = undefined;
     this.prev1Opus = undefined;
     this.rxStats.clear();
@@ -579,10 +588,21 @@ export class PiccoloPeer {
   }
 
   private handleInboundRtcp(raw: Uint8Array): void {
-    if (!this.rtxEnabled || !this.publishedTrack || this.rtxSsrc === 0) return;
-    const nacks = parseNacks(raw);
-    if (nacks.length === 0) return;
+    if (!this.publishedTrack) return;
+    const nowMs = Date.now();
     const primarySsrc = this.packetizer.ssrc >>> 0;
+    for (const frac of parseReceiverReportLoss(raw, primarySsrc)) {
+      this.adaptiveRed.onReceiverReport(frac, nowMs);
+    }
+    const nacks = parseNacks(raw);
+    let lostForSelf = 0;
+    for (const n of nacks) {
+      if ((n.mediaSsrc >>> 0) === primarySsrc) lostForSelf++;
+    }
+    if (lostForSelf > 0) {
+      this.adaptiveRed.onNack(lostForSelf, nowMs);
+    }
+    if (!this.rtxEnabled || this.rtxSsrc === 0 || lostForSelf === 0) return;
     const rtxPt = this.rtxPayloadType || RTX_PAYLOAD_TYPE;
     for (const n of nacks) {
       if ((n.mediaSsrc >>> 0) !== primarySsrc) continue;

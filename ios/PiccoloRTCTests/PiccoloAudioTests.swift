@@ -903,8 +903,17 @@ final class AudioEngineTests: XCTestCase {
             audio.isQUICTransport = { true }
             audio.onRTP = { sink.append($0) }
 
-            // Emit 4 frames over QUIC (seq 0 plain PT 111; seq 1 RED 1-back; seq 2..3 RED 2-back PT 63).
-            for f in 0..<4 {
+            // Clean QUIC link starts at adaptive RED depth 0 (plain primary PT 111).
+            for f in 0..<2 {
+                for i in 0..<AudioEngine.frameSamples {
+                    let t = Double(f * AudioEngine.frameSamples + i) / AudioEngine.sampleRate
+                    audio.encodeScratch[i] = 0.4 * Float(sin(2.0 * .pi * 440.0 * t))
+                }
+                audio.encodeFrame()
+            }
+            // Burst loss NACK escalates adaptive RED to depth 2 (n-2, n-1, n).
+            audio.adaptiveRed.onNack(lostCount: 2, nowMs: AudioEngine.monotonicNowMs())
+            for f in 2..<4 {
                 for i in 0..<AudioEngine.frameSamples {
                     let t = Double(f * AudioEngine.frameSamples + i) / AudioEngine.sampleRate
                     audio.encodeScratch[i] = 0.4 * Float(sin(2.0 * .pi * 440.0 * t))
@@ -1056,15 +1065,19 @@ final class AudioEngineTests: XCTestCase {
             audio.isQUICTransport = { isQUICBox.get() }
             audio.onRTP = { sink.append($0) }
 
-            for _ in 0..<2 {
-                audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
-                audio.encodeFrame()
-            }
+            audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+            audio.encodeFrame()
+            // Escalate adaptive RED on QUIC so the second frame emits PT 63.
+            audio.adaptiveRed.onNack(lostCount: 1, nowMs: AudioEngine.monotonicNowMs())
+            audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+            audio.encodeFrame()
             isQUICBox.set(false)
-            for _ in 0..<2 {
-                audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
-                audio.encodeFrame()
-            }
+            audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+            audio.encodeFrame()
+            // Escalate adaptive RED on QUIC so the second frame emits PT 63.
+            audio.adaptiveRed.onNack(lostCount: 1, nowMs: AudioEngine.monotonicNowMs())
+            audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+            audio.encodeFrame()
         }
 
         func readPT(_ data: Data) -> UInt8 {
@@ -1085,10 +1098,30 @@ final class AudioEngineTests: XCTestCase {
 
         let packets = sink.all()
         XCTAssertEqual(packets.count, 4)
-        XCTAssertEqual(readPT(packets[0]), 96, "First frame has no previous frame so sends plain primary PT")
-        XCTAssertEqual(readPT(packets[1]), 63, "Second frame on QUIC packs RED on PT 63")
+        XCTAssertEqual(readPT(packets[0]), 96, "Clean QUIC link starts with plain primary PT")
+        XCTAssertEqual(readPT(packets[1]), 63, "After loss signal, QUIC packs RED on PT 63")
         XCTAssertEqual(readPT(packets[2]), 96, "TCP/WSS fallback must skip RED and send plain primary PT")
         XCTAssertEqual(readPT(packets[3]), 96, "TCP/WSS fallback must skip RED and send plain primary PT")
+    }
+
+    func testAdaptiveRedEscalatesAndDecays() {
+        var ar = AudioEngine.AdaptiveRed()
+        XCTAssertEqual(ar.depth(nowMs: 0), 0)
+        ar.onReceiverReport(fractionLost: 0, nowMs: 100)
+        XCTAssertEqual(ar.depth(nowMs: 100), 0)
+        ar.onNack(lostCount: 1, nowMs: 1_000)
+        XCTAssertEqual(ar.depth(nowMs: 1_000), 1)
+        XCTAssertEqual(ar.depth(nowMs: 5_999), 1)
+        XCTAssertEqual(ar.depth(nowMs: 6_000), 0)
+        ar.onNack(lostCount: 1, nowMs: 10_000)
+        ar.onNack(lostCount: 1, nowMs: 10_800)
+        XCTAssertEqual(ar.depth(nowMs: 10_800), 2)
+        XCTAssertEqual(ar.depth(nowMs: 15_800), 1)
+        XCTAssertEqual(ar.depth(nowMs: 20_800), 0)
+        ar.onReceiverReport(fractionLost: 13, nowMs: 30_000)
+        XCTAssertEqual(ar.depth(nowMs: 30_000), 2)
+        ar.reset()
+        XCTAssertEqual(ar.depth(nowMs: 30_000), 0)
     }
 
     func testReceiverEmitsCompoundGenericNACKTargetingPrimarySSRCOnQUICGap() throws {

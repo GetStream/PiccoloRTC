@@ -308,12 +308,14 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	c.rtpSeq = seq + 1
 	c.rtpTS = ts + durationSamples
 	c.txHistory.Store(seq, ts, false, opusPayload)
+	nowMs := uint64(time.Now().UnixMilli())
+	targetDepth := c.adaptiveRed.Depth(nowMs)
 
 	var prev2Buf, prev1Buf [1023]byte
 	var prevBlocks [2]quicmedia.REDBlock
 	prevCount := 0
-	if c.txHasPrev1 && len(c.txPrev1) > 0 && len(c.txPrev1) <= len(prev1Buf) && seq == c.txPrev1Seq+1 {
-		if c.txHasPrev2 && len(c.txPrev2) > 0 && len(c.txPrev2) <= len(prev2Buf) && c.txPrev1Seq == c.txPrev2Seq+1 {
+	if targetDepth > 0 && c.txHasPrev1 && len(c.txPrev1) > 0 && len(c.txPrev1) <= len(prev1Buf) && seq == c.txPrev1Seq+1 {
+		if targetDepth >= 2 && c.txHasPrev2 && len(c.txPrev2) > 0 && len(c.txPrev2) <= len(prev2Buf) && c.txPrev1Seq == c.txPrev2Seq+1 {
 			n2 := copy(prev2Buf[:], c.txPrev2)
 			prevBlocks[prevCount] = quicmedia.REDBlock{TS: c.txPrev2TS, Payload: prev2Buf[:n2]}
 			prevCount++
@@ -378,11 +380,14 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		copy(pkt[quicmedia.MinRTP:], opusPayload)
 	}
 
-	if !c.client.SendRTP(pkt) {
+	ok := c.client.SendRTP(pkt)
+	if !ok {
 		c.uplinkDrops.Add(1)
-		return false
+		c.mu.Lock()
+		c.adaptiveRed.OnUplinkDrop(nowMs)
+		c.mu.Unlock()
 	}
-	return true
+	return ok
 }
 
 // OnAudio registers a callback for parsed, routed, deduplicated inbound RTP
@@ -461,6 +466,7 @@ type Call struct {
 	rtpTS             uint32
 	rtxSeq            uint16
 	txHistory         quicmedia.RTXHistory
+	adaptiveRed       quicmedia.AdaptiveRED
 	txHasPrev1        bool
 	txPrev1Seq        uint16
 	txPrev1TS         uint32
@@ -979,6 +985,7 @@ func (c *Call) handleClosed() {
 	clear(c.nackTrackers)
 	clear(c.rxTracks)
 	c.txHistory.Reset()
+	c.adaptiveRed.Reset()
 	c.txHasPrev1 = false
 	c.txHasPrev2 = false
 	stopCh := c.statsStop
@@ -1070,7 +1077,47 @@ func (c *Call) handleCustomEvent(ev CustomEvent) {
 }
 
 func (c *Call) handleRTCP(pkts []rtcp.Packet) {
-	if c.audio.DisableRTX || c.audio.RTXSSRC == 0 || len(pkts) == 0 {
+	if len(pkts) == 0 {
+		return
+	}
+	nowMs := uint64(time.Now().UnixMilli())
+	for _, p := range pkts {
+		switch msg := p.(type) {
+		case *rtcp.ReceiverReport:
+			for _, rb := range msg.Reports {
+				if rb.SSRC == c.audio.SSRC && rb.FractionLost > 0 {
+					c.mu.Lock()
+					c.adaptiveRed.OnReceiverReport(rb.FractionLost, nowMs)
+					c.mu.Unlock()
+				}
+			}
+		case *rtcp.SenderReport:
+			for _, rb := range msg.Reports {
+				if rb.SSRC == c.audio.SSRC && rb.FractionLost > 0 {
+					c.mu.Lock()
+					c.adaptiveRed.OnReceiverReport(rb.FractionLost, nowMs)
+					c.mu.Unlock()
+				}
+			}
+		case *rtcp.TransportLayerNack:
+			if msg.MediaSSRC != c.audio.SSRC {
+				continue
+			}
+			lostCount := 0
+			for _, pair := range msg.Nacks {
+				pair.Range(func(uint16) bool {
+					lostCount++
+					return true
+				})
+			}
+			if lostCount > 0 {
+				c.mu.Lock()
+				c.adaptiveRed.OnNACK(lostCount, nowMs)
+				c.mu.Unlock()
+			}
+		}
+	}
+	if c.audio.DisableRTX || c.audio.RTXSSRC == 0 {
 		return
 	}
 	for _, p := range pkts {

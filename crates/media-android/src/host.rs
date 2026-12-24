@@ -29,8 +29,8 @@ use media_base::{AudioProcessor, FRAME_SAMPLES, SAMPLE_RATE};
 use media_protocol::{DEFAULT_PAYLOAD_TYPE, OPUS_FMTP, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE};
 use media_rtp::rtcp::{for_each_nack, parse_compound, write_nack_compound, RtcpPacket};
 use media_rtp::rtx::{
-    pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, NackTracker, RtxHistory,
-    NACK_MAX_BATCH,
+    pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, AdaptiveRed, NackTracker,
+    RtxHistory, NACK_MAX_BATCH,
 };
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
 use media_signal::{
@@ -1540,6 +1540,7 @@ struct AudioPipeline {
     rtx_ssrc: u32,
     rtx_seq: u16,
     rtx_history: RtxHistory,
+    adaptive_red: AdaptiveRed,
     prev2_tx: Option<TxRedFrame>,
     prev1_tx: Option<TxRedFrame>,
     loss_hint_pct: u8,
@@ -1617,6 +1618,7 @@ impl AudioPipeline {
             rtx_ssrc: alloc_distinct_rtx_ssrc(local_ssrc),
             rtx_seq: rand::random(),
             rtx_history: RtxHistory::new(),
+            adaptive_red: AdaptiveRed::new(),
             prev2_tx: None,
             prev1_tx: None,
             loss_hint_pct: BASE_LOSS_HINT_PCT,
@@ -1767,6 +1769,7 @@ impl AudioPipeline {
                 self.track_muted = false;
                 self.clear_red_history();
                 self.rtx_history.clear();
+                self.adaptive_red.reset();
             }
             Some(spec) => {
                 self.publish_audio = true;
@@ -1794,6 +1797,7 @@ impl AudioPipeline {
                     );
                     self.clear_red_history();
                     self.rtx_history.clear();
+                    self.adaptive_red.reset();
                     #[cfg(test)]
                     self.active_pub_ssrc.store(spec.ssrc, Ordering::Release);
                 } else {
@@ -1996,7 +2000,7 @@ impl AudioPipeline {
         }
     }
 
-    fn capture_frame(&mut self, pcm: &[f32], client: &SigClient) {
+    fn capture_frame(&mut self, pcm: &[f32], client: &SigClient, now_ms: u64) {
         if !self.publish_audio
             || self.media_blocked.load(Ordering::Acquire)
             || !client.media_capable()
@@ -2045,19 +2049,22 @@ impl AudioPipeline {
             return;
         };
 
-        // On QUIC with RED enabled, pack up to 2 consecutive redundant frames (n-2, n-1, n)
-        // matching WebRTC / video-sfu red/encoder.go; fallback to plain primary otherwise.
+        // On QUIC with RED enabled, adaptively pack 0, 1, or 2 consecutive redundant
+        // frames (n-2, n-1, n) based on observed loss signals; plain primary otherwise.
         let mut wire_pkt: &[u8] = &self.rtp_buf[..pkt_len];
         let mut sent_red = false;
-        if self.red && self.red_pt != 0 && self.is_quic_transport() {
+        let target_depth = self.adaptive_red.depth(now_ms) as usize;
+        if self.red && self.red_pt != 0 && self.is_quic_transport() && target_depth > 0 {
             let mut prev_refs: [(u32, &[u8]); 2] = [(0, &[]), (0, &[])];
             let mut prev_count = 0usize;
             if let Some(ref p1) = self.prev1_tx {
                 if hdr.sequence == p1.seq.wrapping_add(1) {
-                    if let Some(ref p2) = self.prev2_tx {
-                        if p1.seq == p2.seq.wrapping_add(1) {
-                            prev_refs[prev_count] = (p2.ts, p2.payload.as_slice());
-                            prev_count += 1;
+                    if target_depth >= 2 {
+                        if let Some(ref p2) = self.prev2_tx {
+                            if p1.seq == p2.seq.wrapping_add(1) {
+                                prev_refs[prev_count] = (p2.ts, p2.payload.as_slice());
+                                prev_count += 1;
+                            }
                         }
                     }
                     prev_refs[prev_count] = (p1.ts, p1.payload.as_slice());
@@ -2095,6 +2102,7 @@ impl AudioPipeline {
         } else {
             // Failed send is a real packet loss, not intentional DTX silence: advance sequence.
             self.uplink_drops = self.uplink_drops.saturating_add(1);
+            self.adaptive_red.on_uplink_drop(now_ms);
             self.packetizer.commit(0, false);
         }
 
@@ -2119,7 +2127,7 @@ impl AudioPipeline {
         self.prev1_tx = Some(recycled);
     }
 
-    fn ingest_rtcp(&mut self, generation: u32, pkt: &[u8], client: &SigClient) {
+    fn ingest_rtcp(&mut self, generation: u32, pkt: &[u8], client: &SigClient, now_ms: u64) {
         if !self.publish_audio
             || self.media_blocked.load(Ordering::Acquire)
             || !client.media_capable()
@@ -2152,6 +2160,8 @@ impl AudioPipeline {
                 };
                 for rb in reports {
                     if rb.ssrc == local_ssrc {
+                        self.adaptive_red
+                            .on_receiver_report(rb.fraction_lost, now_ms);
                         let pct = ((rb.fraction_lost as u32 * 100 + 128) / 256) as u8;
                         let smoothed = (((self.loss_hint_pct as u32 * 3 + pct as u32) + 2) / 4)
                             .clamp(BASE_LOSS_HINT_PCT as u32, MAX_LOSS_HINT_PCT as u32)
@@ -2165,9 +2175,6 @@ impl AudioPipeline {
             }
         }
 
-        if !self.rtx || self.rtx_pt == 0 || self.rtx_ssrc == 0 || self.rtx_ssrc == local_ssrc {
-            return;
-        }
         let mut count = 0usize;
         let mut seqs = [0u16; NACK_MAX_BATCH];
         for_each_nack(pkt, |media_ssrc, seq| {
@@ -2176,6 +2183,13 @@ impl AudioPipeline {
                 count += 1;
             }
         });
+        if count > 0 {
+            self.adaptive_red.on_nack(count, now_ms);
+        }
+
+        if !self.rtx || self.rtx_pt == 0 || self.rtx_ssrc == 0 || self.rtx_ssrc == local_ssrc {
+            return;
+        }
         for &seq in &seqs[..count] {
             let Some(frame) = self.rtx_history.get(seq) else {
                 continue;
@@ -4000,7 +4014,7 @@ async fn host_loop(
                     audio.ingest_rtp(pkt, &client, t0, t);
                 }
                 while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
-                    audio.ingest_rtcp(gen, &rtcp_pkt, &client);
+                    audio.ingest_rtcp(gen, &rtcp_pkt, &client, t);
                 }
             }
             _ = tick.tick(), if joined => {
@@ -4028,7 +4042,7 @@ async fn host_loop(
                     audio.ingest_rtp(pkt, &client, t0, t);
                 }
                 while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
-                    audio.ingest_rtcp(gen, &rtcp_pkt, &client);
+                    audio.ingest_rtcp(gen, &rtcp_pkt, &client, t);
                 }
                 // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
                 while capture.slots() > MAX_CAPTURE_BACKLOG_SAMPLES {
@@ -4049,7 +4063,7 @@ async fn host_loop(
                         frame[a.len()..].copy_from_slice(b);
                         c.commit_all();
                     }
-                    audio.capture_frame(&frame, &client);
+                    audio.capture_frame(&frame, &client, t);
                     sent_this_tick += 1;
                 }
                 // Prime render ring to full RENDER_AHEAD (40 ms) and replenish on demand.
@@ -8157,13 +8171,13 @@ mod tests {
                 session_update: None,
             }));
             join.await.unwrap().unwrap();
-            audio.capture_frame(&tone, &client);
+            audio.capture_frame(&tone, &client, 1_000);
             assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
 
             // Clearing bypasses the processor cleanly.
             audio.set_capture_processor(None);
             assert!(audio.capture_processor.is_none());
-            audio.capture_frame(&tone, &client);
+            audio.capture_frame(&tone, &client, 1_020);
             assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
             let _ = client.leave(None).await;
         });
@@ -8260,8 +8274,8 @@ mod tests {
                 .collect();
 
             // Non-QUIC (WS/TCP): RED is skipped, plain Opus PT 111 is emitted.
-            audio.capture_frame(&tone, &client);
-            audio.capture_frame(&tone, &client);
+            audio.capture_frame(&tone, &client, 1_000);
+            audio.capture_frame(&tone, &client, 1_020);
             let raw0 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()
@@ -8280,53 +8294,40 @@ mod tests {
             assert_eq!(seq1, seq0.wrapping_add(1));
             assert_eq!(audio.tx_red_sent, 0);
 
-            // Flip to QUIC transport: next frame carries RED (PT 63) with 2 redundant frames (n-2, n-1).
+            // Flip to QUIC transport with clean link: plain Opus PT 111 (adaptive RED depth 0).
             is_quic.store(true, Ordering::Release);
-            audio.capture_frame(&tone, &client);
+            audio.capture_frame(&tone, &client, 1_040);
             let raw2 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
             let (f2, pkt2) = (raw2[0] as u64, &raw2[1..]);
             assert_eq!(f2, media_signal::FLOW_RTP);
-            let blocks = unpack_red(pkt2).expect("QUIC TX must emit RED PT 63");
-            assert_eq!(blocks.header.payload_type, RED_PAYLOAD_TYPE);
-            assert_eq!(blocks.header.ssrc, primary_ssrc);
-            assert_eq!(blocks.redundant_count, 2);
-            let red_all: Vec<_> = blocks.redundant_blocks().collect();
-            assert_eq!(red_all[0].0, 2);
-            assert_eq!(red_all[0].1.ts_offset, (2 * FRAME_SAMPLES) as u16);
-            assert_eq!(red_all[1].0, 1);
-            assert_eq!(red_all[1].1.ts_offset, FRAME_SAMPLES as u16);
-            assert_eq!(audio.tx_red_sent, 1);
+            let (pt2, _, _, ssrc2, _) = decode_rtp(pkt2).unwrap();
+            assert_eq!((pt2, ssrc2), (OPUS_PT, primary_ssrc));
+            assert_eq!(audio.tx_red_sent, 0);
 
             // NACK targeting wrong SSRC is ignored.
             let mut wrong_nack = Vec::new();
             write_nack_compound(99, 0xdead_beef, &[seq0], &mut wrong_nack);
-            audio.ingest_rtcp(1, &wrong_nack, &client);
+            audio.ingest_rtcp(1, &wrong_nack, &client, 1_060);
             assert_eq!(audio.tx_rtx_sent, 0);
+            assert_eq!(audio.adaptive_red.depth(1_060), 0);
 
-            // NACK targeting primary SSRC for seq0 and seq1 emits RTX (PT 97, rtx_ssrc, plain payload).
+            // Single NACK targeting primary SSRC ramps RED to depth 1 and emits RTX.
             let rtx_seq_start = audio.rtx_seq;
-            let mut nack = Vec::new();
-            write_nack_compound(99, primary_ssrc, &[seq0, seq1], &mut nack);
-            audio.ingest_rtcp(1, &nack, &client);
-            assert_eq!(audio.tx_rtx_sent, 2);
+            let mut nack1 = Vec::new();
+            write_nack_compound(99, primary_ssrc, &[seq0], &mut nack1);
+            audio.ingest_rtcp(1, &nack1, &client, 1_100);
+            assert_eq!(audio.tx_rtx_sent, 1);
 
             let raw_r0 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            let raw_r1 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
             let (fr0, rtx0) = (raw_r0[0] as u64, &raw_r0[1..]);
-            let (fr1, rtx1) = (raw_r1[0] as u64, &raw_r1[1..]);
-            assert_eq!((fr0, fr1), (media_signal::FLOW_RTP, media_signal::FLOW_RTP));
-
+            assert_eq!(fr0, media_signal::FLOW_RTP);
             let (h0, osn0, pay0) = unwrap_rtx(rtx0).unwrap();
-            let (h1, osn1, pay1) = unwrap_rtx(rtx1).unwrap();
             assert_eq!(h0.payload_type, RTX_PAYLOAD_TYPE);
             assert_eq!(h0.ssrc, rtx_ssrc);
             assert_eq!(h0.sequence, rtx_seq_start);
@@ -8334,11 +8335,63 @@ mod tests {
             assert_eq!(osn0, seq0);
             assert_eq!(pay0, decode_rtp(pkt0).unwrap().4);
 
+            // Next frame on QUIC now packs RED depth 1 (n-1 only).
+            audio.capture_frame(&tone, &client, 1_120);
+            let raw3 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let blocks1 = unpack_red(&raw3[1..]).expect("depth 1 must emit RED PT 63");
+            assert_eq!(blocks1.header.payload_type, RED_PAYLOAD_TYPE);
+            assert_eq!(blocks1.redundant_count, 1);
+            assert_eq!(audio.tx_red_sent, 1);
+
+            // Burst NACK (2 seqs) escalates RED to depth 2 (n-2, n-1).
+            let mut nack = Vec::new();
+            write_nack_compound(99, primary_ssrc, &[seq0, seq1], &mut nack);
+            audio.ingest_rtcp(1, &nack, &client, 1_200);
+            assert_eq!(audio.tx_rtx_sent, 3);
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let raw_r1 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (fr1, rtx1) = (raw_r1[0] as u64, &raw_r1[1..]);
+            assert_eq!(fr1, media_signal::FLOW_RTP);
+            let (h1, osn1, _) = unwrap_rtx(rtx1).unwrap();
             assert_eq!(h1.payload_type, RTX_PAYLOAD_TYPE);
             assert_eq!(h1.ssrc, rtx_ssrc);
-            assert_eq!(h1.sequence, rtx_seq_start.wrapping_add(1));
             assert_eq!(osn1, seq1);
-            assert_eq!(pay1, decode_rtp(pkt1).unwrap().4);
+
+            audio.capture_frame(&tone, &client, 1_220);
+            let raw4 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let blocks2 = unpack_red(&raw4[1..]).expect("depth 2 must emit RED PT 63");
+            assert_eq!(blocks2.redundant_count, 2);
+            let red_all: Vec<_> = blocks2.redundant_blocks().collect();
+            assert_eq!(red_all[0].0, 2);
+            assert_eq!(red_all[0].1.ts_offset, (2 * FRAME_SAMPLES) as u16);
+            assert_eq!(red_all[1].0, 1);
+            assert_eq!(red_all[1].1.ts_offset, FRAME_SAMPLES as u16);
+
+            // Clean decay: +5 s -> depth 1, +10 s -> plain Opus (depth 0).
+            audio.capture_frame(&tone, &client, 6_220);
+            let raw5 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unpack_red(&raw5[1..]).unwrap().redundant_count, 1);
+            audio.capture_frame(&tone, &client, 11_220);
+            let raw6 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(decode_rtp(&raw6[1..]).unwrap().0, OPUS_PT);
 
             let _ = client.leave(None).await;
         });
@@ -8578,7 +8631,7 @@ mod tests {
             rr.extend_from_slice(&primary_ssrc.to_be_bytes());
             rr.extend_from_slice(&[102, 0, 0, 5]);
             rr.extend_from_slice(&[0u8; 16]);
-            audio.ingest_rtcp(1, &rr, &client);
+            audio.ingest_rtcp(1, &rr, &client, 1_000);
             assert!(
                 audio.codec.expected_loss_pct() > BASE_LOSS_HINT_PCT,
                 "expected RTCP RR fraction_lost to raise loss hint, got {}",
@@ -8587,8 +8640,8 @@ mod tests {
 
             // Feed clean RR (0% loss) repeatedly: hint decays back to BASE_LOSS_HINT_PCT.
             rr[12] = 0;
-            for _ in 0..20 {
-                audio.ingest_rtcp(1, &rr, &client);
+            for i in 0..20 {
+                audio.ingest_rtcp(1, &rr, &client, 1_100 + i * 20);
             }
             assert_eq!(audio.codec.expected_loss_pct(), BASE_LOSS_HINT_PCT);
 

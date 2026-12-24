@@ -616,6 +616,7 @@ public final class AudioEngine: @unchecked Sendable {
     private var txRing = Array(repeating: TxPacket(), count: rtxHistorySize)
     private var prev2TxSlot: Int = -1
     private var prev1TxSlot: Int = -1
+    var adaptiveRed = AdaptiveRed()
     private var uplinkDrops: UInt32 = 0
     private var maxGlitchMs: UInt32 = 0
     var onRTP: (@Sendable (Data) -> Void)?
@@ -1057,6 +1058,7 @@ public final class AudioEngine: @unchecked Sendable {
             self.rtxSeq = 0
             self.prev2TxSlot = -1
             self.prev1TxSlot = -1
+            self.adaptiveRed.reset()
             for i in 0..<self.txRing.count {
                 self.txRing[i].valid = false
             }
@@ -1231,6 +1233,7 @@ public final class AudioEngine: @unchecked Sendable {
             receiverAlias.removeAll(keepingCapacity: true)
             prev2TxSlot = -1
             prev1TxSlot = -1
+            adaptiveRed.reset()
             for i in 0..<txRing.count {
                 txRing[i].valid = false
             }
@@ -1532,14 +1535,16 @@ public final class AudioEngine: @unchecked Sendable {
         sendSeq &+= 1
         txRing[slot] = TxPacket(seq: seq, ts: ts, length: encodedLen, valid: true)
 
+        let nowMs = Self.monotonicNowMs()
+        let targetDepth = Int(adaptiveRed.depth(nowMs: nowMs))
         var n = 0
-        if redEnabled && redPayloadType <= 127 && isQUICTransport() {
+        if redEnabled && redPayloadType <= 127 && isQUICTransport() && targetDepth > 0 {
             var prevPair: (REDSpan, REDSpan) = ((0, nil, 0), (0, nil, 0))
             var prevCount = 0
             if prev1TxSlot >= 0 {
                 let p1 = txRing[prev1TxSlot]
                 if p1.valid, seq == p1.seq &+ 1 {
-                    if prev2TxSlot >= 0 {
+                    if targetDepth >= 2, prev2TxSlot >= 0 {
                         let p2 = txRing[prev2TxSlot]
                         if p2.valid, p1.seq == p2.seq &+ 1 {
                             prevPair.0 = (ts: p2.ts, ptr: UnsafePointer(txSlotPtr(prev2TxSlot)), len: p2.length)
@@ -1592,6 +1597,7 @@ public final class AudioEngine: @unchecked Sendable {
 
         guard n > 0 else {
             uplinkDrops &+= 1
+            adaptiveRed.onUplinkDrop(nowMs: nowMs)
             return
         }
         cb(Data(rtpOutScratch.prefix(n)))
@@ -1809,11 +1815,78 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
+    static func monotonicNowMs() -> UInt64 {
+        UInt64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    // MARK: - Adaptive RED Depth Controller
+
+    /// Zero-allocation adaptive RFC 2198 RED depth controller (0, 1, or 2 prior frames).
+    struct AdaptiveRed {
+        static let maxDepth: UInt8 = 2
+        static let burstWindowMs: UInt64 = 1_000
+        static let holdMs: UInt64 = 5_000
+        static let highLossFrac: UInt8 = 13
+
+        private var currentDepth: UInt8 = 0
+        private var hasLoss: Bool = false
+        private var lastNackMs: UInt64 = 0
+        private var lastLossMs: UInt64 = 0
+        private var lastStepDownMs: UInt64 = 0
+
+        mutating func onNack(lostCount: Int, nowMs: UInt64) {
+            guard lostCount > 0 else { return }
+            let sinceNack = nowMs >= lastNackMs ? nowMs - lastNackMs : 0
+            let target: UInt8 = (lostCount >= 2 || (hasLoss && sinceNack <= Self.burstWindowMs))
+                ? Self.maxDepth
+                : 1
+            if target > currentDepth {
+                currentDepth = min(target, Self.maxDepth)
+            }
+            hasLoss = true
+            lastNackMs = nowMs
+            lastLossMs = nowMs
+            lastStepDownMs = nowMs
+        }
+
+        mutating func onReceiverReport(fractionLost: UInt8, nowMs: UInt64) {
+            guard fractionLost > 0 else { return }
+            let target: UInt8 = fractionLost >= Self.highLossFrac ? Self.maxDepth : 1
+            if target > currentDepth {
+                currentDepth = min(target, Self.maxDepth)
+            }
+            hasLoss = true
+            lastLossMs = nowMs
+            lastStepDownMs = nowMs
+        }
+
+        mutating func onUplinkDrop(nowMs: UInt64) {
+            onNack(lostCount: 1, nowMs: nowMs)
+        }
+
+        mutating func depth(nowMs: UInt64) -> UInt8 {
+            if currentDepth > 0 && hasLoss {
+                let sinceLoss = nowMs >= lastLossMs ? nowMs - lastLossMs : 0
+                let sinceStep = nowMs >= lastStepDownMs ? nowMs - lastStepDownMs : 0
+                if sinceLoss >= Self.holdMs && sinceStep >= Self.holdMs {
+                    let steps = min(sinceStep / Self.holdMs, UInt64(currentDepth))
+                    currentDepth -= UInt8(steps)
+                    lastStepDownMs &+= steps &* Self.holdMs
+                }
+            }
+            return currentDepth
+        }
+
+        mutating func reset() {
+            self = AdaptiveRed()
+        }
+    }
+
     // MARK: - RTCP RR Loss Adaptation, Generic NACK & RFC 4588 RTX
 
     var currentLossHintPercent: Int32 { lossHintPercent }
 
-    func handleInboundRTCP(_ data: Data) {
+    func handleInboundRTCP(_ data: Data, nowMs: UInt64 = AudioEngine.monotonicNowMs()) {
         guard sendSSRC != 0 else { return }
         let isValid = data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
@@ -1864,8 +1937,9 @@ public final class AudioEngine: @unchecked Sendable {
                             | (UInt32(bytes[rb + 2]) << 8)
                             | UInt32(bytes[rb + 3])
                         if ssrc == sendSSRC {
-                            let frac = Int32(bytes[rb + 4])
-                            let pct = (frac * 100 + 128) / 256
+                            let frac = bytes[rb + 4]
+                            adaptiveRed.onReceiverReport(fractionLost: frac, nowMs: nowMs)
+                            let pct = (Int32(frac) * 100 + 128) / 256
                             let smoothed = max(
                                 Self.defaultLossHintPercent,
                                 min(Self.maxLossHintPercent, (lossHintPercent * 3 + pct + 2) / 4)
@@ -1881,25 +1955,32 @@ public final class AudioEngine: @unchecked Sendable {
                 }
 
                 // RFC 4585 Generic NACK: PT=205 (RTPFB), FMT=1.
-                if rtxEnabled, rtxSSRC != 0, let cb = onRTP, pt == 205 && fmt == 1 && effectiveEnd >= off + 12 {
+                if pt == 205 && fmt == 1 && effectiveEnd >= off + 12 {
                     let mediaSSRC = (UInt32(bytes[off + 8]) << 24)
                         | (UInt32(bytes[off + 9]) << 16)
                         | (UInt32(bytes[off + 10]) << 8)
                         | UInt32(bytes[off + 11])
                     if mediaSSRC == sendSSRC {
+                        var nackCount = 0
                         var pos = off + 12
                         while pos + 4 <= effectiveEnd {
                             let pid = (UInt16(bytes[pos]) << 8) | UInt16(bytes[pos + 1])
                             let blp = (UInt16(bytes[pos + 2]) << 8) | UInt16(bytes[pos + 3])
-                            sendRTX(seq: pid, cb: cb)
-                            if blp != 0 {
-                                for i in 0..<16 {
-                                    if (blp & (1 << UInt16(i))) != 0 {
-                                        sendRTX(seq: pid &+ UInt16(i + 1), cb: cb)
+                            nackCount += 1 + blp.nonzeroBitCount
+                            if rtxEnabled, rtxSSRC != 0, let cb = onRTP {
+                                sendRTX(seq: pid, cb: cb)
+                                if blp != 0 {
+                                    for i in 0..<16 {
+                                        if (blp & (1 << UInt16(i))) != 0 {
+                                            sendRTX(seq: pid &+ UInt16(i + 1), cb: cb)
+                                        }
                                     }
                                 }
                             }
                             pos += 4
+                        }
+                        if nackCount > 0 {
+                            adaptiveRed.onNack(lostCount: nackCount, nowMs: nowMs)
                         }
                     }
                 }

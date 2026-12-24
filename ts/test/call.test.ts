@@ -1234,24 +1234,17 @@ describe("PiccoloCall", () => {
     const rtxSsrc = tr.layers[0]!.rtxSsrc!;
     assert.ok(rtxSsrc !== 0 && rtxSsrc !== primarySsrc);
 
+    // Clean QUIC link starts at adaptive RED depth 0 (plain Opus PT 111).
     qAudio.pushTestOpus(new Uint8Array([1, 2, 3]));
     qAudio.pushTestOpus(new Uint8Array([4, 5, 6]));
     qAudio.pushTestOpus(new Uint8Array([7, 8, 9]));
     assert.equal(qLink.sentRTP.length, 3);
     assert.equal(parseRtpPacket(qLink.sentRTP[0]!).payloadType, 111);
-    const redPkt = parseRtpPacket(qLink.sentRTP[1]!);
-    assert.equal(redPkt.payloadType, RED_PAYLOAD_TYPE);
-    const blocks = unpackRedPacket(qLink.sentRTP[1]!, 111);
-    assert.ok(blocks && blocks.length === 2);
-    assert.deepEqual(blocks[0]!.payload, new Uint8Array([1, 2, 3]));
-    assert.deepEqual(blocks[1]!.payload, new Uint8Array([4, 5, 6]));
-    const blocks2 = unpackRedPacket(qLink.sentRTP[2]!, 111);
-    assert.ok(blocks2 && blocks2.length === 3);
-    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([1, 2, 3]));
-    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([4, 5, 6]));
-    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([7, 8, 9]));
+    assert.equal(parseRtpPacket(qLink.sentRTP[1]!).payloadType, 111);
+    assert.equal(parseRtpPacket(qLink.sentRTP[2]!).payloadType, 111);
 
-    // Answer inbound RTCP NACK for primary seq 1 with RFC 4588 RTX on rtxSsrc (PT 112).
+    // Answer inbound RTCP NACK for primary seq 1 with RFC 4588 RTX on rtxSsrc (PT 112)
+    // and step adaptive RED up to depth 1 (n-1, n).
     qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1]));
     assert.equal(qLink.sentRTP.length, 4);
     const rtxOut = parseRtpPacket(qLink.sentRTP[3]!);
@@ -1261,6 +1254,23 @@ describe("PiccoloCall", () => {
     assert.ok(unwrapped);
     assert.equal(unwrapped.origSeq, 1);
     assert.deepEqual(unwrapped.payload, new Uint8Array([1, 2, 3]));
+
+    qAudio.pushTestOpus(new Uint8Array([10, 11, 12]));
+    const redPkt = parseRtpPacket(qLink.sentRTP[4]!);
+    assert.equal(redPkt.payloadType, RED_PAYLOAD_TYPE);
+    const blocks = unpackRedPacket(qLink.sentRTP[4]!, 111);
+    assert.ok(blocks && blocks.length === 2);
+    assert.deepEqual(blocks[0]!.payload, new Uint8Array([7, 8, 9]));
+    assert.deepEqual(blocks[1]!.payload, new Uint8Array([10, 11, 12]));
+
+    // Burst NACK escalates adaptive RED to depth 2 (n-2, n-1, n).
+    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1, 2]));
+    qAudio.pushTestOpus(new Uint8Array([13, 14, 15]));
+    const blocks2 = unpackRedPacket(qLink.sentRTP[qLink.sentRTP.length - 1]!, 111);
+    assert.ok(blocks2 && blocks2.length === 3);
+    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([7, 8, 9]));
+    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([10, 11, 12]));
+    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([13, 14, 15]));
     qCall.close();
 
     // 2. WebSocket fallback skips RED even when red=true, and opt-out disables advertisement.

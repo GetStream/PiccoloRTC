@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AdaptiveRed,
   encodeNackCompound,
   encodeRtpPacket,
   isPayloadTypeMuxSafe,
@@ -10,6 +11,7 @@ import {
   packRedPacket,
   packRtxPacket,
   parseNacks,
+  parseReceiverReportLoss,
   parseRtpPacket,
   RED_PAYLOAD_TYPE,
   rewriteRtpSsrc,
@@ -380,5 +382,39 @@ describe("RTP & QST1", () => {
       }),
       null,
     );
+  });
+
+  it("adapts RED depth from NACKs, RR fraction_lost, and decays cleanly", () => {
+    const ar = new AdaptiveRed();
+    assert.equal(ar.depth(0), 0);
+    ar.onReceiverReport(0, 100);
+    assert.equal(ar.depth(100), 0);
+    ar.onNack(1, 1_000);
+    assert.equal(ar.depth(1_000), 1);
+    assert.equal(ar.depth(5_999), 1);
+    assert.equal(ar.depth(6_000), 0);
+    ar.onNack(1, 10_000);
+    ar.onNack(1, 10_800);
+    assert.equal(ar.depth(10_800), 2);
+    assert.equal(ar.depth(15_800), 1);
+    assert.equal(ar.depth(20_800), 0);
+    ar.onReceiverReport(13, 30_000);
+    assert.equal(ar.depth(30_000), 2);
+    ar.reset();
+    assert.equal(ar.depth(30_000), 0);
+    ar.onUplinkDrop(40_000);
+    assert.equal(ar.depth(40_000), 1);
+
+    // Parse RFC 3550 RR fraction_lost matching target SSRC.
+    const rr = new Uint8Array(32);
+    const dv = new DataView(rr.buffer);
+    rr[0] = 0x81;
+    rr[1] = 201;
+    dv.setUint16(2, 7, false);
+    dv.setUint32(4, 0x9999, false);
+    dv.setUint32(8, 0x12345678, false);
+    rr[12] = 25;
+    assert.deepEqual(parseReceiverReportLoss(rr, 0x12345678), [25]);
+    assert.deepEqual(parseReceiverReportLoss(rr, 0xdeadbeef), []);
   });
 });
