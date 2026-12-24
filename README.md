@@ -2,14 +2,14 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-1.92%2B-orange" alt="Rust 1.92+" />
-  <img src="https://img.shields.io/badge/iOS-17%2B%20(SPM)-lightblue" alt="iOS 17+ SPM" />
+  <img src="https://img.shields.io/badge/iOS-15%2B%20(SPM)-lightblue" alt="iOS 15+ SPM" />
   <img src="https://img.shields.io/badge/Android-minSdk%2026-brightgreen" alt="Android minSdk 26" />
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/TypeScript-Node%2022.6%2B%20%7C%20Browser-3178C6" alt="TypeScript Node 22.6+ and Browser" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0" /></a>
 </p>
 
-PiccoloRTC is a set of QUIC-native voice SDKs for iOS, Android, Web/Node, Go, and Rust, built on a 223.5 KiB `#![no_std]` signaling core.
+PiccoloRTC is a set of QUIC-native voice SDKs for iOS, Android, Web/Node, Go, and Rust, built on a 223.0 KiB `#![no_std]` signaling core.
 
 A voice call to an SFU does not need all of WebRTC. With no peer-to-peer path to negotiate, ICE, STUN, TURN, and SDP offer/answer are dead weight. PiccoloRTC keeps what an SFU voice call actually uses: RTP/RTCP, plain `libopus 1.6.1`, adaptive jitter buffering, and a small signaling state machine over a single QUIC connection. When UDP is blocked, it falls back to TLS/TCP or WebSocket on the same protocol and keeps carrying audio.
 
@@ -243,7 +243,7 @@ For the `#![no_std]` + `alloc` sans-IO core with zero transport dependencies, bu
 | Media security | DTLS-SRTP | Fail-closed TLS 1.3 (no 0-RTT early data) |
 | UDP-blocked networks | TURN over TCP/TLS relay | Tunneled over the same TLS/TCP or WSS connection |
 | Codecs | Full audio/video suite | Plain `libopus 1.6.1` (`48 kHz` mono) |
-| Footprint | Megabytes of C++ + platform stacks | 223.5 KiB signaling core + 345.2 KiB Opus on iOS; zero-dep TS |
+| Footprint | Megabytes of C++ + platform stacks | 223.0 KiB signaling core + 345.2 KiB Opus on iOS; zero-dep TS |
 
 ## Audio, AEC, and Custom DSP
 
@@ -278,7 +278,7 @@ On Android, run a foreground service with `foregroundServiceType="microphone|med
 
 ## Platforms
 
-- **iOS (Swift 6, iOS 17+):** `PiccoloCall` / `PiccoloClient`, QUIC → TLS/TCP → WSS (`Network.framework`), `AudioEngine` + `PiccoloOpusCore` (`libopus 1.6.1`).
+- **iOS (Swift 6, iOS 15+):** `PiccoloCall` / `PiccoloClient`, QUIC → TLS/TCP → WSS (`Network.framework`; QUIC datagrams run on iOS 16+, while iOS 15 falls back immediately to TLS/TCP and WSS media tunneling), `AudioEngine` + `PiccoloOpusCore` (`libopus 1.6.1`).
 - **Android (Kotlin, minSdk 26):** `PiccoloCall` / `PiccoloClient`, QUIC → TLS/TCP → WSS (`quinn` + `rustls`), `DeviceAudio` + `media-codec-opus` (`libopus 1.6.1`).
 - **TypeScript (Browser & Node 22.6+):** `createBrowserCall` / `PiccoloPeer` / `PiccoloClient`, WSS in browsers and TLS/TCP → WSS in Node (with `TransportLink.usesDatagrams` for custom QUIC/WebTransport), WebCodecs Opus + `AudioWorklet` in browsers or raw RTP in Node.
 - **Go (1.27+):** `piccolo.NewCall` / `piccolo.NewClient`, QUIC → TLS/TCP → WSS (`quic-go`), raw RTP/Opus (`WriteOpus` / `OnAudio`).
@@ -290,8 +290,8 @@ Verified on the `ios-arm64` static libraries checked into this repository and en
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 228,832 B (223.5 KiB) | 102,319 B (99.9 KiB) | 117,600 B (114.8 KiB) | 46, all `_qa_signal_*` | 230,400 B |
-| `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
+| `QuicAudioSignalCore.xcframework` | 228,360 B (223.0 KiB) | 102,302 B (99.9 KiB) | 117,996 B (115.2 KiB) | 46, all `_qa_signal_*` | 230,400 B |
+| `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,947 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
 
 The TypeScript SDK (`ts/src/**/*.ts`, zero dependencies, zero WASM) is 283.5 KiB (`290,273 B`) raw and 63.6 KiB (`65,103 B`) gzipped before minification.
 

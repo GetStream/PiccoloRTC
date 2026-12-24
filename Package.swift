@@ -8,7 +8,7 @@ import PackageDescription
 
 let package = Package(
     name: "PiccoloRTC",
-    platforms: [.iOS(.v17)],
+    platforms: [.iOS(.v15)],
     products: [
         .library(name: "PiccoloRTC", targets: ["PiccoloRTC"]),
     ],

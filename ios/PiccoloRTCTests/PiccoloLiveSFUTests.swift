@@ -141,7 +141,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if pred() { return }
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTFail("timed out waiting for condition")
     }
@@ -162,7 +162,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
                     red: true,
                     rtx: true
                 ),
-                statsInterval: .milliseconds(500),
+                statsInterval: 0.5,
                 watchNetwork: false,
                 url: mint.sfu_host,
                 callCID: mint.call_cid
@@ -212,7 +212,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
         // Send live Opus frames + mute/unmute
         for i in 1...5 {
             adapter.sendOpusFrame(seq: UInt16(i), ts: UInt32(i * 960), payload: [0xf8, 0xff, 0xfe, 0x11, 0x22])
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(nanoseconds: 20_000_000)
         }
         await call.audio.setMuted(true)
         await call.audio.setMuted(false)

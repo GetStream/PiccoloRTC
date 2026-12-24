@@ -11,7 +11,7 @@ unset CDPATH
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-export IPHONEOS_DEPLOYMENT_TARGET=17.0
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
 OPUS_SRC="$ROOT/third_party/opus-1.6.1"
 WRAP_SRC="$ROOT/ios/PiccoloOpus/qa_opus.c"
 WRAP_HDR="$ROOT/ios/PiccoloOpus/include/qa_opus.h"
@@ -168,7 +168,7 @@ build_slice() {
   done < "$exports"
 
   local combined_o="$work_dir/combined.o"
-  xcrun --sdk "$sdk" ld -r -arch arm64 -platform_version "$platform_name" 17.0 17.0 \
+  xcrun --sdk "$sdk" ld -r -arch arm64 -platform_version "$platform_name" 15.0 15.0 \
     -syslibroot "$sdk_path" "${uflags[@]}" -exported_symbols_list "$exports" \
     -o "$combined_o" "$raw_a"
   xcrun strip -S -x "$combined_o"
@@ -185,8 +185,8 @@ build_slice() {
   echo "   exported $exp_count _qa_opus_* symbols from $dst_a"
 }
 
-build_slice iphoneos ios "-miphoneos-version-min=17.0" "$W/device/libpiccolo_opus_core.a"
-build_slice iphonesimulator ios-simulator "-mios-simulator-version-min=17.0" "$W/sim/libpiccolo_opus_core.a"
+build_slice iphoneos ios "-miphoneos-version-min=15.0" "$W/device/libpiccolo_opus_core.a"
+build_slice iphonesimulator ios-simulator "-mios-simulator-version-min=15.0" "$W/sim/libpiccolo_opus_core.a"
 
 OUT=ios/PiccoloOpusCore.xcframework
 rm -rf "$OUT"

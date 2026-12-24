@@ -73,14 +73,14 @@ private final class RouteLevelsMockAdapter: PiccoloAudioAdapter, @unchecked Send
     func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
 }
 
-private func nextEvent(from stream: AsyncStream<CallEvent>, timeout: Duration = .seconds(1)) async -> CallEvent? {
+private func nextEvent(from stream: AsyncStream<CallEvent>, timeout: TimeInterval = 1.0) async -> CallEvent? {
     await withTaskGroup(of: CallEvent?.self) { group in
         group.addTask {
             var it = stream.makeAsyncIterator()
             return await it.next()
         }
         group.addTask {
-            try? await Task.sleep(for: timeout)
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             return nil
         }
         let first = await group.next() ?? nil
@@ -89,14 +89,14 @@ private func nextEvent(from stream: AsyncStream<CallEvent>, timeout: Duration = 
     }
 }
 
-private func nextState(from stream: AsyncStream<PiccoloCallState>, timeout: Duration = .seconds(1)) async -> PiccoloCallState? {
+private func nextState(from stream: AsyncStream<PiccoloCallState>, timeout: TimeInterval = 1.0) async -> PiccoloCallState? {
     await withTaskGroup(of: PiccoloCallState?.self) { group in
         group.addTask {
             var it = stream.makeAsyncIterator()
             return await it.next()
         }
         group.addTask {
-            try? await Task.sleep(for: timeout)
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             return nil
         }
         let first = await group.next() ?? nil
@@ -271,7 +271,7 @@ final class PiccoloCallTests: XCTestCase {
         await call.handle(.customEvent(name: "chat.message", data: second))
 
         // Wait briefly for child Tasks appended above to finish.
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(nanoseconds: 50_000_000)
         let raws = await rawHits.all()
         let decoded = await decodedHits.all()
         XCTAssertEqual(raws.count, 2)
@@ -1048,7 +1048,7 @@ final class PiccoloCallTests: XCTestCase {
         await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
         let deadline = Date().addingTimeInterval(2.0)
         while !adapter.captureEnabledHistory.contains(true) && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertTrue(prompted.get())
         XCTAssertEqual(adapter.captureEnabledHistory, [false, true])
@@ -1125,7 +1125,7 @@ final class PiccoloCallTests: XCTestCase {
         gate.resolve(true)
         let deadline = Date().addingTimeInterval(2.0)
         while !adapter.captureEnabledHistory.contains(true) && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertEqual(adapter.captureEnabledHistory, [true])
     }

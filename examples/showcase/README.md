@@ -34,7 +34,7 @@ The server strips TypeScript on the fly via `node:module`'s `stripTypeScriptType
 
 ### 3. Run the iOS SwiftUI App
 
-Open `examples/showcase/ios/PiccoloShowcase.xcodeproj` in Xcode (iOS 17+ SDK), pick any iPhone simulator, and press **Run** (`Cmd+R`).
+Open `examples/showcase/ios/PiccoloShowcase.xcodeproj` in Xcode (iOS 15+ deployment target), pick any iPhone simulator, and press **Run** (`Cmd+R`).
 
 Or build from the CLI. The prebuilt XCFrameworks ship `arm64` slices only, so pass `ARCHS=arm64` on Apple silicon:
 

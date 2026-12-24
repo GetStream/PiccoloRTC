@@ -92,8 +92,16 @@ final class PiccoloTransportManager: @unchecked Sendable {
         }
     }
 
+    static var supportsQUICDatagrams: Bool {
+        if #available(iOS 16.0, macOS 13.0, *) {
+            return true
+        }
+        return false
+    }
+
     private func refreshQUICDatagramSize(link: LinkHandle) {
-        guard link.transport == .quic,
+        guard #available(iOS 16.0, macOS 13.0, *),
+              link.transport == .quic,
               let qMeta = link.datagramConnection?.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata else {
             return
         }
@@ -171,6 +179,13 @@ final class PiccoloTransportManager: @unchecked Sendable {
 
         switch transport {
         case .quic:
+            guard #available(iOS 16.0, macOS 13.0, *) else {
+                queue.async { [weak self, weak link] in
+                    guard let self, let link, self.links[link.id] === link, !link.closed else { return }
+                    self.notifyClosed(link.id, code: .unavailable)
+                }
+                return
+            }
             guard let (host, port) = parseHostPort(urlString) else {
                 notifyClosed(linkID, code: .invalid)
                 return
@@ -513,6 +528,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         return tls
     }
 
+    @available(iOS 16.0, macOS 13.0, *)
     private func makeQUICOptions(
         serverName: String,
         isDatagram: Bool,
@@ -547,6 +563,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
 
     // MARK: - Transports
 
+    @available(iOS 16.0, macOS 13.0, *)
     private func dialQUIC(_ link: LinkHandle, host: String, port: NWEndpoint.Port) {
         let verifyContext = makeVerifyContext(serverName: host)
         link.host = host

@@ -237,7 +237,14 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private let onStateChange: @Sendable () -> Void
     var requestRecordPermission: @Sendable () async -> Bool = {
         #if os(iOS)
-        return await AVAudioApplication.requestRecordPermission()
+        if #available(iOS 17.0, *) {
+            return await AVAudioApplication.requestRecordPermission()
+        }
+        return await withCheckedContinuation { continuation in
+            AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                continuation.resume(returning: granted)
+            }
+        }
         #else
         return true
         #endif
@@ -753,7 +760,7 @@ public final class PiccoloCall: @unchecked Sendable {
         public var auth: PiccoloAuth
         public var audio: AudioConfig
         public var autoSubscribe: AutoSubscribePolicy
-        public var statsInterval: Duration?
+        public var statsInterval: TimeInterval?
         public var watchNetwork: Bool
         public var url: String?
         public var callCID: String?
@@ -763,7 +770,7 @@ public final class PiccoloCall: @unchecked Sendable {
             auth: PiccoloAuth,
             audio: AudioConfig = AudioConfig(),
             autoSubscribe: AutoSubscribePolicy = .all,
-            statsInterval: Duration? = .seconds(1),
+            statsInterval: TimeInterval? = 1.0,
             watchNetwork: Bool = true,
             url: String? = nil,
             callCID: String? = nil
@@ -1210,17 +1217,18 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     private func startStatsLoop() {
-        guard let interval = config.statsInterval else {
+        guard let interval = config.statsInterval, interval > 0 else {
             cancelStatsTask()
             return
         }
+        let sleepNs = UInt64(min(interval, Double(UInt64.max / 1_000_000_000)) * 1_000_000_000)
         let prev = withLock { () -> Task<Void, Never>? in
             let t = statsTask
             statsTask = nil
             guard !_isLeaving else { return t }
             statsTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: interval)
+                    try? await Task.sleep(nanoseconds: sleepNs)
                     guard !Task.isCancelled, let self, self.client.state == .attached else { continue }
                     let seq = self.withLock { () -> UInt64 in
                         self._qst1Seq &+= 1

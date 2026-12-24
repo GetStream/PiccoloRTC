@@ -13,7 +13,7 @@ cd "$ROOT"
 if [ -f ./env.sh ]; then . ./env.sh; fi
 export PATH="$HOME/.cargo/bin:$PATH"
 
-export IPHONEOS_DEPLOYMENT_TARGET=17.0
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
 TD=target/signal-ios
 for t in aarch64-apple-ios aarch64-apple-ios-sim; do
   echo "== $t"
@@ -55,7 +55,7 @@ localize_archive() {
 
   local sdk_path
   sdk_path="$(xcrun --sdk "$sdk" --show-sdk-path)"
-  xcrun --sdk "$sdk" ld -r -arch arm64 -platform_version "$platform_name" 17.0 17.0 -syslibroot "$sdk_path" \
+  xcrun --sdk "$sdk" ld -r -arch arm64 -platform_version "$platform_name" 15.0 15.0 -syslibroot "$sdk_path" \
     "${uflags[@]}" -exported_symbols_list "$exports" \
     -o "$combined_o" "$src_a"
   xcrun strip -S -x "$combined_o"

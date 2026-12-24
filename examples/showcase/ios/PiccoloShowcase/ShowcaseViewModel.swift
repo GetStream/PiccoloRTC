@@ -1,42 +1,40 @@
 import Foundation
-import Observation
 import PiccoloRTC
 import Security
 import SwiftUI
 
-@Observable
 @MainActor
-final class ShowcaseViewModel {
-    var controlURL = "http://127.0.0.1:14545"
-    var displayName = "iOS Showcase"
-    var callCid = "default:piccolo-showcase"
-    var listenOnly = false
-    var transportMode: TransportChoice = .auto
-    var migrateVia: TransportChoice = .quic
-    var callState: PiccoloCallState?
-    var activeNode = "—"
-    var isJoining = false
-    var errorBanner: String?
-    var pinnedIds: Set<UInt32> = []
-    var liveTelemetry: [UInt32: CallTelemetryPart] = [:]
-    var controlReachable = false
-    var nodes: [ControlNode] = []
-    var sessions: [ControlSession] = []
-    var pendingPerms: [PendingPerm] = []
-    var continuity = ControlContinuity()
-    var quality: QualityLevel = .auto
-    var micPending = false
-    var isSpeakerOn = true
-    var chat: [ChatMsg] = []
-    var chatDraft = ""
-    var lastReaction: String?
-    var largeEvStatus: String?
-    var logs: [LogEntry] = []
+final class ShowcaseViewModel: ObservableObject {
+    @Published var controlURL = "http://127.0.0.1:14545"
+    @Published var displayName = "iOS Showcase"
+    @Published var callCid = "default:piccolo-showcase"
+    @Published var listenOnly = false
+    @Published var transportMode: TransportChoice = .auto
+    @Published var migrateVia: TransportChoice = .quic
+    @Published var callState: PiccoloCallState?
+    @Published var activeNode = "—"
+    @Published var isJoining = false
+    @Published var errorBanner: String?
+    @Published var pinnedIds: Set<UInt32> = []
+    @Published var liveTelemetry: [UInt32: CallTelemetryPart] = [:]
+    @Published var controlReachable = false
+    @Published var nodes: [ControlNode] = []
+    @Published var sessions: [ControlSession] = []
+    @Published var pendingPerms: [PendingPerm] = []
+    @Published var continuity = ControlContinuity()
+    @Published var quality: QualityLevel = .auto
+    @Published var micPending = false
+    @Published var isSpeakerOn = true
+    @Published var chat: [ChatMsg] = []
+    @Published var chatDraft = ""
+    @Published var lastReaction: String?
+    @Published var largeEvStatus: String?
+    @Published var logs: [LogEntry] = []
 
-    var rttMs: Double?
-    var jitterMs: Double?
-    var rxKbps: Double = 0
-    var txKbps: Double = 0
+    @Published var rttMs: Double?
+    @Published var jitterMs: Double?
+    @Published var rxKbps: Double = 0
+    @Published var txKbps: Double = 0
 
     private var call: PiccoloCall?
     private var stateTask: Task<Void, Never>?
@@ -150,7 +148,7 @@ final class ShowcaseViewModel {
         pollTask = Task { [weak self] in
             while !Task.isCancelled, let self {
                 await self.refreshStatus()
-                try? await Task.sleep(for: .milliseconds(1500))
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
         }
     }
@@ -234,7 +232,7 @@ final class ShowcaseViewModel {
                 auth: .json(identity),
                 audio: .init(dtx: true, startMuted: false, startOutputMuted: !isSpeakerOn),
                 autoSubscribe: .all,
-                statsInterval: .seconds(1),
+                statsInterval: 1.0,
                 watchNetwork: true,
                 url: target,
                 callCID: callCid
@@ -397,7 +395,7 @@ final class ShowcaseViewModel {
                     }
                     _ = try? c.sendUnreliable("metrics.ping", json: ["seq": seq])
                 }
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
     }

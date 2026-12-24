@@ -2,12 +2,12 @@ import PiccoloRTC
 import SwiftUI
 
 struct ContentView: View {
-    @State private var vm = ShowcaseViewModel()
+    @StateObject private var vm = ShowcaseViewModel()
     @State private var showCluster = false
     @State private var showLogs = true
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             Group {
                 if vm.isActive {
                     callView
@@ -32,6 +32,7 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showCluster) { clusterSheet }
         }
+        .navigationViewStyle(.stack)
         .onAppear { vm.startPolling() }
         .onDisappear { vm.stopPolling() }
     }
@@ -247,7 +248,7 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: .infinity)
-                .onChange(of: vm.chat.last?.id) { _, lastId in
+                .onChange(of: vm.chat.last?.id) { lastId in
                     if let lastId {
                         withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(lastId, anchor: .bottom) }
                     }
@@ -318,7 +319,7 @@ struct ContentView: View {
     }
 
     private var clusterSheet: some View {
-        NavigationStack {
+        NavigationView {
             ScrollView {
                 VStack(spacing: 12) {
                     Card {
@@ -371,6 +372,7 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showCluster = false } } }
         }
+        .navigationViewStyle(.stack)
     }
 
     private func pill(_ text: String, _ tint: Color) -> some View {

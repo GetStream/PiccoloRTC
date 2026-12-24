@@ -59,7 +59,7 @@ Reliable `CustomEvent`s carry a 1 to 64 byte UTF-8 name and up to 256 KiB of dat
 
 `dial_quic`, `dial_tcp`, and `dial_ws` enforce TLS 1.3, disable 0-RTT early data, and require explicit trust anchors (`Arc<rustls::RootCertStore>`, `SecCertificate`, `caPem`, or `tls.Config.RootCAs`). There is no insecure skip-verify mode.
 
-`DefaultConnector` tries QUIC, then TLS/TCP, then WSS using budget splitting: `split_budget(deadline, 3, 2s)` for QUIC, `split_budget(deadline, 2, 2s)` for TLS/TCP, and the remaining connect deadline for WSS.
+`DefaultConnector` tries QUIC, then TLS/TCP, then WSS using budget splitting: `split_budget(deadline, 3, 2s)` for QUIC, `split_budget(deadline, 2, 2s)` for TLS/TCP, and the remaining connect deadline for WSS. On iOS, Apple `Network.framework` exposes RFC 9221 QUIC datagrams starting in iOS 16; on iOS 15, `PiccoloTransport` skips QUIC immediately with zero timeout penalty and connects over TLS/TCP or WSS.
 
 ## Media Plane, Redundancy, and `QST1` Stats
 
@@ -104,7 +104,7 @@ Planned server-to-server moves (`Migrate`) run make-before-break with a bounded 
 
 ## ARM64 iOS Size
 
-The checked-in `ios-arm64` static libraries measure 228,832 B (223.5 KiB) for `QuicAudioSignalCore` (46 `_qa_signal_*` exports) and 353,480 B (345.2 KiB) for `PiccoloOpusCore` (11 `_qa_opus_*` exports). See [README.md](../../README.md#binary-size) for gzipped sizes, `__TEXT,__text`, and CI ceilings.
+The checked-in `ios-arm64` static libraries measure 228,360 B (223.0 KiB) for `QuicAudioSignalCore` (46 `_qa_signal_*` exports) and 353,480 B (345.2 KiB) for `PiccoloOpusCore` (11 `_qa_opus_*` exports). See [README.md](../../README.md#binary-size) for gzipped sizes, `__TEXT,__text`, and CI ceilings.
 
 Crash debuggability is preserved: builds do not use `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 
