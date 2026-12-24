@@ -104,7 +104,14 @@ Planned server-to-server moves (`Migrate`) run make-before-break with a bounded 
 
 ## ARM64 iOS Size
 
-The checked-in `ios-arm64` static libraries measure 228,368 B (223.0 KiB) for `QuicAudioSignalCore` (46 `_qa_signal_*` exports) and 353,480 B (345.2 KiB) for `PiccoloOpusCore` (11 `_qa_opus_*` exports). See [README.md](../../README.md#binary-size) for gzipped sizes, `__TEXT,__text`, and CI ceilings.
+Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/rust/scripts/verify-rust.sh symbols`):
+
+| Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
+|---|---:|---:|---:|---|---:|
+| `QuicAudioSignalCore.xcframework` | 228,368 B (223.0 KiB) | 102,305 B (99.9 KiB) | 117,996 B (115.2 KiB) | 46, all `_qa_signal_*` | 230,400 B |
+| `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,947 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
+
+TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 293,236 B (286.4 KiB) raw and 65,923 B (64.4 KiB) gzipped before minification.
 
 Crash debuggability is preserved: builds do not use `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 
