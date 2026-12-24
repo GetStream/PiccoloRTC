@@ -8,22 +8,16 @@
   <img src="https://img.shields.io/badge/TypeScript-Node%2022.6%2B%20%7C%20Browser-3178C6" alt="TypeScript Node 22.6+ and Browser" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue" alt="Apache 2.0" /></a>
 </p>
-<p align="center">
-  <img src="https://img.shields.io/badge/QuicAudioSignalCore-223.5%20KiB-blue" alt="QuicAudioSignalCore 223.5 KiB" />
-  <img src="https://img.shields.io/badge/PiccoloOpusCore-345.2%20KiB-blue" alt="PiccoloOpusCore 345.2 KiB" />
-</p>
 
-**QUIC-native real-time voice SDKs for iOS, Android, Web/Node, Go, and Rust — with a 223.5 KiB `#![no_std]` signaling core.**
+PiccoloRTC is a set of QUIC-native voice SDKs for iOS, Android, Web/Node, Go, and Rust, built on a 223.5 KiB `#![no_std]` signaling core.
 
-PiccoloRTC speaks the Piccolo protocol (`stream.video.sfu.piccolo`) to SFU-based calls over a single QUIC connection, with seamless TLS/TCP and WebSocket fallback that keeps carrying audio. Across iOS, Android, TypeScript, and Go, a unified `PiccoloCall` facade abstracts transport dialing and fallback, 1-RTT join/resume, hitless SFU migration, Opus audio with RED/RTX loss recovery, adaptive jitter buffering, echo cancellation, custom DSP hooks, and reactive call state.
+A voice call to an SFU does not need all of WebRTC. With no peer-to-peer path to negotiate, ICE, STUN, TURN, and SDP offer/answer are dead weight. PiccoloRTC keeps what an SFU voice call actually uses: RTP/RTCP, plain `libopus 1.6.1`, adaptive jitter buffering, and a small signaling state machine over a single QUIC connection. When UDP is blocked, it falls back to TLS/TCP or WebSocket on the same protocol and keeps carrying audio.
 
-It exists because a voice call to an SFU does not need all of WebRTC. With no peer-to-peer path to negotiate, ICE, STUN, TURN, and SDP offer/answer are dead weight. PiccoloRTC keeps what a voice call actually needs — RTP/RTCP, plain `libopus 1.6.1`, adaptive jitter buffering, and a lean signaling FSM — and leaves the rest out.
-
-Try the live 3-node demo (Web Studio + iOS + automated Go peer) with `./examples/showcase/start.sh` — see [examples/showcase/README.md](examples/showcase/README.md).
+Each platform SDK exposes `PiccoloCall` for transport dialing, 1-RTT join and resume, hitless SFU migration, audio capture/playback, and reactive call state. To try the local 3-node demo (Web Studio, iOS app, and an automated Go peer), run `./examples/showcase/start.sh` (see [examples/showcase/README.md](examples/showcase/README.md)).
 
 ## Quick Start
 
-All examples connect to an SFU speaking Piccolo using a join token (JWT). Placeholders use `sfu.example.com:443` and `default:call-1`.
+All examples connect to an SFU speaking Piccolo (`stream.video.sfu.piccolo`) using a join token (JWT). Placeholders use `sfu.example.com:443` and `default:call-1`.
 
 ### iOS (SwiftPM)
 
@@ -58,11 +52,11 @@ try await call.send("chat.message", json: ["text": "hello from iOS"])
 await call.leave()
 ```
 
-`PiccoloCall` enables Opus `PT 111`, RED `PT 63`, RTX `PT 112`, RTCP LBRR FEC adaptation, `NetworkWatcher`, and periodic `QST1` stats automatically. Drop down to `PiccoloClient` + `AudioEngine` directly (or implement `PiccoloAudioAdapter`) if you bring your own media engine.
+`PiccoloCall` configures `AudioEngine`, `NetworkWatcher`, and periodic `QST1` stats automatically. Use `PiccoloClient` directly (or implement `PiccoloAudioAdapter`) if you bring your own media engine.
 
 ### Android (Kotlin)
 
-The AAR is not on Maven Central yet. Build it locally with a Rust toolchain (`cargo-ndk`), Android SDK, and NDK (set `CARGO_HOME`, `RUSTUP_HOME`, and `ANDROID_HOME`; `ANDROID_NDK_HOME` is optional when the NDK lives under the SDK):
+The AAR is not on Maven Central yet. Build it locally with a Rust toolchain (`cargo-ndk`), Android SDK, and NDK. Set `CARGO_HOME`, `RUSTUP_HOME`, and `ANDROID_HOME`; `ANDROID_NDK_HOME` is optional when the NDK lives under the SDK.
 
 ```sh
 cd android
@@ -106,7 +100,7 @@ unsub()
 call.close() // leaves gracefully and releases native resources
 ```
 
-State callbacks run on the main thread. Request `RECORD_AUDIO` at runtime — without it, `DeviceAudio` feeds silence and the call runs receive-only. Apps with a custom audio engine can skip `DeviceAudio` and use `PiccoloClient` (implements `AudioIO`: `pushCapture` / `pullRender`).
+State callbacks run on the main thread. Request `RECORD_AUDIO` at runtime; without it, `DeviceAudio` feeds silence and the call runs receive-only. Apps with a custom audio engine can skip `DeviceAudio` and drive `PiccoloClient` directly through `AudioIO` (`pushCapture` and `pullRender`).
 
 ### TypeScript (Browser & Node.js)
 
@@ -134,7 +128,7 @@ await call.leave();
 call.close();
 ```
 
-For Node.js agents and services, use `createNodePeer` / `NodeConnector` from `@getstream/piccolo/node` (`node:tls` TLS 1.3 with optional CA pinning, TLS/TCP `ALPN: stream-sfu-v2` with automatic WSS `/signal/v2` fallback).
+For Node.js agents and services, use `createNodePeer` or `NodeConnector` from `@getstream/piccolo/node`, which dials TLS/TCP (`ALPN: stream-sfu-v2`, TLS 1.3 with optional CA pinning) and falls back to WSS `/signal/v2`.
 
 ### Go
 
@@ -176,11 +170,11 @@ func run(ctx context.Context, jwt string) error {
 }
 ```
 
-`CallAudioConfig` enables RED `PT 63` and separate-SSRC RTX `PT 112` by default (opt out with `DisableRED: true` / `DisableRTX: true`).
+RED and RTX are on by default; disable them via `DisableRED` and `DisableRTX` on `CallAudioConfig`.
 
 ### Rust (Core / Custom Media Engine)
 
-Crates are not published on crates.io (`publish = false`); depend on them via git (include `tokio` when using `DefaultConnector` / async):
+Crates are not published on crates.io (`publish = false`); depend on them via git. Include `tokio` when using `DefaultConnector` or async I/O.
 
 ```toml
 [dependencies]
@@ -249,109 +243,89 @@ For the `#![no_std]` + `alloc` sans-IO core with zero transport dependencies, bu
 | Media security | DTLS-SRTP | Fail-closed TLS 1.3 (no 0-RTT early data) |
 | UDP-blocked networks | TURN over TCP/TLS relay | Tunneled over the same TLS/TCP or WSS connection |
 | Codecs | Full audio/video suite | Plain `libopus 1.6.1` (`48 kHz` mono) |
-| Footprint | Megabytes of C++ + platform stacks | 223.5 KiB iOS signaling core; 345.2 KiB Opus; zero-dep TS |
+| Footprint | Megabytes of C++ + platform stacks | 223.5 KiB signaling core + 345.2 KiB Opus on iOS; zero-dep TS |
 
-## Audio Pipeline, AEC & Custom DSP
+## Audio, AEC, and Custom DSP
 
-All SDKs align with `video-sfu`'s WebRTC audio defaults out of the box:
+All SDKs default to `video-sfu`'s audio settings: Opus (`PT 111`, 48 kHz mono, 32 kbps, `minptime=10;useinbandfec=1`, DTX enabled) using plain `libopus 1.6.1` on iOS and Android. Over datagram transports (QUIC), senders attach RFC 2198 RED (`PT 63`, 2 redundant prior frames `n-2` and `n-1`) and serve RFC 4588 RTX (`PT 112`, separate `rtx_ssrc`, 64-slot TX history, Generic NACK). RED is skipped automatically on TCP and WSS fallback; both RED and RTX can be disabled on TX. Receivers always decode inbound RTX and multi-block RED (`0..=3` redundant frames), including in listener-only mode.
 
-| Layer | Default | Notes |
-|---|---|---|
-| **Codec** | Opus `PT 111` (`48 kHz` mono, `32 kbps`) | `minptime=10;useinbandfec=1`, DTX enabled; plain `libopus 1.6.1` on iOS & Android |
-| **RFC 2198 RED** | `PT 63`, 2 redundant frames (`n-2`, `n-1`) | Sent on datagram transports (QUIC); auto-skipped on TCP/WSS fallback; opt-out configurable |
-| **RFC 4588 RTX** | `PT 112`, distinct `rtx_ssrc != ssrc` | 64-slot primary TX history + Generic NACK responder; opt-out configurable |
-| **Inbound recovery** | Always on | Listener-only and TX-opt-out sessions still decode inbound RTX and multi-block RED (`0..=3` redundant frames) |
-| **Adaptive FEC** | RTCP RR `fraction_lost` → Opus LBRR | Enabled on iOS & Android |
-| **Jitter buffer** | Adaptive, zero-alloc steady state (Rust/Android) | NetEQ-style `DelayEstimator`, reorder optimizer, and RTT loss floor decaying back to 0 when clean; bounded reorder buffers on iOS & Web |
+On iOS and Android, RTCP RR `fraction_lost` adapts Opus LBRR in-band FEC. Rust and Android share a NetEQ-style adaptive jitter buffer (`DelayEstimator`, reorder optimizer, and an RTT loss floor that decays to 0 on clean networks) with zero steady-state allocations; iOS and Web use bounded reorder buffers.
 
-### Device Routing, Echo Cancellation & External Noise Cancellation
+### Echo Cancellation, Custom DSP, and Device Routing
 
-Every SDK exposes the same minimal surface on `call.audio` for audio devices, built-in AEC, per-participant local mute, and plugging in external DSP (e.g. RNNoise, Krisp, custom AGC):
+Each SDK exposes built-in AEC, audio device selection, per-participant local mute (`call.audio.setParticipantMuted(sessionId, muted)`, or `SetParticipantMuted` in Go), and an inline hook for external noise cancellation or DSP such as RNNoise or Krisp:
 
-| Platform | Built-in AEC | Custom DSP / Noise Cancellation | Devices & routing |
-|---|---|---|---|
-| **iOS** | `call.audio.setEchoCancellation(true)` (`AVAudioEngine` voice processing) | `call.audio.setProcessor { pcm in /* in-place Float32 */ }` | `inputDevices`, `outputDevices`, `setInputDevice`, `setOutputDevice`, `setRoute` |
-| **Android** | `call.audio.setEchoCancellation(true)` (hardware `AcousticEchoCanceler`) | `call.audio.setProcessor { pcm, sampleRate -> ... }` or `DeviceAudio.tap: AudioTap?` | `inputDevices`, `outputDevices`, `setInputDevice`, `setOutputDevice`, `setRoute` |
-| **Browser (TS)** | `await call.audio.setEchoCancellation(true)` (`applyConstraints`) | `call.audio.setProcessor(fnOrAudioNode)` | `listInputDevices`, `listOutputDevices`, `setInputDevice`, `setOutputDevice` |
-| **Rust (`media-base`)** | Host-supplied | `AudioProcessor` trait (`process_capture`, `feed_render`, `reset`) via `set_capture_processor` | Host-owned `AudioIO` |
+- **iOS:** `setEchoCancellation(true)` (`AVAudioEngine` voice processing), `setProcessor { pcm in ... }` (in-place Float32), and `inputDevices` / `outputDevices` / `setInputDevice` / `setOutputDevice` / `setRoute`.
+- **Android:** `setEchoCancellation(true)` (hardware `AcousticEchoCanceler`), `setProcessor { pcm, sampleRate -> ... }` or `DeviceAudio.tap`, and `inputDevices` / `outputDevices` / `setInputDevice` / `setOutputDevice` / `setRoute`.
+- **Browser (TS):** `await setEchoCancellation(true)` (`applyConstraints`), `setProcessor(fnOrAudioNode)`, and `listInputDevices` / `listOutputDevices` / `setInputDevice` / `setOutputDevice`.
+- **Rust (`media-base`):** Implement the `AudioProcessor` trait (`process_capture`, `feed_render`, `reset`) via `set_capture_processor`; AEC and device routing are owned by the host's `AudioIO`.
 
-Use `call.audio.setParticipantMuted(sessionId, muted)` (`SetParticipantMuted` in Go) to locally suppress a remote speaker without changing server moderation state.
+## Lifecycle, Migration, and Telemetry
 
-## Lifecycle, Migration & Telemetry
+Connections follow a 6-state machine: `Idle` → `Connecting` → `Attached` ↔ `Handover` → `Reconnecting` → `Closed`. `Drain` and `Unavailable` retry with exponential backoff. `CallFull` is terminal on an initial join and retries once a session is established. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold-rejoin (subject to cross-host policy). All other close codes, including `Kicked`, `CallEnded`, `E2eeRequired`, `Forbidden`, and unknown codes, are terminal.
 
-- **6-state FSM:** `Idle` → `Connecting` → `Attached` ↔ `Handover` → `Reconnecting` → `Closed`.
-- **`CloseCode` recovery policy:**
-  - `Drain` and `Unavailable` retry with exponential backoff.
-  - `CallFull` is **terminal on initial `Join`** and retries with backoff after a session is established.
-  - `ResumeExpired` and `Unauthorized` fetch a fresh token and cold-rejoin (same host, or explicitly approved cross-host target).
-  - All other close codes (including `Kicked`, `CallEnded`, `E2eeRequired`, `Forbidden`, and unknown codes) are terminal.
-- **Make-before-break migration:** Planned SFU moves replicate remote speakers onto the target node first, dial `Attach(Resume, gen + 1)` while the old link stays live, overlap for `200 ms` (with an 8-packet uplink bicast tail and `RTPSeqDedup`), and retire the old link with `Close(REPLACED)`. Cross-host `Migrate` refuses fresh JWT fallback and blocks `ws://` downgrades by default (`allowCrossHostMigrate` / `AllowMigrate` / `migrate_policy`).
-- **Telemetry & CustomEvents:** Read `call.state` / `call.stats` and `call.audio.levels` (plus `peer.mediaCounters` in TypeScript for zero-alloc `rx/tx` packet & byte rates). Periodic and `FINAL` `QST1` reports travel over `FLOW_STATS`. Send reliable `CustomEvent`s up to 256 KiB (inline `<= 4 KiB`, QUIC uni-stream or TCP/WSS `0x30` fragments above 4 KiB) and unreliable events up to 1,100 B over `FLOW_EPHEMERAL`.
+Planned SFU moves run make-before-break. The SFU replicates remote speakers onto the target node first, then emits `Migrate`. The client dials `Attach(Resume, gen + 1)` while the old link stays live, overlaps for 200 ms with an 8-packet uplink bicast tail deduplicated via `RTPSeqDedup`, and closes the old link with `Close(REPLACED)`. Cross-host `Migrate` refuses fresh JWT fallback and blocks `ws://` downgrades unless explicitly opted in (`allowCrossHostMigrate` on iOS/Android, `allowMigrate` in TS, `AllowMigrate` in Go, `migrate_policy` in Rust).
 
-See [docs/design/signal-v2.md](docs/design/signal-v2.md) for the complete universal 1-byte wire frame registry, framing rules, QST1 layout, and state invariants.
+Call metrics live on `call.state`, `call.stats`, and `call.audio.levels` (plus `peer.mediaCounters` in TypeScript for zero-alloc `rx`/`tx` packet and byte rates). Periodic and `FINAL` `QST1` reports travel over `FLOW_STATS`. Reliable `CustomEvent` payloads up to 256 KiB ride inline up to 4 KiB and spill to QUIC uni-streams or TCP/WSS `0x30` fragments above that. Unreliable events up to 1,100 B travel over `FLOW_EPHEMERAL`.
+
+See [docs/design/signal-v2.md](docs/design/signal-v2.md) for the wire frame registry, framing rules, `QST1` layout, and state invariants.
 
 ## Mobile Backgrounding
 
-**iOS**
-- Enable `UIBackgroundModes: audio` (plus `voip` for CallKit/PushKit).
-- Keep a `.playAndRecord` `AVAudioSession` active. `AudioEngine` configures it by default; set `managesAudioSession = false` if CallKit owns the session.
-- `NetworkWatcher` (enabled by default in `PiccoloCall`) triggers `networkChanged()` on path changes and foreground return.
+On iOS, enable `UIBackgroundModes: audio` (plus `voip` for CallKit/PushKit) and keep a `.playAndRecord` `AVAudioSession` active. `AudioEngine` configures the session by default; set `managesAudioSession = false` if CallKit owns it. `NetworkWatcher` (on by default in `PiccoloCall`) triggers `networkChanged()` on path changes and foreground return.
 
-**Android**
-- Run a foreground service with `foregroundServiceType="microphone|mediaPlayback"` during active calls.
-- `NetworkWatcher` (enabled by default in `PiccoloCall`) triggers `networkChanged()` when the default network changes or loses an address.
-- The library manifest declares `INTERNET`, `ACCESS_NETWORK_STATE`, `MODIFY_AUDIO_SETTINGS`, and `RECORD_AUDIO`; requesting `RECORD_AUDIO` at runtime is up to the app.
+On Android, run a foreground service with `foregroundServiceType="microphone|mediaPlayback"` during active calls. `NetworkWatcher` (on by default in `PiccoloCall`) triggers `networkChanged()` when the default network changes or loses an address. The library manifest declares `INTERNET`, `ACCESS_NETWORK_STATE`, `MODIFY_AUDIO_SETTINGS`, and `RECORD_AUDIO`.
 
-## Platform SDK Matrix
+## Platforms
 
-| Platform | High-level facade | Low-level client | Built-in transports | Audio / Opus stack |
-|---|---|---|---|---|
-| **iOS (Swift 6 / iOS 17+)** | `PiccoloCall` (`call.audio`, `call.states`) | `PiccoloClient` | QUIC → TLS/TCP → WSS (`Network.framework`) | `AudioEngine` + `PiccoloOpusCore` (`libopus 1.6.1`) |
-| **Android (Kotlin / minSdk 26)** | `PiccoloCall` (`call.audio`, `onState`) | `PiccoloClient` | QUIC → TLS/TCP → WSS (Rust `quinn` + `rustls`) | `DeviceAudio` + `media-codec-opus` (`libopus 1.6.1`) |
-| **TypeScript (Browser & Node 22.6+)** | `createBrowserCall` / `PiccoloCall` | `PiccoloPeer` / `PiccoloClient` | Browser: WSS · Node: TLS/TCP → WSS (`TransportLink.usesDatagrams` hook for custom QUIC/WebTransport) | WebCodecs Opus + `AudioWorklet` (browser); raw RTP for custom engines (Node) |
-| **Go (1.27+)** | `piccolo.NewCall` (`call.Audio`, `OnState`) | `piccolo.NewClient` | QUIC → TLS/TCP → WSS (`quic-go`) | Raw RTP/Opus (`WriteOpus` / `OnAudio`) for Go services & agents |
-| **Rust (1.92+)** | — (host crates build on `Client`) | `media_signal::Client` / `#![no_std]` `SignalEngine` | QUIC → TLS/TCP → WSS (`quinn` + `rustls`) | Optional `media-base` + `media-codec-opus` (or bring your own) |
+- **iOS (Swift 6, iOS 17+):** `PiccoloCall` / `PiccoloClient`, QUIC → TLS/TCP → WSS (`Network.framework`), `AudioEngine` + `PiccoloOpusCore` (`libopus 1.6.1`).
+- **Android (Kotlin, minSdk 26):** `PiccoloCall` / `PiccoloClient`, QUIC → TLS/TCP → WSS (`quinn` + `rustls`), `DeviceAudio` + `media-codec-opus` (`libopus 1.6.1`).
+- **TypeScript (Browser & Node 22.6+):** `createBrowserCall` / `PiccoloPeer` / `PiccoloClient`, WSS in browsers and TLS/TCP → WSS in Node (with `TransportLink.usesDatagrams` for custom QUIC/WebTransport), WebCodecs Opus + `AudioWorklet` in browsers or raw RTP in Node.
+- **Go (1.27+):** `piccolo.NewCall` / `piccolo.NewClient`, QUIC → TLS/TCP → WSS (`quic-go`), raw RTP/Opus (`WriteOpus` / `OnAudio`).
+- **Rust (1.92+):** `media_signal::Client` and `#![no_std]` `SignalEngine`, QUIC → TLS/TCP → WSS (`quinn` + `rustls`), optional `media-base` + `media-codec-opus`.
 
 ## Binary Size
 
-Verified on the `ios-arm64` static libraries checked into this repository (enforced by CI):
+Verified on the `ios-arm64` static libraries checked into this repository and enforced by CI:
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
 | `QuicAudioSignalCore.xcframework` | 228,832 B (223.5 KiB) | 102,319 B (99.9 KiB) | 117,600 B (114.8 KiB) | 46, all `_qa_signal_*` | 230,400 B |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,941 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
 
-Web TypeScript SDK (`ts/src/**/*.ts`, zero dependencies, zero WASM): **283.5 KiB** (`290,273 B`) raw / **63.6 KiB** (`65,103 B`) gzipped before minification.
+The TypeScript SDK (`ts/src/**/*.ts`, zero dependencies, zero WASM) is 283.5 KiB (`290,273 B`) raw and 63.6 KiB (`65,103 B`) gzipped before minification.
 
-Reproduce the XCFramework metrics with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU` (or run `./.agents/skills/rust/scripts/verify-rust.sh symbols` on macOS).
+Reproduce the XCFramework metrics with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`, or run `./.agents/skills/rust/scripts/verify-rust.sh symbols` on macOS.
 
 ## Repository Layout
 
-| Path | What |
-|---|---|
-| `crates/media-signal` | Piccolo core: flat proto3 codec, 1-byte wire framing, `CallStateStore`, FSM, sans-IO `SignalEngine`. Default `transport` feature adds QUIC, TLS/TCP, WSS, and `Client`. |
-| `crates/media-signal-ffi` | `#![no_std]` C ABI v1 (`include/qa_signal.h`) over `SignalEngine`. |
-| `crates/media-protocol` | Framing, wire constants, and QST1 stats. |
-| `crates/media-rtp` | RTP, RTCP, RED, RTX, and NACK codec. |
-| `crates/media-base` | NetEQ-style `delay.rs` / `jitter.rs`, `tsm.rs`, `processor.rs`, mixer, and packetizer. |
-| `crates/media-codec-opus` | Bindings to plain `libopus 1.6.1` (`third_party/opus-1.6.1`). |
-| `crates/media-android` | Poll-only JNI library (`libpiccolo.so`). |
-| `ios/PiccoloRTC` | Swift SDK: `PiccoloCall`, `PiccoloClient`, `AudioEngine`, `NetworkWatcher`. |
-| `ios/PiccoloTransportBridge` | Objective-C TLS verification bridge and lock-free audio ring. |
-| `ios/PiccoloRTCTests` | Swift XCTest suite. |
-| `ios/QuicAudioSignalCore.xcframework` | Prebuilt signaling core (`ios-arm64`, `ios-arm64-simulator`). |
-| `ios/PiccoloOpus`, `ios/PiccoloOpusCore.xcframework` | C wrapper (`qa_opus.h`) over `libopus` and prebuilt XCFramework. |
-| `android/piccolo` | Kotlin SDK: `PiccoloCall`, `PiccoloClient`, `DeviceAudio`, `FileAudio`, `NetworkWatcher`, `AudioTap`, plus host-JVM JNI tests. |
-| `ts/` | Zero-dependency TypeScript SDK (`@getstream/piccolo`) for browsers and Node.js. |
-| `go/piccolo`, `go/quicmedia`, `go/piccolopb` | Go SDK, QUIC/tunnel media layer, and self-hosted `piccolo.proto` + vtproto bindings. |
-| `examples/showcase/` | 3-node Go micro-SFU, `start.sh`, Web Studio (telemetry HUD + Event Log), and iOS SwiftUI app. |
-| `tests/c`, `tools/` | C11 sanitizer harness, XCFramework builders, and JNI/sanitizer test runners. |
-| `docs/design/signal-v2.md` | Wire protocol and architecture specification. |
-| `.agents/skills/rust/` | Rust security, memory-safety, performance, and zero-cost FFI/JNI shim guidelines + `verify-rust.sh`. |
+```text
+crates/
+  media-signal/           Core protocol: proto3 codec, framing, CallStateStore, FSM, SignalEngine (+ default transport)
+  media-signal-ffi/       #![no_std] C ABI v1 (include/qa_signal.h) over SignalEngine
+  media-protocol/         Framing, wire constants, and QST1 stats
+  media-rtp/              RTP, RTCP, RED, RTX, and NACK codec
+  media-base/             NetEQ-style delay/jitter buffer, TSM, AudioProcessor, mixer, packetizer
+  media-codec-opus/       Bindings to plain libopus 1.6.1 (third_party/opus-1.6.1)
+  media-android/          Poll-only JNI library (libpiccolo.so)
+ios/
+  PiccoloRTC/             Swift SDK (PiccoloCall, PiccoloClient, AudioEngine, NetworkWatcher)
+  PiccoloTransportBridge/ Objective-C TLS verification bridge and lock-free audio ring
+  PiccoloRTCTests/        Swift XCTest suite
+  PiccoloOpus/            C wrapper (qa_opus.h) over libopus
+  *.xcframework           Prebuilt QuicAudioSignalCore and PiccoloOpusCore slices
+android/piccolo/          Kotlin SDK (PiccoloCall, PiccoloClient, DeviceAudio, FileAudio, NetworkWatcher) and JNI tests
+ts/                       Zero-dependency TypeScript SDK (@getstream/piccolo) for browsers and Node.js
+go/                       piccolo SDK, quicmedia transport layer, and self-hosted piccolopb (piccolo.proto + vtproto)
+examples/showcase/        3-node Go micro-SFU, start.sh, Web Studio, and iOS SwiftUI app
+tests/c/, tools/          C11 sanitizer harness, XCFramework builders, and JNI/sanitizer runners
+docs/design/signal-v2.md  Wire protocol and architecture specification
+.agents/skills/rust/      Rust FFI/JNI/safety guidelines and verify-rust.sh
+```
 
 ## Build and Test
 
-Matches all 6 jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+These commands match all 6 jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
 ```sh
 # Rust: formatting, no_std core, workspace lints/tests, TSM, zero-alloc jitter buffer
@@ -385,26 +359,21 @@ cd ts && npm test
 ./tools/build-opus-ios.sh
 ```
 
-Try the live 3-node demo with `./examples/showcase/start.sh` — see [examples/showcase/README.md](examples/showcase/README.md).
-
 ## Troubleshooting
 
-- **iOS Simulator fails linking `x86_64`:** The checked-in XCFrameworks contain `arm64` slices only. Build simulator targets with `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` (Apple silicon).
-- **Local self-signed SFU rejected:** Never disable TLS verification. Pin the dev CA explicitly via `ClientOptions.pinnedAnchor` (iOS), `PiccoloCallConfig.caPem` (Android), `tls.Config.RootCAs` (Go), or `rustls::RootCertStore` (Rust).
-- **`Migrate` ignores a cross-host target:** Cross-host migration is blocked by default to protect resume tokens and JWTs. Opt in via `allowCrossHostMigrate` / `migrate_policy` / `AllowMigrate`.
-- **Android sends silence:** Grant `RECORD_AUDIO` at runtime; without it `DeviceAudio` runs receive-only.
-- **Browser audio unavailable:** `AudioEncoder`/`AudioDecoder` (WebCodecs) and `getUserMedia` require a secure context (`https://` or `http://localhost` / `http://127.0.0.1`).
+- iOS Simulator fails linking `x86_64`: pass `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` on Apple silicon.
+- Local self-signed SFU rejected: pin the dev CA explicitly via `ClientOptions.pinnedAnchor` (iOS), `PiccoloCallConfig.caPem` (Android), `tls.Config.RootCAs` (Go), or `rustls::RootCertStore` (Rust). Never disable TLS verification.
+- `Migrate` ignores a cross-host target: cross-host migration is blocked by default to protect resume tokens and JWTs. Opt in via `allowCrossHostMigrate`, `allowMigrate`, `AllowMigrate`, or `migrate_policy`.
+- Android sends silence: grant `RECORD_AUDIO` at runtime; without it `DeviceAudio` runs receive-only.
+- Browser audio unavailable: WebCodecs (`AudioEncoder`/`AudioDecoder`) and `getUserMedia` require a secure context (`https://`, `http://localhost`, or `http://127.0.0.1`).
 
 ## Current Status and Scope
 
 PiccoloRTC is at `0.1.0`. APIs may evolve, and there are no tagged releases yet.
 
-- **Audio only:** Opus `48 kHz` mono. Signaling represents video and screen-share tracks, but there is no video capture, encoding, or rendering.
-- **SFU only:** No peer-to-peer mode, ICE, STUN, TURN, or SDP.
-- **E2EE not wired yet:** SFrame media encryption is not implemented. iOS throws `PiccoloError.e2eeUnsupported` when `e2ee: true`, and mobile/TS clients fail closed if an SFU requires E2EE. Rust `Client` exposes `e2ee_enabled` in `AttachedInfo`.
-- **TypeScript built-in transports:** `websocket.ts` (browser/Node) and `node-tcp.ts` (Node TLS/TCP + WSS). WebTransport is not bundled yet; custom datagram connectors plug into `TransportLink`.
-- **Distribution:** Rust crates are `publish = false`, Android AAR builds from source, and iOS XCFrameworks ship `arm64` slices only. Neural Opus features (deep PLC, DRED, OSCE) stay behind an opt-in `neural` feature that is off in shipped builds.
-- **No UI components:** Transport, signaling, and audio SDKs only.
+It is audio-only (Opus 48 kHz mono) and SFU-only: signaling models video and screen-share tracks, but there is no video capture, encoding, or rendering, and no peer-to-peer mode, ICE, STUN, TURN, or SDP. SFrame E2EE is not wired yet; iOS throws `PiccoloError.e2eeUnsupported` when `e2ee: true`, mobile and TS clients fail closed if an SFU requires E2EE, and Rust `Client` surfaces `e2ee_enabled` in `AttachedInfo`.
+
+Built-in TypeScript transports are `websocket.ts` (browser/Node) and `node-tcp.ts` (Node TLS/TCP and WSS). WebTransport is not bundled yet; custom datagram connectors plug into `TransportLink`. Rust crates are `publish = false`, the Android AAR builds from source, and iOS XCFrameworks ship `arm64` slices only. Neural Opus features (deep PLC, DRED, OSCE) sit behind an opt-in `neural` feature that is off in shipped builds. There are no UI components.
 
 ## License
 
