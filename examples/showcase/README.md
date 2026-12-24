@@ -22,7 +22,7 @@ Open `http://127.0.0.1:14546` and click **Join Call**.
 cd examples/showcase/sfu && go run .
 ```
 
-This starts `sfu-a` (`127.0.0.1:14543`), `sfu-b` (`127.0.0.1:14544`), `sfu-c` (`127.0.0.1:14547`), the automated `aria` peer, and the control API on `http://127.0.0.1:14545`. No `GOPRIVATE` setup is needed because `go/piccolopb` is self-hosted in this repo.
+This starts `sfu-a` (`127.0.0.1:14543`), `sfu-b` (`127.0.0.1:14544`), `sfu-c` (`127.0.0.1:14547`), the automated `aria` peer, and the control API on `http://127.0.0.1:14545`.
 
 ### 2. Start the Web Studio (Node 22.6+, zero build)
 
@@ -39,12 +39,10 @@ Open `examples/showcase/ios/PiccoloShowcase.xcodeproj` in Xcode (iOS 15+ deploym
 Or build from the CLI. The prebuilt XCFrameworks ship `arm64` slices only, so pass `ARCHS=arm64` on Apple silicon:
 
 ```sh
-SIM_ID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,v in sorted(d.items(), reverse=True) if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
-
 xcodebuild \
   -project examples/showcase/ios/PiccoloShowcase.xcodeproj \
   -scheme PiccoloShowcase \
-  -destination "platform=iOS Simulator,id=$SIM_ID" \
+  -destination "platform=iOS Simulator,name=iPhone 17" \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
   build
 ```

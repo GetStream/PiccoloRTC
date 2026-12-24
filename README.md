@@ -21,7 +21,7 @@ Connect to any SFU speaking Piccolo with a join token (JWT).
 
 ### iOS (SwiftPM)
 
-Targets iOS 15+. QUIC runs on iOS 16+; iOS 15 falls back immediately to TLS/TCP and WebSocket. There are no tagged releases yet, so track `main`:
+Targets iOS 15+. QUIC runs on iOS 16+; iOS 15 falls back immediately to TLS/TCP and WebSocket. Track `main`:
 
 ```swift
 .package(url: "https://github.com/GetStream/PiccoloRTC.git", branch: "main")
@@ -115,7 +115,7 @@ defer call.Leave(context.Background())
 call.Audio.WriteOpus(opusFrame, 960)
 ```
 
-`github.com/GetStream/PiccoloRTC/go/piccolo` self-hosts `go/piccolopb`, so it needs no private modules. RED, RTX, and DTX are on by default; turn them off with `DisableRED`, `DisableRTX`, and `DisableDTX`.
+`github.com/GetStream/PiccoloRTC/go/piccolo` includes `go/piccolopb` in the same module. RED, RTX, and DTX are on by default (`DisableRED`, `DisableRTX`, `DisableDTX`).
 
 ### Rust
 
@@ -135,7 +135,7 @@ crates/              Rust core, FFI, RTP, jitter buffer, Opus, Android JNI
 ios/                 Swift SDK, ObjC bridge, tests, XCFrameworks
 android/piccolo/     Kotlin SDK, device/file audio, JNI tests
 ts/                  Zero-dependency TypeScript SDK
-go/                  Go SDK, quicmedia transport, self-hosted piccolopb
+go/                  Go SDK, quicmedia transport, protobuf schema (piccolopb)
 examples/showcase/   3-node Go micro-SFU, Web UI, iOS app, and start.sh
 tests/c/, tools/     Sanitizer harness, XCFramework builders, test scripts
 docs/design/         Wire protocol spec (signal-v2.md)

@@ -14,7 +14,7 @@ The canonical protobuf schema lives at [go/piccolopb/piccolo.proto](../../go/pic
 
 ## Universal 1-Byte Wire Frame Registry
 
-There is no outer `SfuRequest` or `SfuEvent` protobuf envelope on the wire. Every frame begins with a universal 1-byte type tag followed by either a flat proto3 message or a raw binary payload.
+Every frame begins with a 1-byte type tag followed by either a flat proto3 message or a raw binary payload.
 
 | Tag | Name | Direction | Payload |
 |---|---|---|---|
@@ -100,7 +100,7 @@ Planned server-to-server moves (`Migrate`) run make-before-break with a bounded 
 
 ### Cross-Host Migrate Security
 
-`same_host()` blocks cross-host `Migrate` targets unless explicitly permitted via `allow_cross_host_migrate` / `migrate_policy` in Rust and iOS, `AllowMigrate` in Go, or `allowMigrate` in TS. Migrating from `wss://` or `host:port` to plaintext `ws://` is unconditionally rejected. On `RESUME_EXPIRED` or `UNAUTHORIZED`, clients refuse to mint or send a fresh JWT to an unapproved cross-host migrate target.
+`same_host()` blocks cross-host `Migrate` targets unless explicitly permitted via `allow_cross_host_migrate` / `migrate_policy` in Rust, `allowCrossHostMigrate` in iOS, Android, and TS, `allowMigrate` in TS, or `AllowMigrate` in Go. Migrating from `wss://` or `host:port` to plaintext `ws://` is unconditionally rejected. On `RESUME_EXPIRED` or `UNAUTHORIZED`, clients refuse to mint or send a fresh JWT to an unapproved cross-host migrate target.
 
 ## ARM64 iOS Size
 
@@ -113,7 +113,7 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 293,236 B (286.4 KiB) raw and 65,923 B (64.4 KiB) gzipped before minification.
 
-Crash debuggability is preserved: builds do not use `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
+Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 
 ## Verification
 
