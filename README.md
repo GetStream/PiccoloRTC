@@ -19,27 +19,7 @@ PiccoloRTC speaks the Piccolo protocol (`stream.video.sfu.piccolo`) to SFU-based
 
 It exists because a voice call to an SFU does not need all of WebRTC. With no peer-to-peer path to negotiate, ICE, STUN, TURN, and SDP offer/answer are dead weight. PiccoloRTC keeps what a voice call actually needs — RTP/RTCP, plain `libopus 1.6.1`, adaptive jitter buffering, and a lean signaling FSM — and leaves the rest out.
 
-## How it differs from WebRTC
-
-| | WebRTC | PiccoloRTC |
-|---|---|---|
-| Topology | Peer-to-peer and SFU | Client to SFU only |
-| Connectivity | ICE, STUN, TURN | One QUIC connection, falling back to TLS/TCP, then WSS |
-| Session setup | SDP offer/answer | One flat proto3 `Attach`, 1-RTT |
-| Media security | DTLS-SRTP | Fail-closed TLS 1.3 (no 0-RTT early data) |
-| UDP-blocked networks | TURN over TCP/TLS relay | Tunneled over the same TLS/TCP or WSS connection |
-| Codecs | Full audio/video suite | Plain `libopus 1.6.1` (`48 kHz` mono) |
-| Footprint | Megabytes of C++ + platform stacks | 223.5 KiB iOS signaling core; 345.2 KiB Opus; zero-dep TS |
-
-## Platform SDK Matrix
-
-| Platform | High-level facade | Low-level client | Built-in transports | Audio / Opus stack |
-|---|---|---|---|---|
-| **iOS (Swift 6 / iOS 17+)** | `PiccoloCall` (`call.audio`, `call.states`) | `PiccoloClient` | QUIC → TLS/TCP → WSS (`Network.framework`) | `AudioEngine` + `PiccoloOpusCore` (`libopus 1.6.1`) |
-| **Android (Kotlin / minSdk 26)** | `PiccoloCall` (`call.audio`, `onState`) | `PiccoloClient` | QUIC → TLS/TCP → WSS (Rust `quinn` + `rustls`) | `DeviceAudio` + `media-codec-opus` (`libopus 1.6.1`) |
-| **TypeScript (Browser & Node 22.6+)** | `createBrowserCall` / `PiccoloCall` | `PiccoloPeer` / `PiccoloClient` | Browser: WSS · Node: TLS/TCP → WSS (`TransportLink.usesDatagrams` hook for custom QUIC/WebTransport) | WebCodecs Opus + `AudioWorklet` (browser); raw RTP for custom engines (Node) |
-| **Go (1.27+)** | `piccolo.NewCall` (`call.Audio`, `OnState`) | `piccolo.NewClient` | QUIC → TLS/TCP → WSS (`quic-go`) | Raw RTP/Opus (`WriteOpus` / `OnAudio`) for Go services & agents |
-| **Rust (1.92+)** | — (host crates build on `Client`) | `media_signal::Client` / `#![no_std]` `SignalEngine` | QUIC → TLS/TCP → WSS (`quinn` + `rustls`) | Optional `media-base` + `media-codec-opus` (or bring your own) |
+Try the live 3-node demo (Web Studio + iOS + automated Go peer) with `./examples/showcase/start.sh` — see [examples/showcase/README.md](examples/showcase/README.md).
 
 ## Quick Start
 
@@ -259,6 +239,18 @@ client.leave(None).await?;
 
 For the `#![no_std]` + `alloc` sans-IO core with zero transport dependencies, build with `default-features = false`.
 
+## How it differs from WebRTC
+
+| | WebRTC | PiccoloRTC |
+|---|---|---|
+| Topology | Peer-to-peer and SFU | Client to SFU only |
+| Connectivity | ICE, STUN, TURN | One QUIC connection, falling back to TLS/TCP, then WSS |
+| Session setup | SDP offer/answer | One flat proto3 `Attach`, 1-RTT |
+| Media security | DTLS-SRTP | Fail-closed TLS 1.3 (no 0-RTT early data) |
+| UDP-blocked networks | TURN over TCP/TLS relay | Tunneled over the same TLS/TCP or WSS connection |
+| Codecs | Full audio/video suite | Plain `libopus 1.6.1` (`48 kHz` mono) |
+| Footprint | Megabytes of C++ + platform stacks | 223.5 KiB iOS signaling core; 345.2 KiB Opus; zero-dep TS |
+
 ## Audio Pipeline, AEC & Custom DSP
 
 All SDKs align with `video-sfu`'s WebRTC audio defaults out of the box:
@@ -309,6 +301,16 @@ See [docs/design/signal-v2.md](docs/design/signal-v2.md) for the complete univer
 - Run a foreground service with `foregroundServiceType="microphone|mediaPlayback"` during active calls.
 - `NetworkWatcher` (enabled by default in `PiccoloCall`) triggers `networkChanged()` when the default network changes or loses an address.
 - The library manifest declares `INTERNET`, `ACCESS_NETWORK_STATE`, `MODIFY_AUDIO_SETTINGS`, and `RECORD_AUDIO`; requesting `RECORD_AUDIO` at runtime is up to the app.
+
+## Platform SDK Matrix
+
+| Platform | High-level facade | Low-level client | Built-in transports | Audio / Opus stack |
+|---|---|---|---|---|
+| **iOS (Swift 6 / iOS 17+)** | `PiccoloCall` (`call.audio`, `call.states`) | `PiccoloClient` | QUIC → TLS/TCP → WSS (`Network.framework`) | `AudioEngine` + `PiccoloOpusCore` (`libopus 1.6.1`) |
+| **Android (Kotlin / minSdk 26)** | `PiccoloCall` (`call.audio`, `onState`) | `PiccoloClient` | QUIC → TLS/TCP → WSS (Rust `quinn` + `rustls`) | `DeviceAudio` + `media-codec-opus` (`libopus 1.6.1`) |
+| **TypeScript (Browser & Node 22.6+)** | `createBrowserCall` / `PiccoloCall` | `PiccoloPeer` / `PiccoloClient` | Browser: WSS · Node: TLS/TCP → WSS (`TransportLink.usesDatagrams` hook for custom QUIC/WebTransport) | WebCodecs Opus + `AudioWorklet` (browser); raw RTP for custom engines (Node) |
+| **Go (1.27+)** | `piccolo.NewCall` (`call.Audio`, `OnState`) | `piccolo.NewClient` | QUIC → TLS/TCP → WSS (`quic-go`) | Raw RTP/Opus (`WriteOpus` / `OnAudio`) for Go services & agents |
+| **Rust (1.92+)** | — (host crates build on `Client`) | `media_signal::Client` / `#![no_std]` `SignalEngine` | QUIC → TLS/TCP → WSS (`quinn` + `rustls`) | Optional `media-base` + `media-codec-opus` (or bring your own) |
 
 ## Binary Size
 
