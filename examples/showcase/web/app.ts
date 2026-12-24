@@ -186,7 +186,10 @@ const rttHist: number[] = [];
 const jitterHist: number[] = [];
 const rxRateHist: number[] = [];
 const txRateHist: number[] = [];
-const jitterBySsrc = new Map<number, { has: boolean; lastTransit: number; jitter: number }>();
+const jitterBySsrc = new Map<
+  number,
+  { lastSeq: number; lastTs: number; lastTransit: number; jitter: number }
+>();
 const prevPeerCounters = new Map<string, { rxBytes: number; txBytes: number; rxKbps: number; txKbps: number }>();
 const openMenus = new Set<string>();
 const liveTelemetry = new Map<
@@ -302,7 +305,7 @@ function startMetricLoops(cur: PiccoloCall): void {
   pingTimer = setInterval(() => {
     if (call !== cur || cur.state.connection !== "attached") return;
     if (lastPongAt > 0 && performance.now() - lastPongAt > 3000) {
-      hudRttBadge.textContent = "stale";
+      renderHud(cur.state);
     }
     cur.send(
       "metrics.ping",
@@ -339,7 +342,8 @@ function renderHud(s = call?.state): void {
 
   if (latestRttMs !== undefined && on) {
     hudRttVal.innerHTML = `${latestRttMs.toFixed(1)} <span class="hud-unit">ms</span>`;
-    hudRttBadge.textContent = `${tr} · g${gen}`;
+    const isStale = lastPongAt > 0 && performance.now() - lastPongAt > 3000;
+    hudRttBadge.textContent = isStale ? "stale" : `${tr} · g${gen}`;
     const avg = rttCount > 0 ? rttSum / rttCount : latestRttMs;
     hudRttSub.textContent = `avg ${avg.toFixed(1)} · ${rttMin.toFixed(1)}/${rttMax.toFixed(1)} ms`;
   } else {
@@ -669,7 +673,7 @@ function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
         });
 
         const levelFill = el("div");
-        const pct = isSelf && selfLive ? tx : Math.min(100, Math.round((t.audio_level / 40) * 100));
+        const pct = isSelf && selfLive ? tx : Math.min(100, Math.round((t.audio_level / 31) * 100));
         levelFill.style.width = `${pct}%`;
 
         const tileKids: Node[] = [
@@ -902,16 +906,26 @@ async function joinCall(): Promise<void> {
   });
 
   cur.audio.onFrame((frame) => {
-    if (call !== cur) return;
+    if (call !== cur || frame.isRecovered) return;
     const ssrc = frame.packet.ssrc >>> 0;
-    const transit = performance.now() - frame.packet.timestamp / 48;
+    const seq = frame.packet.sequenceNumber & 0xffff;
+    const ts = frame.packet.timestamp >>> 0;
+    const transit = performance.now() - ts / 48;
     let st = jitterBySsrc.get(ssrc);
     if (!st) {
-      st = { has: true, lastTransit: transit, jitter: 0 };
+      st = { lastSeq: seq, lastTs: ts, lastTransit: transit, jitter: 0 };
       jitterBySsrc.set(ssrc, st);
       return;
     }
+    let seqDiff = (seq - st.lastSeq) & 0xffff;
+    if (seqDiff >= 0x8000) seqDiff -= 0x10000;
+    const tsDiff = (ts - st.lastTs) | 0;
+    if ((seqDiff <= 0 && seqDiff >= -3000) || (tsDiff <= 0 && tsDiff >= -240_000)) {
+      return;
+    }
     const d = Math.abs(transit - st.lastTransit);
+    st.lastSeq = seq;
+    st.lastTs = ts;
     st.lastTransit = transit;
     if (d > 5000) return;
     st.jitter += (d - st.jitter) / 16;

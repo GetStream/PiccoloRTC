@@ -158,6 +158,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
     bitrate: jint,
     red: jboolean,
     rtx: jboolean,
+    allow_cross_host_migrate: jboolean,
 ) -> jlong {
     let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<jlong> {
         let url = string_checked(&mut env, &url, "url")?
@@ -187,6 +188,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
             bitrate,
             red: red == JNI_TRUE,
             rtx: rtx == JNI_TRUE,
+            allow_cross_host_migrate: allow_cross_host_migrate == JNI_TRUE,
         })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         registry()
@@ -444,6 +446,41 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetMuted(
             c.set_muted(muted == JNI_TRUE);
         }
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetParticipantMuted<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    h: jlong,
+    session_id: JString<'l>,
+    muted: jboolean,
+) {
+    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+        let Some(c) = get(h) else {
+            return Ok(());
+        };
+        let sid = string_checked(&mut env, &session_id, "sessionId")?.unwrap_or_default();
+        c.set_participant_muted(&sid, muted == JNI_TRUE);
+        Ok(())
+    }));
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            throw_if_clear(
+                &mut env,
+                "java/lang/IllegalArgumentException",
+                &format!("{e:#}"),
+            );
+        }
+        Err(_) => {
+            throw_if_clear(
+                &mut env,
+                "java/lang/IllegalStateException",
+                "piccolo: panic",
+            );
+        }
+    }
 }
 
 #[no_mangle]

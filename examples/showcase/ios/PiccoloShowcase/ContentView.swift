@@ -51,9 +51,14 @@ struct ContentView: View {
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
             Picker("Transport", selection: $vm.transportMode) {
-                ForEach(TransportChoice.allCases) { Text($0.label).tag($0) }
+                ForEach(TransportChoice.joinChoices) { Text($0.label).tag($0) }
             }
             .pickerStyle(.segmented)
+            if !TransportChoice.supportsQUIC {
+                Text("QUIC requires iOS 16+; Auto uses TCP/WSS.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
             Toggle("Join listen-only (test Raise Hand)", isOn: $vm.listenOnly)
                 .font(.caption)
             Button {
@@ -193,7 +198,8 @@ struct ContentView: View {
                         Menu("Migrate to") {
                             ForEach(others) { n in
                                 Button(n.id) {
-                                    let tr = p.transport == "WSS" ? "wss" : (p.transport == "TCP" ? "tcp" : "quic")
+                                    let fallback = TransportChoice.supportsQUIC ? "quic" : "tcp"
+                                    let tr = p.transport == "WSS" ? "wss" : (p.transport == "TCP" ? "tcp" : fallback)
                                     Task { await vm.migrate(sessionId: p.sessionId, to: n.id, transport: tr) }
                                 }
                             }

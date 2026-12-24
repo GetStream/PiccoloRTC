@@ -41,7 +41,7 @@ export class MediaTunnelLink implements TransportLink {
   private _onClose: ((error?: Error) => void) | undefined;
 
   private readonly pendingFrames: Uint8Array[] = [];
-  private pendingClose: { err?: Error } | undefined;
+  private pendingClose: { err: Error | undefined } | undefined;
 
   private readonly channel: ReliableFrameChannel;
   private readonly signalQueue: Array<{

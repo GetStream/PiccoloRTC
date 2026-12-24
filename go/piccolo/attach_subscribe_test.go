@@ -21,6 +21,7 @@ func TestAttachSubscribeCrossSFU1RTTNoFollowUp(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {
@@ -145,6 +146,7 @@ func TestAttachSubscribeOldSFUIgnoresAndClientReconciles(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {
@@ -217,6 +219,7 @@ func TestAttachSubscribeBridgedTrackIDChangeResolvesViaTrackType1RTT(t *testing.
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {
@@ -310,6 +313,7 @@ func TestAttachSubscribeConcurrentUpdateDuringAttachReconciles(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {

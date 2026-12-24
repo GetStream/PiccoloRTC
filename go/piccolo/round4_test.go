@@ -70,34 +70,14 @@ func TestRound4CrossHostJWTProtectedAfterMigrationAndEmptyMigrate(t *testing.T) 
 		sendMockEv(t, sA, &testSfuEvent{
 			Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
 		})
-		reqB := readMockReq(t, sB)
-		require.NotNil(t, reqB.GetAttach().GetResume())
-		sendMockEv(t, sB, &testSfuEvent{
-			Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("rb2"), Epoch: 1},
-		})
-		require.Eventually(t, func() bool {
-			cli.mu.Lock()
-			defer cli.mu.Unlock()
-			return cli.activeURL == "wss://evil-b.example/signal/v2" && cli.state == StateAttached
-		}, 2*time.Second, 5*time.Millisecond)
-
-		// Now evil-b sends UNAUTHORIZED; client must NOT send a fresh JWT to evil-b,
-		// and must fall back directly to entry.example.
-		sendMockEv(t, sB, &testSfuEvent{
-			Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
-		})
-		reqEntry := readMockReq(t, sEntry)
-		require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken())
-		sendMockEv(t, sEntry, &testSfuEvent{
-			Attached: &piccolopb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1},
-		})
-		require.Eventually(t, func() bool {
-			cli.mu.Lock()
-			defer cli.mu.Unlock()
-			return cli.activeURL == "wss://entry.example/signal/v2" && cli.state == StateAttached
-		}, 2*time.Second, 5*time.Millisecond)
-		require.Equal(t, int32(1), bDials.Load())
-		require.Equal(t, int32(2), tokCalls.Load())
+		require.Never(t, func() bool {
+			return bDials.Load() > 0 || tokCalls.Load() > 1
+		}, 150*time.Millisecond, 10*time.Millisecond, "cross-host evil-b must not be dialed without AllowMigrate")
+		require.Equal(t, StateAttached, cli.State())
+		require.Equal(t, int32(0), bDials.Load())
+		require.Equal(t, int32(1), tokCalls.Load())
+		_ = sB
+		_ = sEntry
 	})
 
 	t.Run("empty_migrate_and_resume_tokens_block_fresh_jwt", func(t *testing.T) {
@@ -135,13 +115,10 @@ func TestRound4CrossHostJWTProtectedAfterMigrationAndEmptyMigrate(t *testing.T) 
 		sendMockEv(t, sA, &testSfuEvent{
 			Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", DeadlineMs: 500},
 		})
-		require.Eventually(t, func() bool { return cli.State() == StateHandover || cli.State() == StateAttached }, time.Second, 5*time.Millisecond)
-		// Wait briefly for runMigrate goroutine to finish and roll back to StateAttached.
-		require.Eventually(t, func() bool {
-			cli.mu.Lock()
-			defer cli.mu.Unlock()
-			return cli.state == StateAttached && cli.migCancel == nil
-		}, 2*time.Second, 5*time.Millisecond)
+		require.Never(t, func() bool {
+			return bDials.Load() > 0 || tokCalls.Load() > 1
+		}, 150*time.Millisecond, 10*time.Millisecond, "unapproved cross-host target must not be dialed or fetch a fresh JWT")
+		require.Equal(t, StateAttached, cli.State())
 		require.Equal(t, int32(0), bDials.Load(), "unapproved target must not be dialed with empty tokens")
 		require.Equal(t, int32(1), tokCalls.Load(), "unapproved target must not trigger fresh JWT fetch")
 	})
@@ -283,6 +260,7 @@ func TestRound4RetiringSourceSnapshotDoesNotClearCandidateRemap(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         lis,
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {
@@ -613,28 +591,20 @@ func TestRound4DeniedRefreshRoutesToEntryWithoutWastingRetry(t *testing.T) {
 	sendMockEv(t, sA, &testSfuEvent{
 		Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
 	})
-	_ = readMockReq(t, sB)
+	require.Never(t, func() bool {
+		return cli.State() == StateHandover
+	}, 150*time.Millisecond, 10*time.Millisecond, "cross-host evil-b without AllowMigrate must be ignored before dialing")
 	_ = cA.Close()
 	_ = sA.Close()
-	require.Eventually(t, func() bool {
-		cli.mu.Lock()
-		defer cli.mu.Unlock()
-		return cli.sourceDead
-	}, time.Second, 5*time.Millisecond)
-
-	// Deny evil-b with UNAUTHORIZED; even with MaxRetries: 1, client must route straight
-	// to entry.example without consuming the retry on the skipped evil-b dial.
-	sendMockEv(t, sB, &testSfuEvent{
-		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
-	})
 	reqEntry := readMockReq(t, sEntry)
-	require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken())
+	require.Equal(t, []byte("r1"), reqEntry.GetAttach().GetResume().GetToken())
 	sendMockEv(t, sEntry, &testSfuEvent{
-		Attached: &piccolopb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1},
+		Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("re"), Epoch: 1},
 	})
 	require.Eventually(t, func() bool {
 		return cli.State() == StateAttached && entryDials.Load() == 2
 	}, 2*time.Second, 5*time.Millisecond)
+	_ = sB
 }
 
 func TestRound4ResumeExpiredAfterSourceLossStillColdJoins(t *testing.T) {
@@ -884,4 +854,94 @@ func TestRound4OversizedRemappedSubscribeNotPersistedAndNoReconnect(t *testing.T
 	require.Equal(t, uint32(1), gotFirstID)
 	require.Equal(t, StateAttached, gotState)
 	require.Equal(t, int32(1), dials.Load())
+}
+
+func TestCrossHostMigrateBlockedByDefaultAndSameHostMultiPortAllowed(t *testing.T) {
+	cA, sA := newPipePair()
+	cSamePort, sSamePort := newPipePair()
+	var evilDials atomic.Int32
+	var sameHostDials atomic.Int32
+
+	cli := NewClient(ClientConfig{
+		URL:      "wss://SFU.Example.COM:8443/signal/v2",
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+			switch target {
+			case "wss://SFU.Example.COM:8443/signal/v2":
+				return cA, nil, nil
+			case "wss://sfu.example.com:9443/signal/v2":
+				sameHostDials.Add(1)
+				return cSamePort, nil, nil
+			case "wss://attacker.example.com:8443/signal/v2":
+				evilDials.Add(1)
+				return nil, nil, ErrUnavailable
+			default:
+				return nil, nil, ErrUnavailable
+			}
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	go func() {
+		_ = readMockReq(t, sA)
+		sendMockEv(t, sA, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+
+	// 1. Cross-host Migrate without AllowMigrate must be ignored before dialing.
+	sendMockEv(t, sA, &testSfuEvent{
+		Migrate: &piccolopb.Migrate{Url: "wss://attacker.example.com:8443/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 500},
+	})
+	require.Never(t, func() bool {
+		return evilDials.Load() > 0 || cli.State() == StateHandover
+	}, 150*time.Millisecond, 10*time.Millisecond, "cross-host Migrate must be ignored by default")
+
+	// 2. Same-host multi-port Migrate (case-insensitive hostname match) must succeed.
+	sendMockEv(t, sA, &testSfuEvent{
+		Migrate: &piccolopb.Migrate{Url: "wss://sfu.example.com:9443/signal/v2", ResumeToken: []byte("r2"), DeadlineMs: 2000},
+	})
+	reqB := readMockReq(t, sSamePort)
+	require.Equal(t, []byte("r2"), reqB.GetAttach().GetResume().GetToken())
+	sendMockEv(t, sSamePort, &testSfuEvent{
+		Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r3"), Epoch: 1},
+	})
+	require.Eventually(t, func() bool {
+		cli.mu.Lock()
+		defer cli.mu.Unlock()
+		return cli.state == StateAttached && cli.activeURL == "wss://sfu.example.com:9443/signal/v2"
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(0), evilDials.Load())
+	require.Equal(t, int32(1), sameHostDials.Load())
+}
+
+func TestCallFullTerminalOnInitialJoin(t *testing.T) {
+	var dials atomic.Int32
+	cli := NewClient(ClientConfig{
+		URL:              "wss://sfu.example/signal/v2",
+		Tokens:           staticToken("jwt"),
+		Listener:         NopListener{},
+		ReconnectBackoff: 5 * time.Millisecond,
+		MaxBackoff:       10 * time.Millisecond,
+		MaxRetries:       5,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			dials.Add(1)
+			c, s := newPipePair()
+			go func() {
+				_ = readMockReq(t, s)
+				sendMockEv(t, s, &testSfuEvent{
+					Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_CALL_FULL},
+				})
+			}()
+			return c, nil, nil
+		}),
+	})
+	err := cli.Join(context.Background())
+	require.Error(t, err)
+	code, _ := closeCodeAndAction(err)
+	require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_CALL_FULL, code)
+	require.Equal(t, int32(1), dials.Load(), "CALL_FULL on initial Join must not retry")
+	require.Equal(t, StateClosed, cli.State())
 }

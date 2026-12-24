@@ -661,15 +661,25 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
         );
     }
 
-    // Small buffer returns 0 safely without panic/UB.
+    // Small buffer returns required length without consuming the frame or touching out_link_id.
     unsafe { qa_signal_on_stream_bytes(h, link_id, tcp_media.1.as_ptr(), tcp_media.1.len(), 13) };
     let mut tiny = [0u8; 4];
     let mut ol = 99u32;
     assert_eq!(
         unsafe { qa_signal_poll_tunneled_media(h, &mut ol, tiny.as_mut_ptr(), tiny.len()) },
-        0
+        1 + rtp_len
     );
     assert_eq!(ol, 99);
+    assert_eq!(
+        unsafe { qa_signal_poll_tunneled_media(h, &mut ol, core::ptr::null_mut(), 0) },
+        1 + rtp_len
+    );
+    assert_eq!(ol, 99);
+    assert_eq!(
+        unsafe { qa_signal_poll_tunneled_media(h, &mut ol, buf.as_mut_ptr(), buf.len()) },
+        1 + rtp_len
+    );
+    assert_eq!(ol, link_id);
 
     // Outbound TCP RTCP works and validates.
     let mut sr = [0u8; 28];

@@ -170,7 +170,7 @@ func run(ctx context.Context, jwt string) error {
 }
 ```
 
-RED and RTX are on by default; disable them via `DisableRED` and `DisableRTX` on `CallAudioConfig`.
+RED and RTX are on by default; disable them via `DisableRED` and `DisableRTX` on `CallAudioConfig` (DTX is also on by default; disable via `DisableDTX`).
 
 ### Rust (Core / Custom Media Engine)
 
@@ -290,10 +290,10 @@ Verified on the `ios-arm64` static libraries checked into this repository and en
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 228,360 B (223.0 KiB) | 102,302 B (99.9 KiB) | 117,996 B (115.2 KiB) | 46, all `_qa_signal_*` | 230,400 B |
+| `QuicAudioSignalCore.xcframework` | 228,368 B (223.0 KiB) | 102,305 B (99.9 KiB) | 117,996 B (115.2 KiB) | 46, all `_qa_signal_*` | 230,400 B |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,947 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
 
-The TypeScript SDK (`ts/src/**/*.ts`, zero dependencies, zero WASM) is 283.5 KiB (`290,273 B`) raw and 63.6 KiB (`65,103 B`) gzipped before minification.
+The TypeScript SDK (`ts/src/**/*.ts`, zero dependencies, zero WASM) is 286.4 KiB (`293,236 B`) raw and 64.4 KiB (`65,923 B`) gzipped before minification.
 
 Reproduce the XCFramework metrics with `stat -f %z`, `gzip -c | wc -c`, `xcrun size -m`, and `nm -gU`, or run `./.agents/skills/rust/scripts/verify-rust.sh symbols` on macOS.
 

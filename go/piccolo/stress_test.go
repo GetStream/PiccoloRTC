@@ -282,9 +282,10 @@ func TestStressMigrateAndReconnectChaos(t *testing.T) {
 		candDialing := make(chan struct{})
 		candCanceled := make(chan struct{})
 		cli := NewClient(ClientConfig{
-			URL:      "wss://sfu-a.example/signal/v2",
-			Tokens:   staticToken("jwt"),
-			Listener: lis,
+			URL:          "wss://sfu-a.example/signal/v2",
+			Tokens:       staticToken("jwt"),
+			Listener:     lis,
+			AllowMigrate: func(string) bool { return true },
 			Connector: funcConnector(func(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				if target == "wss://sfu-a.example/signal/v2" {
 					return cSrc, nil, nil
@@ -721,9 +722,10 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 		bDialing := make(chan struct{})
 		releaseB := make(chan struct{})
 		cli := NewClient(ClientConfig{
-			URL:      "wss://entry.example/signal/v2",
-			Tokens:   staticToken("jwt"),
-			Listener: NopListener{},
+			URL:          "wss://entry.example/signal/v2",
+			Tokens:       staticToken("jwt"),
+			Listener:     NopListener{},
+			AllowMigrate: func(string) bool { return true },
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				switch target {
 				case "wss://entry.example/signal/v2":
@@ -782,6 +784,7 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 			URL:              "wss://entry.example/signal/v2",
 			Tokens:           staticToken("jwt"),
 			Listener:         NopListener{},
+			AllowMigrate:     func(string) bool { return true },
 			ReconnectBackoff: 10 * time.Millisecond,
 			MaxBackoff:       20 * time.Millisecond,
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
@@ -839,9 +842,10 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 		cB, sB := newPipePair()
 		var bAttempts atomic.Int32
 		cli := NewClient(ClientConfig{
-			URL:      "wss://sfu-a.example/signal/v2",
-			Tokens:   staticToken("jwt"),
-			Listener: NopListener{},
+			URL:          "wss://sfu-a.example/signal/v2",
+			Tokens:       staticToken("jwt"),
+			Listener:     NopListener{},
+			AllowMigrate: func(string) bool { return true },
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				if target == "wss://sfu-a.example/signal/v2" {
 					return cA, nil, nil
@@ -880,9 +884,10 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 		bStarted := make(chan struct{})
 		bCanceled := make(chan struct{})
 		cli := NewClient(ClientConfig{
-			URL:      "wss://sfu-a.example/signal/v2",
-			Tokens:   staticToken("jwt"),
-			Listener: NopListener{},
+			URL:          "wss://sfu-a.example/signal/v2",
+			Tokens:       staticToken("jwt"),
+			Listener:     NopListener{},
+			AllowMigrate: func(string) bool { return true },
 			Connector: funcConnector(func(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				switch target {
 				case "wss://sfu-a.example/signal/v2":
@@ -995,6 +1000,7 @@ func TestMigrationResilienceUpgrades(t *testing.T) {
 			URL:              "wss://entry.example/signal/v2",
 			Tokens:           staticToken("jwt"),
 			Listener:         NopListener{},
+			AllowMigrate:     func(string) bool { return true },
 			ReconnectBackoff: 10 * time.Millisecond,
 			MaxBackoff:       20 * time.Millisecond,
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {

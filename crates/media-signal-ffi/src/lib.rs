@@ -1031,7 +1031,7 @@ pub unsafe extern "C" fn qa_signal_poll_tunneled_media(
         return 0;
     };
     if buf.is_null() || cap < len {
-        return 0;
+        return len;
     }
     let Some((link_id, pkt)) = eng.pop_tunneled_datagram() else {
         return 0;
@@ -1917,11 +1917,11 @@ mod tests {
         frame[2] = 111;
         unsafe { qa_signal_on_ws_message(h, link_id, frame.as_ptr(), frame.len(), 15) };
 
-        // Null-buffer and undersized probes must return 0 AND preserve the frame.
+        // Null-buffer and undersized probes must return required length AND preserve the frame.
         let mut out_link = 99u32;
         assert_eq!(
             unsafe { qa_signal_poll_tunneled_media(h, &mut out_link, core::ptr::null_mut(), 1500) },
-            0
+            frame.len()
         );
         assert_eq!(out_link, 99);
         let mut tiny = [0u8; 4];
@@ -1929,7 +1929,7 @@ mod tests {
             unsafe {
                 qa_signal_poll_tunneled_media(h, &mut out_link, tiny.as_mut_ptr(), tiny.len())
             },
-            0
+            frame.len()
         );
         assert_eq!(out_link, 99);
         let mut full = [0u8; 64];

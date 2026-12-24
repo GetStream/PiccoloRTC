@@ -27,6 +27,7 @@ func TestPerfectionUnresolvedSessionIntentAndDeltaRebind(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return c1, nil, nil
@@ -168,6 +169,7 @@ func TestPerfectionPIDTrackTypeImmediateAndNumericOriginEpoch(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {
@@ -261,6 +263,7 @@ func TestPerfectionDuplicateSubscribeSuppressed(t *testing.T) {
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         NopListener{},
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Millisecond,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return c1, nil, nil
@@ -311,6 +314,7 @@ func TestPerfectionAttachedInfoSessionUpdateResumeTokenAndGetters(t *testing.T) 
 		URL:              "wss://sfu-a.example/signal/v2",
 		Tokens:           staticToken("jwt"),
 		Listener:         lis,
+		AllowMigrate:     func(string) bool { return true },
 		ReconnectBackoff: 5 * time.Second,
 		MaxBackoff:       10 * time.Second,
 		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {

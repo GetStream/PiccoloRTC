@@ -146,7 +146,7 @@ function encodeClientWsFrame(opcode: number, payload: Uint8Array): Uint8Array {
 
 class WsFrameDecoder {
   private static readonly MAX_BUF = 2 * (MAX_MESSAGE_BYTES + 14);
-  private buf = Buffer.alloc(0);
+  private buf: Buffer = Buffer.alloc(0);
 
   push(chunk: Buffer): void {
     if (chunk.length === 0) return;

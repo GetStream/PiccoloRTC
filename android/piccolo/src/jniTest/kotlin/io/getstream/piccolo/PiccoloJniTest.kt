@@ -1199,9 +1199,13 @@ object PiccoloJniTest {
                 devDriver.deviceAudio.stop()
 
                 var captureCalls = 0
-                call.audio.setProcessor { pcm, n ->
+                var lastSampleRate = -1
+                var lastLen = -1
+                call.audio.setProcessor { pcm, sampleRate ->
                     captureCalls++
-                    for (i in 0 until n) pcm[i] = pcm[i] * 2f
+                    lastSampleRate = sampleRate
+                    lastLen = pcm.size
+                    for (i in pcm.indices) pcm[i] = pcm[i] * 2f
                 }
                 val tap = devDriver.deviceAudio.tap
                 checkTrue(tap != null, "setProcessor installs DeviceAudio.tap")
@@ -1209,12 +1213,24 @@ object PiccoloJniTest {
                 val captureBuf = floatArrayOf(0.25f, -0.5f)
                 tap!!.process(render = false, pcm = captureBuf, n = captureBuf.size)
                 checkEq(1, captureCalls, "capture frame invokes processor")
+                checkEq(DeviceAudio.RATE, lastSampleRate, "processor receives DeviceAudio.RATE")
+                checkEq(2, lastLen, "full capture frame passes buffer length")
                 checkEq(0.5f, captureBuf[0], "capture frame sample 0 processed")
                 checkEq(-1.0f, captureBuf[1], "capture frame sample 1 processed")
 
+                val partialBuf = floatArrayOf(0.25f, -0.5f, 0.75f, -0.75f)
+                tap.process(render = false, pcm = partialBuf, n = 2)
+                checkEq(2, captureCalls, "partial capture frame invokes processor")
+                checkEq(DeviceAudio.RATE, lastSampleRate, "partial capture frame receives DeviceAudio.RATE")
+                checkEq(2, lastLen, "partial capture frame slices to n")
+                checkEq(0.5f, partialBuf[0], "partial sample 0 processed and copied back")
+                checkEq(-1.0f, partialBuf[1], "partial sample 1 processed and copied back")
+                checkEq(0.75f, partialBuf[2], "tail sample 2 untouched")
+                checkEq(-0.75f, partialBuf[3], "tail sample 3 untouched")
+
                 val renderBuf = floatArrayOf(0.25f, -0.5f)
                 tap.process(render = true, pcm = renderBuf, n = renderBuf.size)
-                checkEq(1, captureCalls, "render frame skips processor")
+                checkEq(2, captureCalls, "render frame skips processor")
                 checkEq(0.25f, renderBuf[0], "render frame sample 0 untouched")
                 checkEq(-0.5f, renderBuf[1], "render frame sample 1 untouched")
 
@@ -1378,6 +1394,42 @@ object PiccoloJniTest {
             } finally {
                 callOptOut.close()
             }
+        }
+
+        // allowCrossHostMigrate default/opt-in and native setParticipantMuted JNI wiring.
+        test("cross_host_migrate_config_and_native_participant_mute") {
+            val defaultClientCfg = PiccoloConfig(
+                url = "wss://sfu.example:4433",
+                callCid = "default:mig-default",
+            )
+            checkTrue(!defaultClientCfg.allowCrossHostMigrate, "PiccoloConfig.allowCrossHostMigrate defaults to false")
+
+            val defaultCallCfg = PiccoloCallConfig(
+                url = "wss://sfu.example:4433",
+                callCid = "default:mig-default",
+                auth = PiccoloAuth.token("dummy-jwt"),
+                watchNetwork = false,
+            )
+            checkTrue(!defaultCallCfg.allowCrossHostMigrate, "PiccoloCallConfig.allowCrossHostMigrate defaults to false")
+            val optInCallCfg = defaultCallCfg.copy(allowCrossHostMigrate = true)
+            checkTrue(defaultCallCfg != optInCallCfg, "allowCrossHostMigrate participates in equals")
+
+            val call = PiccoloCall(optInCallCfg.copy(autoSubscribe = AutoSubscribePolicy.None))
+            try {
+                checkTrue(call.client.currentHandleForTest() != 0L, "opt-in cross-host handle created")
+                call.client.setParticipantMuted("sess-remote-1", true)
+                call.client.setParticipantMuted("", true)
+                call.audio.setParticipantMuted("sess-remote-2", true)
+                checkTrue(call.audio.isParticipantMuted("sess-remote-2"), "local mute tracked under AutoSubscribePolicy.None")
+                val out = FloatArray(480) { 1f }
+                checkEq(0, call.client.pullRender(out, 480), "muted call with no active remote audio pulls 0 samples")
+                checkTrue(out.all { it == 0f }, "muted call pullRender outputs silence")
+                call.audio.setParticipantMuted("sess-remote-2", false)
+                checkTrue(!call.audio.isParticipantMuted("sess-remote-2"), "participant unmuted cleanly")
+            } finally {
+                call.close()
+            }
+            call.client.setParticipantMuted("sess-post-close", true)
         }
 
         println("ALL $passed ANDROID JNI TESTS PASSED")

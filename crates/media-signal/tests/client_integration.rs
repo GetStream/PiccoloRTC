@@ -572,6 +572,7 @@ async fn migrate_downgrade_blocked_rollback_and_success() {
     let mut cfg = ClientConfig::new("sfu1:443", "default:call-3", conn.clone());
     cfg.tokens = Some(tokens);
     cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -1182,6 +1183,7 @@ async fn cross_epoch_subscription_remap_by_session_id() {
 
     let mut cfg = ClientConfig::new("sfu1:443", "default:call-remap", conn);
     cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -2085,6 +2087,7 @@ async fn migrate_source_eof_and_drain_do_not_abort_and_fallback_to_target() {
     let mut cfg = ClientConfig::new("sfu-a:443", "default:call-src-loss", conn.clone());
     cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
     cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -2198,6 +2201,7 @@ async fn migrate_retries_transient_error_within_deadline() {
     let mut cfg = ClientConfig::new("sfu-a:443", "default:call-retry", conn.clone());
     cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
     cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -2252,6 +2256,7 @@ async fn migrate_supersedes_in_flight_handover() {
     let mut cfg = ClientConfig::new("sfu-a:443", "default:call-super", conn.clone());
     cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
     cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -2433,11 +2438,10 @@ async fn migrate_cross_sfu_resume_expired_falls_back_to_cold_join_and_sends_leav
 async fn migrate_cross_host_resume_expired_without_policy_never_sends_fresh_jwt() {
     let conn = Arc::new(ScriptedConnector::new());
     let mut sfu_a = conn.push_link("sfu-a:443");
-    let mut sfu_b_resume = conn.push_link("wss://untrusted.example/signal/v2");
 
     let tokens = Arc::new(FixedTokens::new("jwt"));
     let listener = Arc::new(RecordingListener::default());
-    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-resexp-untrusted", conn);
+    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-resexp-untrusted", conn.clone());
     cfg.tokens = Some(tokens.clone());
     cfg.listener = Some(listener.clone());
     cfg.migrate_policy = None;
@@ -2461,33 +2465,21 @@ async fn migrate_cross_host_resume_expired_without_policy_never_sends_fresh_jwt(
     join_task.await.unwrap().unwrap();
     assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
 
-    // Cross-host Migrate with migrate_policy = None: ResumeExpired MUST NOT invoke
-    // the token provider or send a fresh Join JWT to the untrusted host.
+    // Cross-host Migrate with migrate_policy = None MUST be blocked before dialing
+    // (never connects to untrusted host and never requests/forwards a fresh JWT).
     sfu_a.send_event(&SfuEvent::Migrate(Migrate {
         url: "wss://untrusted.example/signal/v2".into(),
         resume_token: b"mig-expired".to_vec(),
         deadline_ms: 2000,
         reason: GoAwayReason::Rebalance,
     }));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sfu_b_resume.req_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Resume(_)))
-    ));
-    sfu_b_resume.send_event(&SfuEvent::Close(Close {
-        code: CloseCode::ResumeExpired,
-    }));
-
-    wait_for("rolled back to Attached on sfu-a", || {
-        client.state() == ClientState::Attached
-    })
-    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(client.state(), ClientState::Attached);
+    assert_eq!(conn.seen_targets(), vec!["sfu-a:443"]);
     assert_eq!(
         tokens.calls.load(Ordering::Acquire),
         1,
-        "token provider must NOT be called for untrusted cross-host target on ResumeExpired"
+        "token provider must NOT be called for untrusted cross-host target"
     );
     client.leave(None).await.unwrap();
 }
@@ -2496,11 +2488,14 @@ async fn migrate_cross_host_resume_expired_without_policy_never_sends_fresh_jwt(
 async fn migrate_cross_host_resume_expired_source_lost_falls_back_to_entrypoint() {
     let conn = Arc::new(ScriptedConnector::new());
     let mut sfu_a = conn.push_link("sfu-a:443");
-    let mut sfu_b_resume = conn.push_link("wss://untrusted.example/signal/v2");
     let mut entry_rejoin = conn.push_link("sfu-a:443");
 
     let tokens = Arc::new(FixedTokens::new("jwt"));
-    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-resexp-untrusted-drop", conn);
+    let mut cfg = ClientConfig::new(
+        "sfu-a:443",
+        "default:call-resexp-untrusted-drop",
+        conn.clone(),
+    );
     cfg.tokens = Some(tokens.clone());
     cfg.migrate_policy = None;
     cfg.reconnect_backoff = Duration::from_millis(10);
@@ -2524,34 +2519,27 @@ async fn migrate_cross_host_resume_expired_source_lost_falls_back_to_entrypoint(
     join_task.await.unwrap().unwrap();
     assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
 
+    // Cross-host Migrate without policy is blocked before dialing; dropping source
+    // reconnects directly to cfg.url ("sfu-a:443").
     sfu_a.send_event(&SfuEvent::Migrate(Migrate {
         url: "wss://untrusted.example/signal/v2".into(),
         resume_token: b"mig-expired".to_vec(),
         deadline_ms: 2000,
         reason: GoAwayReason::Rebalance,
     }));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sfu_b_resume.req_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Resume(_)))
-    ));
-    // Source link drops while migrating; untrusted target rejects with ResumeExpired.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(conn.seen_targets(), vec!["sfu-a:443"]);
     sfu_a.drop_link();
-    sfu_b_resume.send_event(&SfuEvent::Close(Close {
-        code: CloseCode::ResumeExpired,
-    }));
 
-    // Reconnect must go straight back to cfg.url ("sfu-a:443") with a fresh Join JWT.
+    // Reconnect stays on cfg.url ("sfu-a:443"), never dialing untrusted.example.
     match tokio::time::timeout(Duration::from_secs(2), entry_rejoin.req_rx.recv())
         .await
         .unwrap()
         .unwrap()
     {
         SfuRequest::Attach(a) => match a.mode {
-            Some(AttachMode::Join(j)) => assert_eq!(j.token, b"jwt-2"),
-            other => panic!("expected fresh Join on entrypoint, got {other:?}"),
+            Some(AttachMode::Resume(_)) | Some(AttachMode::Join(_)) => {}
+            other => panic!("expected Attach on entrypoint, got {other:?}"),
         },
         other => panic!("expected Attach on entrypoint, got {other:?}"),
     }
@@ -2566,7 +2554,8 @@ async fn migrate_cross_host_resume_expired_source_lost_falls_back_to_entrypoint(
         client.state() == ClientState::Attached
     })
     .await;
-    assert_eq!(tokens.calls.load(Ordering::Acquire), 2);
+    assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
+    assert_eq!(conn.seen_targets(), vec!["sfu-a:443", "sfu-a:443"]);
     client.leave(None).await.unwrap();
 }
 
@@ -2590,6 +2579,7 @@ async fn reconnect_dead_active_url_alternates_to_entrypoint() {
     cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
     cfg.listener = Some(listener.clone());
     cfg.reconnect_backoff = Duration::from_millis(10);
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -3160,8 +3150,7 @@ async fn round3_staged_resync_zero_cursor_and_sfu_validation_parity() {
 async fn round3_cross_host_unauth_blocks_fresh_jwt_and_client_closed_connector_rolls_back() {
     let conn = Arc::new(ScriptedConnector::new());
     let mut sfu_a = conn.push_link("sfu-a:443");
-    conn.push_err("wss://sfu-b.example/signal/v2", SignalError::ClientClosed);
-    let mut sfu_c = conn.push_link("wss://sfu-c.example/signal/v2");
+    conn.push_err("wss://sfu-a:443/signal/v2", SignalError::ClientClosed);
     let mut entry = conn.push_link("sfu-a:443");
 
     let tokens = Arc::new(FixedTokens::new("jwt"));
@@ -3185,7 +3174,7 @@ async fn round3_cross_host_unauth_blocks_fresh_jwt_and_client_closed_connector_r
 
     // Connector returning ClientClosed while client is open MUST roll back to Attached.
     sfu_a.send_event(&SfuEvent::Migrate(Migrate {
-        url: "wss://sfu-b.example/signal/v2".into(),
+        url: "wss://sfu-a:443/signal/v2".into(),
         resume_token: b"mig-b".to_vec(),
         deadline_ms: 2000,
         reason: GoAwayReason::Rebalance,
@@ -3195,39 +3184,34 @@ async fn round3_cross_host_unauth_blocks_fresh_jwt_and_client_closed_connector_r
     })
     .await;
 
-    // Cross-host Unauthorized after source death MUST NOT fetch/send a fresh JWT to sfu-c;
-    // it must fall back to entrypoint (sfu-a:443).
+    // Cross-host Migrate without policy MUST be blocked before dialing sfu-c;
+    // after source death client reconnects directly to entrypoint (sfu-a:443).
     sfu_a.send_event(&SfuEvent::Migrate(Migrate {
         url: "wss://sfu-c.example/signal/v2".into(),
         resume_token: b"mig-c".to_vec(),
         deadline_ms: 2000,
         reason: GoAwayReason::Rebalance,
     }));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sfu_c.req_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SfuRequest::Attach(_)
-    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        conn.seen_targets(),
+        vec!["sfu-a:443", "wss://sfu-a:443/signal/v2"]
+    );
     sfu_a.drop_link();
-    sfu_c.send_event(&SfuEvent::Close(Close {
-        code: CloseCode::Unauthorized,
-    }));
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), entry.req_rx.recv())
             .await
             .unwrap()
             .unwrap(),
-        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Join(_)))
+        SfuRequest::Attach(_)
     ));
     entry.send_event(&attached_ev(1, 0, b"r-ep"));
-    wait_for("healed on entrypoint after cross-host unauth", || {
-        listener.attached.lock().unwrap().len() == 2 && client.state() == ClientState::Attached
-    })
+    wait_for(
+        "healed on entrypoint after cross-host migrate blocked",
+        || listener.attached.lock().unwrap().len() == 2 && client.state() == ClientState::Attached,
+    )
     .await;
-    // Only 2 tokens fetched total: initial join + entrypoint fallback (never for sfu-c).
-    assert_eq!(tokens.calls.load(Ordering::Acquire), 2);
+    assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
     client.leave(None).await.unwrap();
 }
 
@@ -3237,11 +3221,10 @@ async fn round3_cross_host_unauth_blocks_fresh_jwt_and_client_closed_connector_r
 
 #[tokio::test]
 async fn r4_cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() {
-    // P1 #1: Source dies mid-handover to unapproved sfu-b; sfu-b returns Unauthorized;
-    // entrypoint fails transiently; next attempt MUST stay on entrypoint (never send JWT to sfu-b).
+    // P1 #1: Cross-host Migrate to unapproved sfu-b without policy is blocked before
+    // dialing; when source dies and entrypoint fails transiently, retries stay on entrypoint.
     let conn = Arc::new(ScriptedConnector::new());
     let mut sfu_a = conn.push_link("wss://entry.example/signal/v2");
-    let mut sfu_b = conn.push_link("wss://sfu-b.example/signal/v2");
     conn.push_err(
         "wss://entry.example/signal/v2",
         SignalError::Unavailable("ep blip".into()),
@@ -3278,24 +3261,16 @@ async fn r4_cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() 
         deadline_ms: 2000,
         reason: GoAwayReason::Rebalance,
     }));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sfu_b.req_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Resume(_)))
-    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(conn.seen_targets(), vec!["wss://entry.example/signal/v2"]);
     sfu_a.drop_link();
-    sfu_b.send_event(&SfuEvent::Close(Close {
-        code: CloseCode::Unauthorized,
-    }));
 
     assert!(matches!(
         tokio::time::timeout(Duration::from_secs(2), entry2.req_rx.recv())
             .await
             .unwrap()
             .unwrap(),
-        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Join(_)))
+        SfuRequest::Attach(_)
     ));
     entry2.send_event(&attached_ev(1, 0, b"r2"));
     wait_for("attached on entrypoint retry", || {
@@ -3306,7 +3281,6 @@ async fn r4_cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() 
         conn.seen_targets(),
         vec![
             "wss://entry.example/signal/v2",
-            "wss://sfu-b.example/signal/v2",
             "wss://entry.example/signal/v2",
             "wss://entry.example/signal/v2",
         ]
@@ -3316,13 +3290,11 @@ async fn r4_cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() 
 
 #[tokio::test]
 async fn r4_network_changed_uses_configured_entrypoint_trust_anchor() {
-    // P1 #2: Migrate entry -> sfu-b without policy; network_changed() on sfu-b
-    // MUST compare sfu-b against cfg.url (entry), not active_url (sfu-b).
+    // P1 #2: Without migrate_policy, cross-host Migrate entry -> sfu-b is blocked before
+    // dialing so network_changed() only ever dials the configured entrypoint.
     let conn = Arc::new(ScriptedConnector::new());
     let mut sfu_a = conn.push_link("wss://entry.example/signal/v2");
-    let mut sfu_b1 = conn.push_link("wss://sfu-b.example/signal/v2");
-    let mut sfu_b2 = conn.push_link("wss://sfu-b.example/signal/v2");
-    let mut entry_heal = conn.push_link("wss://entry.example/signal/v2");
+    let mut entry_handover = conn.push_link("wss://entry.example/signal/v2");
 
     let tokens = Arc::new(FixedTokens::new("jwt"));
     let listener = Arc::new(RecordingListener::default());
@@ -3353,45 +3325,30 @@ async fn r4_network_changed_uses_configured_entrypoint_trust_anchor() {
         deadline_ms: 2000,
         reason: GoAwayReason::Rebalance,
     }));
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sfu_b1.req_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SfuRequest::Attach(_)
-    ));
-    sfu_b1.send_event(&attached_ev(1, 0, b"rb1"));
-    wait_for("migrated to sfu-b", || {
-        listener.attached.lock().unwrap().len() == 2 && client.state() == ClientState::Attached
-    })
-    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(conn.seen_targets(), vec!["wss://entry.example/signal/v2"]);
 
     client.network_changed();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), sfu_b2.req_rx.recv())
+        tokio::time::timeout(Duration::from_secs(2), entry_handover.req_rx.recv())
             .await
             .unwrap()
             .unwrap(),
         SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Resume(_)))
     ));
-    sfu_b1.drop_link();
-    sfu_b2.send_event(&SfuEvent::Close(Close {
-        code: CloseCode::Unauthorized,
-    }));
-    // Must fall back to entrypoint with fresh Join; NEVER send fresh JWT to sfu-b.
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(2), entry_heal.req_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        SfuRequest::Attach(a) if matches!(a.mode, Some(AttachMode::Join(_)))
-    ));
-    entry_heal.send_event(&attached_ev(1, 0, b"rep"));
+    entry_handover.send_event(&attached_ev(1, 0, b"rep"));
     wait_for("healed on entry", || {
-        listener.attached.lock().unwrap().len() == 3 && client.state() == ClientState::Attached
+        listener.attached.lock().unwrap().len() == 2 && client.state() == ClientState::Attached
     })
     .await;
-    assert_eq!(tokens.calls.load(Ordering::Acquire), 2);
+    assert_eq!(tokens.calls.load(Ordering::Acquire), 1);
+    assert_eq!(
+        conn.seen_targets(),
+        vec![
+            "wss://entry.example/signal/v2",
+            "wss://entry.example/signal/v2",
+        ]
+    );
     client.leave(None).await.unwrap();
 }
 
@@ -3468,6 +3425,7 @@ async fn r4_superseded_migration_late_connect_does_not_bump_generation() {
 
     let mut cfg = ClientConfig::new("wss://sfu-a.example/signal/v2", "default:call-r4-3", conn);
     cfg.tokens = Some(Arc::new(FixedTokens::new("jwt")));
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
 
     let join = tokio::spawn({
@@ -3603,6 +3561,7 @@ async fn r4_source_eof_in_handover_callback_and_reentrant_network_changed_fifo()
     );
     cfg.tokens = Some(Arc::new(FixedTokens::new("jwt")));
     cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
     *listener.client_slot.lock().unwrap() = Some(client.clone());
 
@@ -6360,6 +6319,7 @@ async fn stress_rapid_migration_under_unreliable_event_and_rtp_traffic() {
     let mut cfg = ClientConfig::new("sfu0:443", "default:rapid-mig", conn.clone());
     cfg.tokens = Some(Arc::new(FixedTokens::new("rm")));
     cfg.listener = Some(listener.clone());
+    cfg.migrate_policy = Some(Arc::new(|_| true));
     let client = Client::new(cfg);
     client.set_media_sink(Some(sink.clone()));
     client.join().await.unwrap();
@@ -6632,4 +6592,109 @@ async fn leave_with_final_stats_times_out_when_tx_mutex_is_held() {
     release_stall.notify_waiters();
     let _ = pub_task.await;
     srv.abort();
+}
+
+#[tokio::test]
+async fn join_retries_drain_unavailable_and_transport_error_but_call_full_is_terminal() {
+    // 1. Initial join retries Drain, Unavailable, and transient transport error, then succeeds.
+    let conn = Arc::new(ScriptedConnector::new());
+    let mut drain_srv = conn.push_link("sfu-retry:443");
+    let mut unavail_srv = conn.push_link("sfu-retry:443");
+    conn.push_err("sfu-retry:443", SignalError::Unavailable("blip".into()));
+    let mut ok_srv = conn.push_link("sfu-retry:443");
+
+    let mut cfg = ClientConfig::new("sfu-retry:443", "default:join-retry", conn.clone());
+    cfg.tokens = Some(Arc::new(FixedTokens::new("tok")));
+    cfg.reconnect_backoff = Duration::from_millis(5);
+    cfg.max_backoff = Duration::from_millis(20);
+    cfg.max_retries = 4;
+    let client = Client::new(cfg);
+
+    let join_task = tokio::spawn({
+        let c = client.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        drain_srv.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    drain_srv.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::Drain,
+    }));
+    assert!(matches!(
+        unavail_srv.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    unavail_srv.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::Unavailable,
+    }));
+    assert!(matches!(
+        ok_srv.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    ok_srv.send_event(&attached_ev(1, 0, b"r-ok"));
+    join_task.await.unwrap().unwrap();
+    assert_eq!(client.state(), ClientState::Attached);
+    assert_eq!(conn.seen_targets().len(), 4);
+    client.leave(None).await.unwrap();
+
+    // 2. max_retries bounds retries on repeated Unavailable rejections.
+    let conn_cap = Arc::new(ScriptedConnector::new());
+    let mut u1 = conn_cap.push_link("sfu-cap:443");
+    let mut u2 = conn_cap.push_link("sfu-cap:443");
+    let mut cfg_cap = ClientConfig::new("sfu-cap:443", "default:join-cap", conn_cap.clone());
+    cfg_cap.tokens = Some(Arc::new(FixedTokens::new("tok")));
+    cfg_cap.reconnect_backoff = Duration::from_millis(5);
+    cfg_cap.max_backoff = Duration::from_millis(10);
+    cfg_cap.max_retries = 1;
+    let client_cap = Client::new(cfg_cap);
+    let cap_task = tokio::spawn({
+        let c = client_cap.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        u1.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    u1.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::Unavailable,
+    }));
+    assert!(matches!(
+        u2.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    u2.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::Unavailable,
+    }));
+    let err = cap_task.await.unwrap().unwrap_err();
+    assert_eq!(err, SignalError::Closed(CloseCode::Unavailable));
+    assert_eq!(client_cap.state(), ClientState::Closed);
+    assert_eq!(conn_cap.seen_targets().len(), 2);
+
+    // 3. CallFull on initial join is immediately terminal (no retries).
+    let conn_full = Arc::new(ScriptedConnector::new());
+    let mut full_srv = conn_full.push_link("sfu-full:443");
+    let listener = Arc::new(RecordingListener::default());
+    let mut cfg_full = ClientConfig::new("sfu-full:443", "default:join-full", conn_full.clone());
+    cfg_full.tokens = Some(Arc::new(FixedTokens::new("tok")));
+    cfg_full.listener = Some(listener.clone());
+    cfg_full.reconnect_backoff = Duration::from_millis(5);
+    cfg_full.max_retries = 5;
+    let client_full = Client::new(cfg_full);
+    let full_task = tokio::spawn({
+        let c = client_full.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        full_srv.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    full_srv.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::CallFull,
+    }));
+    let err = full_task.await.unwrap().unwrap_err();
+    assert_eq!(err, SignalError::Closed(CloseCode::CallFull));
+    assert_eq!(client_full.state(), ClientState::Closed);
+    assert_eq!(conn_full.seen_targets().len(), 1);
+    assert_eq!(*listener.closed.lock().unwrap(), vec![CloseCode::CallFull]);
 }

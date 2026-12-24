@@ -9,6 +9,7 @@ export type PiccoloErrorCode =
   | "transport"
   | "timeout"
   | "unauthorized"
+  | "forbidden"
   | "unavailable";
 
 export class PiccoloError extends Error {

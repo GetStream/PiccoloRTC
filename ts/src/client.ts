@@ -27,6 +27,7 @@ import {
   type Connector,
   type InboundTrack,
   type MediaSink,
+  type ParticipantView,
   type ResolvedMediaRoute,
   type SessionUpdate,
   type StatsReport,
@@ -137,11 +138,14 @@ export class PiccoloClient {
       | "reconnectBackoffMs"
       | "maxBackoffMs"
       | "maxRetries"
+      | "handoverOverlapMs"
     >
-  > &
-    Pick<PiccoloClientConfig, "unifiedSessionId" | "clientDetails" | "allowMigrate"> & {
-      codecs: CodecId[];
-    };
+  > & {
+    unifiedSessionId: string | undefined;
+    clientDetails: ClientDetails | undefined;
+    allowMigrate: ((url: string) => boolean) | undefined;
+    codecs: CodecId[];
+  };
 
   private readonly store = new CallStateStore();
   private readonly subs = new SubscriptionTracker();
@@ -159,7 +163,7 @@ export class PiccoloClient {
   private drainingStartedAt = 0;
   private drainingNewRtp = 0;
   private drainingBicastLeft = 0;
-  private drainingRoutes?: RouteSnapshot;
+  private drainingRoutes: RouteSnapshot | undefined;
   private activeAssembler = new WireFragmentAssembler(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
   private sink: MediaSink | undefined;
   private _generation = 0;
@@ -194,7 +198,7 @@ export class PiccoloClient {
       codecs: config.codecs ?? [CodecId.Opus],
       includeMetadata: config.includeMetadata ?? true,
       e2ee: false,
-      allowCrossHostMigrate: config.allowCrossHostMigrate ?? true,
+      allowCrossHostMigrate: config.allowCrossHostMigrate ?? false,
       allowMigrate: config.allowMigrate,
       attachTimeoutMs: config.attachTimeoutMs ?? 10_000,
       reconnectBackoffMs: config.reconnectBackoffMs ?? 100,
@@ -289,14 +293,41 @@ export class PiccoloClient {
     this.transition(ClientState.Connecting);
     try {
       const token = toBytes(await this.cfg.tokens(this.lifeAbort.signal));
-      return await this.dialAndAttach({
-        targetUrl: this.activeUrl,
-        isResume: false,
-        token,
-        isHandover: false,
-      });
+      const maxAttempts = this.cfg.maxRetries > 0 ? this.cfg.maxRetries : Infinity;
+      const deadline = Date.now() + this.cfg.attachTimeoutMs;
+      let backoff = this.cfg.reconnectBackoffMs;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.dialAndAttach({
+            targetUrl: this.activeUrl,
+            isResume: false,
+            token,
+            isHandover: false,
+          });
+        } catch (err) {
+          if (this.isClosed() || this.lifeAbort.signal.aborted) throw err;
+          const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
+          const retryable =
+            closeCode === CloseCode.Drain ||
+            closeCode === CloseCode.Unavailable ||
+            (closeCode === undefined &&
+              err instanceof PiccoloError &&
+              (err.code === "transport" || err.code === "unavailable"));
+          const rem = deadline - Date.now();
+          if (!retryable || attempt + 1 >= maxAttempts || rem <= 0) {
+            throw err;
+          }
+          this.emit({
+            type: "error",
+            error: err instanceof Error ? err : new PiccoloError("transport", String(err)),
+          });
+          await sleep(Math.min(backoff, rem), this.lifeAbort.signal);
+          if (this.isClosed() || this.lifeAbort.signal.aborted) throw err;
+          backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
+        }
+      }
     } catch (err) {
-      if (this._state !== ClientState.Closed) {
+      if (!this.isClosed()) {
         const code = err instanceof PiccoloError && err.closeCode !== undefined
           ? err.closeCode
           : CloseCode.Unavailable;
@@ -979,8 +1010,11 @@ export class PiccoloClient {
           });
           return;
         }
-        if (!this.cfg.allowCrossHostMigrate && !sameHost(this.activeUrl, target)) return;
-        if (this.cfg.allowMigrate && !this.cfg.allowMigrate(target)) return;
+        if (this.cfg.allowMigrate) {
+          if (!this.cfg.allowMigrate(target)) return;
+        } else if (!this.cfg.allowCrossHostMigrate && !sameHost(this.cfg.url, target)) {
+          return;
+        }
         const tok = ev.migrate.resumeToken.length > 0 ? ev.migrate.resumeToken : this.resumeToken;
         if (!tok) return;
         const deadlineMs = Math.min(
@@ -1074,7 +1108,7 @@ export class PiccoloClient {
             });
             return;
           } catch (err) {
-            if (this._state === ClientState.Closed || signal.aborted || this.handoverSeq !== seq) return;
+            if (this.isClosed() || signal.aborted || this.handoverSeq !== seq) return;
             const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
             if (
               isResume &&
@@ -1113,7 +1147,7 @@ export class PiccoloClient {
         } else if (terminalClose !== undefined) {
           this.finishClosed(terminalClose);
         } else {
-          void this.reconnectLoop(fallbackJoin || !isResume);
+          void this.reconnectLoop(fallbackJoin || !isResume, targetUrl);
         }
       } finally {
         combined.dispose();
@@ -1127,16 +1161,22 @@ export class PiccoloClient {
     await p;
   }
 
-  private async reconnectLoop(forceFreshJoin: boolean): Promise<void> {
-    if (this.reconnecting || this._state === ClientState.Closed) return;
+  private isClosed(): boolean {
+    return this._state === ClientState.Closed;
+  }
+
+  private async reconnectLoop(forceFreshJoin: boolean, initialUrl?: string): Promise<void> {
+    if (this.reconnecting || this.isClosed()) return;
     this.reconnecting = true;
     this.retireDraining(false);
     this.transition(ClientState.Reconnecting);
     let backoff = this.cfg.reconnectBackoffMs;
     let useFresh = forceFreshJoin || !this.resumeToken;
+    let targetUrl = initialUrl ?? this.activeUrl;
+    let nonEntryFailures = 0;
     try {
       for (let attempt = 0; this.cfg.maxRetries === 0 || attempt < this.cfg.maxRetries; attempt++) {
-        if (this._state === ClientState.Closed || this.lifeAbort.signal.aborted) return;
+        if (this.isClosed() || this.lifeAbort.signal.aborted) return;
         if (attempt > 0) {
           const jitter = Math.floor(Math.random() * Math.max(1, backoff / 4));
           const wake = new AbortController();
@@ -1154,23 +1194,24 @@ export class PiccoloClient {
             backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
           }
         }
-        if (this._state === ClientState.Closed || this.lifeAbort.signal.aborted) return;
+        if (this.isClosed() || this.lifeAbort.signal.aborted) return;
         try {
-          if (useFresh && !this.allowFreshJwt(this.activeUrl)) {
-            this.activeUrl = this.cfg.url;
+          if (useFresh && !this.allowFreshJwt(targetUrl)) {
+            targetUrl = this.cfg.url;
+            nonEntryFailures = 0;
           }
           const token = useFresh
             ? toBytes(await this.cfg.tokens(this.lifeAbort.signal))
             : this.resumeToken!;
           await this.dialAndAttach({
-            targetUrl: this.activeUrl,
+            targetUrl,
             isResume: !useFresh,
             token,
             isHandover: false,
           });
           return;
         } catch (err) {
-          if (this._state === ClientState.Closed || this.lifeAbort.signal.aborted) return;
+          if (this.isClosed() || this.lifeAbort.signal.aborted) return;
           const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
           if (closeCode !== undefined && actionForCloseCode(closeCode) === CloseAction.Terminal) {
             this.finishClosed(closeCode);
@@ -1182,6 +1223,13 @@ export class PiccoloClient {
             closeCode === CloseCode.Unauthorized
           ) {
             useFresh = true;
+          }
+          if (targetUrl !== this.cfg.url) {
+            nonEntryFailures++;
+            if (nonEntryFailures >= 2) {
+              targetUrl = this.cfg.url;
+              nonEntryFailures = 0;
+            }
           }
           this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
         }

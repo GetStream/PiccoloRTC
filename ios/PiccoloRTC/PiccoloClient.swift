@@ -419,11 +419,17 @@ public final class PiccoloClient: @unchecked Sendable {
 
         func drainTunneledMedia() {
             var outLinkID: UInt32 = 0
+            let maxScratch = PiccoloTransportManager.maxTunneledMediaFrame + 16
             while !closed {
                 let n = tunneledScratch.withUnsafeMutableBufferPointer { buf in
                     qa_signal_poll_tunneled_media(handle, &outLinkID, buf.baseAddress, buf.count)
                 }
                 if n == 0 { break }
+                if n > tunneledScratch.count {
+                    guard n <= maxScratch else { break }
+                    tunneledScratch = [UInt8](repeating: 0, count: n)
+                    continue
+                }
                 _ = tunneledScratch.withUnsafeBufferPointer { buf in
                     guard let base = buf.baseAddress else { return false }
                     return classifyAndDispatchDatagram(linkID: outLinkID, base: base, count: n)
@@ -468,6 +474,9 @@ public final class PiccoloClient: @unchecked Sendable {
     ) throws {
         if options.e2ee {
             throw PiccoloError.e2eeUnsupported
+        }
+        if options.transportMode == .quic && !PiccoloTransportManager.supportsQUICDatagrams {
+            throw PiccoloError.invalidArgument("QUIC datagrams require iOS 16 or later")
         }
         var streamCont: AsyncStream<CallEvent>.Continuation!
         let stream = AsyncStream<CallEvent>(bufferingPolicy: .bufferingNewest(256)) { streamCont = $0 }
@@ -914,17 +923,26 @@ public final class PiccoloClient: @unchecked Sendable {
             if let err = preflightMediaDatagram(core: core, payloadBytes: nil) {
                 return .dropped(err)
             }
-            let cTracks = tracks.map { $0.toC() }
+            var cTracks = tracks.map { $0.toC() }
+            if cTracks.count > 16 {
+                cTracks.removeSubrange(16...)
+            }
             var cHealth = health.toC()
-            let ok = cTracks.withUnsafeBufferPointer { ptr in
-                qa_signal_send_stats(core.handle, seq, isFinal, ptr.baseAddress, ptr.count, &cHealth)
+            while true {
+                let count = cTracks.count
+                let ok = cTracks.withUnsafeBufferPointer { ptr in
+                    qa_signal_send_stats(core.handle, seq, isFinal, ptr.baseAddress, count, &cHealth)
+                }
+                if ok {
+                    core.drain(engineQueue: engineQueue)
+                    return .accepted
+                }
+                if count == 0 {
+                    let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
+                    return .dropped(.mediaUnavailable(transport: tr))
+                }
+                cTracks.removeLast()
             }
-            guard ok else {
-                let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
-                return .dropped(.mediaUnavailable(transport: tr))
-            }
-            core.drain(engineQueue: engineQueue)
-            return .accepted
         }
     }
 

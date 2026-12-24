@@ -224,7 +224,7 @@ export class PiccoloAudioController {
   private _levels: AudioLevels = { rx: 0, tx: 0 };
   private _stateCache: AudioState | undefined;
   private lastStatsNotifyAt = 0;
-  private statsNotifyTimer?: ReturnType<typeof setTimeout>;
+  private statsNotifyTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mutedParticipants = new Set<string>();
   private readonly ssrcToSession = new Map<number, string>();
   private readonly rxSeqDedup = new Map<string, { maxSeq: number; hi: number; lo: number }>();
@@ -246,8 +246,8 @@ export class PiccoloAudioController {
   private readonly _participantLevels = new Map<string, number>();
   private readonly levelListeners = new Set<(levels: AudioLevels) => void>();
   private readonly frameListeners = new Set<(frame: InboundAudioFrame) => void>();
-  private unsubAudioLevels?: () => void;
-  private unsubParticipantLevel?: () => void;
+  private unsubAudioLevels: (() => void) | undefined;
+  private unsubParticipantLevel: (() => void) | undefined;
   private readonly unsubFrame: () => void;
   private readonly unsubGrants: () => void;
   private readonly unsubClosed: () => void;
@@ -356,6 +356,7 @@ export class PiccoloAudioController {
           }
           if (block.isRecovered) {
             this._packetsRecovered++;
+            this.peer.markSeqRecovered(ssrc, block.seq);
           }
           const marker = !block.isRecovered && frame.packet.marker;
           const rtp = encodeRtpPacket({
@@ -840,7 +841,7 @@ export class PiccoloAudioController {
     if (sid) {
       this.ssrcToSession.set(ssrc, sid);
     }
-    const trackId = frame.route.receiverId || frame.route.trackId || 1;
+    const trackId = frame.route.receiverId || ssrc || frame.route.trackId || 1;
     let st = this.rxTrackStats.get(trackId);
     if (!st) {
       if (this.rxTrackStats.size >= 64) {
@@ -934,7 +935,8 @@ export class PiccoloAudioController {
     });
     this.adapter?.decode(frame);
     this.scheduleStatsNotify();
-    for (const fn of this.frameListeners) fn(frame);
+    const outFrame: InboundAudioFrame = isRecovered ? { ...frame, isRecovered: true } : frame;
+    for (const fn of this.frameListeners) fn(outFrame);
   }
 
   private getOrCreateNackTracker(ssrc: number): NackTracker {
@@ -1085,7 +1087,7 @@ export class PiccoloCall {
   readonly audio: PiccoloAudioController;
 
   private readonly watcherFactory?: (client: PiccoloClient) => NetworkWatcherLike;
-  private watcher?: NetworkWatcherLike;
+  private watcher: NetworkWatcherLike | undefined;
   private _transport: TransportKind | undefined;
   private lastSessionId = "";
   private _stateCache: PiccoloCallState | undefined;

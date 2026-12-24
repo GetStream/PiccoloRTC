@@ -2515,29 +2515,61 @@ impl Client {
                 return Err(e);
             }
         };
-        let attach_deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
-        let res = tokio::select! {
-            r = self
-                .inner
-                .dial_and_attach(&self.inner.cfg.url, true, tok, attach_deadline, None) => r,
-            _ = shutdown.changed() => {
-                guard.armed = false;
-                return Err(SignalError::ClientClosed);
-            }
-        };
-        let (lnk, reader, att, staged, staged_overflow, attach_meta, attempt_gen) = match res {
-            Ok(v) => v,
-            Err(e) => {
-                guard.armed = false;
-                if self.inner.state() == ClientState::Closed {
+        let join_deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
+        let mut backoff = self.inner.cfg.reconnect_backoff;
+        let max_retries = self.inner.cfg.max_retries;
+        let mut attempt = 0usize;
+        let (lnk, reader, att, staged, staged_overflow, attach_meta, attempt_gen) = loop {
+            let res = tokio::select! {
+                r = self
+                    .inner
+                    .dial_and_attach(&self.inner.cfg.url, true, tok.clone(), join_deadline, None) => r,
+                _ = shutdown.changed() => {
+                    guard.armed = false;
                     return Err(SignalError::ClientClosed);
                 }
-                let code = match &e {
-                    SignalError::Closed(c) => *c,
-                    _ => CloseCode::Unavailable,
-                };
-                self.inner.finish_close(code);
-                return Err(e);
+            };
+            match res {
+                Ok(v) => break v,
+                Err(e) => {
+                    if self.inner.state() == ClientState::Closed {
+                        guard.armed = false;
+                        return Err(SignalError::ClientClosed);
+                    }
+                    let retryable = matches!(
+                        &e,
+                        SignalError::Closed(CloseCode::Drain | CloseCode::Unavailable)
+                            | SignalError::Unavailable(_)
+                            | SignalError::Transport(_)
+                            | SignalError::Eof
+                            | SignalError::Timeout
+                            | SignalError::InvalidFrameLength(_)
+                            | SignalError::InvalidVarint
+                    );
+                    let now = tokio::time::Instant::now();
+                    let can_retry = retryable
+                        && (max_retries == 0 || attempt < max_retries)
+                        && now < join_deadline;
+                    if !can_retry {
+                        guard.armed = false;
+                        let code = match &e {
+                            SignalError::Closed(c) => *c,
+                            _ => CloseCode::Unavailable,
+                        };
+                        self.inner.finish_close(code);
+                        return Err(e);
+                    }
+                    let sleep_for = backoff.min(join_deadline.saturating_duration_since(now));
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_for) => {}
+                        _ = shutdown.changed() => {
+                            guard.armed = false;
+                            return Err(SignalError::ClientClosed);
+                        }
+                    }
+                    backoff = backoff.saturating_mul(2).min(self.inner.cfg.max_backoff);
+                    attempt += 1;
+                }
             }
         };
         guard.armed = false;

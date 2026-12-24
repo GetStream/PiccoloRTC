@@ -22,6 +22,7 @@ type callTestServer struct {
 
 	mu         sync.Mutex
 	rtps       [][]byte
+	rtcps      [][]rtcp.Packet
 	stats      []quicmedia.StatsReport
 	ephemerals [][]byte
 }
@@ -74,7 +75,12 @@ func (s callTestServerSink) OnRTP(pkt []byte) {
 	s.srv.mu.Unlock()
 }
 
-func (callTestServerSink) OnRTCP([]rtcp.Packet) {}
+func (s callTestServerSink) OnRTCP(pkts []rtcp.Packet) {
+	cp := append([]rtcp.Packet(nil), pkts...)
+	s.srv.mu.Lock()
+	s.srv.rtcps = append(s.srv.rtcps, cp)
+	s.srv.mu.Unlock()
+}
 
 func (s callTestServerSink) OnStats(snap quicmedia.StatsSnapshot) {
 	s.srv.mu.Lock()
@@ -146,7 +152,7 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 		CallCID:       "default:call-1",
 		Tokens:        staticToken("tok-1"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true, DTX: true},
+		Audio:         CallAudioConfig{Publish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return cliFC, cliMC, nil
 		}),
@@ -838,7 +844,7 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 		CallCID:       "default:red-rtx-go",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true, DTX: true},
+		Audio:         CallAudioConfig{Publish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
 		}),
@@ -1231,4 +1237,131 @@ func TestCallStateStoreZeroAllocHelpers(t *testing.T) {
 	ssrc, pt = store.ResolveTrackPrimary(7, 99)
 	require.Zero(t, ssrc)
 	require.Zero(t, pt)
+}
+
+func TestCallDisableDTXDefaultAndOptOut(t *testing.T) {
+	cDefault := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", Audio: CallAudioConfig{Publish: true}})
+	require.True(t, cDefault.audioTrack(false).Encodings[0].Dtx, "DTX should default to enabled")
+
+	cDisabled := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", Audio: CallAudioConfig{Publish: true, DisableDTX: true}})
+	require.False(t, cDisabled.audioTrack(false).Encodings[0].Dtx, "DisableDTX should disable DTX")
+}
+
+func TestCallStartStatsLoopIgnoredAfterClose(t *testing.T) {
+	c := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		StatsInterval: 10 * time.Millisecond,
+	})
+	c.handleClosed()
+	c.startStatsLoop()
+	c.mu.Lock()
+	started := c.statsStarted
+	c.mu.Unlock()
+	require.False(t, started, "startStatsLoop must not start after handleClosed")
+}
+
+func TestCallBuildStatsReportShedsTrailingTracksToFitMaxStatsFrame(t *testing.T) {
+	c := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", StatsInterval: -1})
+	c.mu.Lock()
+	for i := range quicmedia.MaxStatsTracks {
+		id := uint32(0xffffffff - i)
+		c.rxTracks[id] = &callRxTrack{
+			trackID:       id,
+			sourceEpoch:   0xffffffff,
+			packets:       0x03333334, // *20 = 0x40000010 (8-byte quicvarint)
+			recovered:     0x40000000, // 8-byte quicvarint
+			hasSeq:        true,
+			baseExtSeq:    0,
+			maxExtSeq:     0x7fffffff, // lost = 0x7fffffff - packets (8-byte quicvarint)
+			participantID: uint32(i + 1),
+		}
+	}
+	c.mu.Unlock()
+
+	report := c.buildStatsReport(false)
+	require.Less(t, len(report.Tracks), quicmedia.MaxStatsTracks, "oversized QST1 tracks should be shed")
+	raw, err := quicmedia.AppendStatsReport(nil, report)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(raw), quicmedia.MaxStatsFrame)
+}
+
+func TestCallRxTracksFallbackKeyedByPrimarySSRC(t *testing.T) {
+	c := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", StatsInterval: -1})
+	const (
+		ssrcA uint32 = 0x10100001
+		ssrcB uint32 = 0x20200002
+	)
+	rA := ResolvedMediaRoute{ParticipantID: 1, TrackID: 1, ReceiverID: 0}
+	rB := ResolvedMediaRoute{ParticipantID: 2, TrackID: 1, ReceiverID: 0}
+	c.deliverAudioRTP(rA, makeAudioRTP(ssrcA, 1, 960, false, []byte{1}), ssrcA, 1, 960, quicmedia.DefaultPayloadType, false, false)
+	c.deliverAudioRTP(rB, makeAudioRTP(ssrcB, 1, 960, false, []byte{2}), ssrcB, 1, 960, quicmedia.DefaultPayloadType, false, false)
+
+	report := c.buildStatsReport(false)
+	require.Len(t, report.Tracks, 2, "participants with ReceiverID=0 and TrackID=1 must not collide in rxTracks")
+	require.Equal(t, ssrcA, report.Tracks[0].TrackID)
+	require.Equal(t, ssrcB, report.Tracks[1].TrackID)
+}
+
+func TestCallMutedParticipantSkipsREDNackTracking(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:muted-red-nack",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 30, &piccolopb.CallGrants{CanPublishAudio: true})
+	_ = srv.nextReq(t)
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	const bobSSRC uint32 = 0x55550001
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 30, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "bob", SessionId: "s-bob",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:          piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType:    uint32(quicmedia.DefaultPayloadType),
+					RedPayloadType: uint32(quicmedia.REDPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: bobSSRC}},
+			}}},
+		}},
+	}})
+	require.Eventually(t, func() bool {
+		_, ok := call.Client().ResolveSSRCMedia(bobSSRC, quicmedia.REDPayloadType)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	call.Audio.SetParticipantMuted("s-bob", true)
+
+	var redBuf [quicmedia.MaxRTPDatagram]byte
+	p1, ok := quicmedia.PackREDInto(redBuf[:0], quicmedia.REDPayloadType, quicmedia.DefaultPayloadType, false, 10, 9600, bobSSRC, 9600-960, []byte{1}, []byte{2})
+	require.True(t, ok)
+	call.handleRTP(p1)
+	// Gap (missing 11..13) while s-bob is muted must not track NACKs or send RTCP.
+	p14, ok := quicmedia.PackREDInto(redBuf[:0], quicmedia.REDPayloadType, quicmedia.DefaultPayloadType, false, 14, 13440, bobSSRC, 12480, []byte{3}, []byte{4})
+	require.True(t, ok)
+	call.handleRTP(p14)
+
+	call.mu.Lock()
+	_, tracked := call.nackTrackers[bobSSRC]
+	call.mu.Unlock()
+	require.False(t, tracked, "muted participant must not allocate NACK tracker for RED")
+	require.Never(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtcps) > 0
+	}, 120*time.Millisecond, 10*time.Millisecond, "muted participant must not emit RTCP NACKs for RED")
 }

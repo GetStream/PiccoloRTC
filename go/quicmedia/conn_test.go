@@ -480,6 +480,12 @@ func TestMaxDatagramSize(t *testing.T) {
 	exact[1] = DefaultPayloadType
 	require.True(t, cliConn.SendRTP(exact))
 
+	// SendEphemeral and SendDatagram enforce MaxRTPSize() (MaxDatagramSize()-1 for the 1-byte flow prefix).
+	require.False(t, cliConn.SendEphemeral(make([]byte, 1024)))
+	require.True(t, cliConn.SendEphemeral(make([]byte, 1023)))
+	require.ErrorIs(t, cliConn.SendDatagram(make([]byte, 1024)), ErrTooLong)
+	require.NoError(t, cliConn.SendDatagram(make([]byte, 1023)))
+
 	// Tunnel mode keeps full MaxRTPDatagram.
 	tc := NewTunnelConn(context.Background(), func([]byte) bool { return true })
 	t.Cleanup(tc.Close)
@@ -488,6 +494,10 @@ func TestMaxDatagramSize(t *testing.T) {
 	maxPkt[0] = 0x80
 	maxPkt[1] = DefaultPayloadType
 	require.True(t, tc.SendRTP(maxPkt))
+	require.True(t, tc.SendEphemeral(make([]byte, MaxRTPDatagram)))
+	require.False(t, tc.SendEphemeral(make([]byte, MaxRTPDatagram+1)))
+	require.NoError(t, tc.SendDatagram(make([]byte, MaxRTPDatagram)))
+	require.ErrorIs(t, tc.SendDatagram(make([]byte, MaxRTPDatagram+1)), ErrTooLong)
 }
 
 func TestConnRejectsOversizedRTCPAndRateLimits(t *testing.T) {

@@ -43,6 +43,11 @@ data class PiccoloConfig(
     val red: Boolean = true,
     val rtx: Boolean = true,
     val unifiedSessionId: String = "",
+    /**
+     * Allow `Migrate` to target a different host than [url] (default `false`, enforcing the
+     * same-host trust boundary). Plaintext `ws://` downgrades remain blocked regardless.
+     */
+    val allowCrossHostMigrate: Boolean = false,
 )
 
 /** Resolved inbound RTP/RTX track binding and codec classification. */
@@ -386,6 +391,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         bitrate = config.bitrate,
         red = config.red,
         rtx = config.rtx,
+        allowCrossHostMigrate = config.allowCrossHostMigrate,
     )
 
     @Volatile private var activeMediaCapable: Boolean = false
@@ -832,6 +838,18 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     fun setMuted(muted: Boolean) {
         val h = handle
         if (h != 0L) NativeBridge.nativeSetMuted(h, muted)
+    }
+
+    /**
+     * Locally mute or unmute a remote participant by [sessionId].
+     * Drops inbound RTP packets and clears decoder state natively, surviving migration and
+     * independent of `Subscribe` / `AutoSubscribePolicy`.
+     */
+    fun setParticipantMuted(sessionId: String, muted: Boolean) {
+        val h = handle
+        if (h != 0L && sessionId.isNotEmpty()) {
+            NativeBridge.nativeSetParticipantMuted(h, sessionId, muted)
+        }
     }
 
     override fun pushCapture(pcm: FloatArray, n: Int): Int {

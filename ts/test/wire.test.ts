@@ -250,9 +250,10 @@ describe("wire framing", () => {
         closed,
         new Promise((_, reject) => setTimeout(() => reject(new Error("expected link close")), 2_000)),
       ]);
-      assert.ok(closeErr instanceof PiccoloError);
-      assert.equal(closeErr.code, "protocol");
-      assert.match(closeErr.message, /rate limit/i);
+      const finalErr = closeErr as unknown;
+      assert.ok(finalErr instanceof PiccoloError);
+      assert.equal(finalErr.code, "protocol");
+      assert.match(finalErr.message, /rate limit/i);
     } finally {
       serverSock?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));

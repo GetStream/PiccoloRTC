@@ -23,3 +23,7 @@ android/.gradle/
 android/**/build/
 android/local.properties
 *.xcuserdata/
+
+# TypeScript build output & deps
+ts/dist/
+ts/node_modules/

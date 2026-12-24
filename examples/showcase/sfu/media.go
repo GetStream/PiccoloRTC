@@ -46,17 +46,33 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 		return
 	}
 	var trackID uint32
-	isOpus := pt == quicmedia.DefaultPayloadType || pt == 111
+	isRTX := false
+	isRED := pt == quicmedia.REDPayloadType
+	isOpus := pt == quicmedia.DefaultPayloadType || pt == 111 || isRED
 	for _, tr := range s.sess.tracks {
 		if tr == nil {
 			continue
 		}
 		for _, l := range tr.Layers {
-			if l != nil && l.Ssrc == srcSSRC {
+			if l == nil {
+				continue
+			}
+			if l.RtxSsrc != 0 && l.RtxSsrc == srcSSRC {
+				trackID = tr.TrackId
+				isRTX = true
+				break
+			}
+			if l.Ssrc == srcSSRC {
 				trackID = tr.TrackId
 				for _, enc := range tr.Encodings {
-					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS && uint8(enc.PayloadType) == pt {
-						isOpus = true
+					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS {
+						if uint8(enc.PayloadType) == pt {
+							isOpus = true
+						}
+						if enc.RedPayloadType != 0 && uint8(enc.RedPayloadType) == pt {
+							isRED = true
+							isOpus = true
+						}
 					}
 				}
 				break
@@ -70,6 +86,12 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 		for _, tr := range s.sess.tracks {
 			if tr != nil && tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
 				trackID = tr.TrackId
+				for _, enc := range tr.Encodings {
+					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS && enc.RedPayloadType != 0 && uint8(enc.RedPayloadType) == pt {
+						isRED = true
+						isOpus = true
+					}
+				}
 				break
 			}
 		}
@@ -83,11 +105,18 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 			}
 			for _, it := range peer.inbound {
 				if it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused {
+					dstSSRC := it.Ssrc
+					if isRTX {
+						if it.RtxSsrc == 0 {
+							break
+						}
+						dstSSRC = it.RtxSsrc
+					}
 					if peer.conn != nil && peer.conn.mc != nil {
-						targets = append(targets, fwd{peer.conn.mc, peer, it.Ssrc})
+						targets = append(targets, fwd{peer.conn.mc, peer, dstSSRC})
 					}
 					if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
-						targets = append(targets, fwd{peer.drainingConn.mc, peer, it.Ssrc})
+						targets = append(targets, fwd{peer.drainingConn.mc, peer, dstSSRC})
 					}
 					break
 				}
@@ -96,7 +125,7 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 	}
 	h.mu.Unlock()
 
-	if trackID != 0 {
+	if trackID != 0 && !isRTX {
 		seq := binary.BigEndian.Uint16(pkt[2:4])
 		s.sess.dedupMu.Lock()
 		if s.sess.uplinkDedup == nil {
@@ -116,9 +145,17 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 	}
 	s.sess.txPackets.Add(1)
 	s.sess.txBytes.Add(uint64(len(pkt)))
-	s.sess.updateUplinkJitter(binary.BigEndian.Uint32(pkt[4:8]), time.Now().UnixNano())
-	if isOpus {
-		s.sess.updateOpusLevel(payload)
+	if !isRTX {
+		s.sess.updateUplinkJitter(binary.BigEndian.Uint32(pkt[4:8]), time.Now().UnixNano())
+		if isOpus {
+			meterPayload := payload
+			if isRED {
+				meterPayload = quicmedia.REDPrimaryPayload(payload)
+			}
+			if len(meterPayload) > 0 {
+				s.sess.updateOpusLevel(meterPayload)
+			}
+		}
 	}
 	var scratch [quicmedia.MaxRTPDatagram]byte
 	for _, t := range targets {
@@ -164,7 +201,105 @@ func (s *Session) currentUplinkJitterMs() float64 {
 	return math.Round(j*10) / 10
 }
 
-func (s *sessionMediaSink) OnRTCP([]rtcp.Packet) {}
+func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
+	if len(pkts) == 0 {
+		return
+	}
+	type nackFwd struct {
+		mc   *quicmedia.Conn
+		nack rtcp.TransportLayerNack
+	}
+	var fwds []nackFwd
+	h := s.hub
+	h.mu.Lock()
+	active := !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID
+	draining := !s.sess.closed && s.sess.drainingConn != nil && s.sess.drainingConn.id == s.connID
+	if !active && !draining {
+		h.mu.Unlock()
+		return
+	}
+	for _, p := range pkts {
+		nack, ok := p.(*rtcp.TransportLayerNack)
+		if !ok || nack == nil || nack.MediaSSRC == 0 {
+			continue
+		}
+		var pub *Session
+		var pubSSRC uint32
+		// 1. Check subscriber inbound mapping (it.Ssrc -> publisher primary l.Ssrc).
+		for _, it := range s.sess.inbound {
+			if it == nil || it.Ssrc != nack.MediaSSRC {
+				continue
+			}
+			for _, peer := range h.sessions {
+				if peer.closed || peer.sessionID == s.sess.sessionID || peer.participantID != it.ParticipantId {
+					continue
+				}
+				for _, tr := range peer.tracks {
+					if tr == nil || tr.TrackId != it.TrackId {
+						continue
+					}
+					for _, l := range tr.Layers {
+						if l != nil && l.Ssrc != 0 {
+							pub, pubSSRC = peer, l.Ssrc
+							break
+						}
+					}
+					if pub != nil {
+						break
+					}
+				}
+				if pub != nil {
+					break
+				}
+			}
+			if pub != nil {
+				break
+			}
+		}
+		// 2. Fallback: direct publisher primary l.Ssrc match.
+		if pub == nil {
+			for _, peer := range h.sessions {
+				if peer.closed || peer.sessionID == s.sess.sessionID {
+					continue
+				}
+				for _, tr := range peer.tracks {
+					if tr == nil {
+						continue
+					}
+					for _, l := range tr.Layers {
+						if l != nil && l.Ssrc == nack.MediaSSRC {
+							pub, pubSSRC = peer, l.Ssrc
+							break
+						}
+					}
+					if pub != nil {
+						break
+					}
+				}
+				if pub != nil {
+					break
+				}
+			}
+		}
+		if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
+			fwd := *nack
+			fwd.MediaSSRC = pubSSRC
+			fwd.Nacks = append([]rtcp.NackPair(nil), nack.Nacks...)
+			fwds = append(fwds, nackFwd{mc: pub.conn.mc, nack: fwd})
+		}
+	}
+	h.mu.Unlock()
+
+	for i := range fwds {
+		raw, err := rtcp.Marshal([]rtcp.Packet{
+			&rtcp.ReceiverReport{SSRC: fwds[i].nack.SenderSSRC},
+			&fwds[i].nack,
+		})
+		if err == nil && len(raw) <= quicmedia.MaxRTPDatagram {
+			fwds[i].mc.SendRTCP(raw)
+		}
+	}
+}
 
 func (s *sessionMediaSink) OnStats(snap quicmedia.StatsSnapshot) {
 	tracks := make([]QST1TrackSnapshot, len(snap.Report.Tracks))

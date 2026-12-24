@@ -35,8 +35,22 @@ abstract class CargoNdk : DefaultTask() {
             ?: File(sdk, "ndk").listFiles()?.filter { it.isDirectory }?.maxByOrNull { it.name }?.path
             ?: throw GradleException("no NDK: set ANDROID_NDK_HOME (see README.md)")
         val out = outDir.get().asFile
-        out.deleteRecursively()
-        val args = mutableListOf("$cargoHome/bin/cargo", "ndk", "--platform", minSdk.get().toString(), "-o", out.path)
+        val targetAbis = abis.get().toSet()
+        if (out.isDirectory) {
+            out.listFiles()?.forEach { entry ->
+                if (entry.name !in targetAbis) {
+                    entry.deleteRecursively()
+                }
+            }
+        }
+        val pathEnv = System.getenv("PATH").orEmpty()
+        val cargoBin = pathEnv.split(File.pathSeparator)
+            .filter { it.isNotEmpty() }
+            .map { File(it, "cargo") }
+            .firstOrNull { it.canExecute() }
+            ?.path
+            ?: "$cargoHome/bin/cargo"
+        val args = mutableListOf(cargoBin, "ndk", "--platform", minSdk.get().toString(), "-o", out.path)
         abis.get().forEach { args += listOf("-t", it) }
         args += listOf("build", "--profile", "android", "-p", "media-android")
         val page = "-C link-arg=-Wl,-z,max-page-size=16384"
@@ -46,7 +60,7 @@ abstract class CargoNdk : DefaultTask() {
             environment("CARGO_HOME", cargoHome)
             environment("RUSTUP_HOME", rustupHome)
             environment("ANDROID_NDK_HOME", ndk)
-            environment("PATH", "$cargoHome/bin:" + System.getenv("PATH"))
+            environment("PATH", "$cargoHome/bin:" + pathEnv)
             environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", page)
             environment("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS", page)
             environment("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS", page)
@@ -60,7 +74,23 @@ val cargoNdk = tasks.register<CargoNdk>("cargoNdk") {
     minSdk.set(26)
     repoRoot.set(repoRootDir)
     outDir.set(layout.buildDirectory.dir("rustJniLibs"))
-    outputs.upToDateWhen { false }
+    val rustCrates = listOf(
+        "crates/media-android",
+        "crates/media-signal",
+        "crates/media-base",
+        "crates/media-rtp",
+        "crates/media-protocol",
+        "crates/media-codec-opus",
+    )
+    inputs.files(
+        rustCrates.map { crateDir ->
+            fileTree(repoRootDir.dir(crateDir)) {
+                exclude("**/target/**")
+            }
+        },
+        repoRootDir.file("Cargo.toml"),
+        repoRootDir.file("Cargo.lock"),
+    )
 }
 
 android {

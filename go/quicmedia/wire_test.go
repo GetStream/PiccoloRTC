@@ -554,3 +554,27 @@ func BenchmarkAppendNACKCompound(b *testing.B) {
 		}
 	}
 }
+
+func TestPackREDMultiIntoCapRejectsZeroRedundancy(t *testing.T) {
+	var buf [MaxRTPDatagram]byte
+	// No previous blocks -> must return (nil, false), never a 0-redundancy RED packet.
+	pkt, ok := PackREDMultiIntoCap(buf[:0], REDPayloadType, DefaultPayloadType, false, 1, 960, 0x1, nil, []byte{0xaa, 0xbb}, MaxRTPDatagram)
+	require.False(t, ok)
+	require.Nil(t, pkt)
+
+	// All previous blocks invalid (empty / 14-bit offset overflow / >1023 bytes).
+	pkt, ok = PackREDMultiIntoCap(buf[:0], REDPayloadType, DefaultPayloadType, false, 2, 20000, 0x1, []REDBlock{
+		{TS: 20000 - 16384, Payload: []byte{0x01}},
+		{TS: 20000 - 960, Payload: nil},
+		{TS: 20000 - 480, Payload: make([]byte, 1024)},
+	}, []byte{0xaa, 0xbb}, MaxRTPDatagram)
+	require.False(t, ok)
+	require.Nil(t, pkt)
+
+	// Valid block that does not fit within maxBytes -> sheds to 0 and returns (nil, false).
+	pkt, ok = PackREDMultiIntoCap(buf[:0], REDPayloadType, DefaultPayloadType, false, 3, 2000, 0x1, []REDBlock{
+		{TS: 2000 - 960, Payload: []byte{0x01, 0x02, 0x03, 0x04}},
+	}, []byte{0xaa, 0xbb}, MinRTP+5+2)
+	require.False(t, ok)
+	require.Nil(t, pkt)
+}

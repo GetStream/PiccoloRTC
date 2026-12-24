@@ -104,6 +104,8 @@ impl ClientInner {
             if !policy(&target) {
                 return;
             }
+        } else if !same_host(&self.cfg.url, &target) {
+            return;
         }
         if std::time::Instant::now() >= abs_deadline_std {
             return;
@@ -111,9 +113,7 @@ impl ClientInner {
         let Some(rt_handle) = rt_handle else {
             return;
         };
-        // Use the configured entrypoint as the consistent trust anchor (never active_url).
-        let allow_fresh_on_unauth =
-            self.cfg.migrate_policy.is_some() || same_host(&self.cfg.url, &target);
+        let allow_fresh_on_unauth = true;
 
         let (handover_id, prev_task, cancel_rx) = {
             let mut st = lock_mu(&self.mu);

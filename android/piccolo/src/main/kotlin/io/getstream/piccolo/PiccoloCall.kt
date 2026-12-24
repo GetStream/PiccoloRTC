@@ -234,7 +234,17 @@ class DeviceAudioDriver @JvmOverloads constructor(
     override fun setOutputDevice(id: String?) = deviceAudio.setOutputDevice(id)
     override fun setProcessor(processor: ((FloatArray, Int) -> Unit)?) {
         deviceAudio.tap = processor?.let { fn ->
-            AudioTap { render, pcm, n -> if (!render) fn(pcm, n) }
+            AudioTap { render, pcm, n ->
+                if (!render) {
+                    if (n == pcm.size) {
+                        fn(pcm, DeviceAudio.RATE)
+                    } else if (n > 0) {
+                        val slice = pcm.copyOf(n)
+                        fn(slice, DeviceAudio.RATE)
+                        System.arraycopy(slice, 0, pcm, 0, n)
+                    }
+                }
+            }
         }
     }
     override fun start(): Boolean = deviceAudio.start()
@@ -267,6 +277,7 @@ data class PiccoloCallConfig(
     val watchNetwork: Boolean = true,
     val autoSubscribe: AutoSubscribePolicy = AutoSubscribePolicy.All,
     val audio: PiccoloAudioConfig = PiccoloAudioConfig(),
+    val allowCrossHostMigrate: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean =
         this === other || (
@@ -279,7 +290,8 @@ data class PiccoloCallConfig(
                 unifiedSessionId == other.unifiedSessionId &&
                 watchNetwork == other.watchNetwork &&
                 autoSubscribe == other.autoSubscribe &&
-                audio == other.audio
+                audio == other.audio &&
+                allowCrossHostMigrate == other.allowCrossHostMigrate
             )
 
     override fun hashCode(): Int {
@@ -292,6 +304,7 @@ data class PiccoloCallConfig(
         r = 31 * r + watchNetwork.hashCode()
         r = 31 * r + autoSubscribe.hashCode()
         r = 31 * r + audio.hashCode()
+        r = 31 * r + allowCrossHostMigrate.hashCode()
         return r
     }
 }
@@ -401,6 +414,7 @@ class PiccoloAudioController internal constructor(
 
     fun setParticipantMuted(sessionId: String, muted: Boolean) {
         val changed = if (muted) mutedParticipants.add(sessionId) else mutedParticipants.remove(sessionId)
+        client.setParticipantMuted(sessionId, muted)
         if (changed) {
             onParticipantMuteChanged?.invoke()
             onStateChange?.invoke()
@@ -475,6 +489,7 @@ class PiccoloCall @JvmOverloads constructor(
             red = config.audio.red,
             rtx = config.audio.rtx,
             unifiedSessionId = config.unifiedSessionId,
+            allowCrossHostMigrate = config.allowCrossHostMigrate,
         ),
     )
 

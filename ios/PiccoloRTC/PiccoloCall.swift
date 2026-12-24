@@ -604,8 +604,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func ensureStartedAndPublished() async {
-        let (epoch, running, captureRunning, ssrc, rtxSSRC, muted, allowed) = withLock {
-            (_lifecycleEpoch, _isRunning, _captureRunning, _localSSRC, _localRTXSSRC, _isMuted, _canPublish)
+        let (epoch, running, captureRunning, ssrc, rtxSSRC) = withLock {
+            (_lifecycleEpoch, _isRunning, _captureRunning, _localSSRC, _localRTXSSRC)
         }
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
         if !running || !captureRunning {
@@ -644,18 +644,24 @@ public final class PiccoloAudioController: @unchecked Sendable {
                     payloadType: config.payloadType,
                     captureEnabled: true
                 ) { _ = cli.sendRTP($0) }
-                let stale = withLock { () -> Bool in
-                    if _lifecycleEpoch != epoch { return true }
+                let (stale, currentMuted, currentAllowed) = withLock { () -> (Bool, Bool, Bool) in
+                    if _lifecycleEpoch != epoch { return (true, true, false) }
                     _isRunning = true
                     _captureRunning = true
-                    return false
+                    return (false, _isMuted, _canPublish)
                 }
                 if stale {
                     adapter.stop()
                     return
                 }
-                adapter.setMuted(muted || !allowed)
+                adapter.setMuted(currentMuted || !currentAllowed)
             } catch {
+                withLock {
+                    if _lifecycleEpoch == epoch {
+                        _isRunning = false
+                        _captureRunning = false
+                    }
+                }
                 onError(.audioStartFailed(error.localizedDescription))
                 return
             }
@@ -825,11 +831,11 @@ public final class PiccoloCall: @unchecked Sendable {
         self.config = config
         (audio as? DefaultAudioAdapter)?.engine.managesAudioSession = config.audio.managesAudioSession
 
-        let (events, cont) = AsyncStream<CallEvent>.makeStream()
+        let (events, cont) = AsyncStream<CallEvent>.makeStream(bufferingPolicy: .bufferingNewest(256))
         self.events = events
         self.continuation = cont
 
-        let (states, stateCont) = AsyncStream<PiccoloCallState>.makeStream()
+        let (states, stateCont) = AsyncStream<PiccoloCallState>.makeStream(bufferingPolicy: .bufferingNewest(32))
         self.states = states
         self.stateContinuation = stateCont
 
@@ -1216,12 +1222,16 @@ public final class PiccoloCall: @unchecked Sendable {
         }
     }
 
-    private func startStatsLoop() {
-        guard let interval = config.statsInterval, interval > 0 else {
+    static func statsSleepNanoseconds(for interval: TimeInterval?) -> UInt64? {
+        guard let interval, interval.isFinite, interval > 0 else { return nil }
+        return max(10_000_000, UInt64(min(interval, 3600) * 1_000_000_000))
+    }
+
+    func startStatsLoop() {
+        guard let sleepNs = Self.statsSleepNanoseconds(for: config.statsInterval) else {
             cancelStatsTask()
             return
         }
-        let sleepNs = UInt64(min(interval, Double(UInt64.max / 1_000_000_000)) * 1_000_000_000)
         let prev = withLock { () -> Task<Void, Never>? in
             let t = statsTask
             statsTask = nil
@@ -1229,7 +1239,8 @@ public final class PiccoloCall: @unchecked Sendable {
             statsTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: sleepNs)
-                    guard !Task.isCancelled, let self, self.client.state == .attached else { continue }
+                    guard !Task.isCancelled, let self else { break }
+                    guard self.client.state == .attached else { continue }
                     let seq = self.withLock { () -> UInt64 in
                         self._qst1Seq &+= 1
                         return self._qst1Seq

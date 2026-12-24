@@ -59,32 +59,23 @@ func TestRound3CrossHostJWTBypassBlockedAfterSourceDrop(t *testing.T) {
 	sendMockEv(t, sA, &testSfuEvent{
 		Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
 	})
-	reqB := readMockReq(t, sB)
-	require.NotNil(t, reqB.GetAttach().GetResume())
-	// Kill source A so runMigrate falls through to attachWithRetry on evil-b.
+	require.Never(t, func() bool {
+		return bDials.Load() > 0 || tokCalls.Load() > 1
+	}, 150*time.Millisecond, 10*time.Millisecond, "cross-host evil-b must not be dialed without AllowMigrate")
+	// Drop source A; reconnect must go straight back to entry.example, never evil-b.
 	_ = cA.Close()
 	_ = sA.Close()
-	require.Eventually(t, func() bool {
-		cli.mu.Lock()
-		defer cli.mu.Unlock()
-		return cli.sourceDead
-	}, time.Second, 5*time.Millisecond)
-	sendMockEv(t, sB, &testSfuEvent{
-		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
-	})
-
-	// evil-b MUST NOT receive a fresh JWT; client routes the denied refresh directly
-	// to entry.example, where fallback Join obtains jwt-2 and reattaches.
 	reqEntry := readMockReq(t, sEntry)
-	require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken(), "fallback Join must go to entry.example")
+	require.Equal(t, []byte("r1"), reqEntry.GetAttach().GetResume().GetToken(), "reconnect must go to entry.example")
 	sendMockEv(t, sEntry, &testSfuEvent{
-		Attached: &piccolopb.Attached{SessionId: "s2", ResumeToken: []byte("re"), Epoch: 1},
+		Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("re"), Epoch: 1},
 	})
 	require.Eventually(t, func() bool {
 		return cli.State() == StateAttached
 	}, 2*time.Second, 5*time.Millisecond)
-	require.Equal(t, int32(1), bDials.Load(), "cross-host evil-b must not be redialed after UNAUTHORIZED")
-	require.Equal(t, int32(2), tokCalls.Load(), "only entry (initial + fallback) should obtain JWTs")
+	require.Equal(t, int32(0), bDials.Load(), "cross-host evil-b must never be dialed without AllowMigrate")
+	require.Equal(t, int32(1), tokCalls.Load(), "only initial entry join should obtain a JWT")
+	_ = sB
 }
 
 func TestRound3SameSessionSourceReplacedPreservesHandover(t *testing.T) {
@@ -311,9 +302,10 @@ func TestRound3StagedEpochSnapshotAndPersistRemapAndStateInvariants(t *testing.T
 	c2, s2p := newPipePair()
 	var idx atomic.Int32
 	cli := NewClient(ClientConfig{
-		URL:      "wss://sfu-a.example/signal/v2",
-		Tokens:   staticToken("jwt"),
-		Listener: NopListener{},
+		URL:          "wss://sfu-a.example/signal/v2",
+		Tokens:       staticToken("jwt"),
+		Listener:     NopListener{},
+		AllowMigrate: func(string) bool { return true },
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			if idx.Add(1) == 1 {
 				return c1, nil, nil

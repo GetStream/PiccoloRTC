@@ -145,12 +145,12 @@ func sameTargetHost(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	hpA, _, _, _, errA := parseConnectorTarget(a, "/signal/v2")
-	hpB, _, _, _, errB := parseConnectorTarget(b, "/signal/v2")
+	_, hostA, _, _, errA := parseConnectorTarget(a, "/signal/v2")
+	_, hostB, _, _, errB := parseConnectorTarget(b, "/signal/v2")
 	if errA != nil || errB != nil {
 		return strings.EqualFold(a, b)
 	}
-	return strings.EqualFold(hpA, hpB)
+	return strings.EqualFold(hostA, hostB)
 }
 
 // Connect attempts QUIC, then TLS/TCP, then WSS fallback against target (host:port or ws/wss URL).
@@ -352,10 +352,14 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, super
 	c.mu.Unlock()
 
 	// Evaluate AllowMigrate outside c.mu so policy callbacks can inspect Client state or call Leave.
-	if allowPolicy != nil && !allowPolicy(target) {
+	if allowPolicy != nil {
+		if !allowPolicy(target) {
+			return
+		}
+	} else if !sameTargetHost(c.cfg.URL, target) {
 		return
 	}
-	allowUnauthFresh := allowPolicy != nil || sameTargetHost(c.cfg.URL, target)
+	allowUnauthFresh := true
 
 	c.mu.Lock()
 	if c.lnk != oldLnk || c.state == StateClosed || c.activeURL != activeURL {
@@ -837,6 +841,7 @@ func (c *Client) attachWithRetry(
 		if c.state == StateReconnecting {
 			c.transitionLocked(StateConnecting)
 		}
+		initialJoin := len(resumeTok) == 0 && needFresh && c.sessionID == ""
 		c.mu.Unlock()
 		c.flushTransitions()
 		if c.isClosedOrLostOwnership(ownerAttempt) {
@@ -863,7 +868,7 @@ func (c *Client) attachWithRetry(
 			return nil
 		}
 		lastErr = err
-		if code, action := closeCodeAndAction(err); action == CloseTerminal {
+		if code, action := closeCodeAndAction(err); action == CloseTerminal || (initialJoin && code == piccolopb.CloseCode_CLOSE_CODE_CALL_FULL) {
 			return closeErr{code: code}
 		} else if action == CloseRefreshToken {
 			refreshCode = code

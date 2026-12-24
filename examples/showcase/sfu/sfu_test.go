@@ -904,3 +904,227 @@ func TestDropEndpointCutsTransportAndClientResumesSession(t *testing.T) {
 		return peer.rtpCount.Load() >= before+3
 	})
 }
+
+func TestShowcaseSFUMediaREDMeteringRTXAndNACKRouting(t *testing.T) {
+	newTunnel := func(t *testing.T) (*quicmedia.Conn, *[][]byte, *sync.Mutex) {
+		t.Helper()
+		var mu sync.Mutex
+		var frames [][]byte
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		mc := quicmedia.NewTunnelConn(ctx, func(frame []byte) bool {
+			mu.Lock()
+			frames = append(frames, append([]byte(nil), frame...))
+			mu.Unlock()
+			return true
+		})
+		t.Cleanup(mc.Close)
+		return mc, &frames, &mu
+	}
+
+	hub := &Hub{
+		sessions: make(map[string]*Session),
+	}
+	pubMC, pubFrames, pubMu := newTunnel(t)
+	sub1MC, sub1Frames, sub1Mu := newTunnel(t)
+	sub2MC, sub2Frames, sub2Mu := newTunnel(t)
+
+	const (
+		pubPrimarySSRC uint32 = 0x11110001
+		pubRTXSSRC     uint32 = 0x11110002
+		sub1InSSRC     uint32 = 0x22220001
+		sub1InRTXSSRC  uint32 = 0x22220002
+		sub2InSSRC     uint32 = 0x33330001
+	)
+
+	pub := &Session{
+		sessionID:     "pub",
+		participantID: 1,
+		conn:          &activeConn{id: 1, mc: pubMC},
+		tracks: []*piccolopb.Track{{
+			TrackId:   1,
+			TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+			Encodings: []*piccolopb.Encoding{{
+				Codec:          piccolopb.CodecId_CODEC_ID_OPUS,
+				PayloadType:    quicmedia.DefaultPayloadType,
+				RedPayloadType: quicmedia.REDPayloadType,
+				RtxPayloadType: quicmedia.RTXPayloadType,
+			}},
+			Layers: []*piccolopb.Layer{{Ssrc: pubPrimarySSRC, RtxSsrc: pubRTXSSRC}},
+		}},
+		inbound: make(map[uint32]*piccolopb.InboundTrack),
+	}
+	sub1 := &Session{
+		sessionID:     "sub1",
+		participantID: 2,
+		conn:          &activeConn{id: 2, mc: sub1MC},
+		inbound: map[uint32]*piccolopb.InboundTrack{
+			1: {ReceiverId: 1, ParticipantId: 1, TrackId: 1, Ssrc: sub1InSSRC, RtxSsrc: sub1InRTXSSRC},
+		},
+	}
+	sub2 := &Session{
+		sessionID:     "sub2",
+		participantID: 3,
+		conn:          &activeConn{id: 3, mc: sub2MC},
+		inbound: map[uint32]*piccolopb.InboundTrack{
+			1: {ReceiverId: 1, ParticipantId: 1, TrackId: 1, Ssrc: sub2InSSRC, RtxSsrc: 0},
+		},
+	}
+	hub.sessions[pub.sessionID] = pub
+	hub.sessions[sub1.sessionID] = sub1
+	hub.sessions[sub2.sessionID] = sub2
+
+	pubSink := &sessionMediaSink{hub: hub, sess: pub, connID: 1}
+	sub1Sink := &sessionMediaSink{hub: hub, sess: sub1, connID: 2}
+	sub2Sink := &sessionMediaSink{hub: hub, sess: sub2, connID: 3}
+
+	// 1. RED level metering: encode a loud sine wave into Opus and wrap in RFC 2198 RED.
+	enc, err := gopus.NewEncoder(gopus.EncoderConfig{SampleRate: audioSampleRate, Channels: audioChannels, Application: gopus.ApplicationAudio})
+	if err != nil {
+		t.Fatalf("gopus.NewEncoder: %v", err)
+	}
+	pcm := make([]float32, audioFrameSamples)
+	for i := range pcm {
+		pcm[i] = float32(0.5 * math.Sin(2*math.Pi*440*float64(i)/audioSampleRate))
+	}
+	opusBuf := make([]byte, 512)
+	opusN, err := enc.Encode(pcm, opusBuf)
+	if err != nil || opusN == 0 {
+		t.Fatalf("enc.Encode failed: n=%d err=%v", opusN, err)
+	}
+	opusFrame := opusBuf[:opusN]
+
+	var redBuf [quicmedia.MaxRTPDatagram]byte
+	redPkt, ok := quicmedia.PackREDInto(
+		redBuf[:0],
+		quicmedia.REDPayloadType,
+		quicmedia.DefaultPayloadType,
+		false,
+		10,
+		9600,
+		pubPrimarySSRC,
+		9600-960,
+		opusFrame,
+		opusFrame,
+	)
+	if !ok {
+		t.Fatal("PackREDInto failed")
+	}
+	pubSink.OnRTP(redPkt)
+
+	if lvl := pub.audioLevel.Load(); lvl == 0 {
+		t.Fatalf("expected non-zero audio level after RED packet, got %d", lvl)
+	}
+	if pub.lastAudioNs.Load() == 0 {
+		t.Fatal("expected lastAudioNs to be updated after RED packet")
+	}
+
+	// 2. RTX forwarding without corrupting primary uplinkDedup.
+	var rtxBuf [quicmedia.MaxRTPDatagram]byte
+	rtxPkt, ok := quicmedia.PackRTXInto(rtxBuf[:0], quicmedia.RTXPayloadType, false, 10, 9600, pubRTXSSRC, 9, opusFrame)
+	if !ok {
+		t.Fatal("PackRTXInto failed")
+	}
+	pubSink.OnRTP(rtxPkt)
+
+	sub1Mu.Lock()
+	if len(*sub1Frames) != 2 {
+		sub1Mu.Unlock()
+		t.Fatalf("expected sub1 to receive primary RED + RTX (2 frames), got %d", len(*sub1Frames))
+	}
+	rtxOut := (*sub1Frames)[1]
+	sub1Mu.Unlock()
+	if rtxOut[0] != quicmedia.FlowRTP {
+		t.Fatalf("expected FlowRTP prefix on RTX, got %d", rtxOut[0])
+	}
+	gotSSRC := uint32(rtxOut[9])<<24 | uint32(rtxOut[10])<<16 | uint32(rtxOut[11])<<8 | uint32(rtxOut[12])
+	if gotSSRC != sub1InRTXSSRC {
+		t.Fatalf("expected sub1 RTX SSRC 0x%x, got 0x%x", sub1InRTXSSRC, gotSSRC)
+	}
+
+	// sub2 has RtxSsrc=0 so it must only receive the primary RED packet, not RTX.
+	sub2Mu.Lock()
+	if len(*sub2Frames) != 1 {
+		sub2Mu.Unlock()
+		t.Fatalf("expected sub2 (RtxSsrc=0) to receive only primary (1 frame), got %d", len(*sub2Frames))
+	}
+	sub2Mu.Unlock()
+
+	// Duplicate primary seq=10 must still be deduped; fresh primary seq=11 must pass.
+	beforeDup := hub.uplinkDupsDeduped.Load()
+	pubSink.OnRTP(redPkt)
+	if hub.uplinkDupsDeduped.Load() != beforeDup+1 {
+		t.Fatal("expected duplicate primary seq=10 to be deduped")
+	}
+	red11, ok := quicmedia.PackREDInto(
+		redBuf[:0],
+		quicmedia.REDPayloadType,
+		quicmedia.DefaultPayloadType,
+		false,
+		11,
+		10560,
+		pubPrimarySSRC,
+		9600,
+		opusFrame,
+		opusFrame,
+	)
+	if !ok {
+		t.Fatal("PackREDInto seq=11 failed")
+	}
+	pubSink.OnRTP(red11)
+	sub2Mu.Lock()
+	if len(*sub2Frames) != 2 {
+		sub2Mu.Unlock()
+		t.Fatalf("expected primary seq=11 to be forwarded to sub2 (2 frames), got %d", len(*sub2Frames))
+	}
+	sub2Mu.Unlock()
+
+	// 3a. NACK routing via subscriber inbound mapping (sub1InSSRC -> pubPrimarySSRC).
+	sub1Sink.OnRTCP([]rtcp.Packet{
+		&rtcp.TransportLayerNack{
+			SenderSSRC: 0xaaaa0001,
+			MediaSSRC:  sub1InSSRC,
+			Nacks:      []rtcp.NackPair{{PacketID: 9}},
+		},
+	})
+	// 3b. NACK routing via direct publisher primary SSRC match.
+	sub2Sink.OnRTCP([]rtcp.Packet{
+		&rtcp.TransportLayerNack{
+			SenderSSRC: 0xbbbb0001,
+			MediaSSRC:  pubPrimarySSRC,
+			Nacks:      []rtcp.NackPair{{PacketID: 10}},
+		},
+	})
+
+	pubMu.Lock()
+	gotPub := append([][]byte(nil), (*pubFrames)...)
+	pubMu.Unlock()
+	if len(gotPub) != 2 {
+		t.Fatalf("expected 2 forwarded RTCP NACK frames on publisher, got %d", len(gotPub))
+	}
+	for i, want := range []struct {
+		sender uint32
+		pid    uint16
+	}{
+		{0xaaaa0001, 9},
+		{0xbbbb0001, 10},
+	} {
+		if gotPub[i][0] != quicmedia.FlowRTCP {
+			t.Fatalf("frame %d expected FlowRTCP, got %d", i, gotPub[i][0])
+		}
+		pkts, err := quicmedia.ParseCompound(gotPub[i][1:])
+		if err != nil {
+			t.Fatalf("frame %d ParseCompound: %v", i, err)
+		}
+		if len(pkts) != 2 {
+			t.Fatalf("frame %d expected RR+NACK compound (2 pkts), got %d", i, len(pkts))
+		}
+		nack, ok := pkts[1].(*rtcp.TransportLayerNack)
+		if !ok {
+			t.Fatalf("frame %d expected TransportLayerNack, got %T", i, pkts[1])
+		}
+		if nack.MediaSSRC != pubPrimarySSRC || nack.SenderSSRC != want.sender || len(nack.Nacks) != 1 || nack.Nacks[0].PacketID != want.pid {
+			t.Fatalf("frame %d unexpected NACK: %+v", i, nack)
+		}
+	}
+}

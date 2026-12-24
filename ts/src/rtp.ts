@@ -287,12 +287,12 @@ export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null
   let chosen = opts.prev.slice(start);
   let total = 0;
   while (true) {
+    if (chosen.length === 0) return null;
     const hdrLen = 4 * chosen.length + 1;
     let dataLen = 0;
     for (const b of chosen) dataLen += b.payload.length;
     total = MIN_RTP_HEADER + hdrLen + dataLen + currLen;
     if (total <= maxBytes) break;
-    if (chosen.length === 0) return null;
     chosen = chosen.slice(1);
   }
   const redPt = (opts.redPt ?? RED_PAYLOAD_TYPE) & 0x7f;

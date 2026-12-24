@@ -870,7 +870,7 @@ public final class AudioEngine: @unchecked Sendable {
             guard self.echoCancellation != enabled else { return }
             self.echoCancellation = enabled
             #if os(iOS)
-            if self.started {
+            if self.started && self.captureEnabled {
                 self.restartLocked(reconfigureSession: false)
             }
             #endif
@@ -1261,7 +1261,11 @@ public final class AudioEngine: @unchecked Sendable {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         if captureEnabled {
+            #if compiler(>=6.2)
             let opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+            #else
+            let opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+            #endif
             try session.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
@@ -1271,12 +1275,7 @@ public final class AudioEngine: @unchecked Sendable {
                 try? session.overrideOutputAudioPort(.speaker)
             }
         } else {
-            let opts: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
-            try session.setCategory(
-                .playback,
-                mode: .voiceChat,
-                options: opts
-            )
+            try session.setCategory(.playback, mode: .default, options: [])
         }
         try session.setPreferredSampleRate(Self.sampleRate)
         try session.setPreferredIOBufferDuration(0.020)

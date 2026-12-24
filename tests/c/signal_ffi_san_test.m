@@ -569,6 +569,12 @@ static void test_signal_c_abi_and_regressions(void) {
     uint8_t tun_buf[1500];
     POISON(out_link_id);
     memset(tun_buf, 0xAA, sizeof(tun_buf));
+    /* Null/undersized probes return required length without touching out_link_id or popping. */
+    CHECK(qa_signal_poll_tunneled_media(h, &out_link_id, NULL, 0) == 1 + rtp_len);
+    uint8_t tiny_tun[4];
+    memset(tiny_tun, 0x55, sizeof(tiny_tun));
+    CHECK(qa_signal_poll_tunneled_media(h, &out_link_id, tiny_tun, sizeof(tiny_tun)) == 1 + rtp_len);
+    CHECK(tiny_tun[0] == 0x55);
     size_t got_tun = qa_signal_poll_tunneled_media(h, &out_link_id, tun_buf, sizeof(tun_buf));
     CHECK(got_tun == 1 + rtp_len);
     CHECK(out_link_id == link_id);

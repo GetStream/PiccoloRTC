@@ -40,7 +40,7 @@ type CallAudioConfig struct {
 	DisableRTX     bool
 	ClockRate      uint32 // default 48000
 	Channels       uint32 // default 1
-	DTX            bool
+	DisableDTX     bool
 }
 
 // CallConfig configures the high-level Piccolo Call wrapper.
@@ -483,6 +483,7 @@ type Call struct {
 	statsStarted bool
 	statsStop    chan struct{}
 	statsDone    chan struct{}
+	closed       bool
 	left         bool
 	leaveDone    chan struct{}
 
@@ -833,7 +834,7 @@ func (c *Call) audioTrack(muted bool) *piccolopb.Track {
 			RtxPayloadType: uint32(c.audio.RTXPayloadType),
 			ClockRate:      c.audio.ClockRate,
 			Channels:       c.audio.Channels,
-			Dtx:            c.audio.DTX,
+			Dtx:            !c.audio.DisableDTX,
 			Fmtp:           quicmedia.DefaultOpusFmtp,
 		}},
 		Layers: []*piccolopb.Layer{{
@@ -844,11 +845,11 @@ func (c *Call) audioTrack(muted bool) *piccolopb.Track {
 }
 
 func (c *Call) startStatsLoop() {
-	if c.statsInterval <= 0 {
+	if c.statsInterval <= 0 || c.client.State() == StateClosed {
 		return
 	}
 	c.mu.Lock()
-	if c.left || c.statsStarted {
+	if c.left || c.closed || c.statsStarted {
 		c.mu.Unlock()
 		return
 	}
@@ -903,12 +904,20 @@ func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
 		}
 	}
 	c.mu.Unlock()
-	return quicmedia.StatsReport{
+	report := quicmedia.StatsReport{
 		Seq:         c.statsSeq.Add(1),
 		Final:       final,
 		Tracks:      tracks,
 		UplinkDrops: c.uplinkDrops.Load(),
 	}
+	var scratch [quicmedia.MaxStatsFrame]byte
+	for len(report.Tracks) > 0 {
+		if _, err := quicmedia.AppendStatsReport(scratch[:0], report); err == nil {
+			break
+		}
+		report.Tracks = report.Tracks[:len(report.Tracks)-1]
+	}
+	return report
 }
 
 func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
@@ -960,6 +969,7 @@ func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
 
 func (c *Call) handleClosed() {
 	c.mu.Lock()
+	c.closed = true
 	c.sessionID = ""
 	c.selfParticipantID = 0
 	c.grants = nil
@@ -1193,22 +1203,29 @@ func (c *Call) handleRTP(raw []byte) {
 			c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true)
 		}
 		if c.client.Transport() == "quic" && primarySSRC != 0 && primaryIdx >= 0 {
+			sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
 			var missingBuf [quicmedia.DefaultNackMaxPerBurst]uint16
 			var missing []uint16
 			c.mu.Lock()
-			nt := c.nackTrackers[primarySSRC]
-			if nt == nil && len(c.nackTrackers) < 64 {
-				nt = &quicmedia.NackTracker{}
-				c.nackTrackers[primarySSRC] = nt
+			muted := false
+			if sessionID != "" {
+				_, muted = c.mutedParticipants[sessionID]
 			}
-			if nt != nil {
-				nt.Record(redSeqs[primaryIdx])
-				for i := range redCount {
-					if i != primaryIdx {
-						nt.MarkReceived(redSeqs[i])
-					}
+			if !muted {
+				nt := c.nackTrackers[primarySSRC]
+				if nt == nil && len(c.nackTrackers) < 64 {
+					nt = &quicmedia.NackTracker{}
+					c.nackTrackers[primarySSRC] = nt
 				}
-				missing = nt.CollectInto(missingBuf[:0], time.Now())
+				if nt != nil {
+					nt.Record(redSeqs[primaryIdx])
+					for i := range redCount {
+						if i != primaryIdx {
+							nt.MarkReceived(redSeqs[i])
+						}
+					}
+					missing = nt.CollectInto(missingBuf[:0], time.Now())
+				}
 			}
 			c.mu.Unlock()
 			if len(missing) > 0 {
@@ -1294,7 +1311,10 @@ func (c *Call) deliverAudioRTPWithNack(
 	}
 	rxID := route.ReceiverID
 	if rxID == 0 {
-		rxID = route.TrackID
+		rxID = primarySSRC
+		if rxID == 0 {
+			rxID = route.TrackID
+		}
 	}
 	tr := c.rxTracks[rxID]
 	if tr == nil && len(c.rxTracks) < quicmedia.MaxStatsTracks {

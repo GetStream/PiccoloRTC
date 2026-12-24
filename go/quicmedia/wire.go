@@ -343,6 +343,9 @@ func PackREDMultiIntoCap(
 	chosen := prev[start:]
 	var total int
 	for {
+		if len(chosen) == 0 {
+			return nil, false
+		}
 		dataLen := 0
 		for _, b := range chosen {
 			dataLen += len(b.Payload)
@@ -351,13 +354,7 @@ func PackREDMultiIntoCap(
 		if total <= maxBytes {
 			break
 		}
-		if len(chosen) == 0 {
-			return nil, false
-		}
 		chosen = chosen[1:]
-		if len(chosen) == 0 {
-			return nil, false
-		}
 	}
 	if cap(dst) < total {
 		dst = make([]byte, total)

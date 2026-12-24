@@ -182,7 +182,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
             guard #available(iOS 16.0, macOS 13.0, *) else {
                 queue.async { [weak self, weak link] in
                     guard let self, let link, self.links[link.id] === link, !link.closed else { return }
-                    self.notifyClosed(link.id, code: .unavailable)
+                    self.notifyClosed(link.id, code: .invalid)
                 }
                 return
             }
@@ -715,9 +715,6 @@ final class PiccoloTransportManager: @unchecked Sendable {
                 }
                 if !link.connected {
                     link.connected = true
-                    if link.transport == .quic {
-                        self.refreshQUICDatagramSize(link: link)
-                    }
                     self.onConnected?(link.id)
                     if self.links[link.id] === link, !link.closed {
                         self.receiveStream(link, conn: conn)
@@ -762,9 +759,6 @@ final class PiccoloTransportManager: @unchecked Sendable {
                 self.cancelWaitingTimer(link)
                 if !link.connected {
                     link.connected = true
-                    if link.transport == .quic {
-                        self.refreshQUICDatagramSize(link: link)
-                    }
                     self.onConnected?(link.id)
                     if self.links[link.id] === link, !link.closed {
                         self.receiveWS(link, conn: conn)

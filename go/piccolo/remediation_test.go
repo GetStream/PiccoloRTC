@@ -240,37 +240,16 @@ func TestHandoverChainedMigrationJWTAnchorAndUserinfoRejected(t *testing.T) {
 	require.NoError(t, cli.Join(context.Background()))
 	require.Equal(t, int32(1), tokCalls.Load())
 
-	// Migrate trusted entry -> untrusted-b.
+	// Cross-host migrate without AllowMigrate must be ignored before dialing (no resume-token or JWT exfiltration).
 	sendMockEv(t, sA, &testSfuEvent{
 		Migrate: &piccolopb.Migrate{Url: "wss://untrusted-b.example/signal/v2", ResumeToken: []byte("rb1"), DeadlineMs: 1000},
 	})
-	reqB1 := readMockReq(t, sB1)
-	require.NotNil(t, reqB1.GetAttach().GetResume())
-	sendMockEv(t, sB1, &testSfuEvent{
-		Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("rb2"), Epoch: 1},
-	})
-	require.Eventually(t, func() bool {
-		cli.mu.Lock()
-		defer cli.mu.Unlock()
-		return cli.activeURL == "wss://untrusted-b.example/signal/v2" && cli.state == StateAttached
-	}, 2*time.Second, 5*time.Millisecond)
-
-	// Chained migrate untrusted-b -> untrusted-b that replies UNAUTHORIZED:
-	// MUST NOT mint a fresh JWT because anchor is c.cfg.URL (entry.example), not activeURL.
-	sendMockEv(t, sB1, &testSfuEvent{
-		Migrate: &piccolopb.Migrate{Url: "wss://untrusted-b.example/signal/v2", ResumeToken: []byte("rb3"), DeadlineMs: 500},
-	})
-	reqB2 := readMockReq(t, sB2)
-	require.NotNil(t, reqB2.GetAttach().GetResume())
-	sendMockEv(t, sB2, &testSfuEvent{
-		Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
-	})
-	require.Eventually(t, func() bool {
-		cli.mu.Lock()
-		defer cli.mu.Unlock()
-		return cli.state == StateAttached && cli.migCancel == nil
-	}, 2*time.Second, 5*time.Millisecond)
-	require.Equal(t, int32(1), tokCalls.Load(), "chained migration to untrusted host must not mint a fresh JWT")
+	require.Never(t, func() bool {
+		return bDials.Load() > 0 || tokCalls.Load() > 1
+	}, 150*time.Millisecond, 10*time.Millisecond, "cross-host migrate without AllowMigrate must not dial or mint a fresh JWT")
+	require.Equal(t, StateAttached, cli.State())
+	_ = sB1
+	_ = sB2
 }
 
 func TestSubscribeCrossEpochDeferralAndPartialUnresolved(t *testing.T) {
@@ -691,6 +670,7 @@ func TestMaybeRetireDrainingOnRTPNonBlockingAndRaceFreeWithLeave(t *testing.T) {
 		URL:             "wss://sfu-a.example/signal/v2",
 		Tokens:          staticToken("jwt"),
 		Listener:        NopListener{},
+		AllowMigrate:    func(string) bool { return true },
 		HandoverOverlap: 500 * time.Millisecond,
 		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 			if dials.Add(1) == 1 {
@@ -788,19 +768,11 @@ func TestCrossHostResumeExpiredWithoutAllowMigrateNeverSendsJWT(t *testing.T) {
 		sendMockEv(t, sA, &testSfuEvent{
 			Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
 		})
-		reqB := readMockReq(t, sB)
-		require.NotNil(t, reqB.GetAttach().GetResume())
-		sendMockEv(t, sB, &testSfuEvent{
-			Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
-		})
-
-		require.Eventually(t, func() bool {
-			cli.mu.Lock()
-			defer cli.mu.Unlock()
-			return cli.state == StateAttached && cli.migCancel == nil
-		}, 2*time.Second, 5*time.Millisecond)
-		require.Equal(t, int32(1), tokCalls.Load(), "RESUME_EXPIRED on untrusted target must not mint a fresh JWT")
-		require.Equal(t, int32(1), bDials.Load())
+		require.Never(t, func() bool {
+			return bDials.Load() > 0 || tokCalls.Load() > 1
+		}, 150*time.Millisecond, 10*time.Millisecond, "cross-host Migrate without AllowMigrate must not dial or mint a fresh JWT")
+		require.Equal(t, StateAttached, cli.State())
+		_ = sB
 	})
 
 	t.Run("source_dead_redirects_to_entry", func(t *testing.T) {
@@ -848,27 +820,22 @@ func TestCrossHostResumeExpiredWithoutAllowMigrateNeverSendsJWT(t *testing.T) {
 		sendMockEv(t, sA, &testSfuEvent{
 			Migrate: &piccolopb.Migrate{Url: "wss://evil-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 1000},
 		})
-		_ = readMockReq(t, sB)
+		require.Never(t, func() bool {
+			return bDials.Load() > 0 || tokCalls.Load() > 1
+		}, 150*time.Millisecond, 10*time.Millisecond, "cross-host Migrate without AllowMigrate must not dial evil-b")
 		_ = cA.Close()
 		_ = sA.Close()
-		require.Eventually(t, func() bool {
-			cli.mu.Lock()
-			defer cli.mu.Unlock()
-			return cli.sourceDead
-		}, time.Second, 5*time.Millisecond)
-
-		sendMockEv(t, sB, &testSfuEvent{
-			Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
-		})
 		reqEntry := readMockReq(t, sEntry2)
-		require.Equal(t, []byte("jwt-2"), reqEntry.GetAttach().GetJoin().GetToken())
+		require.Equal(t, []byte("r1"), reqEntry.GetAttach().GetResume().GetToken())
 		sendMockEv(t, sEntry2, &testSfuEvent{
-			Attached: &piccolopb.Attached{SessionId: "s2", ResumeToken: []byte("r2"), Epoch: 1},
+			Attached: &piccolopb.Attached{SessionId: "s1", ResumeToken: []byte("r2"), Epoch: 1},
 		})
 		require.Eventually(t, func() bool {
 			return cli.State() == StateAttached && entryDials.Load() == 2
 		}, 2*time.Second, 5*time.Millisecond)
-		require.Equal(t, int32(1), bDials.Load(), "fresh JWT must never be sent to untrusted target after RESUME_EXPIRED")
+		require.Equal(t, int32(0), bDials.Load(), "untrusted cross-host target must never be dialed without AllowMigrate")
+		require.Equal(t, int32(1), tokCalls.Load())
+		_ = sB
 	})
 }
 

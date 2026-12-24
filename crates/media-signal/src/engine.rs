@@ -2359,7 +2359,8 @@ impl SignalEngine {
 
         if self.state == ClientState::Connecting
             && from_server
-            && action_for_close_code(code) == CloseAction::Terminal
+            && (action_for_close_code(code) == CloseAction::Terminal
+                || (code == CloseCode::CallFull && self.store.session_id().is_empty()))
         {
             self.force_close(code);
             return;
@@ -2757,7 +2758,7 @@ fn leb128_len(mut v: u64) -> usize {
 fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame: &[u8]) {
     if frame.is_empty()
         || frame[0] > FLOW_EPHEMERAL as u8
-        || (matches!(frame[0], 0 | 3) && frame.len() - 1 > MAX_TUNNEL_MEDIA_FRAME)
+        || frame.len() - 1 > MAX_TUNNEL_MEDIA_FRAME
     {
         return;
     }
@@ -4592,5 +4593,106 @@ mod tests {
             .iter()
             .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == p_id)));
         assert!(eng.resolve_ssrc(0x3333).is_none());
+    }
+
+    #[test]
+    fn oversized_tunneled_rtcp_and_stats_are_dropped_without_stalling_rtp() {
+        let mut q = VecDeque::new();
+        let mut big_rtcp = vec![FLOW_RTCP as u8];
+        big_rtcp.extend(core::iter::repeat_n(0x80u8, MAX_TUNNEL_MEDIA_FRAME + 1));
+        push_tunneled_into(&mut q, 1, &big_rtcp);
+
+        let mut big_stats = vec![FLOW_STATS as u8];
+        big_stats.extend(core::iter::repeat_n(0x01u8, MAX_TUNNEL_MEDIA_FRAME + 1));
+        push_tunneled_into(&mut q, 1, &big_stats);
+
+        let mut big_eph = vec![FLOW_EPHEMERAL as u8];
+        big_eph.extend(core::iter::repeat_n(0x02u8, MAX_TUNNEL_MEDIA_FRAME + 1));
+        push_tunneled_into(&mut q, 1, &big_eph);
+
+        assert!(q.is_empty(), "oversized frames on flows 0..=3 must drop");
+
+        let mut rtp = vec![FLOW_RTP as u8];
+        rtp.extend_from_slice(&[0x80, 111, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+        push_tunneled_into(&mut q, 1, &rtp);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].1, rtp);
+    }
+
+    #[test]
+    fn call_full_is_terminal_on_initial_join_but_retries_after_attach() {
+        // Initial join: empty session_id -> CallFull forces Closed immediately.
+        let mut eng = SignalEngine::new(EngineConfig {
+            url: "wss://sfu.example/signal/v2".into(),
+            call_cid: "default:call-full-init".into(),
+            has_token_provider: false,
+            transport_mode: TransportMode::Ws,
+            ..Default::default()
+        })
+        .unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let link_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(link_id, 1);
+        let _ = eng.drain_commands();
+        eng.on_link_stream_bytes(
+            link_id,
+            &encode_event_frame(&SfuEvent::Close(Close {
+                code: CloseCode::CallFull,
+            })),
+            2,
+        );
+        assert_eq!(eng.state(), ClientState::Closed);
+        assert!(eng
+            .drain_events()
+            .into_iter()
+            .any(|e| matches!(e, EngineEvent::Closed(CloseCode::CallFull))));
+
+        // Once attached (session_id non-empty), CallFull retries with backoff.
+        let mut eng2 = SignalEngine::new(EngineConfig {
+            url: "wss://sfu.example/signal/v2".into(),
+            call_cid: "default:call-full-post".into(),
+            has_token_provider: false,
+            transport_mode: TransportMode::Ws,
+            ..Default::default()
+        })
+        .unwrap();
+        eng2.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let l1 = eng2
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng2.on_link_connected(l1, 1);
+        let _ = eng2.drain_commands();
+        eng2.on_link_stream_bytes(
+            l1,
+            &encode_event_frame(&SfuEvent::Attached(Attached {
+                session_id: "sess-live".into(),
+                resume_token: b"res-1".to_vec(),
+                self_participant_id: 1,
+                epoch: 1,
+                ..Default::default()
+            })),
+            2,
+        );
+        assert_eq!(eng2.state(), ClientState::Attached);
+        eng2.on_link_stream_bytes(
+            l1,
+            &encode_event_frame(&SfuEvent::Close(Close {
+                code: CloseCode::CallFull,
+            })),
+            3,
+        );
+        assert_eq!(eng2.state(), ClientState::Reconnecting);
     }
 }

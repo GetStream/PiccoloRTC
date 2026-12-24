@@ -11,6 +11,11 @@ let snakeDecoder: JSONDecoder = {
 enum TransportChoice: String, CaseIterable, Identifiable, Sendable {
     case auto, quic, tcp, wss
     var id: String { rawValue }
+    static var supportsQUIC: Bool {
+        if #available(iOS 16.0, *) { return true }
+        return false
+    }
+    var isSupported: Bool { self != .quic || Self.supportsQUIC }
     var label: String { self == .auto ? "Auto" : rawValue.uppercased() }
     var sdkMode: TransportMode {
         switch self {
@@ -20,7 +25,12 @@ enum TransportChoice: String, CaseIterable, Identifiable, Sendable {
         case .wss: .ws
         }
     }
-    static let migrationChoices: [TransportChoice] = [.quic, .tcp, .wss]
+    static var joinChoices: [TransportChoice] {
+        supportsQUIC ? allCases : [.auto, .tcp, .wss]
+    }
+    static var migrationChoices: [TransportChoice] {
+        supportsQUIC ? [.quic, .tcp, .wss] : [.tcp, .wss]
+    }
 }
 
 enum QualityLevel: String, CaseIterable, Identifiable, Sendable {

@@ -20,7 +20,7 @@ import {
   unwrapRtxPacket,
 } from "../src/rtp.ts";
 import { decodeStatsReport, encodeStatsReport, getQuicVarint, putQuicVarint } from "../src/qst1.ts";
-import { STATS_FLAG_HAS_EXT, STATS_VERSION } from "../src/types.ts";
+import { MAX_STATS_FRAME, STATS_FLAG_HAS_EXT, STATS_VERSION } from "../src/types.ts";
 
 describe("RTP & QST1", () => {
   it("roundtrips RTP headers with CSRC, RFC 8285 extension, and padding", () => {
@@ -352,5 +352,33 @@ describe("RTP & QST1", () => {
     // Per-seq 40ms retry cooldown suppresses re-NACK of seq 4 at +25ms, emits at +45ms.
     assert.deepEqual(tracker.collect(1030), []);
     assert.deepEqual(tracker.collect(1045), [4]);
+  });
+
+  it("packRedMultiPacket returns null when all redundant frames are dropped and MAX_STATS_FRAME is 600", () => {
+    assert.equal(MAX_STATS_FRAME, 600);
+    assert.equal(
+      packRedMultiPacket({
+        primaryPt: 111,
+        seq: 5,
+        ts: 20_000,
+        ssrc: 0x1234,
+        prev: [{ ts: 0, payload: new Uint8Array([1, 2, 3]) }],
+        currPayload: new Uint8Array([4, 5, 6]),
+        maxBytes: 1200,
+      }),
+      null,
+    );
+    assert.equal(
+      packRedMultiPacket({
+        primaryPt: 111,
+        seq: 6,
+        ts: 1920,
+        ssrc: 0x1234,
+        prev: [{ ts: 960, payload: new Uint8Array(500).fill(1) }],
+        currPayload: new Uint8Array(100).fill(2),
+        maxBytes: 200,
+      }),
+      null,
+    );
   });
 });

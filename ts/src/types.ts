@@ -74,7 +74,7 @@ export const MAX_TRACKED_RECEIVERS = 1024;
 
 // QST1 bounds.
 export const MAX_STATS_TRACKS = 16;
-export const MAX_STATS_FRAME = 1200;
+export const MAX_STATS_FRAME = 600;
 export const STATS_VERSION = 1;
 export const STATS_FLAG_FINAL = 0x01;
 export const STATS_FLAG_HAS_EXT = 0x02;
@@ -202,12 +202,11 @@ export interface Layer {
   ssrc: number;
   rtxSsrc?: number;
   rid?: string;
+  width?: number;
+  height?: number;
+  fps?: number;
   maxBitrateBps?: number;
-  maxWidth?: number;
-  maxHeight?: number;
-  maxFps?: number;
-  spatialLayers?: number;
-  temporalLayers?: number;
+  inactive?: boolean;
 }
 
 export interface Track {
@@ -488,6 +487,7 @@ export interface InboundAudioFrame {
   readonly participant: ParticipantView | undefined;
   readonly packet: RtpPacket;
   readonly raw: Uint8Array;
+  readonly isRecovered?: boolean;
 }
 
 export type CallEvent =

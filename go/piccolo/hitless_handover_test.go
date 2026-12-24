@@ -107,6 +107,7 @@ func TestHitlessHandoverOverlapDownlinkAndUplinkBicast(t *testing.T) {
 		CallCID:         "default:hitless",
 		Tokens:          staticToken("tok"),
 		Listener:        lis,
+		AllowMigrate:    func(string) bool { return true },
 		HandoverOverlap: 250 * time.Millisecond,
 		Connector: connFunc(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 			c := conns[target]
@@ -245,6 +246,7 @@ func TestHitlessHandoverLeaveMidOverlapClosesBothLinks(t *testing.T) {
 		CallCID:         "default:hitless-leave",
 		Tokens:          staticToken("tok"),
 		Listener:        lis,
+		AllowMigrate:    func(string) bool { return true },
 		HandoverOverlap: 400 * time.Millisecond,
 		Connector: connFunc(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 			c := conns[target]
@@ -309,6 +311,7 @@ func TestHitlessHandoverNonOverlapSecondAttachRetiresPriorDrainingAndCapsBicast(
 		CallCID:         "default:hitless-nonoverlap",
 		Tokens:          staticToken("tok"),
 		Listener:        lis,
+		AllowMigrate:    func(string) bool { return true },
 		HandoverOverlap: 400 * time.Millisecond,
 		Connector: connFunc(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 			c := conns[target]

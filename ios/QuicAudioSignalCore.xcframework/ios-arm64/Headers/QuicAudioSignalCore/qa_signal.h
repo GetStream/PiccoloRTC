@@ -318,7 +318,9 @@ void qa_signal_on_datagram(QASignal *h,
                            size_t len,
                            uint64_t now_ms);
 /* Pop one queued inbound tunneled media frame (Flows 0-3) received over TCP/WS.
- * Returns 0 when empty, on null handle, or if buf is null / cap < frame length.
+ * Returns 0 when empty or on null handle.
+ * If buf is null or cap < frame length, nothing is written, the frame remains queued,
+ * and the required frame byte length is returned (matching qa_signal_poll_event).
  * Callers should pass a reusable >= 1500-byte buffer. */
 size_t qa_signal_poll_tunneled_media(QASignal *h,
                                      uint32_t *out_link_id,

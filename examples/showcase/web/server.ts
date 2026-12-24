@@ -12,6 +12,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const tsSrcDir = path.join(path.resolve(__dirname, "../../.."), "ts", "src");
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME = 128 * 1024;
+const MAX_WS_BUFFER = 2 * MAX_WS_FRAME + 32;
+const MAX_UPGRADE_HEADER_BYTES = 16 * 1024;
+const WS_HANDSHAKE_TIMEOUT_MS = 5_000;
 const MAX_PROXY_BODY = 64 * 1024;
 
 const derToPem = (der: Uint8Array) =>
@@ -35,10 +38,14 @@ function encodeWs(opcode: number, payload: Uint8Array, masked: boolean): Buffer 
 }
 
 class WsParser {
-  private buf = Buffer.alloc(0);
-  push(chunk: Buffer): void { this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk; }
-  next(): { opcode: number; payload: Buffer } | undefined {
+  private buf: Buffer = Buffer.alloc(0);
+  push(chunk: Buffer): void {
+    if (this.buf.length + chunk.length > MAX_WS_BUFFER) throw new Error("ws buffer overflow");
+    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+  }
+  next(): { fin: boolean; opcode: number; payload: Buffer } | undefined {
     if (this.buf.length < 2) return undefined;
+    const fin = (this.buf[0]! & 0x80) !== 0;
     const opcode = this.buf[0]! & 0x0f, masked = (this.buf[1]! & 0x80) !== 0;
     let len = this.buf[1]! & 0x7f, off = 2;
     if (len === 126) { if (this.buf.length < 4) return undefined; len = this.buf.readUInt16BE(2); off = 4; }
@@ -48,7 +55,7 @@ class WsParser {
       if (big > BigInt(MAX_WS_FRAME)) throw new Error("ws frame too large");
       len = Number(big); off = 10;
     }
-    if (len > MAX_WS_FRAME || (opcode >= 0x8 && len > 125)) throw new Error("ws frame too large");
+    if (len > MAX_WS_FRAME || (opcode >= 0x8 && (len > 125 || !fin))) throw new Error("ws frame too large");
     const maskLen = masked ? 4 : 0;
     if (this.buf.length < off + maskLen + len) return undefined;
     let payload: Buffer;
@@ -59,7 +66,7 @@ class WsParser {
     } else payload = Buffer.from(this.buf.subarray(off, off + len));
     const total = off + maskLen + len;
     this.buf = total === this.buf.length ? Buffer.alloc(0) : this.buf.subarray(total);
-    return { opcode, payload };
+    return { fin, opcode, payload };
   }
 }
 
@@ -94,7 +101,7 @@ async function proxyApi(controlUrl: string, req: IncomingMessage, res: ServerRes
   }
   const upstream = await fetch(`${controlUrl}${subPath}`, {
     method: req.method ?? "GET",
-    headers: req.headers["content-type"] ? { "Content-Type": String(req.headers["content-type"]) } : undefined,
+    ...(req.headers["content-type"] ? { headers: { "Content-Type": String(req.headers["content-type"]) } } : {}),
     ...(chunks.length && req.method !== "GET" && req.method !== "HEAD" ? { body: Buffer.concat(chunks) } : {}),
   });
   res.writeHead(upstream.status, { "Content-Type": upstream.headers.get("content-type") ?? "application/json", "Cache-Control": "no-store" });
@@ -161,23 +168,57 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
 
       const sfu = tls.connect({ host: target.host, port: target.port, servername: "localhost", ALPNProtocols: ["http/1.1"], minVersion: "TLSv1.3", ca: await getCaPem(), rejectUnauthorized: true });
       sfu.setNoDelay(true);
-      await new Promise<void>((res, rej) => { sfu.once("secureConnect", res); sfu.once("error", rej); });
-
-      const sfuKey = randomBytes(16).toString("base64");
-      const sfuAccept = createHash("sha1").update(sfuKey + WS_GUID).digest("base64");
-      sfu.write(`GET /signal/v2 HTTP/1.1\r\nHost: ${key}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${sfuKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
-
       const leftover = await new Promise<Buffer>((res, rej) => {
-        let buf = Buffer.alloc(0);
-        const onData = (c: Buffer) => {
-          buf = Buffer.concat([buf, c]);
-          const i = buf.indexOf("\r\n\r\n"); if (i < 0) return;
+        let settled = false;
+        let buf: Buffer = Buffer.alloc(0);
+        const sfuKey = randomBytes(16).toString("base64");
+        const sfuAccept = createHash("sha1").update(sfuKey + WS_GUID).digest("base64");
+        const timer = setTimeout(() => {
+          finish(() => {
+            sfu.destroy();
+            rej(new Error("upstream ws handshake timed out"));
+          });
+        }, WS_HANDSHAKE_TIMEOUT_MS);
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          sfu.off("secureConnect", onSecureConnect);
           sfu.off("data", onData);
-          const hdr = buf.subarray(0, i).toString("latin1");
-          if (!/^HTTP\/1\.1 101\b/.test(hdr) || !hdr.includes(sfuAccept)) rej(new Error("upstream ws upgrade failed"));
-          else res(buf.subarray(i + 4));
+          sfu.off("error", onError);
+          sfu.off("close", onClose);
+          fn();
         };
-        sfu.on("data", onData); sfu.once("error", rej);
+        const onError = (err: Error) => finish(() => rej(err));
+        const onClose = () => finish(() => rej(new Error("upstream ws closed during handshake")));
+        const onSecureConnect = () => {
+          sfu.write(`GET /signal/v2 HTTP/1.1\r\nHost: ${key}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${sfuKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+        };
+        const onData = (c: Buffer) => {
+          buf = buf.length ? Buffer.concat([buf, c]) : c;
+          const i = buf.indexOf("\r\n\r\n");
+          if (i < 0) {
+            if (buf.length > MAX_UPGRADE_HEADER_BYTES) {
+              finish(() => { sfu.destroy(); rej(new Error("upstream ws upgrade header too large")); });
+            }
+            return;
+          }
+          if (i > MAX_UPGRADE_HEADER_BYTES) {
+            finish(() => { sfu.destroy(); rej(new Error("upstream ws upgrade header too large")); });
+            return;
+          }
+          const hdr = buf.subarray(0, i).toString("latin1");
+          if (!/^HTTP\/1\.1 101\b/.test(hdr) || !hdr.includes(sfuAccept)) {
+            finish(() => { sfu.destroy(); rej(new Error("upstream ws upgrade failed")); });
+          } else {
+            const rest = buf.subarray(i + 4);
+            finish(() => res(rest));
+          }
+        };
+        sfu.on("secureConnect", onSecureConnect);
+        sfu.on("data", onData);
+        sfu.on("error", onError);
+        sfu.on("close", onClose);
       });
 
       const accept = createHash("sha1").update(cliKey + WS_GUID).digest("base64");
@@ -187,13 +228,16 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
       const closeAll = () => { if (!closed) { closed = true; cli.destroy(); sfu.destroy(); } };
       const pipeWs = (src: Duplex, dst: Duplex, maskOut: boolean) => {
         const parser = new WsParser();
+        let fragOpcode = 0;
+        let fragChunks: Buffer[] = [];
+        let fragBytes = 0;
         const onData = (chunk: Buffer) => {
           try {
             parser.push(chunk);
             for (let f = parser.next(); f; f = parser.next()) {
-              if (f.opcode === 0x2) dst.write(encodeWs(0x2, f.payload, maskOut));
-              else if (f.opcode === 0x9) src.write(encodeWs(0xa, f.payload, !maskOut));
-              else if (f.opcode === 0x8) {
+              if (f.opcode === 0x9) { src.write(encodeWs(0xa, f.payload, !maskOut)); continue; }
+              if (f.opcode === 0xa) continue;
+              if (f.opcode === 0x8) {
                 if (!closed) {
                   closed = true;
                   try { dst.end(encodeWs(0x8, f.payload, maskOut)); } catch { dst.destroy(); }
@@ -201,6 +245,29 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
                   setTimeout(() => { dst.destroy(); src.destroy(); }, 250).unref();
                 }
                 return;
+              }
+              if (f.opcode === 0x0) {
+                if (fragOpcode === 0) throw new Error("unexpected ws continuation frame");
+                fragBytes += f.payload.length;
+                if (fragBytes > MAX_WS_FRAME) throw new Error("ws fragmented message too large");
+                fragChunks.push(f.payload);
+                if (f.fin) {
+                  const opcode = fragOpcode;
+                  const payload = fragChunks.length === 1 ? fragChunks[0]! : Buffer.concat(fragChunks, fragBytes);
+                  fragOpcode = 0;
+                  fragChunks = [];
+                  fragBytes = 0;
+                  if (opcode === 0x2) dst.write(encodeWs(0x2, payload, maskOut));
+                }
+                continue;
+              }
+              if (fragOpcode !== 0) throw new Error("interrupted ws fragmented message");
+              if (f.fin) {
+                if (f.opcode === 0x2) dst.write(encodeWs(0x2, f.payload, maskOut));
+              } else {
+                fragOpcode = f.opcode;
+                fragChunks = [f.payload];
+                fragBytes = f.payload.length;
               }
             }
           } catch { closeAll(); }

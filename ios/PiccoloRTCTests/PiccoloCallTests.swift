@@ -1156,4 +1156,247 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertEqual(code, "audio_start_failed")
         XCTAssertTrue(msg.contains("restart failed"), "unexpected message: \(msg)")
     }
+
+    func testStaleMuteAndGrantChangedWhilePermissionPendingUsesCurrentState() async throws {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Bool, Never>?
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var entered = false
+
+            func waitForEntry() async {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        c.resume()
+                    } else {
+                        enteredCont = c
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func block() async -> Bool {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    entered = true
+                    let ec = enteredCont
+                    enteredCont = nil
+                    cont = c
+                    lock.unlock()
+                    ec?.resume()
+                }
+            }
+
+            func resolve(_ value: Bool) {
+                lock.lock()
+                let c = cont
+                cont = nil
+                lock.unlock()
+                c?.resume(returning: value)
+            }
+        }
+
+        // Case 1: user mutes while permission dialog is pending.
+        let adapter1 = MockAudioAdapter()
+        let call1 = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(startMuted: false, autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter1
+        )
+        let gate1 = Gate()
+        call1.audio.requestRecordPermission = { await gate1.block() }
+
+        await call1.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        await gate1.waitForEntry()
+        await call1.audio.setMuted(true)
+        gate1.resolve(true)
+
+        let deadline1 = Date().addingTimeInterval(2.0)
+        while !adapter1.captureEnabledHistory.contains(true) && Date() < deadline1 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(adapter1.captureEnabledHistory, [true])
+        XCTAssertEqual(adapter1.mutedHistory.last, true)
+
+        // Case 2: publish grant revoked while permission dialog is pending.
+        let adapter2 = MockAudioAdapter()
+        let call2 = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(startMuted: false, autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter2
+        )
+        let gate2 = Gate()
+        call2.audio.requestRecordPermission = { await gate2.block() }
+
+        await call2.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        await gate2.waitForEntry()
+        await call2.handle(.grantsChanged(CallGrants(canPublishAudio: false, canPublishVideo: false, canScreenshare: false)))
+        gate2.resolve(true)
+
+        let deadline2 = Date().addingTimeInterval(2.0)
+        while !adapter2.captureEnabledHistory.contains(true) && Date() < deadline2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(adapter2.captureEnabledHistory, [true])
+        XCTAssertEqual(adapter2.mutedHistory.last, true)
+    }
+
+    func testPlayoutToCaptureUpgradeFailureResetsIsRunningAndRecovers() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.requestRecordPermission = { true }
+
+        // Start playout-only first.
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "viewer-sess",
+            selfParticipantID: 7,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        XCTAssertEqual(adapter.captureEnabledHistory, [false])
+        XCTAssertTrue(call.audio.isRunning)
+
+        // Fail upgrade from playout-only to capture-enabled.
+        adapter.startError = NSError(domain: "PiccoloTest", code: 42, userInfo: [NSLocalizedDescriptionKey: "mic start failed"])
+        await call.audio.ensureStartedAndPublished()
+        XCTAssertFalse(call.audio.isRunning)
+
+        // Subsequent attempt succeeds cleanly after clearing error.
+        adapter.startError = nil
+        await call.audio.ensureStartedAndPublished()
+        XCTAssertEqual(adapter.captureEnabledHistory, [false, true])
+        XCTAssertTrue(call.audio.isRunning)
+    }
+
+    func testStatsIntervalNaNInfinityAndSubNanosecondSafety() async throws {
+        XCTAssertNil(PiccoloCall.statsSleepNanoseconds(for: nil))
+        XCTAssertNil(PiccoloCall.statsSleepNanoseconds(for: .nan))
+        XCTAssertNil(PiccoloCall.statsSleepNanoseconds(for: .infinity))
+        XCTAssertNil(PiccoloCall.statsSleepNanoseconds(for: -.infinity))
+        XCTAssertNil(PiccoloCall.statsSleepNanoseconds(for: 0))
+        XCTAssertNil(PiccoloCall.statsSleepNanoseconds(for: -0.5))
+        XCTAssertEqual(PiccoloCall.statsSleepNanoseconds(for: 1e-12), 10_000_000)
+        XCTAssertEqual(PiccoloCall.statsSleepNanoseconds(for: 1e9), 3_600_000_000_000)
+
+        let nanCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                statsInterval: .nan,
+                watchNetwork: false
+            ),
+            audio: MockAudioAdapter()
+        )
+        nanCall.startStatsLoop()
+        await nanCall.leave()
+
+        let tinyCall = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                statsInterval: 1e-12,
+                watchNetwork: false
+            ),
+            audio: MockAudioAdapter()
+        )
+        tinyCall.startStatsLoop()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        await tinyCall.leave()
+    }
+
+    func testCallbackOnlyUsageAndBoundedStreams() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+
+        let stateRecorder = StateRecorder()
+        let unsubState = call.onState { stateRecorder.append($0) }
+        defer { unsubState() }
+
+        let customCounter = Counter()
+        let unsubEvent = call.onEvent("ping") { data in
+            let s = String(data: data, encoding: .utf8) ?? ""
+            Task { await customCounter.append(s) }
+        }
+        defer { unsubEvent() }
+
+        for i in 0..<50 {
+            call.audio.setOutputMuted(i % 2 == 0)
+        }
+        for i in 0..<300 {
+            call.audio.handleEngineFailure(
+                NSError(domain: "PiccoloTest", code: i, userInfo: [NSLocalizedDescriptionKey: "err-\(i)"])
+            )
+        }
+        await call.handle(.customEvent(name: "ping", data: Data("ok".utf8)))
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while await customCounter.all().isEmpty && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(stateRecorder.all().count, 350)
+        let gotCustom = await customCounter.all()
+        XCTAssertEqual(gotCustom, ["ok"])
+
+        // Bounded streams keep only the newest 256 events and 32 states.
+        var eventIt = call.events.makeAsyncIterator()
+        var bufferedEvents: [CallEvent] = []
+        while let ev = await eventIt.next() {
+            bufferedEvents.append(ev)
+            if bufferedEvents.count == 256 { break }
+        }
+        XCTAssertEqual(bufferedEvents.count, 256)
+        if case let .error(_, msg) = bufferedEvents.first {
+            XCTAssertTrue(msg.contains("err-44"), "expected oldest kept event err-44, got \(msg)")
+        } else {
+            XCTFail("expected .error event, got \(String(describing: bufferedEvents.first))")
+        }
+        let extraEvent = await nextEvent(from: call.events, timeout: 0.05)
+        XCTAssertNil(extraEvent)
+
+        var stateIt = call.states.makeAsyncIterator()
+        var bufferedStates: [PiccoloCallState] = []
+        while let st = await stateIt.next() {
+            bufferedStates.append(st)
+            if bufferedStates.count == 32 { break }
+        }
+        XCTAssertEqual(bufferedStates.count, 32)
+        let extraState = await nextState(from: call.states, timeout: 0.05)
+        XCTAssertNil(extraState)
+    }
 }

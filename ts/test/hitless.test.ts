@@ -16,14 +16,18 @@ import { encodeRtpPacket } from "../src/rtp.ts";
 class MockMediaLink implements TransportLink {
   readonly transport = "quic" as const;
   readonly mediaCapable = true;
-  readonly usesDatagrams = true;
-  onFrame?: (frame: Uint8Array) => void;
-  onUniFrame?: (frame: Uint8Array) => void;
-  onRTP?: (packet: Uint8Array) => void;
-  onRTCP?: (packet: Uint8Array) => void;
-  onStats?: (frame: Uint8Array) => void;
-  onEphemeral?: (frame: Uint8Array) => void;
-  onClose?: (err?: Error) => void;
+  readonly maxDatagramSize = 1200;
+  readonly usesDatagrams: boolean;
+  constructor(_usesDatagrams = true) {
+    this.usesDatagrams = _usesDatagrams;
+  }
+  onFrame: ((frame: Uint8Array) => void) | undefined;
+  onUniFrame: ((frame: Uint8Array) => void) | undefined;
+  onRTP: ((packet: Uint8Array) => void) | undefined;
+  onRTCP: ((packet: Uint8Array) => void) | undefined;
+  onStats: ((frame: Uint8Array) => void) | undefined;
+  onEphemeral: ((frame: Uint8Array) => void) | undefined;
+  onClose: ((err?: Error) => void) | undefined;
 
   sentRequests: ReturnType<typeof decodeRequest>[] = [];
   sentRtp: Uint8Array[] = [];
@@ -76,6 +80,7 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
     tokens: () => "tok",
     statsIntervalMs: 0,
     handoverOverlapMs: 250,
+    allowCrossHostMigrate: true,
     connector: {
       connect: async (url) => {
         const l = links[url];
@@ -124,7 +129,7 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
         version: 1,
         isSnapshot: true,
         chunkIndex: 0,
-        totalChunks: 1,
+        moreChunks: false,
         participants: [
           {
             participantId: 2,
@@ -145,9 +150,6 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
         ],
         removedParticipantIds: [],
         pins: [],
-        hasPins: false,
-        totalParticipants: 1,
-        anonymousCount: 0,
         truncated: false,
       },
     }),
@@ -200,7 +202,7 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
         version: 1,
         isSnapshot: true,
         chunkIndex: 0,
-        totalChunks: 1,
+        moreChunks: false,
         participants: [
           {
             participantId: 9,
@@ -221,9 +223,6 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
         ],
         removedParticipantIds: [],
         pins: [],
-        hasPins: false,
-        totalParticipants: 1,
-        anonymousCount: 0,
         truncated: false,
       },
     }),
@@ -340,6 +339,7 @@ test("TS PiccoloClient resolves custom PT & RED on draining route and retires on
     tokens: () => "tok",
     statsIntervalMs: 0,
     handoverOverlapMs: 300,
+    allowCrossHostMigrate: true,
     connector: {
       connect: async (url) => {
         const l = links[url];
@@ -384,7 +384,7 @@ test("TS PiccoloClient resolves custom PT & RED on draining route and retires on
         version: 1,
         isSnapshot: true,
         chunkIndex: 0,
-        totalChunks: 1,
+        moreChunks: false,
         participants: [
           {
             participantId: 2,
@@ -405,9 +405,6 @@ test("TS PiccoloClient resolves custom PT & RED on draining route and retires on
         ],
         removedParticipantIds: [],
         pins: [],
-        hasPins: false,
-        totalParticipants: 1,
-        anonymousCount: 0,
         truncated: false,
       },
     }),
@@ -484,6 +481,7 @@ test("cross-host Migrate Unauthorized refuses fresh JWT fallback without allowMi
   const cli = new PiccoloClient({
     url: "wss://sfu-a.example/signal/v2",
     callCid: "default:jwt-guard",
+    allowCrossHostMigrate: true,
     tokens: () => {
       tokenCalls++;
       return "fresh-secret-jwt";
@@ -543,6 +541,7 @@ test("draining Close(REPLACED) immediately retires draining link and participant
     tokens: () => "tok",
     statsIntervalMs: 0,
     handoverOverlapMs: 400,
+    allowCrossHostMigrate: true,
     connector: {
       connect: async (url) => {
         const l = links[url];
@@ -576,6 +575,8 @@ test("draining Close(REPLACED) immediately retires draining link and participant
         epoch: 1,
         version: 1,
         isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
         participants: [
           {
             participantId: 2,
@@ -632,6 +633,8 @@ test("draining Close(REPLACED) immediately retires draining link and participant
         epoch: 2,
         version: 1,
         isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
         participants: [
           {
             participantId: 2,
@@ -688,6 +691,7 @@ test("second Migrate supersedes stalled handover, reconnect preserves resumeToke
     callCid: "default:supersede",
     maxRetries: 5,
     reconnectBackoffMs: 10,
+    allowCrossHostMigrate: true,
     tokens: () => {
       tokenCalls++;
       return "fresh-tok";

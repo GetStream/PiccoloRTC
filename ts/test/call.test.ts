@@ -35,7 +35,6 @@ import {
   type Connector,
   type InboundAudioFrame,
   type TransportLink,
-  type TransportLink,
 } from "../src/types.ts";
 import { encodeCustomEventFrame } from "../src/wire.ts";
 
@@ -58,10 +57,10 @@ class MockAudioAdapter implements AudioAdapter {
   failNextInputDevice = false;
   failNextOutputDevice = false;
   mockStats = { playedMs: 640, underruns: 1, bufferMs: 40 };
-  private levelCb?: (l: AudioLevels) => void;
-  private participantLevelCb?: (ssrc: number, level: number) => void;
-  private emitOpus?: (b: Uint8Array) => void;
-  private emitError?: (msg: string) => void;
+  private levelCb: ((l: AudioLevels) => void) | undefined;
+  private participantLevelCb: ((ssrc: number, level: number) => void) | undefined;
+  private emitOpus: ((b: Uint8Array) => void) | undefined;
+  private emitError: ((msg: string) => void) | undefined;
   failNextMic = false;
 
   unlock(outputMuted = false): void {
@@ -170,10 +169,10 @@ class MockAudioAdapter implements AudioAdapter {
 }
 
 class FakeLink implements TransportLink {
-  readonly transport = TransportKind.Ws;
+  readonly transport: TransportKind = TransportKind.Ws;
   readonly mediaCapable = true;
   readonly maxDatagramSize = 1200;
-  readonly usesDatagrams = false;
+  readonly usesDatagrams: boolean = false;
   onFrame: ((frame: Uint8Array) => void) | undefined;
   onRTP: ((packet: Uint8Array) => void) | undefined;
   onRTCP: ((packet: Uint8Array) => void) | undefined;
@@ -201,55 +200,6 @@ class FakeLink implements TransportLink {
               epoch: 1,
               startedAtUnix: 1,
               e2eeEnabled: false,
-              callState: {
-                epoch: 1,
-                version: 1,
-                truncated: false,
-                total: 2,
-                anonymous: 0,
-                pins: [],
-                upserted: [
-                  {
-                    participantId: 1,
-                    backstage: false,
-                    userId: "aria",
-                    sessionId: "aria-sess",
-                    tracks: [
-                      {
-                        trackId: 1,
-                        trackType: TrackType.Audio,
-                        muted: false,
-                        paused: false,
-                        encodings: [
-                          {
-                            codec: CodecId.Opus,
-                            payloadType: 96,
-                            rtxPayloadType: 0,
-                            redPayloadType: 0,
-                            clockRate: 48_000,
-                            channels: 1,
-                            dtx: true,
-                            fmtp: "",
-                          },
-                        ],
-                        layers: [
-                          {
-                            ssrc: 0x11223344,
-                            rtxSsrc: 0,
-                            rid: "",
-                            width: 0,
-                            height: 0,
-                            fps: 0,
-                            maxBitrateBps: 0,
-                            inactive: false,
-                          },
-                        ],
-                      },
-                    ],
-                  },
-                ],
-                removed: [],
-              },
               sessionUpdate: {
                 grants: { canPublishAudio: true, canPublishVideo: false, canScreenshare: false },
                 remoteMutes: [],
@@ -278,7 +228,7 @@ class FakeLink implements TransportLink {
     this.sentRTP.push(pkt);
     return true;
   }
-  sendRTCP(): boolean {
+  sendRTCP(_packet?: Uint8Array): boolean {
     return true;
   }
   sendStats(frame: Uint8Array): boolean {
@@ -298,13 +248,13 @@ describe("PiccoloCall", () => {
   it("encodes auth JSON objects, strings, bytes, and async providers", async () => {
     const ac = new AbortController();
     const objBytes = await normalizeAuth({ user_id: "u1", roles: ["speaker"] })(ac.signal);
-    assert.deepEqual(JSON.parse(new TextDecoder().decode(objBytes)), { user_id: "u1", roles: ["speaker"] });
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(objBytes as Uint8Array)), { user_id: "u1", roles: ["speaker"] });
     assert.equal(await normalizeAuth("jwt-token")(ac.signal), "jwt-token");
     const raw = new Uint8Array([1, 2, 3]);
     assert.equal(await normalizeAuth(raw)(ac.signal), raw);
     assert.equal(await normalizeAuth(async () => "dyn")(ac.signal), "dyn");
     const dynObjBytes = await normalizeAuth(async () => ({ user_id: "u2", roles: ["listener"] }))(ac.signal);
-    assert.deepEqual(JSON.parse(new TextDecoder().decode(dynObjBytes)), { user_id: "u2", roles: ["listener"] });
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(dynObjBytes as Uint8Array)), { user_id: "u2", roles: ["listener"] });
   });
 
   it("applies transformUrl in WebSocketConnector for initial and migrate targets", async () => {
@@ -1486,7 +1436,7 @@ describe("PiccoloCall", () => {
       connector: { connect: async () => link },
       auth: "tok",
       statsIntervalMs: 0,
-      audio: { adapter: audio, publish: false },
+      audio: { adapter: audio },
     });
     await call.join();
     link.onFrame?.(
@@ -1546,8 +1496,8 @@ describe("PiccoloCall", () => {
           inboundTracks: {
             isSnapshot: true,
             tracks: [
-              { receiverId: 11, participantId: 2, trackId: 1, paused: false, ssrc: 0x1001 },
-              { receiverId: 22, participantId: 3, trackId: 1, paused: false, ssrc: 0x2002 },
+              { receiverId: 11, participantId: 2, trackId: 1, paused: false, ssrc: 0x1001, rtxSsrc: 0 },
+              { receiverId: 22, participantId: 3, trackId: 1, paused: false, ssrc: 0x2002, rtxSsrc: 0 },
             ],
             removedReceiverIds: [],
           },
@@ -1705,6 +1655,8 @@ describe("PiccoloCall", () => {
           timestamp: ts,
           ssrc: 0x2222,
           csrcs: [],
+          extensionProfile: undefined,
+          extensionData: undefined,
           payload: new Uint8Array(len).fill(firstByte),
         },
         raw: new Uint8Array(0),
@@ -1802,6 +1754,8 @@ describe("PiccoloCall", () => {
           timestamp: ts,
           ssrc: 0x3333,
           csrcs: [],
+          extensionProfile: undefined,
+          extensionData: undefined,
           payload,
         },
         raw: new Uint8Array(0),
@@ -1840,6 +1794,214 @@ describe("PiccoloCall", () => {
       g.AudioDecoder = savedDecoder;
       g.AudioEncoder = savedEncoder;
       g.EncodedAudioChunk = savedChunk;
+    }
+  });
+
+  it("marks recovered RED blocks over non-datagram links, keys rxTrackStats by ssrc when receiverId is 0, and preserves monotonic playedMs across worklet attach", async () => {
+    // 1. Non-datagram RED recovery calls markSeqRecovered and sets isRecovered on emitted frames.
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:red-ws-recover",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+    const emitted: Array<{ seq: number; isRecovered?: boolean }> = [];
+    call.audio.onFrame((f) =>
+      emitted.push({
+        seq: f.packet.sequenceNumber,
+        ...(f.isRecovered ? { isRecovered: true } : {}),
+      }),
+    );
+    await call.join();
+    link.onFrame?.(
+      encodeEvent({
+        type: "call_state",
+        callState: {
+          epoch: 1,
+          version: 1,
+          isSnapshot: true,
+          chunkIndex: 0,
+          moreChunks: false,
+          truncated: false,
+          participantCount: { total: 2, anonymous: 0 },
+          removedParticipantIds: [],
+          participants: [
+            {
+              participantId: 2,
+              backstage: false,
+              userId: "alice",
+              sessionId: "s-alice",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [
+                    { codec: CodecId.Opus, payloadType: 111, redPayloadType: RED_PAYLOAD_TYPE, clockRate: 48_000, channels: 1 },
+                  ],
+                  layers: [{ ssrc: 0x5001 }],
+                },
+              ],
+            },
+            {
+              participantId: 3,
+              backstage: false,
+              userId: "bob",
+              sessionId: "s-bob",
+              tracks: [
+                {
+                  trackId: 1,
+                  trackType: TrackType.Audio,
+                  muted: false,
+                  paused: false,
+                  encodings: [
+                    { codec: CodecId.Opus, payloadType: 111, clockRate: 48_000, channels: 1 },
+                  ],
+                  layers: [{ ssrc: 0x6002 }],
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    // Receive seq 1 (primary) on Alice, skip seq 2, then receive RED packet seq 3 carrying recovered seq 2.
+    link.onRTP?.(
+      encodeRtpPacket({
+        payloadType: 111,
+        sequenceNumber: 1,
+        timestamp: 960,
+        ssrc: 0x5001,
+        payload: new Uint8Array([1, 2, 3]),
+      }),
+    );
+    const redPkt = packRedPacket({
+      redPt: RED_PAYLOAD_TYPE,
+      primaryPt: 111,
+      seq: 3,
+      ts: 2880,
+      ssrc: 0x5001,
+      prevTs: 1920,
+      prevPayload: new Uint8Array([4, 5, 6]),
+      currPayload: new Uint8Array([7, 8, 9]),
+    });
+    assert.ok(redPkt);
+    link.onRTP?.(redPkt);
+    assert.equal(call.audio.continuity.sequenceGaps, 0);
+    assert.ok(emitted.some((e) => e.seq === 2 && e.isRecovered === true));
+    assert.ok(emitted.some((e) => e.seq === 3 && e.isRecovered === undefined));
+
+    // Also deliver Bob (receiverId === 0, same trackId === 1, different ssrc === 0x6002).
+    link.onRTP?.(
+      encodeRtpPacket({
+        payloadType: 111,
+        sequenceNumber: 10,
+        timestamp: 9600,
+        ssrc: 0x6002,
+        payload: new Uint8Array([9, 9, 9]),
+      }),
+    );
+    await call.leave();
+    const report = decodeStatsReport(link.sentStats[0]!);
+    assert.ok(report.tracks.find((t) => t.trackId === 0x5001));
+    assert.ok(report.tracks.find((t) => t.trackId === 0x6002));
+    call.close();
+
+    // 2. BrowserAudioAdapter: micEncoder uses ctx.sampleRate and worklet attach keeps playedMs monotonic.
+    const g = globalThis as Record<string, unknown>;
+    const savedEncoder = g.AudioEncoder;
+    const savedDecoder = g.AudioDecoder;
+    const savedWorkletNode = g.AudioWorkletNode;
+    const savedNavigator = g.navigator;
+    const encSampleRates: number[] = [];
+    let workletOnMessage: ((ev: MessageEvent<{ playedMs: number; underruns: number; bufferMs: number }>) => void) | undefined;
+
+    class FakeEncoder {
+      state = "configured";
+      configure(cfg: { sampleRate: number }) {
+        encSampleRates.push(cfg.sampleRate);
+      }
+      encode() {}
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeDecoder {
+      state = "configured";
+      configure() {}
+      decode() {}
+      close() {
+        this.state = "closed";
+      }
+    }
+    class FakeWorkletNode {
+      port = {
+        set onmessage(fn: typeof workletOnMessage) {
+          workletOnMessage = fn;
+        },
+        postMessage() {},
+      };
+      connect() {}
+      disconnect() {}
+    }
+    g.AudioEncoder = FakeEncoder;
+    g.AudioDecoder = FakeDecoder;
+    g.AudioWorkletNode = FakeWorkletNode;
+    Object.defineProperty(g, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+        },
+      },
+    });
+    try {
+      const adapter = new BrowserAudioAdapter();
+      const internal = adapter as unknown as {
+        ctx: AudioContext;
+        gain: GainNode;
+        workletReady: boolean;
+        micTapLoaded: boolean;
+        streams: Map<number, { playedMs: number; basePlayedMs: number; underruns: number; bufferMs: number; worklet?: unknown }>;
+        attachWorklet(st: unknown): void;
+      };
+      internal.ctx = {
+        state: "running",
+        sampleRate: 44_100,
+        audioWorklet: { addModule: async () => {} },
+        createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
+        close: async () => {},
+      } as unknown as AudioContext;
+      internal.gain = {} as unknown as GainNode;
+      internal.micTapLoaded = true;
+
+      await adapter.startMic(() => {}, () => false, () => {});
+      assert.deepEqual(encSampleRates, [44_100]);
+
+      internal.workletReady = true;
+      const st = { playedMs: 320, basePlayedMs: 0, underruns: 0, bufferMs: 40, reorder: [], level: 0, smoothedRms: 0 };
+      internal.streams.set(0x7777, st);
+      internal.attachWorklet(st);
+      assert.equal(st.basePlayedMs, 320);
+      assert.ok(workletOnMessage);
+      workletOnMessage!({ data: { playedMs: 80, underruns: 1, bufferMs: 20 } } as MessageEvent<{
+        playedMs: number;
+        underruns: number;
+        bufferMs: number;
+      }>);
+      assert.equal(st.playedMs, 400);
+      assert.equal(adapter.trackStats(0x7777)?.playedMs, 400);
+      adapter.close();
+    } finally {
+      g.AudioEncoder = savedEncoder;
+      g.AudioDecoder = savedDecoder;
+      g.AudioWorkletNode = savedWorkletNode;
+      Object.defineProperty(g, "navigator", { configurable: true, value: savedNavigator });
     }
   });
 

@@ -567,9 +567,10 @@ func TestLeaveRacesWithJoinMigrateAndReconnect(t *testing.T) {
 		var lateCli *pipeFrameConn
 
 		cli := NewClient(ClientConfig{
-			URL:      "sfu-a:443",
-			Tokens:   staticToken("jwt"),
-			Listener: lis,
+			URL:          "sfu-a:443",
+			Tokens:       staticToken("jwt"),
+			Listener:     lis,
+			AllowMigrate: func(string) bool { return true },
 			Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
 				c, s := newPipePair()
 				if target == "sfu-a:443" {
@@ -1229,8 +1230,9 @@ func TestSubscribeBeforeJoinEmptyReplayAndFailedMigrateIsolation(t *testing.T) {
 			idx++
 			return c, nil, nil
 		}),
-		Tokens:   staticToken("jwt"),
-		Listener: lis,
+		Tokens:       staticToken("jwt"),
+		Listener:     lis,
+		AllowMigrate: func(string) bool { return true },
 	})
 	defer func() { _ = cli.Leave(context.Background(), nil) }()
 

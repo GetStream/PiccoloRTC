@@ -34,12 +34,12 @@ use media_rtp::rtx::{
 };
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
 use media_signal::{
-    parse_connector_target, validate_custom_event, validate_publish_tracks, validate_subscriptions,
-    AttachedInfo, AudioHealthStats, CallGrants, CallSnapshot, Client as SigClient,
-    ClientConfig as SigClientConfig, ClientState, CloseCode, CodecId, CustomEvent, Encoding,
-    InboundTracks, Layer, Listener, ParticipantView, PublishOption, RemoteMute, ResolvedMediaRoute,
-    SessionUpdate, SignalError, StateDelta, TokenProvider, Track, TrackRxStats, TrackSubscription,
-    TrackType, WS_PATH,
+    is_valid_migrate_url, parse_connector_target, validate_custom_event, validate_publish_tracks,
+    validate_subscriptions, AttachedInfo, AudioHealthStats, CallGrants, CallSnapshot,
+    Client as SigClient, ClientConfig as SigClientConfig, ClientState, CloseCode, CodecId,
+    CustomEvent, Encoding, InboundTracks, Layer, Listener, ParticipantView, PublishOption,
+    RemoteMute, ResolvedMediaRoute, SessionUpdate, SignalError, StateDelta, TokenProvider, Track,
+    TrackRxStats, TrackSubscription, TrackType, WS_PATH,
 };
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -141,6 +141,9 @@ pub struct HostConfig {
     pub red: bool,
     /// Enable RFC 4588 RTX (`PT 112`, separate `rtx_ssrc`) retransmission on uplink audio.
     pub rtx: bool,
+    /// Allow `Migrate` to target a different host than the configured entrypoint (default `false`).
+    /// Plaintext `ws://` downgrades remain blocked regardless of this setting.
+    pub allow_cross_host_migrate: bool,
 }
 
 impl Default for HostConfig {
@@ -157,6 +160,7 @@ impl Default for HostConfig {
             bitrate: DEFAULT_BITRATE,
             red: true,
             rtx: true,
+            allow_cross_host_migrate: false,
         }
     }
 }
@@ -1542,6 +1546,8 @@ struct AudioPipeline {
     transport_is_quic: Arc<AtomicBool>,
     muted: bool,
     track_muted: bool,
+    muted_participants: Arc<Mutex<HashSet<String>>>,
+    has_muted_participants: Arc<AtomicBool>,
     media_blocked: Arc<AtomicBool>,
     inbound_auth_gen: Arc<AtomicU64>,
     generation: u32,
@@ -1617,6 +1623,8 @@ impl AudioPipeline {
             transport_is_quic: Arc::new(AtomicBool::new(false)),
             muted: false,
             track_muted: false,
+            muted_participants: Arc::new(Mutex::new(HashSet::new())),
+            has_muted_participants: Arc::new(AtomicBool::new(false)),
             media_blocked,
             inbound_auth_gen: Arc::new(AtomicU64::new(0)),
             generation: 0,
@@ -1668,6 +1676,65 @@ impl AudioPipeline {
 
     fn set_inbound_auth_gen(&mut self, inbound_auth_gen: Arc<AtomicU64>) {
         self.inbound_auth_gen = inbound_auth_gen;
+    }
+
+    fn set_muted_participants_store(
+        &mut self,
+        muted_participants: Arc<Mutex<HashSet<String>>>,
+        has_muted_participants: Arc<AtomicBool>,
+    ) {
+        self.muted_participants = muted_participants;
+        self.has_muted_participants = has_muted_participants;
+    }
+
+    fn is_session_muted(&self, session_id: &str) -> bool {
+        !session_id.is_empty()
+            && self.has_muted_participants.load(Ordering::Acquire)
+            && self
+                .muted_participants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(session_id)
+    }
+
+    fn evict_muted_session(&mut self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let doomed: Vec<u32> = self
+            .rx_tracks
+            .iter()
+            .filter(|(_, tr)| tr.session_key == session_id)
+            .map(|(&ssrc, _)| ssrc)
+            .collect();
+        for ssrc in doomed {
+            self.codec.close(ssrc);
+            self.rx_tracks.remove(&ssrc);
+            self.ssrc_alias.retain(|_, v| *v != ssrc);
+        }
+    }
+
+    #[cfg(test)]
+    fn set_participant_muted(&mut self, session_id: &str, muted: bool) {
+        if session_id.is_empty() {
+            return;
+        }
+        {
+            let mut set = self
+                .muted_participants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if muted {
+                set.insert(session_id.to_owned());
+            } else {
+                set.remove(session_id);
+            }
+            self.has_muted_participants
+                .store(!set.is_empty(), Ordering::Release);
+        }
+        if muted {
+            self.evict_muted_session(session_id);
+        }
     }
 
     fn set_capture_processor(&mut self, processor: Option<Box<dyn AudioProcessor>>) {
@@ -1852,7 +1919,19 @@ impl AudioPipeline {
                 .find(|p| p.participant_id == pid)
                 .map_or("", |p| p.session_id.as_str())
         };
+        let has_muted = self.has_muted_participants.load(Ordering::Acquire);
         for (&ssrc, tr) in &self.rx_tracks {
+            if has_muted {
+                let sid = if !tr.session_key.is_empty() {
+                    tr.session_key.as_str()
+                } else {
+                    session_of(tr.participant_id)
+                };
+                if self.is_session_muted(sid) {
+                    to_remove.push(ssrc);
+                    continue;
+                }
+            }
             match active.get(&ssrc) {
                 None => {
                     // Check if the same logical track `(session_key, track_id)` is still
@@ -2392,6 +2471,34 @@ impl AudioPipeline {
                 .publisher_session_for(route.participant_id, pkt.generation)
                 .unwrap_or_default()
         };
+        if self.has_muted_participants.load(Ordering::Acquire) {
+            let muted_sid = if !pub_session_id.is_empty() {
+                Some(pub_session_id.clone())
+            } else if cached_session {
+                if route.is_rtx {
+                    self.rx_tracks
+                        .values()
+                        .find(|tr| {
+                            tr.receiver_id == route.receiver_id
+                                && !tr.session_key.is_empty()
+                                && tr.session_key_pid == route.participant_id
+                                && tr.session_key_gen == pkt.generation
+                        })
+                        .map(|tr| tr.session_key.clone())
+                } else {
+                    let key = self.ssrc_alias.get(&pkt.ssrc).copied().unwrap_or(pkt.ssrc);
+                    self.rx_tracks.get(&key).map(|tr| tr.session_key.clone())
+                }
+            } else {
+                None
+            };
+            if let Some(sid) = muted_sid {
+                if self.is_session_muted(&sid) {
+                    self.evict_muted_session(&sid);
+                    return;
+                }
+            }
+        }
 
         // Always handle inbound RFC 4588 RTX (even when publish == false or red/rtx == false).
         // Never key rx_tracks by rtx_ssrc and never reset the primary decoder.
@@ -2619,7 +2726,18 @@ impl AudioPipeline {
 
     fn render_frame(&mut self, now_ms: u64) -> &[f32] {
         self.mixer.begin();
+        let has_muted = self.has_muted_participants.load(Ordering::Acquire);
         for (&ssrc, tr) in self.rx_tracks.iter_mut() {
+            if has_muted
+                && !tr.session_key.is_empty()
+                && self
+                    .muted_participants
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&tr.session_key)
+            {
+                continue;
+            }
             if tr.active_floor_ms > 0
                 && now_ms.saturating_sub(tr.last_nack_ms) >= 2_000
                 && now_ms.saturating_sub(tr.last_floor_decay_ms) >= 1_000
@@ -2840,6 +2958,7 @@ enum Ctl {
         deadline: Instant,
     },
     Mute(bool),
+    SetParticipantMuted(String, bool),
     SetCaptureProcessor(Option<Box<dyn AudioProcessor>>),
     TerminalE2ee,
     RemoteClosed,
@@ -2936,6 +3055,8 @@ pub struct Host {
     tokens: Arc<TokenBroker>,
     media_blocked: Arc<AtomicBool>,
     capture_muted: Arc<AtomicBool>,
+    muted_participants: Arc<Mutex<HashSet<String>>>,
+    has_muted_participants: Arc<AtomicBool>,
     has_snapshot: Arc<AtomicBool>,
     capture: Mutex<rtrb::Producer<f32>>,
     capture_dropped_samples: Arc<AtomicU64>,
@@ -2998,6 +3119,8 @@ impl Host {
         let media_blocked = Arc::new(AtomicBool::new(false));
         let transport_is_quic = Arc::new(AtomicBool::new(false));
         let capture_muted = Arc::new(AtomicBool::new(false));
+        let muted_participants = Arc::new(Mutex::new(HashSet::new()));
+        let has_muted_participants = Arc::new(AtomicBool::new(false));
         let inbound_dirty = Arc::new(AtomicBool::new(false));
         let inbound_auth_gen = Arc::new(AtomicU64::new(0));
         let has_snapshot = Arc::new(AtomicBool::new(false));
@@ -3031,6 +3154,12 @@ impl Host {
         sig_cfg.tokens = Some(Arc::new(TokenProviderBroker(Arc::clone(&tokens))));
         sig_cfg.listener = Some(listener);
         sig_cfg.token_timeout = DEFAULT_TOKEN_TIMEOUT;
+        if cfg.allow_cross_host_migrate {
+            let entry_url = sig_cfg.url.clone();
+            sig_cfg.migrate_policy = Some(Arc::new(move |target| {
+                is_valid_migrate_url(&entry_url, target)
+            }));
+        }
 
         let client = SigClient::new(sig_cfg);
         let rtp_q = InboundRtpQueue::new(Arc::clone(&inbound_dirty));
@@ -3052,6 +3181,10 @@ impl Host {
         );
         audio.configure_red_rtx(local_rtx_ssrc, cfg.red, cfg.rtx, transport_is_quic);
         audio.set_inbound_auth_gen(inbound_auth_gen);
+        audio.set_muted_participants_store(
+            Arc::clone(&muted_participants),
+            Arc::clone(&has_muted_participants),
+        );
         #[cfg(test)]
         let active_pub_ssrc = Arc::clone(&audio.active_pub_ssrc);
 
@@ -3124,6 +3257,8 @@ impl Host {
             tokens,
             media_blocked,
             capture_muted,
+            muted_participants,
+            has_muted_participants,
             has_snapshot,
             capture: Mutex::new(cap_tx),
             capture_dropped_samples,
@@ -3317,6 +3452,31 @@ impl Host {
     pub fn set_muted(&self, muted: bool) {
         self.capture_muted.store(muted, Ordering::Release);
         let _ = self.ctl.send(Ctl::Mute(muted));
+    }
+
+    /// Locally mute or unmute a remote participant by `session_id`.
+    /// Drops inbound RTP packets and evicts decoder state independently of `Subscribe`
+    /// and survives cross-SFU migration.
+    pub fn set_participant_muted(&self, session_id: &str, muted: bool) {
+        if session_id.is_empty() {
+            return;
+        }
+        {
+            let mut set = self
+                .muted_participants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if muted {
+                set.insert(session_id.to_owned());
+            } else {
+                set.remove(session_id);
+            }
+            self.has_muted_participants
+                .store(!set.is_empty(), Ordering::Release);
+        }
+        let _ = self
+            .ctl
+            .send(Ctl::SetParticipantMuted(session_id.to_owned(), muted));
     }
 
     /// Installs or clears an in-place capture processor (runs before Opus encode).
@@ -3785,6 +3945,11 @@ async fn host_loop(
                                 let _ = mute_pub_tx.send(Some((seq, updated)));
                             }
                         }
+                    }
+                }
+                Some(Ctl::SetParticipantMuted(session_id, muted)) => {
+                    if muted {
+                        audio.evict_muted_session(&session_id);
                     }
                 }
                 Some(Ctl::SetCaptureProcessor(processor)) => {
@@ -4606,6 +4771,7 @@ mod tests {
             bitrate: 24_000,
             red: true,
             rtx: true,
+            allow_cross_host_migrate: false,
         }
     }
 
@@ -4806,6 +4972,7 @@ mod tests {
     fn test_sig_client(url: &str, call_cid: &str, conn: Arc<MockConnector>) -> SigClient {
         let mut cfg = SigClientConfig::new(url, call_cid, conn);
         cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
+        cfg.migrate_policy = Some(Arc::new(|_| true));
         SigClient::new(cfg)
     }
 
@@ -4981,11 +5148,9 @@ mod tests {
         let mut srv1 = conn.push("wss://sfu1.example:4433");
         let mut srv2 = conn.push("wss://sfu2.example:4433");
 
-        let host = Host::new_with_connector(
-            test_cfg("wss://sfu1.example:4433", Some("jwt-initial")),
-            conn.clone(),
-        )
-        .unwrap();
+        let mut cfg = test_cfg("wss://sfu1.example:4433", Some("jwt-initial"));
+        cfg.allow_cross_host_migrate = true;
+        let host = Host::new_with_connector(cfg, conn.clone()).unwrap();
 
         host.subscribe_json(r#"[{"session_id":"peer-sess-1","track_type":"video","rid":"q"}]"#)
             .unwrap();
@@ -5114,8 +5279,9 @@ mod tests {
         let mut srv1 = conn.push("wss://sfu1.example:4433");
         let mut srv2 = conn.push("wss://sfu2.example:4433");
 
-        let host = Host::new_with_connector(test_cfg("wss://sfu1.example:4433", Some("jwt")), conn)
-            .unwrap();
+        let mut cfg = test_cfg("wss://sfu1.example:4433", Some("jwt"));
+        cfg.allow_cross_host_migrate = true;
+        let host = Host::new_with_connector(cfg, conn).unwrap();
         host.subscribe_json(r#"[{"session_id":"late-peer","track_type":"video"}]"#)
             .unwrap();
         host.join();
@@ -7489,6 +7655,7 @@ mod tests {
                 SigClientConfig::new("wss://sfu-a.example:4433", "default:rebind", conn.clone());
             cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
             cfg.handover_overlap = Duration::from_millis(400);
+            cfg.migrate_policy = Some(Arc::new(|_| true));
             let client = SigClient::new(cfg);
             let mut srv1 = conn.push("wss://sfu-a.example:4433");
             let c = client.clone();
@@ -7733,6 +7900,7 @@ mod tests {
                 SigClientConfig::new("wss://sfu-a.example:4433", "default:alias", conn.clone());
             cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
             cfg.handover_overlap = Duration::from_millis(400);
+            cfg.migrate_policy = Some(Arc::new(|_| true));
             let client = SigClient::new(cfg);
             let mut srv1 = conn.push("wss://sfu-a.example:4433");
             let c = client.clone();
@@ -8881,5 +9049,268 @@ mod tests {
             "concurrent mute toggle must be applied to explicit publish tracks"
         );
         host.close();
+    }
+
+    #[test]
+    fn cross_host_migrate_blocked_by_default_and_opt_in_blocks_ws_downgrade() {
+        // Default allow_cross_host_migrate = false blocks cross-host Migrate before dialing.
+        let conn = Arc::new(MockConnector::new());
+        let mut srv1 = conn.push("wss://sfu1.example:4433");
+        let host = Host::new_with_connector(
+            test_cfg("wss://sfu1.example:4433", Some("jwt")),
+            conn.clone(),
+        )
+        .unwrap();
+        host.join();
+        let _ = wait_req(&mut srv1.req_rx);
+        attach_ok(&srv1, 1, "self-1", b"r1", false, None);
+        wait_event(&host, Duration::from_secs(2), |v| v["type"] == "attached");
+
+        srv1.send(&SfuEvent::Migrate(Migrate {
+            url: "wss://evil.example:4433".into(),
+            resume_token: b"mig-blocked".to_vec(),
+            deadline_ms: 500,
+            reason: GoAwayReason::Rebalance,
+        }));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(conn.seen(), vec!["wss://sfu1.example:4433"]);
+        host.close();
+
+        // Opt-in allow_cross_host_migrate = true still rejects plaintext ws:// downgrades.
+        let conn2 = Arc::new(MockConnector::new());
+        let mut srv_a = conn2.push("wss://sfu1.example:4433");
+        let mut cfg = test_cfg("wss://sfu1.example:4433", Some("jwt"));
+        cfg.allow_cross_host_migrate = true;
+        let host2 = Host::new_with_connector(cfg, conn2.clone()).unwrap();
+        host2.join();
+        let _ = wait_req(&mut srv_a.req_rx);
+        attach_ok(&srv_a, 1, "self-2", b"r2", false, None);
+        wait_event(&host2, Duration::from_secs(2), |v| v["type"] == "attached");
+
+        srv_a.send(&SfuEvent::Migrate(Migrate {
+            url: "ws://evil.example:4433".into(),
+            resume_token: b"mig-ws".to_vec(),
+            deadline_ms: 500,
+            reason: GoAwayReason::Rebalance,
+        }));
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(conn2.seen(), vec!["wss://sfu1.example:4433"]);
+        host2.close();
+    }
+
+    #[test]
+    fn local_participant_mute_drops_rtp_evicts_decoder_and_survives_migration() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let conn = Arc::new(MockConnector::new());
+            let client = test_sig_client(
+                "wss://sfu1.example:4433",
+                "default:local-mute",
+                conn.clone(),
+            );
+            let bob_ssrc = 0x4444_1111u32;
+            let srv = attach_inbound_and_state_async(
+                &client,
+                &conn,
+                "wss://sfu1.example:4433",
+                1,
+                vec![Participant {
+                    participant_id: 2,
+                    user_id: "bob".into(),
+                    session_id: "sess-bob".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 1,
+                            track_type: TrackType::Audio,
+                            encodings: vec![Encoding {
+                                codec: CodecId::Opus,
+                                payload_type: OPUS_PT as u32,
+                                clock_rate: SAMPLE_RATE,
+                                channels: 1,
+                                ..Default::default()
+                            }],
+                            layers: vec![Layer {
+                                ssrc: bob_ssrc,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                vec![InboundTrack {
+                    receiver_id: 10,
+                    participant_id: 2,
+                    track_id: 1,
+                    paused: false,
+                    ssrc: bob_ssrc,
+                    rtx_ssrc: 0,
+                }],
+            )
+            .await;
+
+            let dec = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let mut enc = OpusCodec::new(DEFAULT_BITRATE).unwrap();
+            let tone = (0..FRAME_SAMPLES)
+                .map(|i| (i as f32 * 0.1).sin() * 0.5)
+                .collect::<Vec<_>>();
+            let mut pkt_buf = [0u8; 1276];
+            let pkt_len = enc.encode(&tone, &mut pkt_buf).unwrap();
+            let opus_pkt = pkt_buf[..pkt_len].to_vec();
+
+            let mut audio = AudioPipeline::new(
+                dec,
+                0x9999,
+                false,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            );
+            let t0 = Instant::now();
+            audio.reconcile_inbound(&client, 0);
+            for i in 0..4u16 {
+                audio.ingest_rtp(
+                    InboundRtp::from_parts(
+                        1,
+                        t0 + Duration::from_millis(i as u64 * 20),
+                        OPUS_PT,
+                        i,
+                        i as u32 * FRAME_SAMPLES as u32,
+                        bob_ssrc,
+                        opus_pkt.clone(),
+                    ),
+                    &client,
+                    t0,
+                    i as u64 * 20,
+                );
+            }
+            assert!(audio.rx_tracks.contains_key(&bob_ssrc));
+
+            // Mute locally: evicts decoder state immediately and renders silence.
+            audio.set_participant_muted("sess-bob", true);
+            assert!(!audio.rx_tracks.contains_key(&bob_ssrc));
+            let muted_out = audio.render_frame(120);
+            assert!(muted_out.iter().all(|&s| s == 0.0));
+
+            // Further RTP packets for muted session are dropped before decoder allocation.
+            for i in 4..8u16 {
+                audio.ingest_rtp(
+                    InboundRtp::from_parts(
+                        1,
+                        t0 + Duration::from_millis(i as u64 * 20),
+                        OPUS_PT,
+                        i,
+                        i as u32 * FRAME_SAMPLES as u32,
+                        bob_ssrc,
+                        opus_pkt.clone(),
+                    ),
+                    &client,
+                    t0,
+                    i as u64 * 20,
+                );
+            }
+            assert!(!audio.rx_tracks.contains_key(&bob_ssrc));
+
+            // Survives generation change (migration) with new participant_id / SSRC.
+            audio.on_generation_changed(2);
+            let bob_ssrc_new = 0x5555_2222u32;
+            srv.send(&SfuEvent::Attached(Attached {
+                session_id: "self-s".into(),
+                resume_token: b"r2".to_vec(),
+                self_participant_id: 1,
+                epoch: 2,
+                session_update: Some(SessionUpdate {
+                    inbound_tracks: Some(InboundTracks {
+                        is_snapshot: true,
+                        tracks: vec![InboundTrack {
+                            receiver_id: 20,
+                            participant_id: 7,
+                            track_id: 1,
+                            paused: false,
+                            ssrc: bob_ssrc_new,
+                            rtx_ssrc: 0,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            srv.send(&SfuEvent::CallState(CallState {
+                epoch: 2,
+                version: 1,
+                is_snapshot: true,
+                participants: vec![Participant {
+                    participant_id: 7,
+                    user_id: "bob".into(),
+                    session_id: "sess-bob".into(),
+                    tracks: Some(TrackList {
+                        tracks: vec![Track {
+                            track_id: 1,
+                            track_type: TrackType::Audio,
+                            encodings: vec![Encoding {
+                                codec: CodecId::Opus,
+                                payload_type: OPUS_PT as u32,
+                                clock_rate: SAMPLE_RATE,
+                                channels: 1,
+                                ..Default::default()
+                            }],
+                            layers: vec![Layer {
+                                ssrc: bob_ssrc_new,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            let dl = Instant::now() + Duration::from_secs(2);
+            while client.resolve_ssrc_media(bob_ssrc_new, OPUS_PT).is_none() && Instant::now() < dl
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            audio.reconcile_inbound(&client, 200);
+            audio.ingest_rtp(
+                InboundRtp::from_parts(
+                    2,
+                    t0 + Duration::from_millis(200),
+                    OPUS_PT,
+                    1,
+                    4800,
+                    bob_ssrc_new,
+                    opus_pkt.clone(),
+                ),
+                &client,
+                t0,
+                200,
+            );
+            assert!(
+                !audio.rx_tracks.contains_key(&bob_ssrc_new),
+                "local mute must survive migration and drop new SSRC"
+            );
+
+            // Unmute restores decoding.
+            audio.set_participant_muted("sess-bob", false);
+            audio.ingest_rtp(
+                InboundRtp::from_parts(
+                    2,
+                    t0 + Duration::from_millis(220),
+                    OPUS_PT,
+                    2,
+                    5760,
+                    bob_ssrc_new,
+                    opus_pkt,
+                ),
+                &client,
+                t0,
+                220,
+            );
+            assert!(audio.rx_tracks.contains_key(&bob_ssrc_new));
+            drop(srv);
+        });
     }
 }

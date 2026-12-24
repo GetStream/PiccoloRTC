@@ -30,19 +30,20 @@ interface ReorderItem {
 
 interface RxStream {
   ssrc: number;
-  decoder?: AudioDecoder;
-  worklet?: AudioWorkletNode;
+  decoder: AudioDecoder | undefined;
+  worklet: AudioWorkletNode | undefined;
   hasAnchor: boolean;
   lastRtpTs: number;
   unwrappedSamples: number;
   hasDecoded: boolean;
   lastDecodedTs: number;
   reorder: ReorderItem[];
-  flushTimer?: ReturnType<typeof setTimeout>;
+  flushTimer: ReturnType<typeof setTimeout> | undefined;
   pendingDtx: boolean;
   nextPlayTime: number;
   decErrors: number;
   lastSeenMs: number;
+  basePlayedMs: number;
   playedMs: number;
   underruns: number;
   bufferMs: number;
@@ -123,9 +124,9 @@ export class BrowserAudioAdapter implements AudioAdapter {
   readonly supported = typeof AudioDecoder !== "undefined" && typeof AudioEncoder !== "undefined";
 
   private readonly dtx: boolean;
-  private ctx?: AudioContext;
-  private gain?: GainNode;
-  private moduleReady?: Promise<boolean>;
+  private ctx: AudioContext | undefined;
+  private gain: GainNode | undefined;
+  private moduleReady: Promise<boolean> | undefined;
   private workletReady = false;
   private workletFailed = false;
   private micTapLoaded = false;
@@ -138,20 +139,20 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private rxLevel = 0;
   private txLevel = 0;
   private lastRxAt = 0;
-  private decayTimer?: ReturnType<typeof setInterval>;
+  private decayTimer: ReturnType<typeof setInterval> | undefined;
   private levelListeners = new Set<(levels: AudioLevels) => void>();
   private participantLevelListeners = new Set<(ssrc: number, level: number) => void>();
 
-  private micStream?: MediaStream;
-  private micSource?: MediaStreamAudioSourceNode;
-  private micNode?: AudioNode;
-  private micEncoder?: AudioEncoder;
+  private micStream: MediaStream | undefined;
+  private micSource: MediaStreamAudioSourceNode | undefined;
+  private micNode: AudioNode | undefined;
+  private micEncoder: AudioEncoder | undefined;
   private micGen = 0;
   private captureProcessor: AudioProcessor | null = null;
-  private processorNode?: AudioNode;
+  private processorNode: AudioNode | undefined;
 
-  private sourceTimer?: ReturnType<typeof setInterval>;
-  private sourceEncoder?: AudioEncoder;
+  private sourceTimer: ReturnType<typeof setInterval> | undefined;
+  private sourceEncoder: AudioEncoder | undefined;
   private sourceTsUs = 0;
 
   private playedMs = 0;
@@ -423,7 +424,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     }
     this.micStream = stream;
     try {
-      this.micEncoder = this.createOpusEncoder(SAMPLE_RATE, onOpus, onError);
+      this.micEncoder = this.createOpusEncoder(ctx.sampleRate, onOpus, onError);
       this.micSource = ctx.createMediaStreamSource(stream);
       let tsUs = 0;
       const enc = (s: Float32Array, sr: number) => {
@@ -626,7 +627,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
       numberOfFrames: pcm.length,
       numberOfChannels: 1,
       timestamp: tsUs,
-      data: pcm,
+      data: pcm as Float32Array<ArrayBuffer>,
     });
     try {
       enc.encode(data);
@@ -707,16 +708,20 @@ export class BrowserAudioAdapter implements AudioAdapter {
     }
     const st: RxStream = {
       ssrc,
+      decoder: undefined,
+      worklet: undefined,
       hasAnchor: false,
       lastRtpTs: 0,
       unwrappedSamples: 0,
       hasDecoded: false,
       lastDecodedTs: 0,
       reorder: [],
+      flushTimer: undefined,
       pendingDtx: false,
       nextPlayTime: 0,
       decErrors: 0,
       lastSeenMs: now,
+      basePlayedMs: 0,
       playedMs: 0,
       underruns: 0,
       bufferMs: 60,
@@ -782,8 +787,9 @@ export class BrowserAudioAdapter implements AudioAdapter {
         numberOfOutputs: 1,
         outputChannelCount: [1],
       });
+      st.basePlayedMs = st.playedMs;
       n.port.onmessage = ({ data }: MessageEvent<AudioAdapterStats>) => {
-        st.playedMs = data.playedMs;
+        st.playedMs = st.basePlayedMs + data.playedMs;
         st.underruns = data.underruns;
         st.bufferMs = data.bufferMs;
         this.syncStats();

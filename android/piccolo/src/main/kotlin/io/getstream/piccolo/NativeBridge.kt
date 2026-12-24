@@ -20,6 +20,7 @@ internal object NativeBridge {
         bitrate: Int,
         red: Boolean,
         rtx: Boolean,
+        allowCrossHostMigrate: Boolean,
     ): Long
 
     external fun nativeJoin(h: Long)
@@ -30,6 +31,7 @@ internal object NativeBridge {
     external fun nativeSendUnreliableEvent(h: Long, name: String, data: ByteArray): Boolean
     external fun nativeNetworkChanged(h: Long)
     external fun nativeSetMuted(h: Long, muted: Boolean)
+    external fun nativeSetParticipantMuted(h: Long, sessionId: String, muted: Boolean)
     external fun nativeMediaCapable(h: Long): Boolean
     external fun nativePushCapture(h: Long, pcm: FloatArray, n: Int): Int
     external fun nativePullRender(h: Long, out: FloatArray, n: Int): Int

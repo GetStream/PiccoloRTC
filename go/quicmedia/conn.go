@@ -442,7 +442,8 @@ func (c *Conn) SendRTCP(pkt []byte) bool {
 // SendEphemeral queues one outbound FlowEphemeral (flow 3) frame without blocking,
 // dropping when the bounded queue is full. Works in both QUIC and tunnel mode.
 func (c *Conn) SendEphemeral(frame []byte) bool {
-	if len(frame) == 0 || len(frame) > MaxRTPDatagram {
+	maxSize := c.MaxRTPSize()
+	if len(frame) == 0 || maxSize == 0 || len(frame) > maxSize {
 		return false
 	}
 	return c.enqueue(FlowEphemeral, frame)
@@ -461,7 +462,8 @@ func (c *Conn) SendDatagram(frame []byte) error {
 	if len(frame) == 0 {
 		return ErrTruncated
 	}
-	if len(frame) > MaxRTPDatagram {
+	maxSize := c.MaxRTPSize()
+	if len(frame) > MaxRTPDatagram || (maxSize > 0 && len(frame) > maxSize) {
 		return ErrTooLong
 	}
 	if !c.SendEphemeral(frame) {

@@ -10,7 +10,7 @@ final class ShowcaseViewModel: ObservableObject {
     @Published var callCid = "default:piccolo-showcase"
     @Published var listenOnly = false
     @Published var transportMode: TransportChoice = .auto
-    @Published var migrateVia: TransportChoice = .quic
+    @Published var migrateVia: TransportChoice = TransportChoice.supportsQUIC ? .quic : .tcp
     @Published var callState: PiccoloCallState?
     @Published var activeNode = "—"
     @Published var isJoining = false
@@ -485,7 +485,8 @@ final class ShowcaseViewModel: ObservableObject {
 
     func migrate(to node: String) async {
         if !selfSessionId.isEmpty {
-            await migrate(sessionId: selfSessionId, to: node, transport: migrateVia == .auto ? "quic" : migrateVia.rawValue)
+            let fallback = TransportChoice.supportsQUIC ? "quic" : "tcp"
+            await migrate(sessionId: selfSessionId, to: node, transport: migrateVia == .auto ? fallback : migrateVia.rawValue)
         }
     }
 

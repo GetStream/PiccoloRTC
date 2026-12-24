@@ -1,4 +1,5 @@
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
+import { encodeStatsReport } from "./qst1.ts";
 import {
   packRedMultiPacket,
   packRtxPacket,
@@ -10,11 +11,14 @@ import {
   RtxHistory,
 } from "./rtp.ts";
 import {
+  ClientState,
   CodecId,
   DEFAULT_OPUS_CHANNELS,
   DEFAULT_OPUS_CLOCK_RATE,
   DEFAULT_OPUS_FMTP,
   DEFAULT_OPUS_PAYLOAD_TYPE,
+  MAX_STATS_FRAME,
+  MAX_STATS_TRACKS,
   TrackType,
   type AttachedInfo,
   type AudioHealthStats,
@@ -126,7 +130,7 @@ export class PiccoloPeer {
     this.defaultPayloadType = config.audioPayloadType ?? DEFAULT_OPUS_PAYLOAD_TYPE;
     this.clockRate = config.audioClockRate ?? DEFAULT_OPUS_CLOCK_RATE;
     this.channels = config.audioChannels ?? DEFAULT_OPUS_CHANNELS;
-    this.statsIntervalMs = config.statsIntervalMs ?? 2_000;
+    this.statsIntervalMs = config.statsIntervalMs ?? 1_000;
     this.packetizer = new RtpAudioPacketizer({
       ssrc: config.audioSsrc ?? randomNonZeroU32(),
       payloadType: this.defaultPayloadType,
@@ -139,6 +143,7 @@ export class PiccoloPeer {
     this.client.on("attached", (ev) => {
       if (this.lastAttachedSessionId !== "" && ev.info.sessionId !== this.lastAttachedSessionId) {
         this.seqDedup.clear();
+        this.rxStats.clear();
       }
       this.lastAttachedSessionId = ev.info.sessionId;
       if (ev.info.sessionUpdate) this.applySessionUpdate(ev.info.sessionUpdate);
@@ -313,7 +318,7 @@ export class PiccoloPeer {
           clockRate: this.clockRate,
           channels: this.channels,
           fmtp: DEFAULT_OPUS_FMTP,
-          ...(options?.dtx !== undefined ? { dtx: options.dtx } : {}),
+          dtx: options?.dtx ?? true,
         },
       ],
       layers: [{ ssrc, rtxSsrc }],
@@ -445,14 +450,36 @@ export class PiccoloPeer {
     }
   }
 
-  sendStatsNow(isFinal = false): StatsReport {
+  private buildStatsReport(isFinal: boolean): StatsReport {
     this.statsSeq++;
-    const report: StatsReport = {
+    const tracks = [...this.rxStats.values()].slice(0, MAX_STATS_TRACKS);
+    const health = { ...this.health };
+    while (tracks.length > 0) {
+      const candidate: StatsReport = {
+        seq: this.statsSeq,
+        ...(isFinal ? { isFinal: true } : {}),
+        tracks,
+        health,
+      };
+      try {
+        if (encodeStatsReport(candidate).length <= MAX_STATS_FRAME) {
+          return candidate;
+        }
+      } catch {
+        // Shed trailing track until QST1 fits inside MAX_STATS_FRAME.
+      }
+      tracks.pop();
+    }
+    return {
       seq: this.statsSeq,
       ...(isFinal ? { isFinal: true } : {}),
-      tracks: [...this.rxStats.values()].slice(0, 16),
-      health: { ...this.health },
+      tracks: [],
+      health,
     };
+  }
+
+  sendStatsNow(isFinal = false): StatsReport {
+    const report = this.buildStatsReport(isFinal);
     this.client.sendStats(report);
     return report;
   }
@@ -489,13 +516,7 @@ export class PiccoloPeer {
     this.stopStatsLoop();
     let finalReport: StatsReport | undefined;
     if (this.client.mediaCapable) {
-      this.statsSeq++;
-      finalReport = {
-        seq: this.statsSeq,
-        isFinal: true,
-        tracks: [...this.rxStats.values()].slice(0, 16),
-        health: { ...this.health },
-      };
+      finalReport = this.buildStatsReport(true);
     }
     this.seqDedup.clear();
     this.rtxHistory.clear();
@@ -675,7 +696,13 @@ export class PiccoloPeer {
   }
 
   private startStatsLoop(): void {
-    if (this.statsIntervalMs <= 0 || this.statsTimer !== undefined) return;
+    if (
+      this.statsIntervalMs <= 0 ||
+      this.statsTimer !== undefined ||
+      this.client.state === ClientState.Closed
+    ) {
+      return;
+    }
     this.statsTimer = setInterval(() => {
       if (!this.client.mediaCapable) return;
       try {

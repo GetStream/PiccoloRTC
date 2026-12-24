@@ -162,7 +162,7 @@ pub struct EncoderConfig {
 impl Default for EncoderConfig {
     fn default() -> Self {
         Self {
-            bitrate_bps: 24_000,
+            bitrate_bps: 32_000,
             complexity: 9,
             dtx: true,
             dred_duration_frames: 0,

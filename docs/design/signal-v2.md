@@ -67,7 +67,7 @@ Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;
 
 iOS and Android adapt Opus LBRR in-band FEC from RTCP RR `fraction_lost`. `crates/media-base` implements a NetEQ-style adaptive jitter buffer (`DelayEstimator`, reorder optimizer, and an RTT-informed loss floor that decays back to `0` on clean networks) with zero steady-state heap allocations, enforced by the `jitter_alloc` test.
 
-`QST1` (`0x02` `FrameStats`) is a compact binary playout report carrying `seq`, flags (`FINAL = 0x01`, `HAS_EXT = 0x02`), and up to 16 per-track records (`track_id`, `source_epoch`, `played_ms`, `concealed_ms`, `underruns`, `buffer_ms`, `packets_lost`, `packets_recovered`). An optional `EXT_AUDIO_HEALTH` TLV appends `max_glitch_ms` and `uplink_drops`. Wire size is capped at 600 B in Rust and Go; `MAX_STATS_FRAME` in `ts/src/types.ts` allows up to 1,200 B on receive.
+`QST1` (`0x02` `FrameStats`) is a compact binary playout report carrying `seq`, flags (`FINAL = 0x01`, `HAS_EXT = 0x02`), and up to 16 per-track records (`track_id`, `source_epoch`, `played_ms`, `concealed_ms`, `underruns`, `buffer_ms`, `packets_lost`, `packets_recovered`). An optional `EXT_AUDIO_HEALTH` TLV appends `max_glitch_ms` and `uplink_drops`. Wire size is capped at 600 B uniformly across Rust, Go, and TypeScript.
 
 ## Single `MediaSink` Ownership & Routing
 
@@ -104,7 +104,7 @@ Planned server-to-server moves (`Migrate`) run make-before-break with a bounded 
 
 ## ARM64 iOS Size
 
-The checked-in `ios-arm64` static libraries measure 228,360 B (223.0 KiB) for `QuicAudioSignalCore` (46 `_qa_signal_*` exports) and 353,480 B (345.2 KiB) for `PiccoloOpusCore` (11 `_qa_opus_*` exports). See [README.md](../../README.md#binary-size) for gzipped sizes, `__TEXT,__text`, and CI ceilings.
+The checked-in `ios-arm64` static libraries measure 228,368 B (223.0 KiB) for `QuicAudioSignalCore` (46 `_qa_signal_*` exports) and 353,480 B (345.2 KiB) for `PiccoloOpusCore` (11 `_qa_opus_*` exports). See [README.md](../../README.md#binary-size) for gzipped sizes, `__TEXT,__text`, and CI ceilings.
 
 Crash debuggability is preserved: builds do not use `-Zlocation-detail=none`, `-Zfmt-debug=none`, or `panic=immediate-abort`. Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 
