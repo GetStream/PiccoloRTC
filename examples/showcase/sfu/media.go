@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
@@ -413,6 +414,13 @@ func qualityTo2Bit(override string) uint8 {
 	}
 }
 
+type telePart struct {
+	ParticipantID uint32 `json:"participant_id"`
+	ConnQuality   uint8  `json:"conn_quality"`
+	IsSpeaking    bool   `json:"is_speaking"`
+	AudioLevel    uint8  `json:"audio_level"`
+}
+
 func (h *Hub) emitTelemetryTick() {
 	now := time.Now()
 	h.mu.Lock()
@@ -425,17 +433,7 @@ func (h *Hub) emitTelemetryTick() {
 		h.mu.Unlock()
 		return
 	}
-	h.telemetrySeq++
-	if h.telemetrySeq == 0 {
-		h.telemetrySeq = 1
-	}
-	seq, connQ := h.telemetrySeq, qualityTo2Bit(h.qualityOverride)
-	type telePart struct {
-		ParticipantID uint32 `json:"participant_id"`
-		ConnQuality   uint8  `json:"conn_quality"`
-		IsSpeaking    bool   `json:"is_speaking"`
-		AudioLevel    uint8  `json:"audio_level"`
-	}
+	connQ := qualityTo2Bit(h.qualityOverride)
 	parts := make([]telePart, 0, len(h.sessions))
 	var domID uint32
 	var domLevel uint8
@@ -453,10 +451,33 @@ func (h *Hub) emitTelemetryTick() {
 			deliveries = append(deliveries, s.conn)
 		}
 	}
-	h.mu.Unlock()
 	if len(deliveries) == 0 {
+		h.mu.Unlock()
 		return
 	}
+	slices.SortFunc(parts, func(a, b telePart) int {
+		if a.ParticipantID < b.ParticipantID {
+			return -1
+		}
+		if a.ParticipantID > b.ParticipantID {
+			return 1
+		}
+		return 0
+	})
+	// Throttle unchanged idle telemetry to 1 Hz keepalive instead of 4 Hz chatter.
+	if domID == h.lastTelemetryDom && slices.Equal(parts, h.lastTelemetryParts) && now.Sub(h.lastTelemetryAt) < time.Second {
+		h.mu.Unlock()
+		return
+	}
+	h.telemetrySeq++
+	if h.telemetrySeq == 0 {
+		h.telemetrySeq = 1
+	}
+	seq := h.telemetrySeq
+	h.lastTelemetryDom = domID
+	h.lastTelemetryParts = parts
+	h.lastTelemetryAt = now
+	h.mu.Unlock()
 	b, err := json.Marshal(map[string]any{"seq": seq, "dominant_speaker_id": domID, "participants": parts})
 	if err != nil || len(b) > piccolo.MaxUnreliableCustomEventData {
 		return

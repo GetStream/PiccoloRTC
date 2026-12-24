@@ -721,7 +721,7 @@ def collect_manifest(repo_root: Path, ref_meta: dict[str, Any], cli_flags: list[
     tc_ver = dexec(SENDER, "tc -V", check=False).stdout.strip()
     chrome_ver = dexec(
         SENDER,
-        "node -e 'import(\"playwright\").then(async ({chromium}) => { const b = await chromium.launch({headless:true,args:[\"--no-sandbox\"]}); console.log(b.version()); await b.close(); })'",
+        "cd /opt/bench/webrtc-peer && node -e 'import(\"playwright\").then(async ({chromium}) => { const b = await chromium.launch({headless:true,args:[\"--no-sandbox\"]}); console.log(b.version()); await b.close(); })'",
         check=False,
     ).stdout.strip()
     return {
@@ -969,9 +969,10 @@ def main() -> None:
             sc = SCENARIOS[sname]
             for rep in range(1, reps + 1):
                 print(f"[run] scenario={sname} rep={rep}/{reps} ({sc.description})")
-                netem_verified[sname] = apply_impairments(sc, rep)
                 order = ("webrtc", "piccolo") if rep % 2 == 1 else ("piccolo", "webrtc")
                 for stack in order:
+                    # Re-apply impairments per stack so mid-run mutations (e.g. network_change) never leak.
+                    netem_verified[sname] = apply_impairments(sc, rep)
                     run_id = f"{sname}_r{rep}"
                     # Ensure clean pause between runs so queues drain.
                     time.sleep(0.4)
@@ -1001,8 +1002,9 @@ def main() -> None:
                             "rep": rep,
                             "error": str(exc),
                         })
-                clear_impairments(SENDER)
-                clear_impairments(RECEIVER)
+                    finally:
+                        clear_impairments(SENDER)
+                        clear_impairments(RECEIVER)
 
         manifest = collect_manifest(repo_root, ref_meta, sys.argv[1:], netem_verified)
         payload = {"manifest": manifest, "results": results}

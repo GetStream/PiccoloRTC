@@ -911,8 +911,8 @@ final class AudioEngineTests: XCTestCase {
                 }
                 audio.encodeFrame()
             }
-            // Burst loss NACK escalates adaptive RED to depth 2 (n-2, n-1, n).
-            audio.adaptiveRed.onNack(lostCount: 2, nowMs: AudioEngine.monotonicNowMs())
+            // Burst loss NACK (3 seqs) escalates adaptive RED to depth 2 (n-2, n-1, n).
+            audio.adaptiveRed.onNack(lostCount: 3, nowMs: AudioEngine.monotonicNowMs())
             for f in 2..<4 {
                 for i in 0..<AudioEngine.frameSamples {
                     let t = Double(f * AudioEngine.frameSamples + i) / AudioEngine.sampleRate
@@ -1111,14 +1111,18 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(ar.depth(nowMs: 100), 0)
         ar.onNack(lostCount: 1, nowMs: 1_000)
         XCTAssertEqual(ar.depth(nowMs: 1_000), 1)
-        XCTAssertEqual(ar.depth(nowMs: 5_999), 1)
-        XCTAssertEqual(ar.depth(nowMs: 6_000), 0)
+        XCTAssertEqual(ar.depth(nowMs: 6_999), 1)
+        XCTAssertEqual(ar.depth(nowMs: 7_000), 0)
         ar.onNack(lostCount: 1, nowMs: 10_000)
-        ar.onNack(lostCount: 1, nowMs: 10_800)
-        XCTAssertEqual(ar.depth(nowMs: 10_800), 2)
-        XCTAssertEqual(ar.depth(nowMs: 15_800), 1)
-        XCTAssertEqual(ar.depth(nowMs: 20_800), 0)
-        ar.onReceiverReport(fractionLost: 13, nowMs: 30_000)
+        XCTAssertEqual(ar.depth(nowMs: 10_000), 1)
+        ar.onNack(lostCount: 1, nowMs: 10_400)
+        XCTAssertEqual(ar.depth(nowMs: 10_400), 2)
+        XCTAssertEqual(ar.depth(nowMs: 16_399), 2)
+        XCTAssertEqual(ar.depth(nowMs: 16_400), 1)
+        XCTAssertEqual(ar.depth(nowMs: 22_400), 0)
+        ar.onNack(lostCount: 2, nowMs: 25_000)
+        XCTAssertEqual(ar.depth(nowMs: 25_000), 2)
+        ar.onReceiverReport(fractionLost: 26, nowMs: 30_000)
         XCTAssertEqual(ar.depth(nowMs: 30_000), 2)
         ar.reset()
         XCTAssertEqual(ar.depth(nowMs: 30_000), 0)

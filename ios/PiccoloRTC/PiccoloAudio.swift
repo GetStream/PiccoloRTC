@@ -32,7 +32,7 @@ public final class AudioEngine: @unchecked Sendable {
     public static let maxOpusFrameBytes: Int = 1_275
     public static let maxReceivers: Int = 16
     public static let defaultBitrateBps: Int32 = 32_000
-    public static let defaultLossHintPercent: Int32 = 10
+    public static let defaultLossHintPercent: Int32 = 0
     public static let maxLossHintPercent: Int32 = 50
     public static let defaultPayloadType: UInt8 = 111
     public static let defaultREDPayloadType: UInt8 = 63
@@ -1823,31 +1823,34 @@ public final class AudioEngine: @unchecked Sendable {
 
     /// Zero-allocation adaptive RFC 2198 RED depth controller (0, 1, or 2 prior frames).
     struct AdaptiveRed {
-        static let maxDepth: UInt8 = 2
-        static let burstWindowMs: UInt64 = 1_000
-        static let holdMs: UInt64 = 5_000
-        static let highLossFrac: UInt8 = 13
+    static let maxDepth: UInt8 = 2
+    static let burstWindowMs: UInt64 = 1_000
+    static let holdMs: UInt64 = 6_000
+    static let highLossFrac: UInt8 = 26
 
-        private var currentDepth: UInt8 = 0
-        private var hasLoss: Bool = false
-        private var lastNackMs: UInt64 = 0
-        private var lastLossMs: UInt64 = 0
-        private var lastStepDownMs: UInt64 = 0
+    private var currentDepth: UInt8 = 0
+    private var hasLoss: Bool = false
+    private var nacksInWindow: UInt8 = 0
+    private var windowStartMs: UInt64 = 0
+    private var lastLossMs: UInt64 = 0
+    private var lastStepDownMs: UInt64 = 0
 
-        mutating func onNack(lostCount: Int, nowMs: UInt64) {
-            guard lostCount > 0 else { return }
-            let sinceNack = nowMs >= lastNackMs ? nowMs - lastNackMs : 0
-            let target: UInt8 = (lostCount >= 2 || (hasLoss && sinceNack <= Self.burstWindowMs))
-                ? Self.maxDepth
-                : 1
-            if target > currentDepth {
-                currentDepth = min(target, Self.maxDepth)
-            }
-            hasLoss = true
-            lastNackMs = nowMs
-            lastLossMs = nowMs
-            lastStepDownMs = nowMs
+    mutating func onNack(lostCount: Int, nowMs: UInt64) {
+        guard lostCount > 0 else { return }
+        if nacksInWindow == 0 || (nowMs >= windowStartMs ? nowMs - windowStartMs : 0) > Self.burstWindowMs {
+            windowStartMs = nowMs
+            nacksInWindow = 1
+        } else {
+            nacksInWindow = nacksInWindow &+ (nacksInWindow < 255 ? 1 : 0)
         }
+        let target: UInt8 = (lostCount >= 2 || nacksInWindow >= 2) ? Self.maxDepth : 1
+        if target > currentDepth {
+            currentDepth = min(target, Self.maxDepth)
+        }
+        hasLoss = true
+        lastLossMs = nowMs
+        lastStepDownMs = nowMs
+    }
 
         mutating func onReceiverReport(fractionLost: UInt8, nowMs: UInt64) {
             guard fractionLost > 0 else { return }
@@ -1940,9 +1943,10 @@ public final class AudioEngine: @unchecked Sendable {
                             let frac = bytes[rb + 4]
                             adaptiveRed.onReceiverReport(fractionLost: frac, nowMs: nowMs)
                             let pct = (Int32(frac) * 100 + 128) / 256
+                            let num = lossHintPercent * 3 + pct
                             let smoothed = max(
                                 Self.defaultLossHintPercent,
-                                min(Self.maxLossHintPercent, (lossHintPercent * 3 + pct + 2) / 4)
+                                min(Self.maxLossHintPercent, pct >= lossHintPercent ? (num + 2) / 4 : num / 4)
                             )
                             if smoothed != lossHintPercent {
                                 lossHintPercent = smoothed

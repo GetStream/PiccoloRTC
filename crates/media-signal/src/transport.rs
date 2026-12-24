@@ -998,20 +998,65 @@ impl Connector for DefaultConnector {
                 return Ok((link, None));
             }
 
+            // Happy-Eyeballs staggered QUIC -> TCP race: give QUIC a 400 ms head-start
+            // so healthy and lossy cellular UDP handshakes never fall back to TCP, while
+            // UDP blackholes still fall back ~5x faster than the 2 s QUIC timeout.
+            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(400);
             let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
+            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
+            let mut tcp_tried = false;
             if !quic_budget.is_zero() {
-                if let Ok(Ok((link, media))) = tokio::time::timeout(
+                let quic_fut = tokio::time::timeout(
                     quic_budget,
                     dial_quic(&parsed.host_port, &parsed.host, &self.roots),
-                )
-                .await
-                {
-                    return Ok((link, Some(media)));
+                );
+                tokio::pin!(quic_fut);
+                let stagger = QUIC_TCP_STAGGER.min(quic_budget);
+                let quic_early = tokio::select! {
+                    res = &mut quic_fut => Some(res),
+                    _ = tokio::time::sleep(stagger) => None,
+                };
+                match quic_early {
+                    Some(Ok(Ok((link, media)))) => return Ok((link, Some(media))),
+                    Some(_) => {
+                        // QUIC failed/timed out within stagger window -> dial TCP immediately.
+                    }
+                    None if !tcp_budget.is_zero() => {
+                        // QUIC still pending after 250 ms -> race TCP concurrently.
+                        tcp_tried = true;
+                        let tcp_fut = tokio::time::timeout(
+                            tcp_budget,
+                            dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
+                        );
+                        tokio::pin!(tcp_fut);
+                        tokio::select! {
+                            q_res = &mut quic_fut => {
+                                if let Ok(Ok((link, media))) = q_res {
+                                    return Ok((link, Some(media)));
+                                }
+                                if let Ok(Ok(link)) = tcp_fut.await {
+                                    return Ok((link, None));
+                                }
+                            }
+                            t_res = &mut tcp_fut => {
+                                if let Ok(Ok(link)) = t_res {
+                                    return Ok((link, None));
+                                }
+                                if let Ok(Ok((link, media))) = quic_fut.await {
+                                    return Ok((link, Some(media)));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Ok(Ok((link, media))) = quic_fut.await {
+                            return Ok((link, Some(media)));
+                        }
+                    }
                 }
             }
 
-            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
-            if !tcp_budget.is_zero() {
+            if !tcp_tried && !tcp_budget.is_zero() {
                 if let Ok(Ok(link)) = tokio::time::timeout(
                     tcp_budget,
                     dial_tcp(&parsed.host_port, &parsed.host, &self.roots),

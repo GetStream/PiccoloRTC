@@ -637,27 +637,29 @@ export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number)
 export class AdaptiveRed {
   static readonly MAX_DEPTH = 2;
   static readonly BURST_WINDOW_MS = 1_000;
-  static readonly HOLD_MS = 5_000;
-  static readonly HIGH_LOSS_FRAC = 13;
+  static readonly HOLD_MS = 6_000;
+  static readonly HIGH_LOSS_FRAC = 26;
 
   private _depth = 0;
   private hasLoss = false;
-  private lastNackMs = 0;
+  private nacksInWindow = 0;
+  private windowStartMs = 0;
   private lastLossMs = 0;
   private lastStepDownMs = 0;
 
   onNack(lostCount: number, nowMs: number): void {
     if (lostCount <= 0) return;
-    const sinceNack = nowMs >= this.lastNackMs ? nowMs - this.lastNackMs : 0;
-    const target =
-      lostCount >= 2 || (this.hasLoss && sinceNack <= AdaptiveRed.BURST_WINDOW_MS)
-        ? AdaptiveRed.MAX_DEPTH
-        : 1;
+    if (this.nacksInWindow === 0 || (nowMs >= this.windowStartMs ? nowMs - this.windowStartMs : 0) > AdaptiveRed.BURST_WINDOW_MS) {
+      this.windowStartMs = nowMs;
+      this.nacksInWindow = 1;
+    } else if (this.nacksInWindow < 255) {
+      this.nacksInWindow++;
+    }
+    const target = lostCount >= 2 || this.nacksInWindow >= 2 ? AdaptiveRed.MAX_DEPTH : 1;
     if (target > this._depth) {
       this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
     }
     this.hasLoss = true;
-    this.lastNackMs = nowMs;
     this.lastLossMs = nowMs;
     this.lastStepDownMs = nowMs;
   }
@@ -693,7 +695,8 @@ export class AdaptiveRed {
   reset(): void {
     this._depth = 0;
     this.hasLoss = false;
-    this.lastNackMs = 0;
+    this.nacksInWindow = 0;
+    this.windowStartMs = 0;
     this.lastLossMs = 0;
     this.lastStepDownMs = 0;
   }

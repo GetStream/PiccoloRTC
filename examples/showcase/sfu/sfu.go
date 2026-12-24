@@ -57,6 +57,9 @@ type Hub struct {
 	nextSessionSeq     uint64
 	nextConnID         uint64
 	telemetrySeq       uint32
+	lastTelemetryDom   uint32
+	lastTelemetryParts []telePart
+	lastTelemetryAt    time.Time
 	pins               []uint32
 	qualityOverride    string
 	sessions           map[string]*Session

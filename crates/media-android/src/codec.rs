@@ -31,8 +31,9 @@ pub trait Codec {
 }
 
 /// Default expected packet loss percentage for libopus in-band FEC (LBRR).
-/// libopus suppresses LBRR generation at 0%.
-const DEFAULT_EXPECTED_LOSS_PCT: u8 = 10;
+/// Starts at 0% on clean links so full bitrate goes to primary SILK/CELT coding,
+/// and scales dynamically from receiver feedback when RED is inactive.
+const DEFAULT_EXPECTED_LOSS_PCT: u8 = 0;
 
 /// Plain `libopus` encoder/decoder pool (in-band FEC + DTX, zero neural extensions).
 pub struct OpusCodec {
@@ -239,10 +240,11 @@ mod tests {
     }
 
     #[test]
-    fn opus_codec_emits_lbrr_by_default_without_loss_hint() {
+    fn opus_codec_starts_at_zero_loss_hint_and_enables_lbrr_on_loss_hint() {
         let mut c = OpusCodec::new(24_000).unwrap();
-        assert_eq!(c.expected_loss_pct(), DEFAULT_EXPECTED_LOSS_PCT);
-        assert!(c.expected_loss_pct() > 0);
+        assert_eq!(c.expected_loss_pct(), 0);
+        c.set_loss_hint(10);
+        assert_eq!(c.expected_loss_pct(), 10);
         c.open(77);
 
         let mut packets = Vec::new();
@@ -270,7 +272,7 @@ mod tests {
         }
         assert!(
             saw_lbrr && recovered,
-            "expected LBRR in-band FEC without manual set_loss_hint() (saw_lbrr={saw_lbrr}, recovered={recovered})"
+            "expected LBRR in-band FEC after set_loss_hint(10) (saw_lbrr={saw_lbrr}, recovered={recovered})"
         );
     }
 

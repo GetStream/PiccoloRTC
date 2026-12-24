@@ -1263,8 +1263,8 @@ describe("PiccoloCall", () => {
     assert.deepEqual(blocks[0]!.payload, new Uint8Array([7, 8, 9]));
     assert.deepEqual(blocks[1]!.payload, new Uint8Array([10, 11, 12]));
 
-    // Burst NACK escalates adaptive RED to depth 2 (n-2, n-1, n).
-    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1, 2]));
+    // Burst NACK (>= 3 seqs) escalates adaptive RED to depth 2 (n-2, n-1, n).
+    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1, 2, 3]));
     qAudio.pushTestOpus(new Uint8Array([13, 14, 15]));
     const blocks2 = unpackRedPacket(qLink.sentRTP[qLink.sentRTP.length - 1]!, 111);
     assert.ok(blocks2 && blocks2.length === 3);

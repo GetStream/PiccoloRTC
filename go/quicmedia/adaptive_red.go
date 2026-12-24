@@ -3,8 +3,8 @@ package quicmedia
 const (
 	AdaptiveREDMaxDepth      = 2
 	AdaptiveREDBurstWindowMs = uint64(1_000)
-	AdaptiveREDHoldMs        = uint64(5_000)
-	AdaptiveREDHighLossFrac  = uint8(13) // >= 5.1% RFC 3550 fraction_lost / 256
+	AdaptiveREDHoldMs        = uint64(6_000)
+	AdaptiveREDHighLossFrac  = uint8(26) // >= 10.2% RFC 3550 fraction_lost / 256
 )
 
 // AdaptiveRED tracks RFC 2198 redundant block depth (0, 1, or 2) from loss signals.
@@ -13,7 +13,8 @@ const (
 type AdaptiveRED struct {
 	depth          uint8
 	hasLoss        bool
-	lastNackMs     uint64
+	nacksInWindow  uint8
+	windowStartMs  uint64
 	lastLossMs     uint64
 	lastStepDownMs uint64
 }
@@ -22,15 +23,20 @@ func (a *AdaptiveRED) OnNACK(lostCount int, nowMs uint64) {
 	if lostCount <= 0 {
 		return
 	}
+	if a.nacksInWindow == 0 || subSatU64(nowMs, a.windowStartMs) > AdaptiveREDBurstWindowMs {
+		a.windowStartMs = nowMs
+		a.nacksInWindow = 1
+	} else if a.nacksInWindow < 255 {
+		a.nacksInWindow++
+	}
 	target := uint8(1)
-	if lostCount >= 2 || (a.hasLoss && subSatU64(nowMs, a.lastNackMs) <= AdaptiveREDBurstWindowMs) {
+	if lostCount >= 2 || a.nacksInWindow >= 2 {
 		target = AdaptiveREDMaxDepth
 	}
 	if target > a.depth {
 		a.depth = target
 	}
 	a.hasLoss = true
-	a.lastNackMs = nowMs
 	a.lastLossMs = nowMs
 	a.lastStepDownMs = nowMs
 }

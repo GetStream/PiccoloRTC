@@ -921,23 +921,23 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	require.Equal(t, []byte{0x05, 0x06}, split1[0][12:])
 	require.Equal(t, []byte{0x07, 0x08}, split1[1][12:])
 
-	// Burst NACK (2 seqs) escalates RED to depth 2 (n-2, n-1, n).
-	burstNack, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{0, 2})
+	// Burst NACK (3 seqs) escalates RED to depth 2 (n-2, n-1, n).
+	burstNack, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{0, 1, 2})
 	require.NoError(t, err)
 	require.True(t, srv.mc.SendRTCP(burstNack))
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		return len(srv.rtps) == 7
+		return len(srv.rtps) == 8
 	}, 2*time.Second, 5*time.Millisecond)
 	require.True(t, call.Audio.WriteOpus([]byte{0x09, 0x0a}, 960))
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		return len(srv.rtps) == 8
+		return len(srv.rtps) == 9
 	}, 2*time.Second, 5*time.Millisecond)
 	srv.mu.Lock()
-	p4 := srv.rtps[7]
+	p4 := srv.rtps[8]
 	srv.mu.Unlock()
 	require.Equal(t, uint8(quicmedia.REDPayloadType), p4[1]&0x7f)
 	split2 := quicmedia.SplitRED(p4, quicmedia.DefaultPayloadType)
