@@ -1,9 +1,10 @@
 package quicmedia
 
 const (
-	AdaptiveREDMaxDepth      = 2
+	AdaptiveREDMaxDepth      = 3
 	AdaptiveREDBurstWindowMs = uint64(1_000)
 	AdaptiveREDHoldMs        = uint64(6_000)
+	AdaptiveREDMedLossFrac   = uint8(13) // >= 5.1% RFC 3550 fraction_lost / 256
 	AdaptiveREDHighLossFrac  = uint8(26) // >= 10.2% RFC 3550 fraction_lost / 256
 )
 
@@ -30,8 +31,10 @@ func (a *AdaptiveRED) OnNACK(lostCount int, nowMs uint64) {
 		a.nacksInWindow++
 	}
 	target := uint8(1)
-	if lostCount >= 2 || a.nacksInWindow >= 2 {
+	if lostCount >= 3 || a.nacksInWindow >= 4 {
 		target = AdaptiveREDMaxDepth
+	} else if lostCount >= 2 || a.nacksInWindow >= 2 {
+		target = 2
 	}
 	if target > a.depth {
 		a.depth = target
@@ -48,6 +51,8 @@ func (a *AdaptiveRED) OnReceiverReport(fractionLost uint8, nowMs uint64) {
 	target := uint8(1)
 	if fractionLost >= AdaptiveREDHighLossFrac {
 		target = AdaptiveREDMaxDepth
+	} else if fractionLost >= AdaptiveREDMedLossFrac {
+		target = 2
 	}
 	if target > a.depth {
 		a.depth = target

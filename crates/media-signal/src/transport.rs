@@ -998,10 +998,10 @@ impl Connector for DefaultConnector {
                 return Ok((link, None));
             }
 
-            // Happy-Eyeballs staggered QUIC -> TCP race: give QUIC a 400 ms head-start
-            // so healthy and lossy cellular UDP handshakes never fall back to TCP, while
-            // UDP blackholes still fall back ~5x faster than the 2 s QUIC timeout.
-            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(400);
+            // Happy-Eyeballs staggered QUIC -> TCP race: give QUIC a 280 ms head-start
+            // (with initial_rtt = 100 ms, QUIC gets two Initial attempts) so healthy and
+            // lossy cellular UDP handshakes win over TCP while blackholes fall back ~5x faster.
+            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(280);
             let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
             let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
             let mut tcp_tried = false;
@@ -1022,7 +1022,7 @@ impl Connector for DefaultConnector {
                         // QUIC failed/timed out within stagger window -> dial TCP immediately.
                     }
                     None if !tcp_budget.is_zero() => {
-                        // QUIC still pending after 250 ms -> race TCP concurrently.
+                        // QUIC still pending after stagger window -> race TCP concurrently.
                         tcp_tried = true;
                         let tcp_fut = tokio::time::timeout(
                             tcp_budget,
@@ -1215,6 +1215,7 @@ pub async fn dial_quic(
         .map_err(|e| SignalError::Tls(e.to_string()))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut tc = quinn::TransportConfig::default();
+    tc.initial_rtt(Duration::from_millis(100));
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
     tc.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     tc.datagram_receive_buffer_size(Some(256 * 1024));

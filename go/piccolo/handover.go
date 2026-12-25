@@ -215,9 +215,9 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 
-	// Happy-Eyeballs staggered QUIC/TCP race: give QUIC a 400 ms head-start so healthy
+	// Happy-Eyeballs staggered QUIC/TCP race: give QUIC a 280 ms head-start so healthy
 	// and lossy cellular UDP handshakes win over TCP, while blackholed UDP falls back fast.
-	const quicTCPStagger = 400 * time.Millisecond
+	const quicTCPStagger = 280 * time.Millisecond
 	type dialResult struct {
 		isQUIC bool
 		fc     ReliableConn

@@ -47,10 +47,10 @@ impl Default for JitterConfig {
     fn default() -> Self {
         JitterConfig {
             min_delay_ms: 20,
-            max_delay_ms: 100,
+            max_delay_ms: 120,
             start_delay_ms: 40,
             max_packets: 64,
-            max_plc_frames: 5,
+            max_plc_frames: 3,
             catchup: false,
             max_catchup_ms: 600,
             max_hold_ms: 300,
@@ -191,6 +191,9 @@ pub struct JitterBuffer {
     /// left none) would turn every slightly late packet into a loss for the rest of
     /// the call; the jitter estimate alone never adds margin back.
     grow: bool,
+    /// Q3 IIR-filtered post-pop cushion in ms (1/8 alpha) to gate `TimeScale::Compress`
+    /// against transient single-tick bursts.
+    filtered_cushion_q3: u32,
     /// Bitmask of the last 64 played frames relative to `last_played_ts` (bit 0 = `last_played_ts`).
     played_mask: u64,
     /// Relative arrival delay histogram and reorder cost optimizer.
@@ -217,6 +220,7 @@ impl JitterBuffer {
             floor_ms: 0,
             last_stretch_ms: None,
             grow: false,
+            filtered_cushion_q3: 0,
             played_mask: 0,
             delay: DelayEstimator::new(),
             stats: JitterStats::default(),
@@ -237,6 +241,7 @@ impl JitterBuffer {
         self.target_ms = self.cfg.start_delay_ms;
         self.last_stretch_ms = None;
         self.grow = false;
+        self.filtered_cushion_q3 = 0;
         self.played_mask = 0;
         self.delay.reset();
     }
@@ -253,6 +258,7 @@ impl JitterBuffer {
         self.delay.reset();
         self.floor_ms = 0;
         self.grow = false;
+        self.filtered_cushion_q3 = 0;
     }
 
     /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
@@ -523,6 +529,7 @@ impl JitterBuffer {
                     self.buf.0.drain(..i);
                     self.stats.resyncs += 1;
                     self.plc_run = 0;
+                    self.filtered_cushion_q3 = 0;
                     self.unhold();
                     self.next_ts = Some(anchor);
                     return (self.take(anchor), TimeScale::Normal);
@@ -552,14 +559,13 @@ impl JitterBuffer {
                 );
             };
             let prime_ms = if self.starved && tsm_fifo_ms.is_some() {
-                // Post-outage recovery (e.g. 2 s blackout): play first recovered packet immediately.
-                0
+                // Post-outage recovery: 1-frame cushion prevents immediate re-starvation
+                // while keeping total recovery ~20-30 ms with the trimmed render ring.
+                self.target_ms.min(20)
             } else if self.last_seq.is_some() {
                 if tsm_fifo_ms.is_some() {
-                    // Intentional DTX restart for WSOLA TSM callers: keep a 10 ms minimum
-                    // cushion (absorbs minor LAN/Wi-Fi jitter without onset starvation) and
-                    // scale up to 40 ms on jittery/lossy links.
-                    self.target_ms.saturating_sub(10).clamp(10, 40)
+                    // Intentional DTX restart: preserve learned jitter target across pauses.
+                    self.target_ms.clamp(20, self.cfg.max_delay_ms)
                 } else {
                     self.target_ms.min(self.cfg.start_delay_ms.max(60))
                 }
@@ -586,14 +592,23 @@ impl JitterBuffer {
                 if self.in_silence || is_dtx_next {
                     return (self.take(next_ts), TimeScale::Normal);
                 }
-                // Effective audio ahead of playout INCLUDING the frame about to be popped + PCM FIFO.
-                let effective_ms = self.level_ms().saturating_add(fifo_ms);
+                // True post-pop cushion (queued packets after popping next_ts + PCM FIFO).
+                let cushion_ms = self.level_ms().saturating_sub(20).saturating_add(fifo_ms);
+                let sample_q3 = cushion_ms << 3;
+                self.filtered_cushion_q3 = if self.filtered_cushion_q3 == 0 {
+                    sample_q3
+                } else {
+                    (self.filtered_cushion_q3 * 7 + sample_q3 + 4) >> 3
+                };
+                let filtered_ms = self.filtered_cushion_q3 >> 3;
                 let goal_ms = self.target_ms;
-                let scale = if (effective_ms + 15 < goal_ms)
-                    || (self.grow && effective_ms < self.cfg.max_delay_ms)
+                let scale = if (cushion_ms + 15 <= goal_ms)
+                    || (self.grow && cushion_ms < self.cfg.max_delay_ms)
                 {
                     TimeScale::Expand
-                } else if effective_ms > goal_ms.saturating_add(35) {
+                } else if cushion_ms > goal_ms.saturating_add(40)
+                    && filtered_ms > goal_ms.saturating_add(30)
+                {
                     TimeScale::Compress
                 } else {
                     TimeScale::Normal
@@ -665,6 +680,7 @@ impl JitterBuffer {
                 // next talkspurt so it plays out at the current target delay.
                 self.in_silence = true;
                 self.next_ts = None;
+                self.filtered_cushion_q3 = 0;
                 self.started_at_ms = Some(now_ms);
                 self.unhold();
                 return (Playout::Silence, TimeScale::Normal);
@@ -690,6 +706,7 @@ impl JitterBuffer {
         if self.in_silence {
             // Clear next_ts so late/jittered DTX packets cannot freeze playout position.
             self.next_ts = None;
+            self.filtered_cushion_q3 = 0;
             self.started_at_ms = None;
             return (Playout::Silence, TimeScale::Normal);
         }
@@ -711,6 +728,7 @@ impl JitterBuffer {
             self.in_silence = true;
             self.starved = true;
             self.next_ts = None;
+            self.filtered_cushion_q3 = 0;
             self.started_at_ms = None;
             self.unhold();
             return (Playout::Silence, TimeScale::Normal);
@@ -890,7 +908,7 @@ mod tests {
         arr.extend((30..40).map(|i| (pkt(i, i), i * 20))); // 400 ms outage, seq gap
         let s: String = run(&mut jb, &arr, 50).into_iter().collect();
         let first_l = s.find('L').unwrap();
-        assert_eq!(&s[first_l..first_l + 5], "LLLLL", "{s}");
+        assert_eq!(&s[first_l..first_l + 3], "LLL", "{s}");
         assert!(s[first_l..].contains('S'), "{s}");
         assert!(s.matches('F').count() >= 18, "{s}");
     }
@@ -1027,7 +1045,7 @@ mod tests {
             "{s}"
         );
         // The stall is held: concealed for max_plc_frames, then silent.
-        assert!(s.contains("HHHHHS"), "{s}");
+        assert!(s.contains("HHHS"), "{s}");
         // The clump left ~300 ms of excess for the caller to play out faster.
         let mut jb = catchup();
         run(&mut jb, &arr, 37);
@@ -1537,30 +1555,23 @@ mod tests {
             dtx: false,
         };
 
-        // Clean stream: pop_tsm never expands on clean links; once the startup cushion
-        // settles from 40 ms -> 20 ms (1 packet + 0 FIFO = 20 ms, or 2 packets = 40 ms),
-        // steady state is strictly TimeScale::Normal with zero WSOLA modifications.
+        // Clean stream: post-pop cushion (20..40 ms) stays strictly Normal with zero TSM,
+        // even while target_ms settles from start_delay_ms = 40 -> 20 ms.
         let mut steady_ticks = 0usize;
         for i in 0..30u64 {
             let t = i * 20;
             jb.push(speech(i, i), t);
             let (p, scale) = jb.pop_tsm(t, 0);
             if matches!(p, Playout::Frame(_)) {
-                assert_ne!(scale, TimeScale::Expand, "unexpected Expand at tick {i}");
+                assert_eq!(scale, TimeScale::Normal, "unexpected TSM at tick {i}");
                 if i >= 20 {
-                    // Simulate clean steady state (target=20, level=20..40).
-                    assert_eq!(scale, TimeScale::Normal, "unexpected TSM at tick {i}");
                     steady_ticks += 1;
-                } else if scale == TimeScale::Compress {
-                    // Consume the single startup cushion drain (60 ms -> 40 ms).
-                    let _ = jb.pop_tsm(t, 0);
                 }
             }
         }
         assert!(steady_ticks >= 10);
 
-        // Intentional DTX restart on clean link (target_ms = 20 ms) keeps a 10 ms cushion
-        // inside silence so minor jitter never starves sentence onset.
+        // Intentional DTX restart on clean link (target_ms = 20 ms) preserves target_ms.
         jb.push(
             Packet {
                 ext_seq: 30,
@@ -1580,11 +1591,11 @@ mod tests {
             (Playout::Silence, TimeScale::Normal)
         ));
         assert!(matches!(
-            jb.pop_tsm(810, 0),
+            jb.pop_tsm(820, 0),
             (Playout::Frame(_), TimeScale::Normal)
         ));
 
-        // On jittery/lossy links (floor_ms = 60 ms), DTX restart primes 40 ms inside silence.
+        // On jittery/lossy links (floor_ms = 80 ms), DTX restart preserves learned 80 ms target.
         jb.push(
             Packet {
                 ext_seq: 32,
@@ -1592,55 +1603,78 @@ mod tests {
                 payload: alloc::vec![0],
                 dtx: true,
             },
-            820,
+            840,
         );
-        let _ = jb.pop_tsm(820, 0);
         let _ = jb.pop_tsm(840, 0);
-        jb.set_floor_ms(60);
+        let _ = jb.pop_tsm(860, 0);
+        jb.set_floor_ms(80);
         jb.push(speech(33, 50), 900);
         assert!(matches!(
             jb.pop_tsm(900, 0),
             (Playout::Silence, TimeScale::Normal)
         ));
         assert!(matches!(
-            jb.pop_tsm(940, 0),
+            jb.pop_tsm(960, 0),
+            (Playout::Silence, TimeScale::Normal)
+        ));
+        assert!(matches!(
+            jb.pop_tsm(980, 0),
             (Playout::Frame(_), TimeScale::Normal)
         ));
         jb.set_floor_ms(0);
 
-        // Force unplanned starvation/outage transition -> next packet resumes with prime_ms = 0.
-        for t in (960..1_340).step_by(20) {
+        // Force unplanned starvation/outage transition -> next packet primes 1 frame (20 ms).
+        for t in (1_000..1_340).step_by(20) {
             let _ = jb.pop_tsm(t, 0);
         }
         assert!(jb.starved);
         jb.push(speech(50, 69), 1_340);
-        assert!(matches!(jb.pop_tsm(1_340, 0), (Playout::Frame(_), _)));
+        assert!(matches!(
+            jb.pop_tsm(1_340, 0),
+            (Playout::Silence, TimeScale::Normal)
+        ));
+        assert!(matches!(jb.pop_tsm(1_360, 0), (Playout::Frame(_), _)));
         assert!(!jb.starved);
 
-        // Expand/compress deadband around target_ms = 80 (floor):
-        // effective_ms 65..=115 is Normal, < 65 is Expand, > 115 is Compress.
+        // Expand/compress deadband + IIR persistence filter around target_ms = 80 (floor):
+        // post-pop cushion <= 65 is Expand; a single-tick burst spike does NOT Compress,
+        // while sustained excess (> goal + 40 and filtered > goal + 30) DOES Compress.
         jb.set_floor_ms(80);
-        jb.push(speech(51, 70), 1_360);
-        jb.push(speech(52, 71), 1_360);
-        let (_, scale_expand) = jb.pop_tsm(1_360, 0); // level 40 + 0 < 80 - 15
+        jb.push(speech(51, 70), 1_380);
+        jb.push(speech(52, 71), 1_380);
+        let (_, scale_expand) = jb.pop_tsm(1_380, 0); // cushion 20 <= 80 - 15
         assert_eq!(scale_expand, TimeScale::Expand);
 
-        jb.push(speech(53, 72), 1_380);
-        jb.push(speech(54, 73), 1_380);
-        jb.push(speech(55, 74), 1_380);
-        jb.push(speech(56, 75), 1_380);
-        let (_, scale_normal) = jb.pop_tsm(1_380, 0); // level 100 in [65, 115]
+        // Push a steady 100 ms post-pop cushion (6 frames total = 120 pre-pop -> 100 post-pop).
+        for seq in 53..58u64 {
+            jb.push(speech(seq, 72 + (seq - 53)), 1_400);
+        }
+        let (_, scale_normal) = jb.pop_tsm(1_400, 0);
         assert_eq!(scale_normal, TimeScale::Normal);
 
-        jb.push(speech(57, 76), 1_400);
-        jb.push(speech(58, 77), 1_400);
-        let (_, scale_compress) = jb.pop_tsm(1_400, 0); // level 120 > 80 + 35
-        assert_eq!(scale_compress, TimeScale::Compress);
+        // Single-tick spike (140 ms post-pop) must NOT immediately Compress while IIR lags.
+        for seq in 58..61u64 {
+            jb.push(speech(seq, 77 + (seq - 58)), 1_420);
+        }
+        let (_, scale_spike) = jb.pop_tsm(1_420, 0);
+        assert_eq!(scale_spike, TimeScale::Normal);
+
+        // Sustained excess drives filtered_ms > 110 -> Compress fires cleanly.
+        let mut compressed = false;
+        for (next_seq, step) in (61u64..).zip(1..20u64) {
+            jb.push(speech(next_seq, 77 + (next_seq - 58)), 1_420 + step * 20);
+            if jb.pop_tsm(1_420 + step * 20, 0).1 == TimeScale::Compress {
+                compressed = true;
+                break;
+            }
+        }
+        assert!(compressed, "expected Compress after sustained excess");
 
         // Path change resets owner floor & delay estimator while preserving buffered packets.
         jb.on_path_changed();
-        assert!(jb.buffered_packet(50_000 + 73 * FRAME_TS).is_some());
         assert_eq!(jb.floor_ms, 0);
-        assert!(matches!(jb.pop_tsm(1_420, 0), (Playout::Frame(_), _)));
+        assert_eq!(jb.filtered_cushion_q3, 0);
+        assert!(jb.level_ms() > 0);
+        assert!(matches!(jb.pop_tsm(1_900, 0), (Playout::Frame(_), _)));
     }
 }

@@ -46,8 +46,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 /// Ring capacity in samples (400 ms each way at 48 kHz).
 const RING: usize = 48_000 * 2 / 5;
-/// Render samples kept ahead of the output audio thread (40 ms = 2 frames).
-const RENDER_AHEAD: usize = 2 * FRAME_SAMPLES;
+/// Render samples kept ahead of the output audio thread (10 ms = 1/2 frame).
+const RENDER_AHEAD: usize = FRAME_SAMPLES / 2;
 /// Standard dynamic Opus RTP payload type (RFC 7587, matching WebRTC).
 const OPUS_PT: u8 = DEFAULT_PAYLOAD_TYPE;
 /// Default Opus bitrate matching WebRTC VOIP when config leaves bitrate <= 0.
@@ -1557,8 +1557,8 @@ struct AudioPipeline {
     rtx_history: RtxHistory,
     adaptive_red: AdaptiveRed,
     in_dtx_silence: bool,
-    prev2_tx: Option<TxRedFrame>,
-    prev1_tx: Option<TxRedFrame>,
+    prev_tx: [TxRedFrame; 3],
+    prev_tx_len: usize,
     loss_hint_pct: u8,
     applied_loss_hint_pct: u8,
     transport_is_quic: Arc<AtomicBool>,
@@ -1637,8 +1637,12 @@ impl AudioPipeline {
             rtx_history: RtxHistory::new(),
             adaptive_red: AdaptiveRed::new(),
             in_dtx_silence: false,
-            prev2_tx: None,
-            prev1_tx: None,
+            prev_tx: std::array::from_fn(|_| TxRedFrame {
+                seq: 0,
+                ts: 0,
+                payload: Vec::with_capacity(256),
+            }),
+            prev_tx_len: 0,
             loss_hint_pct: BASE_LOSS_HINT_PCT,
             applied_loss_hint_pct: BASE_LOSS_HINT_PCT,
             transport_is_quic: Arc::new(AtomicBool::new(false)),
@@ -1777,8 +1781,7 @@ impl AudioPipeline {
     }
 
     fn clear_red_history(&mut self) {
-        self.prev2_tx = None;
-        self.prev1_tx = None;
+        self.prev_tx_len = 0;
     }
 
     fn apply_publication(&mut self, tracks: &[Track]) {
@@ -2123,26 +2126,31 @@ impl AudioPipeline {
             return;
         };
 
-        // On QUIC with RED enabled, adaptively pack 0, 1, or 2 consecutive redundant
-        // frames (n-2, n-1, n) based on observed loss signals; plain primary otherwise.
+        // On QUIC with RED enabled, adaptively pack 0..=3 consecutive redundant
+        // frames (n-3, n-2, n-1, n) based on observed loss signals; plain primary otherwise.
         let mut wire_pkt: &[u8] = &self.rtp_buf[..pkt_len];
         let mut sent_red = false;
         if self.red && self.red_pt != 0 && self.is_quic_transport() && target_depth > 0 {
-            let mut prev_refs: [(u32, &[u8]); 2] = [(0, &[]), (0, &[])];
+            let max_back = target_depth.min(self.prev_tx_len).min(3);
+            let mut prev_refs: [(u32, &[u8]); 3] = [(0, &[]), (0, &[]), (0, &[])];
             let mut prev_count = 0usize;
-            if let Some(ref p1) = self.prev1_tx {
-                if hdr.sequence == p1.seq.wrapping_add(1) {
-                    if target_depth >= 2 {
-                        if let Some(ref p2) = self.prev2_tx {
-                            if p1.seq == p2.seq.wrapping_add(1) {
-                                prev_refs[prev_count] = (p2.ts, p2.payload.as_slice());
-                                prev_count += 1;
-                            }
-                        }
-                    }
-                    prev_refs[prev_count] = (p1.ts, p1.payload.as_slice());
+            // Walk backwards from most recent prior frame (n-1) collecting strictly consecutive seqs.
+            let mut expected_seq = hdr.sequence.wrapping_sub(1);
+            let mut slots = [0usize; 3];
+            for step in 0..max_back {
+                let slot = self.prev_tx_len - 1 - step;
+                if self.prev_tx[slot].seq == expected_seq {
+                    slots[prev_count] = slot;
                     prev_count += 1;
+                    expected_seq = expected_seq.wrapping_sub(1);
+                } else {
+                    break;
                 }
+            }
+            // Reverse into oldest-first wire order for pack_red_multi_into.
+            for (i, &slot) in slots[..prev_count].iter().rev().enumerate() {
+                let f = &self.prev_tx[slot];
+                prev_refs[i] = (f.ts, f.payload.as_slice());
             }
             if prev_count > 0 {
                 let cap = client.max_datagram_size().map_or(self.red_buf.len(), |m| {
@@ -2179,25 +2187,25 @@ impl AudioPipeline {
             self.packetizer.commit(0, false);
         }
 
-        // Advance consecutive 2-frame RED history, reusing existing Vec allocations.
-        let mut recycled = self.prev2_tx.take().unwrap_or_else(|| TxRedFrame {
-            seq: 0,
-            ts: 0,
-            payload: Vec::with_capacity(primary.len()),
-        });
-        if let Some(old1) = self.prev1_tx.take() {
-            if old1.seq == hdr.sequence.wrapping_sub(1) {
-                self.prev2_tx = Some(old1);
-            } else {
-                // Keep the buffer capacity for reuse without keeping stale history.
-                recycled = old1;
-            }
+        // Advance consecutive 3-frame RED history, reusing existing Vec allocations.
+        let is_contiguous = self.prev_tx_len > 0
+            && self.prev_tx[self.prev_tx_len - 1].seq == hdr.sequence.wrapping_sub(1);
+        if !is_contiguous {
+            self.prev_tx_len = 0;
         }
-        recycled.seq = hdr.sequence;
-        recycled.ts = hdr.timestamp;
-        recycled.payload.clear();
-        recycled.payload.extend_from_slice(primary);
-        self.prev1_tx = Some(recycled);
+        let dst_idx = if self.prev_tx_len < 3 {
+            let idx = self.prev_tx_len;
+            self.prev_tx_len += 1;
+            idx
+        } else {
+            self.prev_tx.rotate_left(1);
+            2
+        };
+        let slot = &mut self.prev_tx[dst_idx];
+        slot.seq = hdr.sequence;
+        slot.ts = hdr.timestamp;
+        slot.payload.clear();
+        slot.payload.extend_from_slice(primary);
     }
 
     fn ingest_rtcp(&mut self, generation: u32, pkt: &[u8], client: &SigClient, now_ms: u64) {
@@ -2442,6 +2450,11 @@ impl AudioPipeline {
         client: &SigClient,
     ) {
         let (ref_seq, ref_ext_ts) = ref_pkt;
+        let rtt_opt = client.rtt().filter(|r| !r.is_zero());
+        if let Some(rtt) = rtt_opt {
+            tr.nack
+                .set_retry_interval_ms((rtt.as_millis() as u64 + 15).clamp(40, 200));
+        }
         let mut raw_seqs = [0u16; NACK_MAX_BATCH];
         let raw_n = tr.nack.collect_nacks(now_ms, &mut raw_seqs);
         if raw_n == 0 {
@@ -2476,18 +2489,15 @@ impl AudioPipeline {
         write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], nack_buf);
         if client.send_rtcp(nack_buf) {
             tr.last_nack_ms = now_ms;
-            // Only raise owner floor on burst loss (>= 2 missing frames); single losses
-            // are absorbed by RED/LBRR without inflating playout latency.
-            if n >= 2 {
-                if let Some(rtt) = client.rtt() {
-                    if !rtt.is_zero() {
-                        let target = (rtt.as_millis() as u32).saturating_add(20).clamp(40, 80);
-                        if target > tr.active_floor_ms {
-                            tr.active_floor_ms = target;
-                            tr.last_floor_decay_ms = now_ms;
-                            tr.jitter.set_floor_ms(target);
-                        }
-                    }
+            // Single-packet reorders are already filtered by reorder_wait_ms = 15 ms,
+            // so any emitted NACK (including burst tails where RED covered earlier frames)
+            // updates the owner floor to RTT + 20 ms (capped at 100 ms).
+            if let Some(rtt) = rtt_opt {
+                let target = (rtt.as_millis() as u32).saturating_add(20).clamp(40, 100);
+                if target > tr.active_floor_ms {
+                    tr.active_floor_ms = target;
+                    tr.last_floor_decay_ms = now_ms;
+                    tr.jitter.set_floor_ms(target);
                 }
             }
         }
@@ -2887,11 +2897,18 @@ impl AudioPipeline {
                         tr.next_20ms_ts = Some(p.timestamp + FRAME_SAMPLES as u64);
                         tr.last_20ms_seq = Some(p.ext_seq);
                         if self.codec.decode(ssrc, Some(&p.payload), &mut self.dec_buf) {
+                            let has_next = tr.jitter.has(p.timestamp + FRAME_SAMPLES as u64);
+                            let max_shrink = if has_next {
+                                tsm::MAX_PERIOD
+                            } else {
+                                tr.pcm_fifo.len().min(tsm::MAX_PERIOD)
+                            };
                             if tr.was_concealed {
                                 tr.tsm_scratch.clear();
-                                tsm::merge(
+                                tsm::merge_with_max_lag(
                                     &tr.last_concealed_tail,
                                     &self.dec_buf,
+                                    max_shrink,
                                     &mut tr.tsm_scratch,
                                 );
                                 tr.was_concealed = false;
@@ -2902,11 +2919,8 @@ impl AudioPipeline {
                                 && now_ms.saturating_sub(tr.last_tsm_ms) >= 60
                             {
                                 tr.tsm_scratch.clear();
-                                let cut = tsm::compress(
-                                    &self.dec_buf,
-                                    tsm::MAX_PERIOD,
-                                    &mut tr.tsm_scratch,
-                                );
+                                let cut =
+                                    tsm::compress(&self.dec_buf, max_shrink, &mut tr.tsm_scratch);
                                 if cut > 0 {
                                     tr.last_tsm_ms = now_ms;
                                 }
@@ -3260,8 +3274,10 @@ pub struct Host {
     has_muted_participants: Arc<AtomicBool>,
     has_snapshot: Arc<AtomicBool>,
     capture: Mutex<rtrb::Producer<f32>>,
+    capture_notify: Arc<Notify>,
     capture_dropped_samples: Arc<AtomicU64>,
     render: Mutex<rtrb::Consumer<f32>>,
+    render_notify: Arc<Notify>,
     thread: Mutex<Option<JoinHandle<()>>>,
     done: Arc<DoneSignal>,
     left: AtomicBool,
@@ -3372,6 +3388,8 @@ impl Host {
 
         let (cap_tx, cap_rx) = rtrb::RingBuffer::new(RING);
         let (ren_tx, ren_rx) = rtrb::RingBuffer::new(RING);
+        let capture_notify = Arc::new(Notify::new());
+        let render_notify = Arc::new(Notify::new());
         let capture_dropped_samples = Arc::new(AtomicU64::new(0));
         let mut audio = AudioPipeline::new(
             codec,
@@ -3401,6 +3419,8 @@ impl Host {
         let pub_red = cfg.red;
         let pub_rtx = cfg.rtx;
         let ctl_for_loop = ctl_tx.clone();
+        let cap_notify_loop = Arc::clone(&capture_notify);
+        let ren_notify_loop = Arc::clone(&render_notify);
         let thread = std::thread::Builder::new()
             .name("piccolo-host".into())
             .spawn(move || {
@@ -3427,7 +3447,9 @@ impl Host {
                         rtcp_q,
                         inbound_dirty,
                         cap_rx,
+                        cap_notify_loop,
                         ren_tx,
+                        ren_notify_loop,
                     ));
                 });
                 if res.is_err() && !closed_once.swap(true, Ordering::AcqRel) {
@@ -3462,8 +3484,10 @@ impl Host {
             has_muted_participants,
             has_snapshot,
             capture: Mutex::new(cap_tx),
+            capture_notify,
             capture_dropped_samples,
             render: Mutex::new(ren_rx),
+            render_notify,
             thread: Mutex::new(Some(thread)),
             done,
             left: AtomicBool::new(false),
@@ -3687,26 +3711,33 @@ impl Host {
 
     /// Push 48 kHz mono float capture PCM. Returns samples taken (drops excess when full).
     pub fn push_capture(&self, pcm: &[f32]) -> usize {
-        let Ok(mut p) = self.capture.lock() else {
-            self.note_capture_dropped_samples(pcm.len() as u64);
-            return 0;
-        };
-        let muted = self.capture_muted.load(Ordering::Acquire);
-        let n = pcm.len().min(p.slots());
-        let written = if let Ok(mut c) = p.write_chunk(n) {
-            let (a, b) = c.as_mut_slices();
-            if muted {
-                a.fill(0.0);
-                b.fill(0.0);
+        let (written, ready) = {
+            let Ok(mut p) = self.capture.lock() else {
+                self.note_capture_dropped_samples(pcm.len() as u64);
+                return 0;
+            };
+            let muted = self.capture_muted.load(Ordering::Acquire);
+            let n = pcm.len().min(p.slots());
+            let written = if let Ok(mut c) = p.write_chunk(n) {
+                let (a, b) = c.as_mut_slices();
+                if muted {
+                    a.fill(0.0);
+                    b.fill(0.0);
+                } else {
+                    a.copy_from_slice(&pcm[..a.len()]);
+                    b.copy_from_slice(&pcm[a.len()..n]);
+                }
+                c.commit_all();
+                n
             } else {
-                a.copy_from_slice(&pcm[..a.len()]);
-                b.copy_from_slice(&pcm[a.len()..n]);
-            }
-            c.commit_all();
-            n
-        } else {
-            0
+                0
+            };
+            let ready = written > 0 && RING - p.slots() >= FRAME_SAMPLES;
+            (written, ready)
         };
+        if ready {
+            self.capture_notify.notify_one();
+        }
         let dropped = pcm.len().saturating_sub(written) as u64;
         if dropped > 0 {
             self.note_capture_dropped_samples(dropped);
@@ -3729,7 +3760,7 @@ impl Host {
 
     /// Pull 48 kHz mono float playout PCM. Fills `out` (zeroing any unfilled tail).
     pub fn pull_render(&self, out: &mut [f32]) -> usize {
-        let n = match self.render.lock() {
+        let (n, low) = match self.render.lock() {
             Ok(mut c) => {
                 let n = out.len().min(c.slots());
                 if let Ok(r) = c.read_chunk(n) {
@@ -3738,10 +3769,13 @@ impl Host {
                     out[a.len()..n].copy_from_slice(b);
                     r.commit_all();
                 }
-                n
+                (n, c.slots() < RENDER_AHEAD)
             }
-            Err(_) => 0,
+            Err(_) => (0, false),
         };
+        if low {
+            self.render_notify.notify_one();
+        }
         out[n..].fill(0.0);
         n
     }
@@ -3838,6 +3872,107 @@ impl Drop for Host {
 // -----------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+fn drain_network(
+    audio: &mut AudioPipeline,
+    client: &SigClient,
+    rtp_q: &InboundRtpQueue,
+    rtcp_q: &InboundRtcpQueue,
+    inbound_dirty: &AtomicBool,
+    t0: Instant,
+    t: u64,
+) {
+    let q_gen = rtp_q.active_generation();
+    let q_min = rtp_q.min_generation();
+    if q_gen > audio.generation {
+        if q_min > 0 && q_min < q_gen && client.is_draining() {
+            audio.on_hitless_handover(q_min, q_gen);
+        } else {
+            audio.on_generation_changed(q_gen);
+        }
+    } else if audio.draining_gen != 0 && !client.is_draining() {
+        audio.draining_gen = 0;
+        rtp_q.tighten_min_generation(audio.generation);
+    }
+    if inbound_dirty.swap(false, Ordering::AcqRel) {
+        audio.reconcile_inbound(client, t);
+    }
+    while let Some(pkt) = rtp_q.pop() {
+        audio.ingest_rtp(pkt, client, t0, t);
+    }
+    while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
+        audio.ingest_rtcp(gen, &rtcp_pkt, client, t);
+    }
+}
+
+fn drain_capture(
+    audio: &mut AudioPipeline,
+    client: &SigClient,
+    capture: &mut rtrb::Consumer<f32>,
+    frame: &mut [f32],
+    last_capture_ms: &mut Option<u64>,
+    t: u64,
+) {
+    // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
+    while capture.slots() > MAX_CAPTURE_BACKLOG_SAMPLES {
+        if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
+            c.commit_all();
+            audio.capture_drops = audio.capture_drops.saturating_add(1);
+            audio.packetizer.skip_frame();
+        } else {
+            break;
+        }
+    }
+    // RFC 3550 §5.1 capture-pause timestamp continuity: advance the RTP
+    // timestamp across pauses >= 60 ms so receiver delay estimators do not
+    // treat local mic stalls / startup waits as network jitter spikes.
+    if !audio.publish_audio {
+        *last_capture_ms = None;
+    } else if client.media_capable() && capture.slots() >= FRAME_SAMPLES {
+        if let Some(prev_ms) = *last_capture_ms {
+            let buffered_ms = (capture.slots() / FRAME_SAMPLES) as u64 * FRAME_MS;
+            let missing_ms = t.saturating_sub(prev_ms).saturating_sub(buffered_ms);
+            if missing_ms >= 60 {
+                let skipped = (missing_ms / FRAME_MS).min(500);
+                for _ in 0..skipped {
+                    audio.packetizer.skip_frame();
+                }
+                audio.clear_red_history();
+                audio.in_dtx_silence = false;
+            }
+        }
+    }
+    // Bound capture processing per wake to avoid burst sends and loop starvation.
+    let mut sent_this_tick = 0usize;
+    while sent_this_tick < MAX_CAPTURE_FRAMES_PER_TICK && capture.slots() >= FRAME_SAMPLES {
+        if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
+            let (a, b) = c.as_slices();
+            frame[..a.len()].copy_from_slice(a);
+            frame[a.len()..].copy_from_slice(b);
+            c.commit_all();
+        }
+        audio.capture_frame(frame, client, t);
+        sent_this_tick += 1;
+    }
+    if sent_this_tick > 0 {
+        *last_capture_ms = Some(t);
+    }
+}
+
+fn refill_render(audio: &mut AudioPipeline, render: &mut rtrb::Producer<f32>, t: u64) {
+    // Keep render ring at RENDER_AHEAD (10 ms) and replenish immediately on demand.
+    while RING - render.slots() < RENDER_AHEAD && render.slots() >= FRAME_SAMPLES {
+        let out = audio.render_frame(t);
+        if let Ok(mut c) = render.write_chunk(FRAME_SAMPLES) {
+            let (a, b) = c.as_mut_slices();
+            let k = a.len();
+            a.copy_from_slice(&out[..k]);
+            b.copy_from_slice(&out[k..]);
+            c.commit_all();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn host_loop(
     client: SigClient,
     mut audio: AudioPipeline,
@@ -3852,7 +3987,9 @@ async fn host_loop(
     rtcp_q: Arc<InboundRtcpQueue>,
     inbound_dirty: Arc<AtomicBool>,
     mut capture: rtrb::Consumer<f32>,
+    capture_notify: Arc<Notify>,
     mut render: rtrb::Producer<f32>,
+    render_notify: Arc<Notify>,
 ) {
     let t0 = Instant::now();
     let now_ms = || t0.elapsed().as_millis() as u64;
@@ -3891,6 +4028,8 @@ async fn host_loop(
             break;
         }
         let rtp_notified = rtp_q.notify.notified();
+        let capture_notified = capture_notify.notified();
+        let render_notified = render_notify.notified();
         tokio::select! {
             c = ctl.recv() => match c {
                 Some(Ctl::Join) => {
@@ -4182,28 +4321,25 @@ async fn host_loop(
                 }
             }
             _ = rtp_notified => {
-                let q_gen = rtp_q.active_generation();
-                let q_min = rtp_q.min_generation();
-                if q_gen > audio.generation {
-                    if q_min > 0 && q_min < q_gen && client.is_draining() {
-                        audio.on_hitless_handover(q_min, q_gen);
-                    } else {
-                        audio.on_generation_changed(q_gen);
-                    }
-                } else if audio.draining_gen != 0 && !client.is_draining() {
-                    audio.draining_gen = 0;
-                    rtp_q.tighten_min_generation(audio.generation);
+                let t = now_ms();
+                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
+            }
+            _ = capture_notified, if joined => {
+                if client.state() == ClientState::Closed {
+                    leaving = true;
+                    continue;
                 }
                 let t = now_ms();
-                if inbound_dirty.swap(false, Ordering::AcqRel) {
-                    audio.reconcile_inbound(&client, t);
+                drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+            }
+            _ = render_notified, if joined => {
+                if client.state() == ClientState::Closed {
+                    leaving = true;
+                    continue;
                 }
-                while let Some(pkt) = rtp_q.pop() {
-                    audio.ingest_rtp(pkt, &client, t0, t);
-                }
-                while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
-                    audio.ingest_rtcp(gen, &rtcp_pkt, &client, t);
-                }
+                let t = now_ms();
+                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
+                refill_render(&mut audio, &mut render, t);
             }
             _ = tick.tick(), if joined => {
                 if client.state() == ClientState::Closed {
@@ -4211,82 +4347,9 @@ async fn host_loop(
                     continue;
                 }
                 let t = now_ms();
-                let q_gen = rtp_q.active_generation();
-                let q_min = rtp_q.min_generation();
-                if q_gen > audio.generation {
-                    if q_min > 0 && q_min < q_gen && client.is_draining() {
-                        audio.on_hitless_handover(q_min, q_gen);
-                    } else {
-                        audio.on_generation_changed(q_gen);
-                    }
-                } else if audio.draining_gen != 0 && !client.is_draining() {
-                    audio.draining_gen = 0;
-                    rtp_q.tighten_min_generation(audio.generation);
-                }
-                if inbound_dirty.swap(false, Ordering::AcqRel) {
-                    audio.reconcile_inbound(&client, t);
-                }
-                while let Some(pkt) = rtp_q.pop() {
-                    audio.ingest_rtp(pkt, &client, t0, t);
-                }
-                while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
-                    audio.ingest_rtcp(gen, &rtcp_pkt, &client, t);
-                }
-                // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
-                while capture.slots() > MAX_CAPTURE_BACKLOG_SAMPLES {
-                    if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
-                        c.commit_all();
-                        audio.capture_drops = audio.capture_drops.saturating_add(1);
-                        audio.packetizer.skip_frame();
-                    } else {
-                        break;
-                    }
-                }
-                // RFC 3550 §5.1 capture-pause timestamp continuity: advance the RTP
-                // timestamp across pauses >= 60 ms so receiver delay estimators do not
-                // treat local mic stalls / startup waits as network jitter spikes.
-                if !audio.publish_audio {
-                    last_capture_ms = None;
-                } else if client.media_capable() && capture.slots() >= FRAME_SAMPLES {
-                    if let Some(prev_ms) = last_capture_ms {
-                        let buffered_ms = (capture.slots() / FRAME_SAMPLES) as u64 * FRAME_MS;
-                        let missing_ms = t.saturating_sub(prev_ms).saturating_sub(buffered_ms);
-                        if missing_ms >= 60 {
-                            let skipped = (missing_ms / FRAME_MS).min(500);
-                            for _ in 0..skipped {
-                                audio.packetizer.skip_frame();
-                            }
-                            audio.clear_red_history();
-                            audio.in_dtx_silence = false;
-                        }
-                    }
-                }
-                // Bound capture processing per tick to avoid burst sends and loop starvation.
-                let mut sent_this_tick = 0usize;
-                while sent_this_tick < MAX_CAPTURE_FRAMES_PER_TICK && capture.slots() >= FRAME_SAMPLES {
-                    if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
-                        let (a, b) = c.as_slices();
-                        frame[..a.len()].copy_from_slice(a);
-                        frame[a.len()..].copy_from_slice(b);
-                        c.commit_all();
-                    }
-                    audio.capture_frame(&frame, &client, t);
-                    sent_this_tick += 1;
-                }
-                if sent_this_tick > 0 {
-                    last_capture_ms = Some(t);
-                }
-                // Prime render ring to full RENDER_AHEAD (40 ms) and replenish on demand.
-                while RING - render.slots() < RENDER_AHEAD && render.slots() >= FRAME_SAMPLES {
-                    let out = audio.render_frame(t);
-                    if let Ok(mut c) = render.write_chunk(FRAME_SAMPLES) {
-                        let (a, b) = c.as_mut_slices();
-                        let k = a.len();
-                        a.copy_from_slice(&out[..k]);
-                        b.copy_from_slice(&out[k..]);
-                        c.commit_all();
-                    }
-                }
+                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
+                drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                refill_render(&mut audio, &mut render, t);
                 audio.maybe_send_stats(t, &client);
             }
         }
@@ -8558,7 +8621,8 @@ mod tests {
             assert_eq!(blocks1.redundant_count, 1);
             assert_eq!(audio.tx_red_sent, 1);
 
-            // Burst NACK (3 seqs) escalates RED to depth 2 (n-2, n-1).
+            // Burst NACK (3 seqs) escalates RED to depth 3 (packs all 2 available prior frames here,
+            // then 3 once seq 3 is sent).
             let mut nack = Vec::new();
             write_nack_compound(
                 99,
@@ -8592,22 +8656,30 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let blocks2 = unpack_red(&raw4[1..]).expect("depth 2 must emit RED PT 63");
-            assert_eq!(blocks2.redundant_count, 2);
-            let red_all: Vec<_> = blocks2.redundant_blocks().collect();
-            assert_eq!(red_all[0].0, 2);
-            assert_eq!(red_all[0].1.ts_offset, (2 * FRAME_SAMPLES) as u16);
-            assert_eq!(red_all[1].0, 1);
-            assert_eq!(red_all[1].1.ts_offset, FRAME_SAMPLES as u16);
+            let blocks3 = unpack_red(&raw4[1..]).expect("depth 3 must pack 3 prior frames");
+            assert_eq!(blocks3.redundant_count, 3);
+            let red3: Vec<_> = blocks3.redundant_blocks().collect();
+            assert_eq!(red3[0].0, 3);
+            assert_eq!(red3[0].1.ts_offset, (3 * FRAME_SAMPLES) as u16);
+            assert_eq!(red3[1].0, 2);
+            assert_eq!(red3[1].1.ts_offset, (2 * FRAME_SAMPLES) as u16);
+            assert_eq!(red3[2].0, 1);
+            assert_eq!(red3[2].1.ts_offset, FRAME_SAMPLES as u16);
 
-            // Clean decay: +6 s -> depth 1, +12 s -> plain Opus (depth 0).
-            audio.capture_frame(&tone, &client, 7_220);
+            // Clean decay: +6 s -> depth 2, +12 s -> depth 1, +18 s -> plain Opus (depth 0).
+            audio.capture_frame(&tone, &client, 7_200);
             let raw5 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(unpack_red(&raw5[1..]).unwrap().redundant_count, 1);
-            audio.capture_frame(&tone, &client, 13_220);
+            assert_eq!(unpack_red(&raw5[1..]).unwrap().redundant_count, 2);
+            audio.capture_frame(&tone, &client, 13_200);
+            let raw5b = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unpack_red(&raw5b[1..]).unwrap().redundant_count, 1);
+            audio.capture_frame(&tone, &client, 19_200);
             let raw6 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()
@@ -8868,7 +8940,7 @@ mod tests {
             rr.extend_from_slice(&[0u8; 16]);
             // With RED active on QUIC, RR escalates AdaptiveRed and suppresses duplicate LBRR.
             audio.ingest_rtcp(1, &rr, &client, 1_000);
-            assert_eq!(audio.adaptive_red.depth(1_000), 2);
+            assert_eq!(audio.adaptive_red.depth(1_000), 3);
             assert_eq!(audio.codec.expected_loss_pct(), 0);
             assert!(audio.loss_hint_pct > BASE_LOSS_HINT_PCT);
 

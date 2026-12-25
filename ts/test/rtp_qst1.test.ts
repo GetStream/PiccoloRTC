@@ -402,10 +402,19 @@ describe("RTP & QST1", () => {
     assert.equal(ar.depth(22_400), 0);
     ar.onNack(2, 25_000);
     assert.equal(ar.depth(25_000), 2);
-    ar.onReceiverReport(26, 30_000);
-    assert.equal(ar.depth(30_000), 2);
+    ar.onNack(3, 25_200);
+    assert.equal(ar.depth(25_200), 3);
+    assert.equal(ar.depth(31_200), 2);
+    assert.equal(ar.depth(37_200), 1);
+    assert.equal(ar.depth(43_200), 0);
+    ar.onReceiverReport(12, 50_000);
+    assert.equal(ar.depth(50_000), 1);
+    ar.onReceiverReport(25, 50_500);
+    assert.equal(ar.depth(50_500), 2);
+    ar.onReceiverReport(26, 51_000);
+    assert.equal(ar.depth(51_000), 3);
     ar.reset();
-    assert.equal(ar.depth(30_000), 0);
+    assert.equal(ar.depth(51_000), 0);
     ar.onUplinkDrop(40_000);
     assert.equal(ar.depth(40_000), 1);
 

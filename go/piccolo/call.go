@@ -191,8 +191,7 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	changed := prev != muted
 	c.muted = muted
 	if muted {
-		c.txHasPrev1 = false
-		c.txHasPrev2 = false
+		c.txPrevLen = 0
 	}
 	pub := c.published
 	c.mu.Unlock()
@@ -291,15 +290,13 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	conn := c.client.State()
 	c.mu.Lock()
 	if !c.published || !c.canPublishLocked(conn) {
-		c.txHasPrev1 = false
-		c.txHasPrev2 = false
+		c.txPrevLen = 0
 		c.mu.Unlock()
 		return false
 	}
 	if c.muted {
 		c.rtpTS += durationSamples
-		c.txHasPrev1 = false
-		c.txHasPrev2 = false
+		c.txPrevLen = 0
 		c.mu.Unlock()
 		return false
 	}
@@ -309,37 +306,54 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	c.rtpTS = ts + durationSamples
 	c.txHistory.Store(seq, ts, false, opusPayload)
 	nowMs := uint64(time.Now().UnixMilli())
-	targetDepth := c.adaptiveRed.Depth(nowMs)
+	targetDepth := int(c.adaptiveRed.Depth(nowMs))
 
-	var prev2Buf, prev1Buf [1023]byte
-	var prevBlocks [2]quicmedia.REDBlock
+	var prevBufs [3][1023]byte
+	var prevBlocks [3]quicmedia.REDBlock
 	prevCount := 0
-	if targetDepth > 0 && c.txHasPrev1 && len(c.txPrev1) > 0 && len(c.txPrev1) <= len(prev1Buf) && seq == c.txPrev1Seq+1 {
-		if targetDepth >= 2 && c.txHasPrev2 && len(c.txPrev2) > 0 && len(c.txPrev2) <= len(prev2Buf) && c.txPrev1Seq == c.txPrev2Seq+1 {
-			n2 := copy(prev2Buf[:], c.txPrev2)
-			prevBlocks[prevCount] = quicmedia.REDBlock{TS: c.txPrev2TS, Payload: prev2Buf[:n2]}
-			prevCount++
+	if targetDepth > 0 && c.txPrevLen > 0 {
+		maxBack := targetDepth
+		if maxBack > c.txPrevLen {
+			maxBack = c.txPrevLen
 		}
-		n1 := copy(prev1Buf[:], c.txPrev1)
-		prevBlocks[prevCount] = quicmedia.REDBlock{TS: c.txPrev1TS, Payload: prev1Buf[:n1]}
-		prevCount++
+		if maxBack > 3 {
+			maxBack = 3
+		}
+		var slots [3]int
+		expSeq := seq - 1
+		for step := 0; step < maxBack; step++ {
+			idx := c.txPrevLen - 1 - step
+			f := c.txPrev[idx]
+			if f.seq == expSeq && len(f.payload) > 0 && len(f.payload) <= len(prevBufs[0]) {
+				slots[prevCount] = idx
+				prevCount++
+				expSeq--
+			} else {
+				break
+			}
+		}
+		for i := 0; i < prevCount; i++ {
+			f := c.txPrev[slots[prevCount-1-i]]
+			n := copy(prevBufs[i][:], f.payload)
+			prevBlocks[i] = quicmedia.REDBlock{TS: f.ts, Payload: prevBufs[i][:n]}
+		}
 	}
-	if len(opusPayload) <= len(prev1Buf) {
-		if c.txHasPrev1 && seq == c.txPrev1Seq+1 {
-			c.txHasPrev2 = true
-			c.txPrev2Seq = c.txPrev1Seq
-			c.txPrev2TS = c.txPrev1TS
-			c.txPrev2 = append(c.txPrev2[:0], c.txPrev1...)
-		} else {
-			c.txHasPrev2 = false
+	if len(opusPayload) <= len(prevBufs[0]) {
+		if c.txPrevLen == 0 || c.txPrev[c.txPrevLen-1].seq != seq-1 {
+			c.txPrevLen = 0
 		}
-		c.txHasPrev1 = true
-		c.txPrev1Seq = seq
-		c.txPrev1TS = ts
-		c.txPrev1 = append(c.txPrev1[:0], opusPayload...)
+		dst := c.txPrevLen
+		if dst < 3 {
+			c.txPrevLen++
+		} else {
+			c.txPrev[0], c.txPrev[1], c.txPrev[2] = c.txPrev[1], c.txPrev[2], c.txPrev[0]
+			dst = 2
+		}
+		c.txPrev[dst].seq = seq
+		c.txPrev[dst].ts = ts
+		c.txPrev[dst].payload = append(c.txPrev[dst].payload[:0], opusPayload...)
 	} else {
-		c.txHasPrev1 = false
-		c.txHasPrev2 = false
+		c.txPrevLen = 0
 	}
 	c.mu.Unlock()
 
@@ -467,14 +481,12 @@ type Call struct {
 	rtxSeq            uint16
 	txHistory         quicmedia.RTXHistory
 	adaptiveRed       quicmedia.AdaptiveRED
-	txHasPrev1        bool
-	txPrev1Seq        uint16
-	txPrev1TS         uint32
-	txPrev1           []byte
-	txHasPrev2        bool
-	txPrev2Seq        uint16
-	txPrev2TS         uint32
-	txPrev2           []byte
+	txPrev            [3]struct {
+		seq     uint16
+		ts      uint32
+		payload []byte
+	}
+	txPrevLen int
 	dedup             map[dedupKey]*quicmedia.RTPSeqDedup
 	nackTrackers      map[uint32]*quicmedia.NackTracker
 	rxTracks          map[uint32]*callRxTrack
@@ -944,8 +956,7 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 	for _, rm := range upd.GetRemoteMutes() {
 		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
 			c.muted = true
-			c.txHasPrev1 = false
-			c.txHasPrev2 = false
+			c.txPrevLen = 0
 			changed = true
 		}
 	}
@@ -986,8 +997,7 @@ func (c *Call) handleClosed() {
 	clear(c.rxTracks)
 	c.txHistory.Reset()
 	c.adaptiveRed.Reset()
-	c.txHasPrev1 = false
-	c.txHasPrev2 = false
+	c.txPrevLen = 0
 	stopCh := c.statsStop
 	c.statsStop = nil
 	c.mu.Unlock()

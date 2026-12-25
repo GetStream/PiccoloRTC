@@ -635,9 +635,10 @@ export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number)
  * or uplink drops, and decays one level per clean hold interval.
  */
 export class AdaptiveRed {
-  static readonly MAX_DEPTH = 2;
+  static readonly MAX_DEPTH = 3;
   static readonly BURST_WINDOW_MS = 1_000;
   static readonly HOLD_MS = 6_000;
+  static readonly MED_LOSS_FRAC = 13;
   static readonly HIGH_LOSS_FRAC = 26;
 
   private _depth = 0;
@@ -655,7 +656,12 @@ export class AdaptiveRed {
     } else if (this.nacksInWindow < 255) {
       this.nacksInWindow++;
     }
-    const target = lostCount >= 2 || this.nacksInWindow >= 2 ? AdaptiveRed.MAX_DEPTH : 1;
+    const target =
+      lostCount >= 3 || this.nacksInWindow >= 4
+        ? AdaptiveRed.MAX_DEPTH
+        : lostCount >= 2 || this.nacksInWindow >= 2
+          ? 2
+          : 1;
     if (target > this._depth) {
       this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
     }
@@ -666,7 +672,12 @@ export class AdaptiveRed {
 
   onReceiverReport(fractionLost: number, nowMs: number): void {
     if (fractionLost <= 0) return;
-    const target = fractionLost >= AdaptiveRed.HIGH_LOSS_FRAC ? AdaptiveRed.MAX_DEPTH : 1;
+    const target =
+      fractionLost >= AdaptiveRed.HIGH_LOSS_FRAC
+        ? AdaptiveRed.MAX_DEPTH
+        : fractionLost >= AdaptiveRed.MED_LOSS_FRAC
+          ? 2
+          : 1;
     if (target > this._depth) {
       this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
     }

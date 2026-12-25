@@ -40,10 +40,12 @@ pub struct AdaptiveRed {
 }
 
 impl AdaptiveRed {
-    pub const MAX_DEPTH: u8 = 2;
+    pub const MAX_DEPTH: u8 = 3;
     pub const BURST_WINDOW_MS: u64 = 1_000;
     pub const HOLD_MS: u64 = 6_000;
-    /// RFC 3550 `fraction_lost` threshold (`26/256 ≈ 10.2%`) that escalates directly to depth 2.
+    /// RFC 3550 `fraction_lost` threshold (`13/256 ≈ 5.1%`) that escalates directly to depth 2.
+    pub const MED_LOSS_FRAC: u8 = 13;
+    /// RFC 3550 `fraction_lost` threshold (`26/256 ≈ 10.2%`) that escalates directly to depth 3.
     pub const HIGH_LOSS_FRAC: u8 = 26;
 
     pub const fn new() -> Self {
@@ -69,8 +71,10 @@ impl AdaptiveRed {
         } else {
             self.nacks_in_window = self.nacks_in_window.saturating_add(1);
         }
-        let target = if lost_count >= 2 || self.nacks_in_window >= 2 {
+        let target = if lost_count >= 3 || self.nacks_in_window >= 4 {
             Self::MAX_DEPTH
+        } else if lost_count >= 2 || self.nacks_in_window >= 2 {
+            2
         } else {
             1
         };
@@ -88,6 +92,8 @@ impl AdaptiveRed {
         }
         let target = if fraction_lost >= Self::HIGH_LOSS_FRAC {
             Self::MAX_DEPTH
+        } else if fraction_lost >= Self::MED_LOSS_FRAC {
+            2
         } else {
             1
         };
@@ -547,6 +553,11 @@ impl NackTracker {
     pub fn with_reorder_wait_ms(mut self, ms: u64) -> Self {
         self.reorder_wait_ms = ms;
         self
+    }
+
+    /// Update per-sequence retry spacing (e.g. paced to smoothed RTT).
+    pub fn set_retry_interval_ms(&mut self, ms: u64) {
+        self.retry_interval_ms = ms.max(self.min_interval_ms);
     }
 
     /// Reset all tracked sequence state.
@@ -1119,7 +1130,7 @@ mod tests {
         assert_eq!(ar.depth(6_999), 1);
         assert_eq!(ar.depth(7_000), 0);
 
-        // Two single NACKs within 1 s escalate to 2.
+        // Two single NACKs within 1 s escalate to 2; burst >= 3 escalates to 3.
         ar.on_nack(1, 10_000);
         assert_eq!(ar.depth(10_000), 1);
         ar.on_nack(1, 10_400);
@@ -1130,25 +1141,33 @@ mod tests {
         assert_eq!(ar.depth(22_399), 1);
         assert_eq!(ar.depth(22_400), 0);
 
-        // Burst NACK (>= 2) jumps straight to 2.
+        // Burst NACK (2) -> 2; burst NACK (>= 3) -> 3, decays 3 -> 2 -> 1 -> 0.
         ar.on_nack(2, 30_000);
         assert_eq!(ar.depth(30_000), 2);
+        ar.on_nack(3, 30_200);
+        assert_eq!(ar.depth(30_200), 3);
         // Clock going backwards never underflows or drops depth early.
-        assert_eq!(ar.depth(29_000), 2);
+        assert_eq!(ar.depth(29_000), 3);
+        assert_eq!(ar.depth(36_200), 2);
+        assert_eq!(ar.depth(42_200), 1);
+        assert_eq!(ar.depth(48_200), 0);
         // Jump far ahead collapses directly to 0.
-        assert_eq!(ar.depth(50_000), 0);
+        ar.on_nack(3, 50_000);
+        assert_eq!(ar.depth(80_000), 0);
 
-        // Receiver Report fraction_lost: 1..=25 -> 1, >= 26 -> 2.
-        ar.on_receiver_report(25, 60_000);
-        assert_eq!(ar.depth(60_000), 1);
-        ar.on_receiver_report(26, 61_000);
-        assert_eq!(ar.depth(61_000), 2);
+        // Receiver Report fraction_lost: 1..=12 -> 1, 13..=25 -> 2, >= 26 -> 3.
+        ar.on_receiver_report(12, 90_000);
+        assert_eq!(ar.depth(90_000), 1);
+        ar.on_receiver_report(25, 90_500);
+        assert_eq!(ar.depth(90_500), 2);
+        ar.on_receiver_report(26, 91_000);
+        assert_eq!(ar.depth(91_000), 3);
         ar.reset();
-        assert_eq!(ar.depth(61_000), 0);
+        assert_eq!(ar.depth(91_000), 0);
 
         // Uplink drop escalates like a single NACK.
-        ar.on_uplink_drop(70_000);
-        assert_eq!(ar.depth(70_000), 1);
+        ar.on_uplink_drop(95_000);
+        assert_eq!(ar.depth(95_000), 1);
 
         // An earlier RR must not leave window_start_ms = 0 for the first NACK.
         ar.reset();
@@ -1157,6 +1176,8 @@ mod tests {
         ar.on_nack(1, 5_300);
         ar.on_nack(1, 5_500);
         assert_eq!(ar.depth(5_500), 2);
+        ar.on_nack(1, 5_700);
+        assert_eq!(ar.depth(5_700), 3);
     }
 
     #[test]

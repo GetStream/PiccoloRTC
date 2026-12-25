@@ -143,6 +143,17 @@ pub fn expand(x: &[f32], min_insert: usize, out: &mut Vec<f32>) -> usize {
 /// Appends the merged frame to `out` and returns the samples skipped from `decoded` to
 /// align phase (0 if no strong periodic match was found).
 pub fn merge(expanded: &[f32], decoded: &[f32], out: &mut Vec<f32>) -> usize {
+    merge_with_max_lag(expanded, decoded, MAX_PERIOD, out)
+}
+
+/// Like [`merge`], but caps the phase-alignment skip to `max_lag` samples so callers
+/// can avoid draining their PCM FIFO when the next packet is not yet buffered.
+pub fn merge_with_max_lag(
+    expanded: &[f32],
+    decoded: &[f32],
+    max_lag: usize,
+    out: &mut Vec<f32>,
+) -> usize {
     if decoded.is_empty() {
         return 0;
     }
@@ -151,7 +162,7 @@ pub fn merge(expanded: &[f32], decoded: &[f32], out: &mut Vec<f32>) -> usize {
         return 0;
     }
     let ov = MERGE_OVERLAP.min(expanded.len()).min(decoded.len());
-    let max_lag = MAX_PERIOD.min(decoded.len() - ov);
+    let max_lag = max_lag.min(MAX_PERIOD).min(decoded.len() - ov);
     let mut best_lag = 0usize;
 
     if ov >= DECIM * 4

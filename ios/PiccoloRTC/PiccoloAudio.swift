@@ -614,8 +614,8 @@ public final class AudioEngine: @unchecked Sendable {
     var sendRTCP: (@Sendable (Data) -> Void)?
     private let txPayloadSlab: UnsafeMutablePointer<UInt8>
     private var txRing = Array(repeating: TxPacket(), count: rtxHistorySize)
-    private var prev2TxSlot: Int = -1
-    private var prev1TxSlot: Int = -1
+    private var prevTxSlots: (Int, Int, Int) = (-1, -1, -1)
+    private var prevTxCount: Int = 0
     var adaptiveRed = AdaptiveRed()
     private var uplinkDrops: UInt32 = 0
     private var maxGlitchMs: UInt32 = 0
@@ -1056,8 +1056,8 @@ public final class AudioEngine: @unchecked Sendable {
             self.sendSeq = 0
             self.sendTS = 0
             self.rtxSeq = 0
-            self.prev2TxSlot = -1
-            self.prev1TxSlot = -1
+            self.prevTxSlots = (-1, -1, -1)
+            self.prevTxCount = 0
             self.adaptiveRed.reset()
             for i in 0..<self.txRing.count {
                 self.txRing[i].valid = false
@@ -1231,8 +1231,8 @@ public final class AudioEngine: @unchecked Sendable {
         if !preserveReceivers {
             receivers.removeAll(keepingCapacity: true)
             receiverAlias.removeAll(keepingCapacity: true)
-            prev2TxSlot = -1
-            prev1TxSlot = -1
+            prevTxSlots = (-1, -1, -1)
+            prevTxCount = 0
             adaptiveRed.reset()
             for i in 0..<txRing.count {
                 txRing[i].valid = false
@@ -1502,8 +1502,8 @@ public final class AudioEngine: @unchecked Sendable {
         sendTS &+= UInt32(Self.frameSamples)
 
         guard !muted, let enc = encoder, let cb = onRTP else {
-            prev2TxSlot = -1
-            prev1TxSlot = -1
+            prevTxSlots = (-1, -1, -1)
+            prevTxCount = 0
             updateLevels(tx: 0)
             return
         }
@@ -1538,32 +1538,38 @@ public final class AudioEngine: @unchecked Sendable {
         let nowMs = Self.monotonicNowMs()
         let targetDepth = Int(adaptiveRed.depth(nowMs: nowMs))
         var n = 0
-        if redEnabled && redPayloadType <= 127 && isQUICTransport() && targetDepth > 0 {
-            var prevPair: (REDSpan, REDSpan) = ((0, nil, 0), (0, nil, 0))
-            var prevCount = 0
-            if prev1TxSlot >= 0 {
-                let p1 = txRing[prev1TxSlot]
-                if p1.valid, seq == p1.seq &+ 1 {
-                    if targetDepth >= 2, prev2TxSlot >= 0 {
-                        let p2 = txRing[prev2TxSlot]
-                        if p2.valid, p1.seq == p2.seq &+ 1 {
-                            prevPair.0 = (ts: p2.ts, ptr: UnsafePointer(txSlotPtr(prev2TxSlot)), len: p2.length)
-                            prevPair.1 = (ts: p1.ts, ptr: UnsafePointer(txSlotPtr(prev1TxSlot)), len: p1.length)
-                            prevCount = 2
-                        } else {
-                            prevPair.0 = (ts: p1.ts, ptr: UnsafePointer(txSlotPtr(prev1TxSlot)), len: p1.length)
-                            prevCount = 1
-                        }
-                    } else {
-                        prevPair.0 = (ts: p1.ts, ptr: UnsafePointer(txSlotPtr(prev1TxSlot)), len: p1.length)
-                        prevCount = 1
-                    }
+        if redEnabled && redPayloadType <= 127 && isQUICTransport() && targetDepth > 0 && prevTxCount > 0 {
+            let maxBack = min(targetDepth, min(prevTxCount, 3))
+            var prevTriple: (REDSpan, REDSpan, REDSpan) = ((0, nil, 0), (0, nil, 0), (0, nil, 0))
+            var revSlots: (Int, Int, Int) = (-1, -1, -1)
+            var revCount = 0
+            var expectedSeq = seq &- 1
+            for step in 0..<maxBack {
+                let idx = prevTxCount - 1 - step
+                let slotIdx = idx == 0 ? prevTxSlots.0 : (idx == 1 ? prevTxSlots.1 : prevTxSlots.2)
+                if slotIdx >= 0 && txRing[slotIdx].valid && txRing[slotIdx].seq == expectedSeq {
+                    if revCount == 0 { revSlots.0 = slotIdx }
+                    else if revCount == 1 { revSlots.1 = slotIdx }
+                    else { revSlots.2 = slotIdx }
+                    revCount += 1
+                    expectedSeq &-= 1
+                } else {
+                    break
                 }
             }
-            if prevCount > 0 {
+            if revCount > 0 {
+                for i in 0..<revCount {
+                    let revIdx = revCount - 1 - i
+                    let slotIdx = revIdx == 0 ? revSlots.0 : (revIdx == 1 ? revSlots.1 : revSlots.2)
+                    let p = txRing[slotIdx]
+                    let span: REDSpan = (ts: p.ts, ptr: UnsafePointer(txSlotPtr(slotIdx)), len: p.length)
+                    if i == 0 { prevTriple.0 = span }
+                    else if i == 1 { prevTriple.1 = span }
+                    else { prevTriple.2 = span }
+                }
                 let maxBytes = maxDatagramSizeProvider.map { min($0(), rtpOutScratch.count) }
-                n = withUnsafePointer(to: &prevPair) { tuplePtr in
-                    tuplePtr.withMemoryRebound(to: REDSpan.self, capacity: 2) { spanBase in
+                n = withUnsafePointer(to: &prevTriple) { tuplePtr in
+                    tuplePtr.withMemoryRebound(to: REDSpan.self, capacity: 3) { spanBase in
                         Self.packREDMultiSpans(
                             redPT: redPayloadType,
                             primaryPT: sendPT,
@@ -1571,7 +1577,7 @@ public final class AudioEngine: @unchecked Sendable {
                             seq: seq,
                             ts: ts,
                             ssrc: sendSSRC,
-                            prev: UnsafeBufferPointer(start: spanBase, count: prevCount),
+                            prev: UnsafeBufferPointer(start: spanBase, count: revCount),
                             currPtr: UnsafePointer(slotDst),
                             currLen: encodedLen,
                             into: &rtpOutScratch,
@@ -1588,12 +1594,26 @@ public final class AudioEngine: @unchecked Sendable {
                 )
             }
         }
-        if prev1TxSlot >= 0, txRing[prev1TxSlot].valid, seq == txRing[prev1TxSlot].seq &+ 1 {
-            prev2TxSlot = prev1TxSlot
+        let lastIdx = prevTxCount - 1
+        let isContig: Bool
+        if prevTxCount > 0 {
+            let lastSlot = lastIdx == 0 ? prevTxSlots.0 : (lastIdx == 1 ? prevTxSlots.1 : prevTxSlots.2)
+            isContig = lastSlot >= 0 && txRing[lastSlot].valid && seq == txRing[lastSlot].seq &+ 1
         } else {
-            prev2TxSlot = -1
+            isContig = false
         }
-        prev1TxSlot = slot
+        if !isContig {
+            prevTxSlots = (slot, -1, -1)
+            prevTxCount = 1
+        } else if prevTxCount == 1 {
+            prevTxSlots = (prevTxSlots.0, slot, -1)
+            prevTxCount = 2
+        } else if prevTxCount == 2 {
+            prevTxSlots = (prevTxSlots.0, prevTxSlots.1, slot)
+            prevTxCount = 3
+        } else {
+            prevTxSlots = (prevTxSlots.1, prevTxSlots.2, slot)
+        }
 
         guard n > 0 else {
             uplinkDrops &+= 1
@@ -1823,9 +1843,10 @@ public final class AudioEngine: @unchecked Sendable {
 
     /// Zero-allocation adaptive RFC 2198 RED depth controller (0, 1, or 2 prior frames).
     struct AdaptiveRed {
-    static let maxDepth: UInt8 = 2
+    static let maxDepth: UInt8 = 3
     static let burstWindowMs: UInt64 = 1_000
     static let holdMs: UInt64 = 6_000
+    static let medLossFrac: UInt8 = 13
     static let highLossFrac: UInt8 = 26
 
     private var currentDepth: UInt8 = 0
@@ -1843,7 +1864,7 @@ public final class AudioEngine: @unchecked Sendable {
         } else {
             nacksInWindow = nacksInWindow &+ (nacksInWindow < 255 ? 1 : 0)
         }
-        let target: UInt8 = (lostCount >= 2 || nacksInWindow >= 2) ? Self.maxDepth : 1
+        let target: UInt8 = (lostCount >= 3 || nacksInWindow >= 4) ? Self.maxDepth : ((lostCount >= 2 || nacksInWindow >= 2) ? 2 : 1)
         if target > currentDepth {
             currentDepth = min(target, Self.maxDepth)
         }
@@ -1854,7 +1875,7 @@ public final class AudioEngine: @unchecked Sendable {
 
         mutating func onReceiverReport(fractionLost: UInt8, nowMs: UInt64) {
             guard fractionLost > 0 else { return }
-            let target: UInt8 = fractionLost >= Self.highLossFrac ? Self.maxDepth : 1
+            let target: UInt8 = fractionLost >= Self.highLossFrac ? Self.maxDepth : (fractionLost >= Self.medLossFrac ? 2 : 1)
             if target > currentDepth {
                 currentDepth = min(target, Self.maxDepth)
             }

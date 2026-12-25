@@ -941,10 +941,11 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	srv.mu.Unlock()
 	require.Equal(t, uint8(quicmedia.REDPayloadType), p4[1]&0x7f)
 	split2 := quicmedia.SplitRED(p4, quicmedia.DefaultPayloadType)
-	require.Len(t, split2, 3)
-	require.Equal(t, []byte{0x05, 0x06}, split2[0][12:])
-	require.Equal(t, []byte{0x07, 0x08}, split2[1][12:])
-	require.Equal(t, []byte{0x09, 0x0a}, split2[2][12:])
+	require.Len(t, split2, 4)
+	require.Equal(t, []byte{0x03, 0x04}, split2[0][12:])
+	require.Equal(t, []byte{0x05, 0x06}, split2[1][12:])
+	require.Equal(t, []byte{0x07, 0x08}, split2[2][12:])
+	require.Equal(t, []byte{0x09, 0x0a}, split2[3][12:])
 
 	// Opt-out disables advertising and RED packing.
 	cliFC2, cliMC2, srv2 := newCallTestServer(t)

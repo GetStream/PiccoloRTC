@@ -1263,14 +1263,15 @@ describe("PiccoloCall", () => {
     assert.deepEqual(blocks[0]!.payload, new Uint8Array([7, 8, 9]));
     assert.deepEqual(blocks[1]!.payload, new Uint8Array([10, 11, 12]));
 
-    // Burst NACK (>= 3 seqs) escalates adaptive RED to depth 2 (n-2, n-1, n).
+    // Burst NACK (>= 3 seqs) escalates adaptive RED to depth 3 (n-3, n-2, n-1, n).
     qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1, 2, 3]));
     qAudio.pushTestOpus(new Uint8Array([13, 14, 15]));
     const blocks2 = unpackRedPacket(qLink.sentRTP[qLink.sentRTP.length - 1]!, 111);
-    assert.ok(blocks2 && blocks2.length === 3);
-    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([7, 8, 9]));
-    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([10, 11, 12]));
-    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([13, 14, 15]));
+    assert.ok(blocks2 && blocks2.length === 4);
+    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([4, 5, 6]));
+    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([7, 8, 9]));
+    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([10, 11, 12]));
+    assert.deepEqual(blocks2[3]!.payload, new Uint8Array([13, 14, 15]));
     qCall.close();
 
     // 2. WebSocket fallback skips RED even when red=true, and opt-out disables advertisement.

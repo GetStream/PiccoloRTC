@@ -1122,10 +1122,19 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(ar.depth(nowMs: 22_400), 0)
         ar.onNack(lostCount: 2, nowMs: 25_000)
         XCTAssertEqual(ar.depth(nowMs: 25_000), 2)
-        ar.onReceiverReport(fractionLost: 26, nowMs: 30_000)
-        XCTAssertEqual(ar.depth(nowMs: 30_000), 2)
+        ar.onNack(lostCount: 3, nowMs: 25_200)
+        XCTAssertEqual(ar.depth(nowMs: 25_200), 3)
+        XCTAssertEqual(ar.depth(nowMs: 31_200), 2)
+        XCTAssertEqual(ar.depth(nowMs: 37_200), 1)
+        XCTAssertEqual(ar.depth(nowMs: 43_200), 0)
+        ar.onReceiverReport(fractionLost: 12, nowMs: 50_000)
+        XCTAssertEqual(ar.depth(nowMs: 50_000), 1)
+        ar.onReceiverReport(fractionLost: 25, nowMs: 50_500)
+        XCTAssertEqual(ar.depth(nowMs: 50_500), 2)
+        ar.onReceiverReport(fractionLost: 26, nowMs: 51_000)
+        XCTAssertEqual(ar.depth(nowMs: 51_000), 3)
         ar.reset()
-        XCTAssertEqual(ar.depth(nowMs: 30_000), 0)
+        XCTAssertEqual(ar.depth(nowMs: 51_000), 0)
     }
 
     func testReceiverEmitsCompoundGenericNACKTargetingPrimarySSRCOnQUICGap() throws {

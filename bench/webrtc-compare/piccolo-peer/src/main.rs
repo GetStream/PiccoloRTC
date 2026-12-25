@@ -379,7 +379,7 @@ fn main() -> Result<()> {
                 "netchange_triggered_unix_ms": netchange_triggered_unix_ms,
                 "local_ssrc": host.local_ssrc(),
                 "local_rtx_ssrc": host.local_rtx_ssrc(),
-                "codec": "opus/48000/1 bitrate=32000 dtx=1 adaptive_red=0..2 rtx=1",
+                "codec": "opus/48000/1 bitrate=32000 dtx=1 adaptive_red=0..3 rtx=1",
             })
         }
         "receiver" => {
