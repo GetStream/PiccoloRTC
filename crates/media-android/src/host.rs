@@ -3443,9 +3443,14 @@ impl Host {
             })
     }
 
-    /// Trigger a make-before-break handover on the active endpoint (Wi-Fi <-> cellular).
+    /// Migrate, or redial whatever is in flight, because the network may have changed.
     pub fn network_changed(&self) {
         self.client.network_changed();
+    }
+
+    /// Forward the OS's current default network; the core decides what is a change.
+    pub fn network_path(&self, online: bool, network: &str, addresses: Option<&str>) {
+        self.client.network_path(online, network, addresses);
     }
 
     /// Mute or unmute uplink audio encoding (advances RTP timeline without sending silence).
@@ -5065,14 +5070,9 @@ mod tests {
         c.call_cid = "default:call".into();
         c.ca_pem = b"not-a-valid-pem".to_vec();
         assert!(Host::new(c.clone()).is_err());
-        if let Ok(ca) = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../dev/certs/ca.pem"
-        )) {
-            c.ca_pem = ca;
-            let host = Host::new(c).unwrap();
-            host.close();
-        }
+        c.ca_pem = crate::codec::test_ca_pem();
+        let host = Host::new(c).unwrap();
+        host.close();
     }
 
     #[test]
@@ -5084,15 +5084,10 @@ mod tests {
         assert!(empty_out.is_empty());
 
         std::fs::write(tmp.join("garbage.0"), b"not a pem").unwrap();
-        if let Ok(ca) = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../dev/certs/ca.pem"
-        )) {
-            std::fs::write(tmp.join("10531352.0"), &ca).unwrap();
-            let mut out = Vec::new();
-            assert_eq!(load_pem_from_dir(&tmp, &mut out), 1);
-            assert!(roots_from_pem(&out).is_ok());
-        }
+        std::fs::write(tmp.join("10531352.0"), crate::codec::test_ca_pem()).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(load_pem_from_dir(&tmp, &mut out), 1);
+        assert!(roots_from_pem(&out).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

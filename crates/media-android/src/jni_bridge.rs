@@ -435,6 +435,43 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeNetworkChang
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeNetworkPath<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    h: jlong,
+    online: jboolean,
+    network: JString<'l>,
+    addresses: JString<'l>,
+) {
+    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+        let Some(c) = get(h) else {
+            return Ok(());
+        };
+        let network = string_checked(&mut env, &network, "network")?.unwrap_or_default();
+        let addresses = string_checked(&mut env, &addresses, "addresses")?;
+        c.network_path(online == JNI_TRUE, &network, addresses.as_deref());
+        Ok(())
+    }));
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            throw_if_clear(
+                &mut env,
+                "java/lang/IllegalArgumentException",
+                &format!("{e:#}"),
+            );
+        }
+        Err(_) => {
+            throw_if_clear(
+                &mut env,
+                "java/lang/IllegalStateException",
+                "piccolo: panic",
+            );
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetMuted(
     _: JNIEnv,
     _: JClass,

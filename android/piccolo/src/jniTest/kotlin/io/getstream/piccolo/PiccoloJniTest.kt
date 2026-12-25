@@ -6,10 +6,18 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.audiofx.AudioEffectFaults
+import android.net.ConnectivityManager
+import android.net.LinkAddress
+import android.net.LinkProperties
+import android.net.Network
 import android.os.Looper
 import java.io.ByteArrayInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -54,6 +62,30 @@ object PiccoloJniTest {
         passed++
         println("PASS: $name")
     }
+
+    private class FakeConnectivityManager : ConnectivityManager() {
+        val callbacks = mutableListOf<NetworkCallback>()
+        var failNext = false
+        val context = object : Context() {
+            override fun <T : Any> getSystemService(serviceClass: Class<T>): T =
+                serviceClass.cast(this@FakeConnectivityManager)
+        }
+
+        override fun registerDefaultNetworkCallback(callback: NetworkCallback) {
+            if (failNext) {
+                failNext = false
+                throw SecurityException("no permission")
+            }
+            callbacks += callback
+        }
+
+        override fun unregisterNetworkCallback(callback: NetworkCallback) {
+            callbacks -= callback
+        }
+    }
+
+    private fun linkProperties(name: String, vararg addresses: String) =
+        LinkProperties(name, addresses.map { LinkAddress(InetAddress.getByName(it)) })
 
     private fun newClient(url: String = "wss://sfu.example:4433", callCid: String = "default:jni-test"): PiccoloClient =
         PiccoloClient(
@@ -1430,6 +1462,96 @@ object PiccoloJniTest {
                 call.close()
             }
             call.client.setParticipantMuted("sess-post-close", true)
+        }
+
+        // The Rust suites cover what the core does with each network signal. These two check that
+        // Android delivers them.
+        test("network_watcher_forwards_every_callback_as_is") {
+            val cm = FakeConnectivityManager()
+            val seen = mutableListOf<Triple<Boolean, String, String?>>()
+            val watcher = NetworkWatcher(cm.context) { online, network, addresses ->
+                seen += Triple(online, network, addresses)
+            }
+            checkTrue(cm.callbacks.isEmpty(), "nothing registered before start")
+            watcher.start()
+            watcher.start()
+            checkEq(1, cm.callbacks.size, "start is idempotent")
+
+            val wifi = Network()
+            val cell = Network()
+            val cb = cm.callbacks.single()
+            cb.onAvailable(wifi)
+            cb.onLinkPropertiesChanged(wifi, linkProperties("wlan0", "10.0.0.2", "fe80::1"))
+            cb.onAvailable(cell)
+            cb.onLost(wifi)
+            cb.onLost(cell)
+            checkEq(
+                listOf(
+                    Triple(true, wifi.toString(), null),
+                    Triple(true, wifi.toString(), "wlan0,10.0.0.2,fe80:0:0:0:0:0:0:1"),
+                    Triple(true, cell.toString(), null),
+                    Triple(false, wifi.toString(), null),
+                    Triple(false, cell.toString(), null),
+                ),
+                seen,
+                "forwarded callbacks",
+            )
+            watcher.close()
+            watcher.stop()
+            checkTrue(cm.callbacks.isEmpty(), "unregistered once stopped")
+
+            cm.failNext = true
+            expectThrows(SecurityException::class.java, "a failed registration is reported") { watcher.start() }
+            watcher.start()
+            checkEq(1, cm.callbacks.size, "start works again after a failure")
+            watcher.stop()
+        }
+
+        // Against a server that never answers. Every QUIC dial comes from a new UDP port.
+        test("network_callbacks_reach_the_core_and_redial") {
+            val server = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+            val dials = ConcurrentHashMap.newKeySet<Int>()
+            Thread {
+                val packet = DatagramPacket(ByteArray(1500), 1500)
+                runCatching {
+                    while (true) {
+                        server.receive(packet)
+                        dials += packet.port
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+            val cm = FakeConnectivityManager()
+            val client = newClient(url = "wss://127.0.0.1:${server.localPort}")
+            val watcher = NetworkWatcher(cm.context, client)
+            fun dialsAfter(signal: () -> Unit): Int {
+                val before = dials.size
+                signal()
+                Thread.sleep(500)
+                return dials.size - before
+            }
+            try {
+                watcher.start()
+                val cb = cm.callbacks.single()
+                val wifi = Network()
+                val cell = Network()
+                cb.onAvailable(wifi)
+                checkEq(1, dialsAfter { client.join() }, "join dials once")
+                checkEq(0, dialsAfter { cb.onLinkPropertiesChanged(wifi, linkProperties("wlan0", "10.0.0.2")) }, "first addresses")
+                checkEq(0, dialsAfter { cb.onLinkPropertiesChanged(wifi, linkProperties("wlan0", "10.0.0.2", "10.0.0.3")) }, "address added")
+                checkEq(1, dialsAfter { cb.onLinkPropertiesChanged(wifi, linkProperties("wlan0", "10.0.0.3")) }, "address lost")
+                checkEq(1, dialsAfter { cb.onAvailable(cell) }, "Wi-Fi to cellular")
+                checkEq(0, dialsAfter { cb.onLost(wifi) }, "the old network going away")
+                checkEq(0, dialsAfter { cb.onLost(cell) }, "offline")
+                checkEq(1, dialsAfter { cb.onAvailable(cell) }, "back online")
+                checkEq(1, dialsAfter { client.networkChanged() }, "networkChanged()")
+                client.networkPath(true, null, null)
+                client.close()
+                checkEq(0, dialsAfter { cb.onAvailable(wifi) }, "a callback after close is ignored")
+            } finally {
+                watcher.close()
+                client.close()
+                server.close()
+            }
         }
 
         println("ALL $passed ANDROID JNI TESTS PASSED")
