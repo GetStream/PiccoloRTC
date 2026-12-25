@@ -29,7 +29,8 @@ import (
 
 const (
 	defaultCallCID       = "default:piccolo-showcase"
-	resumeTTLSeconds     = 300
+	resumeTTLSeconds     = 20             // how long a disconnected session stays resumable
+	resumeTokenLifetime  = 24 * time.Hour // tokens are only refreshed on attach, so they must outlive the call
 	telemetryInterval    = 250 * time.Millisecond
 	writeQueueCap        = 128
 	speakingHoldDuration = 600 * time.Millisecond
@@ -132,7 +133,8 @@ type Session struct {
 	transport       string
 	generation      uint32
 	backstage       bool
-	muted           bool
+	muted           bool // by a moderator; blocks forwarding
+	selfMuted       bool // as last declared by the client
 	canPublishAudio bool
 	tracks          []*piccolopb.Track
 	explicitSubs    []*piccolopb.TrackSubscription
@@ -144,6 +146,7 @@ type Session struct {
 	drainingConn    *activeConn
 	drainingTimer   *time.Timer
 	detachedAt      time.Time
+	lastStatsAt     time.Time
 	closed          bool
 
 	dedupMu     sync.Mutex
@@ -354,7 +357,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach,
 			drainRef.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
 		})
 	}
-	sess.conn, sess.detachedAt = ac, time.Time{}
+	sess.conn, sess.detachedAt, sess.lastStatsAt = ac, time.Time{}, time.Time{}
 	sess.nodeID, sess.transport, sess.generation = node.id, ac.transport, att.Generation
 	sess.resumeToken = h.issueResumeToken(sid)
 	tracksChanged, remoteMutes, ver := h.applyAttachUpdatesLocked(sess, att, false)
@@ -430,6 +433,9 @@ func (h *Hub) handlePublish(sess *Session, ac *activeConn, pub *piccolopb.Publis
 	defer h.mu.Unlock()
 	if sess.closed || sess.conn != ac {
 		return
+	}
+	if sess.muted && slices.ContainsFunc(pub.Tracks, func(tr *piccolopb.Track) bool { return tr != nil && isAudioTrack(tr) && !tr.Muted }) {
+		sess.muted = false // like a host mute: participants may unmute themselves
 	}
 	accepted, remoteMutes := h.filterTracksLocked(sess, pub.Tracks)
 	changed := !tracksEqual(sess.tracks, accepted)
@@ -586,8 +592,9 @@ func (h *Hub) filterTracksLocked(sess *Session, tracks []*piccolopb.Track) (acce
 			continue
 		}
 		cp := proto.Clone(tr).(*piccolopb.Track)
-		if isAudioTrack(tr) && sess.muted {
-			cp.Muted = true
+		if isAudioTrack(tr) {
+			sess.selfMuted = tr.Muted
+			cp.Muted = tr.Muted || sess.muted
 		}
 		accepted = append(accepted, cp)
 	}
@@ -915,7 +922,7 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		var mutes []*piccolopb.RemoteMute
 		for _, tr := range sess.tracks {
 			if tr != nil && isAudioTrack(tr) {
-				tr.Muted = muted
+				tr.Muted = muted || sess.selfMuted
 				if muted {
 					mutes = append(mutes, &piccolopb.RemoteMute{TrackId: tr.TrackId, Reason: piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_MODERATION})
 				}
@@ -924,7 +931,7 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		h.version++
 		if sess.conn != nil {
 			sess.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
-				PublishOptions: &piccolopb.PublishOptionList{PublishOptions: []*piccolopb.PublishOption{{TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Paused: muted}}},
+				PublishOptions: &piccolopb.PublishOptionList{PublishOptions: []*piccolopb.PublishOption{{TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Paused: muted || sess.selfMuted}}},
 				RemoteMutes:    mutes,
 			})
 		}
@@ -1013,7 +1020,7 @@ func (h *Hub) signResume(body string) []byte {
 func (h *Hub) issueResumeToken(sessionID string) []byte {
 	var nonce [8]byte
 	_, _ = rand.Read(nonce[:])
-	body := fmt.Sprintf("%s|%d|%x", sessionID, time.Now().Add(resumeTTLSeconds*time.Second).Unix(), nonce)
+	body := fmt.Sprintf("%s|%d|%x", sessionID, time.Now().Add(resumeTokenLifetime).Unix(), nonce)
 	return []byte(body + "|" + hex.EncodeToString(h.signResume(body)))
 }
 

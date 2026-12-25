@@ -28,9 +28,6 @@ enum TransportChoice: String, CaseIterable, Identifiable, Sendable {
     static var joinChoices: [TransportChoice] {
         supportsQUIC ? allCases : [.auto, .tcp, .wss]
     }
-    static var migrationChoices: [TransportChoice] {
-        supportsQUIC ? [.quic, .tcp, .wss] : [.tcp, .wss]
-    }
 }
 
 enum QualityLevel: String, CaseIterable, Identifiable, Sendable {
@@ -64,11 +61,13 @@ struct ControlSession: Decodable, Sendable, Identifiable, Equatable {
     var participantId: UInt32?
     var userId: String?
     var name: String?
+    var connected: Bool?
     var node: String?
     var transport: String?
     var generation: UInt32?
     var backstage: Bool?
     var muted: Bool?
+    var moderatorMuted: Bool?
     var pinned: Bool?
     var canPublishAudio: Bool?
     var audioLevel: UInt8?
@@ -121,9 +120,11 @@ struct CallParticipant: Identifiable, Sendable, Equatable {
     let rttMs: Double?
     let backstage: Bool
     let isMuted: Bool
+    let isModeratorMuted: Bool
     let isPinned: Bool
     let isSelf: Bool
     let isAria: Bool
+    let isConnected: Bool
     let isSpeaking: Bool
     let hasPendingPerm: Bool
     var id: String { sessionId.isEmpty ? "pid-\(pid)" : sessionId }

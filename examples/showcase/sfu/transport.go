@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
@@ -20,6 +21,8 @@ import (
 const (
 	wsSignalPath     = "/signal/v2"
 	handshakeTimeout = 5 * time.Second
+	peerTimeout      = 4 * time.Second // a peer silent for this long has lost its link
+	probeInterval    = time.Second
 )
 
 // nodeListener serves one micro-SFU node on a single host:port over QUIC UDP,
@@ -48,8 +51,8 @@ func startNodeListener(node *SFUNode, bindAddr string, ca *devCA) (*nodeListener
 	quicLn, err := quicTr.Listen(ca.QUICTLSConfig(), &quic.Config{
 		EnableDatagrams:       true,
 		MaxIncomingUniStreams: piccolo.MaxIncomingUniStreams,
-		MaxIdleTimeout:        30 * time.Second,
-		KeepAlivePeriod:       5 * time.Second,
+		MaxIdleTimeout:        peerTimeout,
+		KeepAlivePeriod:       probeInterval,
 	})
 	if err != nil {
 		_ = quicTr.Close()
@@ -194,7 +197,49 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
-	fc, mc := piccolo.WrapMediaTunnel(nl.ctx, piccolo.NewGobwasWSServerConn(tlsConn, nil))
+	live := &livenessConn{Conn: tlsConn}
+	wsConn := piccolo.NewGobwasWSServerConn(live, nil)
+	fc, mc := piccolo.WrapMediaTunnel(nl.ctx, wsConn)
 	defer func() { _ = fc.Close(); mc.Wait() }()
+	stop := make(chan struct{})
+	defer close(stop)
+	go live.probe(wsConn, stop)
 	nl.node.serveConn(nl.ctx, fc, mc, nil, "wss")
+}
+
+// livenessConn records when the peer was last heard from.
+type livenessConn struct {
+	net.Conn
+	lastRead atomic.Int64
+}
+
+func (c *livenessConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// probe pings the peer and closes the link once it stops answering; a phone that
+// vanishes sends no FIN, so TCP alone would take minutes to notice.
+func (c *livenessConn) probe(wsConn piccolo.ReliableConn, stop <-chan struct{}) {
+	c.lastRead.Store(time.Now().UnixNano())
+	pinger, ok := wsConn.(interface{ Ping() error })
+	if !ok {
+		return
+	}
+	tick := time.NewTicker(probeInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		if pinger.Ping() != nil || time.Since(time.Unix(0, c.lastRead.Load())) > peerTimeout {
+			_ = wsConn.Close()
+			return
+		}
+	}
 }

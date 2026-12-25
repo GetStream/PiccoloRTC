@@ -31,11 +31,13 @@ type sessionStatusJSON struct {
 	UserID          string               `json:"user_id"`
 	Name            string               `json:"name"`
 	Roles           []string             `json:"roles"`
+	Connected       bool                 `json:"connected"`
 	Node            string               `json:"node"`
 	Transport       string               `json:"transport"`
 	Generation      uint32               `json:"generation"`
 	Backstage       bool                 `json:"backstage"`
 	Muted           bool                 `json:"muted"`
+	ModeratorMuted  bool                 `json:"moderator_muted"`
 	Pinned          bool                 `json:"pinned"`
 	CanPublishAudio bool                 `json:"can_publish_audio"`
 	AudioLevel      uint8                `json:"audio_level"`
@@ -95,7 +97,7 @@ func (h *Hub) StatusSnapshot() statusResponseJSON {
 		}
 		sessions = append(sessions, sessionStatusJSON{
 			s.sessionID, s.participantID, s.userID, s.name, slices.Clone(s.roles),
-			s.nodeID, s.transport, s.generation, s.backstage, s.muted,
+			s.conn != nil, s.nodeID, s.transport, s.generation, s.backstage, s.muted || s.selfMuted, s.muted,
 			slices.Contains(h.pins, s.participantID), s.canPublishAudio,
 			level, speaking, connQ,
 			s.rxBytes.Load(), s.txBytes.Load(), s.rxPackets.Load(), s.txPackets.Load(), s.currentUplinkJitterMs(),

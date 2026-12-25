@@ -22,7 +22,7 @@ func main() {
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
-	ca, err := newDevCA()
+	ca, err := newDevCA(*sfuAAddr, *sfuBAddr, *sfuCAddr)
 	if err != nil {
 		slog.Error("init dev CA failed", "err", err)
 		os.Exit(1)

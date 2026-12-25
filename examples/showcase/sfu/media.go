@@ -312,7 +312,7 @@ func (s *sessionMediaSink) OnStats(snap quicmedia.StatsSnapshot) {
 	}
 	s.hub.mu.Lock()
 	if !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID {
-		s.sess.lastQST1 = qst
+		s.sess.lastQST1, s.sess.lastStatsAt = qst, time.Now()
 	}
 	s.hub.mu.Unlock()
 }
@@ -402,6 +402,11 @@ func (h *Hub) emitTelemetryTick() {
 	for _, s := range h.sessions {
 		if s.conn == nil && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > resumeTTLSeconds*time.Second {
 			h.removeSessionLocked(s)
+			continue
+		}
+		// QUIC and WebSocket links are probed; raw TCP has no ping, so go by the client's 1 s stats reports.
+		if s.conn != nil && s.conn.transport == "tcp" && !s.lastStatsAt.IsZero() && now.Sub(s.lastStatsAt) > peerTimeout {
+			go s.conn.closeNow()
 		}
 	}
 	if len(h.sessions) == 0 {

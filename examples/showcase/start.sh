@@ -5,7 +5,9 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 SFU_DIR="$ROOT/sfu"
 WEB_DIR="$ROOT/web"
 SFU_BIN="${TMPDIR:-/tmp}/piccolo-showcase-sfu"
-CONTROL_URL="http://127.0.0.1:14545"
+# Set to this machine's LAN IP to reach the SFU and (unauthenticated) control API from a physical device.
+SHOWCASE_HOST="${SHOWCASE_HOST:-127.0.0.1}"
+CONTROL_URL="http://$SHOWCASE_HOST:14545"
 WEB_URL="http://127.0.0.1:14546"
 
 SFU_PID=""
@@ -23,7 +25,9 @@ trap cleanup INT TERM EXIT
 echo "Building showcase SFU..."
 (cd "$SFU_DIR" && go build -o "$SFU_BIN" .)
 
-"$SFU_BIN" &
+"$SFU_BIN" \
+  -sfu-a "$SHOWCASE_HOST:14543" -sfu-b "$SHOWCASE_HOST:14544" -sfu-c "$SHOWCASE_HOST:14547" \
+  -control "$SHOWCASE_HOST:14545" &
 SFU_PID=$!
 
 for _ in $(seq 1 50); do

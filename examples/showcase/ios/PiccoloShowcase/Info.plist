@@ -26,6 +26,8 @@
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<false/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
 		<key>NSExceptionDomains</key>
 		<dict>
 			<key>127.0.0.1</key>
@@ -37,8 +39,12 @@
 			</dict>
 		</dict>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Piccolo Showcase connects to the showcase SFU running on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Piccolo Showcase captures microphone audio to stream live Opus audio over Piccolo.</string>
+	<key>ShowcaseHost</key>
+	<string>$(SHOWCASE_HOST)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

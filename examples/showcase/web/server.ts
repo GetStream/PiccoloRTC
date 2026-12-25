@@ -113,6 +113,7 @@ export interface WebShowcaseServer { url: string; port: number; close: () => Pro
 export async function startWebShowcaseServer(options: { port?: number; host?: string; controlUrl: string }): Promise<WebShowcaseServer> {
   const host = options.host ?? "127.0.0.1";
   const controlUrl = options.controlUrl.replace(/\/$/, "");
+  const controlHost = new URL(controlUrl).hostname;
   let allowedTargets = new Set<string>();
 
   const refreshTargets = async () => {
@@ -162,7 +163,7 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
 
     void (async () => {
       const target = parseTarget(rawTarget), key = `${target.host}:${target.port}`;
-      if (!isLocalhost(target.host)) { cli.write("HTTP/1.1 403 Forbidden\r\n\r\n"); cli.destroy(); return; }
+      if (!isLocalhost(target.host) && target.host !== controlHost) { cli.write("HTTP/1.1 403 Forbidden\r\n\r\n"); cli.destroy(); return; }
       if (!allowedTargets.has(key)) await refreshTargets();
       if (!allowedTargets.has(key)) { cli.write("HTTP/1.1 403 Forbidden\r\n\r\n"); cli.destroy(); return; }
 
