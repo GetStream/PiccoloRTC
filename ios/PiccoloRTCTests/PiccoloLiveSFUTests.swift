@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import XCTest
 
 @testable import PiccoloRTC
@@ -144,6 +145,53 @@ final class PiccoloLiveSFUTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTFail("timed out waiting for condition")
+    }
+
+    /// Runs against `examples/showcase/sfu`; set `PICCOLO_SHOWCASE_CONTROL_URL=http://127.0.0.1:14545`.
+    /// Pins the transport to QUIC so a TCP fallback can't hide broken datagrams or a lost LEAVE.
+    func testShowcaseQUICReceivesDatagramsAndLeaveRemovesSession() async throws {
+        struct Status: Decodable {
+            struct Node: Decodable { let addr: String }
+            struct Session: Decodable { let session_id: String }
+            let call_cid: String
+            let nodes: [Node]
+            let sessions: [Session]
+        }
+        guard let base = ProcessInfo.processInfo.environment["PICCOLO_SHOWCASE_CONTROL_URL"], !base.isEmpty else {
+            throw XCTSkip("PICCOLO_SHOWCASE_CONTROL_URL not set; skipping live showcase SFU test")
+        }
+        func status() async throws -> Status {
+            try await JSONDecoder().decode(Status.self, from: URLSession.shared.data(from: URL(string: "\(base)/status")!).0)
+        }
+        let (der, _) = try await URLSession.shared.data(from: URL(string: "\(base)/ca.der")!)
+        let anchor = try XCTUnwrap(SecCertificateCreateWithData(nil, der as CFData))
+        let initial = try await status()
+
+        for _ in 0..<5 {
+            let adapter = StubAudioAdapter()
+            let call = try PiccoloCall(
+                config: .init(
+                    options: ClientOptions(transportMode: .quic, pinnedAnchor: anchor),
+                    auth: .json(["user_id": "ios-live-test"]),
+                    audio: .init(startOutputMuted: true, managesAudioSession: false),
+                    statsInterval: 0.5,
+                    watchNetwork: false,
+                    url: XCTUnwrap(initial.nodes.first).addr,
+                    callCID: initial.call_cid
+                ),
+                audio: adapter
+            )
+            try await call.join()
+            try await waitUntil { call.state.connection == .attached }
+            XCTAssertEqual(call.state.transport, .quic)
+            try await waitUntil(timeout: 5) { adapter.rxPackets >= 5 }
+
+            let sid = call.state.sessionID
+            await call.leave()
+            try await Task.sleep(nanoseconds: 700_000_000)
+            let remaining = try await status().sessions.map(\.session_id)
+            XCTAssertFalse(remaining.contains(sid), "LEAVE never reached the SFU")
+        }
     }
 
     func testLiveProntoAutoFallbackDefaultRedRtxEventsAndResume() async throws {

@@ -15,14 +15,26 @@ import (
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
 )
 
-// devCA holds an ephemeral self-signed TLS 1.3 CA and localhost leaf cert.
+// devCA holds an ephemeral self-signed TLS 1.3 CA and a leaf cert for localhost plus any LAN listen IPs.
 type devCA struct {
 	caDER      []byte
 	caPool     *x509.CertPool
 	serverCert tls.Certificate
 }
 
-func newDevCA() (*devCA, error) {
+// newDevCA issues a leaf valid for localhost and the IP hosts of listenAddrs.
+func newDevCA(listenAddrs ...string) (*devCA, error) {
+	ips := []net.IP{net.IPv4(127, 0, 0, 1)}
+	for _, addr := range listenAddrs {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip != nil && !ip.IsUnspecified() && !slices.ContainsFunc(ips, ip.Equal) {
+			ips = append(ips, ip)
+		}
+	}
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -49,7 +61,7 @@ func newDevCA() (*devCA, error) {
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, DNSNames: []string{"localhost"},
+		IPAddresses: ips, DNSNames: []string{"localhost"},
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {

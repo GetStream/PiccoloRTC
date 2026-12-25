@@ -63,7 +63,7 @@ Reliable `CustomEvent`s carry a 1 to 64 byte UTF-8 name and up to 256 KiB of dat
 
 ## Media Plane, Redundancy, and `QST1` Stats
 
-Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;useinbandfec=1`, DTX enabled). Over datagram transports (QUIC), senders pack up to 2 redundant prior frames (`n-2`, `n-1`) using RFC 2198 RED (`PT 63`) and serve RFC 4588 RTX (`PT 112`) from a separate `rtx_ssrc` backed by a 64-slot TX history ring and Generic NACK responder. RED is skipped automatically on TCP/WSS fallback. Receivers decode `0..=3` redundant RED blocks and unwrap RTX even in listener-only mode.
+Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;useinbandfec=1`, DTX enabled except in browsers). Over datagram transports (QUIC), senders pack up to 2 redundant prior frames (`n-2`, `n-1`) using RFC 2198 RED (`PT 63`) and serve RFC 4588 RTX (`PT 112`) from a separate `rtx_ssrc` backed by a 64-slot TX history ring and Generic NACK responder. RED is skipped automatically on TCP/WSS fallback. Receivers decode `0..=3` redundant RED blocks and unwrap RTX even in listener-only mode.
 
 iOS and Android adapt Opus LBRR in-band FEC from RTCP RR `fraction_lost`. `crates/media-base` implements a NetEQ-style adaptive jitter buffer (`DelayEstimator`, reorder optimizer, and an RTT-informed loss floor that decays back to `0` on clean networks) with zero steady-state heap allocations, enforced by the `jitter_alloc` test.
 

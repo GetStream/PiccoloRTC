@@ -191,6 +191,10 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertLessThanOrEqual(rx.concealedMs, rx.playedMs)
         }
         XCTAssertNil(rx.nextPlayTS, "300 ms starvation must reset nextPlayTS for rebuffering")
+        XCTAssertEqual(rx.concealedMs, concealedBeforeValid + 20, "Starvation may still turn out to be DTX or mute")
+
+        // The next packet's sequence number shows all 15 frames were sent and lost.
+        rx.insert(extSeq: 20, ts: 20 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 420)
         XCTAssertEqual(rx.playedMs, 100 + 15 * 20)
         XCTAssertEqual(rx.concealedMs, concealedBeforeValid + 20 + 15 * 20)
     }
@@ -211,8 +215,69 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
         XCTAssertTrue(pcm.allSatisfy { $0.isFinite && abs($0) <= 2.0 })
         XCTAssertGreaterThan(rms(pcm), 0.02, "Native Opus PLC must synthesize non-zero audio after tone")
+        // Frame 7 arriving after the sequence gap confirms frame 6 was lost.
+        rx.insert(extSeq: 7, ts: 7 * frameTS, payload: opusFrames[7], isRecovered: false, nowMs: 140)
         XCTAssertEqual(rx.concealedMs, 20)
         XCTAssertEqual(rx.playedMs, 140)
+    }
+
+    /// Plays frames 0 and 1, then runs dry for `misses` ticks.
+    private func makeStarvedReceiver(misses: Int, frames: [[UInt8]]) throws -> AudioEngine.ReceiverState {
+        let rx = try makeReceiver()
+        let frameTS = UInt32(AudioEngine.frameSamples)
+        var pcm = [Float](repeating: 0, count: AudioEngine.frameSamples)
+        for i in 0..<2 {
+            rx.insert(extSeq: Int64(i), ts: UInt32(i) * frameTS, payload: frames[i], isRecovered: false, nowMs: UInt64(i * 20))
+        }
+        for _ in 0..<(2 + misses) {
+            _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+        }
+        return rx
+    }
+
+    func testUntransmittedSilenceIsNotCountedAsUnderruns() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 4, dtx: false)
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        // Chrome sends nothing during DTX: seq stays contiguous while ts jumps. 12 ticks stays on
+        // the timeline; 40 ticks also crosses the 300 ms rebuffer.
+        for gap in [12, 40] {
+            let rx = try makeStarvedReceiver(misses: gap, frames: opusFrames)
+            // A RED copy of an already-played frame says nothing about the gap.
+            rx.insert(extSeq: 1, ts: frameTS, payload: opusFrames[1], isRecovered: true, nowMs: 900)
+            XCTAssertGreaterThan(rx.unsettledMisses, 0)
+            rx.insert(extSeq: 2, ts: UInt32(2 + gap) * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 900)
+            XCTAssertEqual(rx.unsettledMisses, 0)
+            XCTAssertEqual(rx.underruns, 0, "gap \(gap)")
+            XCTAssertEqual(rx.packetsLost, 0, "gap \(gap)")
+            XCTAssertEqual(rx.concealedMs, 0, "gap \(gap)")
+            XCTAssertEqual(rx.playedMs, 40, "gap \(gap)")
+            XCTAssertEqual(rx.settledGlitchMs, 0, "gap \(gap)")
+        }
+    }
+
+    func testStarvationIsCountedOnceNextPacketRevealsLossOrLateness() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 4, dtx: false)
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        // Frames 2...5 were sent and lost.
+        let lost = try makeStarvedReceiver(misses: 4, frames: opusFrames)
+        lost.insert(extSeq: 6, ts: 6 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 120)
+        XCTAssertEqual(lost.underruns, 4)
+        XCTAssertEqual(lost.packetsLost, 4)
+        XCTAssertEqual(lost.concealedMs, 80)
+        XCTAssertEqual(lost.settledGlitchMs, 80)
+
+        // Frame 2 shows up after its slot and the two behind it already played out.
+        let late = try makeStarvedReceiver(misses: 3, frames: opusFrames)
+        late.insert(extSeq: 2, ts: 2 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 120)
+        XCTAssertEqual(late.underruns, 3)
+
+        // Six empty slots, but only one sequence number is missing: one loss, the rest silence.
+        let mixed = try makeStarvedReceiver(misses: 6, frames: opusFrames)
+        mixed.insert(extSeq: 3, ts: 8 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 160)
+        XCTAssertEqual(mixed.underruns, 1)
+        XCTAssertEqual(mixed.packetsLost, 1)
     }
 
     func testOpusInBandLBRRFECRecoversSingleFrameLoss() throws {

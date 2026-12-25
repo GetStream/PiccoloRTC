@@ -5,7 +5,7 @@ import { PiccoloError } from "../src/errors.ts";
 import { PiccoloPeer } from "../src/peer.ts";
 import { decodeRequest, encodeEvent } from "../src/proto.ts";
 import { decodeStatsReport } from "../src/qst1.ts";
-import { encodeRtpPacket } from "../src/rtp.ts";
+import { encodeRtpPacket, parseRtpPacket } from "../src/rtp.ts";
 import {
   ClientState,
   CloseCode,
@@ -359,6 +359,17 @@ describe("PiccoloClient & PiccoloPeer", () => {
     await peer.setMuted(true);
     assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 3, 4])), false);
     assert.equal(links[0]!.sentRTP.length, 1);
+
+    // After a mute the sequence stays contiguous but the timestamp covers the silent time.
+    await new Promise((r) => setTimeout(r, 65));
+    await peer.setMuted(false);
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 5, 6])), true);
+    const before = parseRtpPacket(links[0]!.sentRTP[0]!);
+    const after = parseRtpPacket(links[0]!.sentRTP[1]!);
+    assert.equal(after.sequenceNumber, before.sequenceNumber + 1);
+    const jump = after.timestamp - before.timestamp;
+    assert.ok(jump >= 4 * 960 && jump % 960 === 0, `timestamp advanced by ${jump}`);
+    await peer.setMuted(true);
 
     const gotAudio: number[] = [];
     peer.onAudioFrame((f) => gotAudio.push(f.route.participantId));

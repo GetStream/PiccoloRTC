@@ -12,6 +12,7 @@ import {
   type TransportLink,
 } from "../src/index.ts";
 import { encodeRtpPacket } from "../src/rtp.ts";
+import { MediaTunnelLink } from "../src/transport.ts";
 
 class MockMediaLink implements TransportLink {
   readonly transport = "quic" as const;
@@ -779,7 +780,6 @@ test("second Migrate supersedes stalled handover, reconnect preserves resumeToke
 
 test("WireFragmentAssembler drops partial entry on out-of-order chunk and MediaTunnelLink buffers pre-wire frames", async () => {
   const { WireFragmentAssembler, splitWireFragments } = await import("../src/wire.ts");
-  const { MediaTunnelLink } = await import("../src/transport.ts");
   const { FRAME_SERVER_EVENT, TransportKind } = await import("../src/types.ts");
   const asm = new WireFragmentAssembler(64 * 1024, FRAME_SERVER_EVENT);
   const raw = new Uint8Array(10_000);
@@ -809,6 +809,28 @@ test("WireFragmentAssembler drops partial entry on out-of-order chunk and MediaT
   link.onFrame = (f) => got.push(f);
   assert.equal(got.length, 1);
   assert.deepEqual(got[0], early);
+});
+
+test("MediaTunnelLink.close() sends queued control frames even while a media write is in flight", () => {
+  const sent: number[] = [];
+  let closedAfter = -1;
+  const link = new MediaTunnelLink({
+    transport: "ws",
+    onMessage: undefined,
+    onClose: undefined,
+    send: (f) => {
+      sent.push(f[0]!);
+      return new Promise(() => {});
+    },
+    close: () => {
+      closedAfter = sent.length;
+    },
+  });
+  assert.equal(link.sendStats(new Uint8Array([1])), true);
+  link.sendFrame(new Uint8Array([0x13])).catch(() => {});
+  link.close();
+  assert.deepEqual(sent, [0x02, 0x13]);
+  assert.equal(closedAfter, 2);
 });
 
 test("handover Resume Unauthorized with failing token refresh rolls back instead of sticking in Handover", async () => {

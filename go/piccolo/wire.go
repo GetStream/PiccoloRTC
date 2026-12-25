@@ -660,6 +660,22 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 	return nil
 }
 
+// Ping sends an empty WebSocket Ping. Peers answer from their network stack, so it
+// works as a liveness probe even when their timers are throttled (hidden browser tabs).
+func (c *gobwasWSConn) Ping() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := wsutil.WriteMessage(c.conn, c.state, ws.OpPing, nil); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
+}
+
 func (c *gobwasWSConn) Close() error { return c.conn.Close() }
 
 // ClientConn wraps a client-side ReliableConn with typed frame helpers and

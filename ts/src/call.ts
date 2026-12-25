@@ -145,7 +145,7 @@ export interface PiccoloCallAudioConfig {
   outputMuted?: boolean;
   /** Enable built-in browser echo cancellation (default `true`). */
   echoCancellation?: boolean;
-  /** Enable Opus DTX when publishing audio (default `true`). */
+  /** Enable Opus DTX when publishing audio (default `false`; see `BrowserAudioAdapterOptions.dtx`). */
   dtx?: boolean;
   /** Enable RFC 2198 RED PT 63 (2 redundant frames, matching WebRTC) over WebTransport/QUIC (default `true`). */
   red?: boolean;
@@ -601,6 +601,7 @@ export class PiccoloAudioController {
   ): Promise<void> {
     if (!this.adapter) throw new Error("No audio adapter configured");
     this.adapter.unlock(this._outputMuted);
+    this.peer.pauseAudioClock();
     if (kind === "mic") {
       this.adapter.stopSource();
       if (this._sourceEnabled) {
@@ -1041,7 +1042,7 @@ export class PiccoloAudioController {
   private async ensurePublished(): Promise<void> {
     if (this._published) return;
     await this.peer.publishAudio({
-      dtx: this.cfg.dtx ?? true,
+      dtx: this.cfg.dtx ?? false,
       red: this.cfg.red ?? true,
       rtx: this.cfg.rtx ?? true,
       ...this.cfg.publishOptions,

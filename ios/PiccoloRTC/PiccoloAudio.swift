@@ -169,6 +169,13 @@ public final class AudioEngine: @unchecked Sendable {
         var currentGlitchMs: UInt32 = 0
         var inSilence = false
 
+        // Frames missed while nothing was buffered. A DTX or muted sender looks exactly like
+        // loss until its next packet arrives, so these are held back and settled by `insert`.
+        private(set) var unsettledMisses: UInt32 = 0
+        private var unsettledStartTS: UInt32 = 0
+        private var unsettledAfterSeq: Int64 = 0
+        var settledGlitchMs: UInt32 = 0
+
         // Honest QST1 counters
         var playedMs: UInt32 = 0
         var concealedMs: UInt32 = 0
@@ -269,6 +276,27 @@ public final class AudioEngine: @unchecked Sendable {
             }
         }
 
+        /// Settles held-back misses against the packet that ended the gap: slots explained by
+        /// missing sequence numbers, or that this packet should have filled, were real underruns.
+        /// The rest is silence the sender chose not to transmit.
+        private func settleMisses(extSeq: Int64, ts: UInt32) {
+            guard unsettledMisses > 0, extSeq > unsettledAfterSeq else { return }
+            let held = Int64(unsettledMisses)
+            let elapsed = Int64(Int32(bitPattern: ts &- unsettledStartTS)) / Int64(AudioEngine.frameSamples)
+            let before = min(max(elapsed, 0), held)
+            let lost = min(before, extSeq - unsettledAfterSeq - 1)
+            countMisses(UInt32(lost + held - before))
+        }
+
+        private func countMisses(_ frames: UInt32) {
+            unsettledMisses = 0
+            underruns &+= frames
+            packetsLost &+= frames
+            playedMs &+= frames &* 20
+            concealedMs &+= frames &* 20
+            settledGlitchMs = max(settledGlitchMs, frames &* 20)
+        }
+
         func insert(extSeq: Int64, ts: UInt32, payload: [UInt8], isRecovered: Bool, nowMs: UInt64) {
             payload.withUnsafeBufferPointer { buf in
                 insert(
@@ -292,10 +320,12 @@ public final class AudioEngine: @unchecked Sendable {
         ) {
             guard length >= 0, length <= AudioEngine.maxOpusFrameBytes else { return }
             lastActiveMs = nowMs
+            settleMisses(extSeq: extSeq, ts: ts)
             if let playTS = nextPlayTS {
                 let tsDelta = Int32(bitPattern: ts &- playTS)
                 if tsDelta < -Self.resyncThresholdSamples || tsDelta > Self.resyncThresholdSamples {
                     // Sender clock reset, restart, or large DTX jump: resync cleanly instead of silencing forever.
+                    countMisses(unsettledMisses)
                     jitter.removeAll(keepingCapacity: true)
                     usedSlotMask = 0
                     missingSeqs.removeAll(keepingCapacity: true)
@@ -433,12 +463,21 @@ public final class AudioEngine: @unchecked Sendable {
                 return true
             }
 
-            // Unrecovered missing frame: honest loss, concealment, underrun, and glitch accounting.
-            underruns &+= 1
-            packetsLost &+= 1
-            playedMs &+= 20
-            concealedMs &+= 20
-            currentGlitchMs &+= 20
+            // Unrecovered missing frame. With a later packet buffered this is known loss; otherwise
+            // wait for the next packet to tell loss from DTX/mute (see `settleMisses`).
+            if jitter.isEmpty, let lastSeq = lastPlayedExtSeq {
+                if unsettledMisses == 0 {
+                    unsettledStartTS = playTS
+                    unsettledAfterSeq = lastSeq
+                }
+                unsettledMisses &+= 1
+            } else {
+                underruns &+= 1
+                packetsLost &+= 1
+                playedMs &+= 20
+                concealedMs &+= 20
+                currentGlitchMs &+= 20
+            }
             consecutiveMisses += 1
             let didPLC: Bool
             if consecutiveMisses <= Self.maxPLCFrames {
@@ -2274,9 +2313,8 @@ public final class AudioEngine: @unchecked Sendable {
                     mixAccum[i] += rx.pcmScratch[i]
                 }
             }
-            if rx.currentGlitchMs > maxGlitchMs {
-                maxGlitchMs = rx.currentGlitchMs
-            }
+            maxGlitchMs = max(maxGlitchMs, rx.currentGlitchMs, rx.settledGlitchMs)
+            rx.settledGlitchMs = 0
         }
         if active > 1 {
             // Soft limiter clamp to [-1, 1] without harsh wrapping.
