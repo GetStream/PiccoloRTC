@@ -32,7 +32,7 @@ Repo-specific rules for PiccoloRTC's Rust workspace (edition `2021`, MSRV `1.92`
 | `crates/media-base` | Jitter buffer & audio pipeline | Zero-alloc steady state (`jitter_alloc`); `tsm` feature; Miri-tested |
 | `crates/media-codec-opus` | Opus C ABI wrapper (`_qa_opus_*`) | `<= 460,800` B static lib; 11 exports |
 | `crates/media-signal` | Sans-IO Signalling v2 FSM | Must pass `--no-default-features` (`no_std` + `alloc`) |
-| `crates/media-signal-ffi` | `#![no_std]` C ABI v1 shim (`qa_signal.h`) | `[profile.size]`: `opt-level = "z"`, fat LTO, `panic = "abort"`; `<= 230,400` B; 46 `_qa_signal_*` exports; Miri + ASan/UBSan/TSan tested |
+| `crates/media-signal-ffi` | `#![no_std]` C ABI v1 shim (`qa_signal.h`) | `[profile.size]`: `opt-level = "z"`, fat LTO, `panic = "abort"`; `<= 235,520` B; 48 `_qa_signal_*` exports; Miri + ASan/UBSan/TSan tested |
 | `crates/media-android` | Poll-only JNI bridge & host runtime | `[profile.android]`: fat LTO, stripped, unwind ON for `catch_unwind`; `-Xcheck:jni` tested |
 
 ## Non-Negotiable Rules
@@ -41,7 +41,7 @@ Repo-specific rules for PiccoloRTC's Rust workspace (edition `2021`, MSRV `1.92`
 - **Justify every `unsafe` block.** Place a `// SAFETY:` comment immediately above it naming the exact invariant upheld by the checks or caller contract.
 - **Check raw pointers *before* slicing.** Validate null, alignment, `isize::MAX` byte size, and **range overlap** *before* calling `slice::from_raw_parts` / `from_raw_parts_mut`.
 - **Zero-alloc steady state on media hot paths.** Use caller-owned buffers, stack scratch (`STACK_PACKET_CAP`, `STACK_UTF16_CAP`), `DirectByteBuffer`, or fixed-capacity inline rings.
-- **Preserve ABI & `no_std` boundaries.** Keep `media-signal` clean under `--no-default-features`. Never drift from `_qa_signal_*` = 46, `_qa_opus_*` = 11, or XCFramework size budgets without updating headers, bindings, and CI together.
+- **Preserve ABI & `no_std` boundaries.** Keep `media-signal` clean under `--no-default-features`. Never drift from `_qa_signal_*` = 48, `_qa_opus_*` = 11, or XCFramework size budgets without updating headers, bindings, and CI together.
 
 > [!CAUTION]
 > **Pitfalls already caught in this repo:**

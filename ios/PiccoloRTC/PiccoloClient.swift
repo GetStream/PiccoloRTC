@@ -37,8 +37,6 @@ public final class PiccoloClient: @unchecked Sendable {
         var closed = false
         var isDraining = false
         var drainPending = false
-        var externalNetworkWatcherActive = false
-        var lastNetworkChangedNs: UInt64 = 0
         var pendingUniCompletion: ((Error?) -> Void)?
         var sessionByPID: [UInt32: String] = [:]
         var drainingSessionByPID: [UInt32: String] = [:]
@@ -593,7 +591,17 @@ public final class PiccoloClient: @unchecked Sendable {
             guard let cb = core.callbacks.onDatagramDropped else { return }
             core.callbackQueue.async { cb(err) }
         }
-        transport.onNetworkChanged = { [weak core] in
+        transport.onPath = { [weak core] online, network in
+            guard let core, !core.closed else { return }
+            qa_signal_network_path(core.handle, online, network, nil, core.nowMs())
+            core.drain(engineQueue: eq)
+        }
+        transport.onViability = { [weak core] linkID, viable in
+            guard let core, !core.closed else { return }
+            qa_signal_on_link_viability(core.handle, linkID, viable, core.nowMs())
+            core.drain(engineQueue: eq)
+        }
+        transport.onBetterPath = { [weak core] in
             guard let core, !core.closed else { return }
             qa_signal_network_changed(core.handle, core.nowMs())
             core.drain(engineQueue: eq)
@@ -798,30 +806,11 @@ public final class PiccoloClient: @unchecked Sendable {
         }
     }
 
-    func setExternalNetworkWatcherActive(_ active: Bool) {
-        let c = core
-        let eq = engineQueue
-        eq.async {
-            guard !c.closed else { return }
-            c.externalNetworkWatcherActive = active
-            if active {
-                c.transport.stopPathMonitor()
-            } else {
-                c.transport.startPathMonitor()
-            }
-        }
-    }
-
     public func networkChanged() {
         let c = core
         let eq = engineQueue
         eq.async {
             guard !c.closed else { return }
-            let nowNs = DispatchTime.now().uptimeNanoseconds
-            if c.lastNetworkChangedNs != 0 && (nowNs &- c.lastNetworkChangedNs) < 200_000_000 {
-                return
-            }
-            c.lastNetworkChangedNs = nowNs
             qa_signal_network_changed(c.handle, c.nowMs())
             c.drain(engineQueue: eq)
         }

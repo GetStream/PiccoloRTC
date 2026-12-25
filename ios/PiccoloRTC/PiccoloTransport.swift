@@ -10,10 +10,8 @@ import QuicAudioSignalCore
 /// Objective-C block object pointer shared between `NWConnectionGroup` and stream 0).
 final class PiccoloTransportManager: @unchecked Sendable {
     private static let alpn = "stream-sfu-v2"
-    private static let waitingTimeout: DispatchTimeInterval = .seconds(5)
-    private static let unviableTimeout: DispatchTimeInterval = .seconds(5)
+    private static let datagramTimeout: DispatchTimeInterval = .seconds(5)
     private static let shutdownTimeout: DispatchTimeInterval = .milliseconds(500)
-    private static let pathDebounce: DispatchTimeInterval = .milliseconds(200)
     private static let maxPendingMediaWrites = 64
     /// Maximum tunneled media payload size (excluding the 1-byte flow ID prefix),
     /// matching `media-signal`'s `MAX_TUNNEL_MEDIA_FRAME`.
@@ -37,7 +35,11 @@ final class PiccoloTransportManager: @unchecked Sendable {
     var onWSMessage: ((UInt32, Data) -> Void)?
     var onDatagram: ((UInt32, Data) -> Void)?
     var onDatagramError: ((UInt32, PiccoloError) -> Void)?
-    var onNetworkChanged: (() -> Void)?
+    /// Default path: whether it is usable, and the interfaces it uses.
+    var onPath: ((Bool, String) -> Void)?
+    /// Whether the OS can currently move data on a link.
+    var onViability: ((UInt32, Bool) -> Void)?
+    var onBetterPath: (() -> Void)?
 
     final class LinkHandle: @unchecked Sendable {
         let id: UInt32
@@ -57,9 +59,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         var mediaQueue: [Data] = []
         var mediaHead: Int = 0
         var sendInFlight = false
-        var waitingTimer: DispatchWorkItem?
         var datagramWaitingTimer: DispatchWorkItem?
-        var unviableTimer: DispatchWorkItem?
         var streamReady = false
         var datagramResolved = false
         var datagramReceiving = false
@@ -74,8 +74,6 @@ final class PiccoloTransportManager: @unchecked Sendable {
 
     var links: [UInt32: LinkHandle] = [:]
     private var monitor: NWPathMonitor?
-    private var lastPathKey: String?
-    private var pendingPathWork: DispatchWorkItem?
 
     init(queue: DispatchQueue, pinnedAnchor: SecCertificate?) {
         self.queue = queue
@@ -116,41 +114,25 @@ final class PiccoloTransportManager: @unchecked Sendable {
         return link.pendingMediaWrites >= Self.maxPendingMediaWrites
     }
 
+    /// Forward every path update as is; the core decides what is a change.
     func startPathMonitor() {
         guard monitor == nil else { return }
         let m = NWPathMonitor()
         m.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let ifaces = path.availableInterfaces
+            let interfaces = path.availableInterfaces
                 .filter { path.usesInterfaceType($0.type) }
-                .map { "\($0.name):\($0.type)" }
+                .map(\.name)
                 .sorted()
                 .joined(separator: ",")
-            let key = "\(path.status)|\(path.isExpensive)|\(path.isConstrained)|\(ifaces)"
-            guard let prev = self.lastPathKey else {
-                self.lastPathKey = key
-                return
-            }
-            guard prev != key else { return }
-            self.lastPathKey = key
-            guard path.status == .satisfied else { return }
-            self.pendingPathWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                self?.onNetworkChanged?()
-            }
-            self.pendingPathWork = work
-            self.queue.asyncAfter(deadline: .now() + Self.pathDebounce, execute: work)
+            self?.onPath?(path.status == .satisfied, interfaces)
         }
         m.start(queue: queue)
         monitor = m
     }
 
     func stopPathMonitor() {
-        pendingPathWork?.cancel()
-        pendingPathWork = nil
         monitor?.cancel()
         monitor = nil
-        lastPathKey = nil
     }
 
     func stopAll() {
@@ -162,7 +144,9 @@ final class PiccoloTransportManager: @unchecked Sendable {
         onWSMessage = nil
         onDatagram = nil
         onDatagramError = nil
-        onNetworkChanged = nil
+        onPath = nil
+        onViability = nil
+        onBetterPath = nil
         let existing = Array(links.values)
         links.removeAll()
         for link in existing {
@@ -596,7 +580,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
             guard let self, let link, self.links[link.id] === link, !link.closed else { return }
             switch state {
             case .ready:
-                self.cancelWaitingTimer(link)
+                self.onViability?(link.id, true)
                 guard link.connection == nil, let verifyContext = link.verifyContext else { return }
                 let streamOpts = self.makeQUICOptions(serverName: host, isDatagram: false, verifyContext: verifyContext)
                 guard let stream = group.extract(using: streamOpts) else {
@@ -668,7 +652,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
                         maybeNotifyConnected()
                     }
                     link.datagramWaitingTimer = dgramTimer
-                    self.queue.asyncAfter(deadline: .now() + Self.waitingTimeout, execute: dgramTimer)
+                    self.queue.asyncAfter(deadline: .now() + Self.datagramTimeout, execute: dgramTimer)
                 } else {
                     link.usableDatagramSize = 0
                     link.datagramResolved = true
@@ -678,11 +662,11 @@ final class PiccoloTransportManager: @unchecked Sendable {
                     guard let self, let link, self.links[link.id] === link, !link.closed else { return }
                     switch sState {
                     case .ready:
-                        self.cancelWaitingTimer(link)
+                        self.onViability?(link.id, true)
                         link.streamReady = true
                         maybeNotifyConnected()
                     case .waiting:
-                        self.armWaitingTimer(link)
+                        self.onViability?(link.id, false)
                     case .failed, .cancelled:
                         self.notifyClosed(link.id, code: .unavailable)
                     default:
@@ -691,7 +675,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
                 }
                 stream.start(queue: self.queue)
             case .waiting:
-                self.armWaitingTimer(link)
+                self.onViability?(link.id, false)
             case .failed, .cancelled:
                 self.notifyClosed(link.id, code: .unavailable)
             default:
@@ -701,12 +685,24 @@ final class PiccoloTransportManager: @unchecked Sendable {
         group.start(queue: queue)
     }
 
+    /// Keepalive finds a peer that vanished without a FIN, as QUIC does by itself.
+    /// Same timings as `detect_dead_peer` in `media-signal`.
+    static func tcpOptions() -> NWProtocolTCP.Options {
+        let opts = NWProtocolTCP.Options()
+        opts.noDelay = true
+        opts.enableKeepalive = true
+        opts.keepaliveIdle = 5
+        opts.keepaliveInterval = 5
+        opts.keepaliveCount = 2
+        opts.connectionDropTime = 15
+        return opts
+    }
+
     private func dialTCP(_ link: LinkHandle, host: String, port: NWEndpoint.Port) {
         let verifyContext = makeVerifyContext(serverName: host)
         link.verifyContext = verifyContext
         let tls = makeTLSOptions(serverName: host, alpnToken: Self.alpn, verifyContext: verifyContext)
-        let tcpOpts = NWProtocolTCP.Options()
-        tcpOpts.noDelay = true
+        let tcpOpts = Self.tcpOptions()
         let params = NWParameters(tls: tls, tcp: tcpOpts)
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
         link.connection = conn
@@ -715,7 +711,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
             guard let self, let link, let conn, self.links[link.id] === link, !link.closed else { return }
             switch state {
             case .ready:
-                self.cancelWaitingTimer(link)
+                self.onViability?(link.id, true)
                 guard self.verifyNegotiatedALPN(on: conn, expected: Self.alpn) else {
                     self.notifyClosed(link.id, code: .invalid)
                     return
@@ -728,7 +724,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
                     }
                 }
             case .waiting:
-                self.armWaitingTimer(link)
+                self.onViability?(link.id, false)
             case .failed, .cancelled:
                 self.notifyClosed(link.id, code: .unavailable)
             default:
@@ -749,8 +745,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         } else {
             tls = nil
         }
-        let tcpOpts = NWProtocolTCP.Options()
-        tcpOpts.noDelay = true
+        let tcpOpts = Self.tcpOptions()
         let params = NWParameters(tls: tls, tcp: tcpOpts)
         let ws = NWProtocolWebSocket.Options(.version13)
         ws.autoReplyPing = true
@@ -763,7 +758,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
             guard let self, let link, let conn, self.links[link.id] === link, !link.closed else { return }
             switch state {
             case .ready:
-                self.cancelWaitingTimer(link)
+                self.onViability?(link.id, true)
                 if !link.connected {
                     link.connected = true
                     self.onConnected?(link.id)
@@ -772,7 +767,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
                     }
                 }
             case .waiting:
-                self.armWaitingTimer(link)
+                self.onViability?(link.id, false)
             case .failed, .cancelled:
                 self.notifyClosed(link.id, code: .unavailable)
             default:
@@ -785,37 +780,12 @@ final class PiccoloTransportManager: @unchecked Sendable {
     private func attachCommonObservers(_ link: LinkHandle, conn: NWConnection) {
         conn.viabilityUpdateHandler = { [weak self, weak link] viable in
             guard let self, let link, self.links[link.id] === link, !link.closed else { return }
-            if viable {
-                link.unviableTimer?.cancel()
-                link.unviableTimer = nil
-            } else if link.unviableTimer == nil {
-                let item = DispatchWorkItem { [weak self, weak link] in
-                    guard let self, let link, self.links[link.id] === link, !link.closed else { return }
-                    self.notifyClosed(link.id, code: .unavailable)
-                }
-                link.unviableTimer = item
-                self.queue.asyncAfter(deadline: .now() + Self.unviableTimeout, execute: item)
-            }
+            self.onViability?(link.id, viable)
         }
         conn.betterPathUpdateHandler = { [weak self, weak link] better in
             guard let self, let link, better, self.links[link.id] === link, !link.closed else { return }
-            self.onNetworkChanged?()
+            self.onBetterPath?()
         }
-    }
-
-    private func armWaitingTimer(_ link: LinkHandle) {
-        guard link.waitingTimer == nil else { return }
-        let item = DispatchWorkItem { [weak self, weak link] in
-            guard let self, let link, self.links[link.id] === link, !link.closed else { return }
-            self.notifyClosed(link.id, code: .unavailable)
-        }
-        link.waitingTimer = item
-        queue.asyncAfter(deadline: .now() + Self.waitingTimeout, execute: item)
-    }
-
-    private func cancelWaitingTimer(_ link: LinkHandle) {
-        link.waitingTimer?.cancel()
-        link.waitingTimer = nil
     }
 
     private func receiveStream(_ link: LinkHandle, conn: NWConnection) {
@@ -907,12 +877,8 @@ final class PiccoloTransportManager: @unchecked Sendable {
     private func shutdown(_ link: LinkHandle) {
         guard !link.closed else { return }
         link.closed = true
-        link.waitingTimer?.cancel()
-        link.waitingTimer = nil
         link.datagramWaitingTimer?.cancel()
         link.datagramWaitingTimer = nil
-        link.unviableTimer?.cancel()
-        link.unviableTimer = nil
         let pendingSignals = link.signalHead < link.signalQueue.count
             ? Array(link.signalQueue[link.signalHead...])
             : []

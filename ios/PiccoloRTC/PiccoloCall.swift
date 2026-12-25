@@ -876,7 +876,7 @@ public final class PiccoloCall: @unchecked Sendable {
                 ref.get()?.notifyStateChange()
             }
         )
-        self.watcher = config.watchNetwork ? NetworkWatcher(client: client, observeForeground: true) : nil
+        self.watcher = config.watchNetwork ? NetworkWatcher(client: client) : nil
         ref.set(self)
         (audio as? DefaultAudioAdapter)?.engine.onRouteChange = {
             ref.get()?.notifyStateChange()

@@ -194,6 +194,91 @@ final class PiccoloLiveSFUTests: XCTestCase {
         }
     }
 
+    /// Same server as above. Breaks the connection in every way a phone does, on each transport.
+    func testShowcaseRecoversFromEveryDisruption() async throws {
+        struct Status: Decodable {
+            struct Node: Decodable { let addr: String; let wss_url: String }
+            struct Session: Decodable { let session_id: String; let user_id: String; let connected: Bool }
+            let call_cid: String
+            let nodes: [Node]
+            let sessions: [Session]
+        }
+        guard let base = ProcessInfo.processInfo.environment["PICCOLO_SHOWCASE_CONTROL_URL"], !base.isEmpty else {
+            throw XCTSkip("PICCOLO_SHOWCASE_CONTROL_URL not set; skipping live showcase SFU test")
+        }
+        func status() async throws -> Status {
+            try await JSONDecoder().decode(Status.self, from: URLSession.shared.data(from: URL(string: "\(base)/status")!).0)
+        }
+        func post(_ path: String, _ body: [String: String]) async throws {
+            var req = URLRequest(url: URL(string: "\(base)/\(path)")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(body)
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200, path)
+        }
+        let (der, _) = try await URLSession.shared.data(from: URL(string: "\(base)/ca.der")!)
+        let anchor = try XCTUnwrap(SecCertificateCreateWithData(nil, der as CFData))
+        let initial = try await status()
+        let node = try XCTUnwrap(initial.nodes.first)
+
+        for mode in [TransportMode.quic, .tcp, .ws] {
+            let user = "ios-reconnect-\(mode)"
+            let adapter = StubAudioAdapter()
+            let call = try PiccoloCall(
+                config: .init(
+                    options: ClientOptions(transportMode: mode, pinnedAnchor: anchor),
+                    auth: .json(["user_id": .string(user)]),
+                    audio: .init(startOutputMuted: true, managesAudioSession: false),
+                    statsInterval: nil,
+                    watchNetwork: false,
+                    url: mode == .ws ? node.wss_url : node.addr,
+                    callCID: initial.call_cid
+                ),
+                audio: adapter
+            )
+            try await call.join()
+            try await waitUntil { call.state.connection == .attached }
+            let sid = call.state.sessionID
+            let client = call.client
+            func signal(_ body: (PiccoloTransportManager) -> Void) {
+                client.engineQueue.sync { body(client.core.transport) }
+            }
+            // Only the paths reported below count.
+            signal { $0.stopPathMonitor(); $0.onPath?(true, "en0") }
+
+            let disruptions: [(String, () async throws -> Void)] = [
+                ("server drops the link", { try await post("drop", ["session_id": sid]) }),
+                ("Wi-Fi to cellular", { signal { $0.onPath?(true, "pdp_ip0") } }),
+                ("offline, then back", {
+                    signal { $0.onPath?(false, "") }
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                    signal { $0.onPath?(true, "pdp_ip0") }
+                }),
+                ("app foregrounded", { call.networkChanged() }),
+                ("dropped while offline", {
+                    signal { $0.onPath?(false, "") }
+                    try await post("drop", ["session_id": sid])
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    signal { $0.onPath?(true, "en0") }
+                }),
+            ]
+            for (name, disrupt) in disruptions {
+                let context = "\(mode): \(name)"
+                let generation = call.state.generation
+                try await disrupt()
+                try await waitUntil { call.state.generation > generation && call.state.connection == .attached }
+                let packets = adapter.rxPackets
+                try await waitUntil(timeout: 5) { adapter.rxPackets >= packets + 5 }
+                XCTAssertEqual(call.state.sessionID, sid, "\(context): same session")
+                let mine = try await status().sessions.filter { $0.user_id == user }
+                XCTAssertEqual(mine.map(\.session_id), [sid], "\(context): seen once")
+                XCTAssertEqual(mine.map(\.connected), [true], "\(context): seen as connected")
+            }
+            await call.leave()
+        }
+    }
+
     func testLiveProntoAutoFallbackDefaultRedRtxEventsAndResume() async throws {
         let mint = try await fetchMint(prefix: "ios-tcp")
         let adapter = StubAudioAdapter()

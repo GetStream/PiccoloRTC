@@ -85,7 +85,24 @@ The client runs a 6-state FSM: `Idle` → `Connecting` → `Attached` ↔ `Hando
 
 `CallStateStore` commits multi-chunk snapshots atomically: `chunk_index == 0` resets any partial buffer, with caps of `MAX_PENDING_CHUNKS = 256` and `MAX_TRACKED_PARTICIPANTS = 10_000`. It stores participants in a sorted `Vec` (`O(log N)` lookup, `O(1)` ordered append) to avoid `BTreeMap` code bloat in `#![no_std]`. Omitting `tracks`, `metadata`, or `pins` preserves stored values, while empty wrappers clear them. An epoch change wipes stored state and re-sends declarative `Subscribe`.
 
-Reconnect behavior follows `CloseCode`: `Drain` and `Unavailable` retry with exponential backoff. `CallFull` is terminal on an initial `Join` (with no established session) and retries with backoff after attach. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold `Join`, subject to cross-host policy. Everything else, including unknown codes, is terminal.
+Reconnect behavior follows `CloseCode`: `Drain` and `Unavailable` retry with exponential backoff. `CallFull` is terminal on an initial `Join` (with no established session) and retries with backoff after attach. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold `Join`, subject to cross-host policy: at once when they answer a `Resume`, and `Unauthorized` for a fresh token is terminal unless the original entrypoint is still untried. Everything else, including unknown codes, is terminal.
+
+### Network Signals
+
+Hosts forward what the OS tells them and decide nothing. `media-signal`'s `connectivity` module holds the policy for both the sans-IO engine (iOS) and the async client (Android):
+
+| Signal | iOS | Android |
+|---|---|---|
+| Default network: online or not, its identity, its addresses | `NWPathMonitor` | `NetworkWatcher` (default-network callbacks) |
+| A link can or cannot move data | `NWConnection` viability and waiting state | Not reported by the OS |
+| Something else may have changed | App foregrounded, better path available | `networkChanged()` |
+
+- The first path is a baseline. After that a change is: back online, a different network, or the same network losing an address.
+- On a change, an attached client migrates (make-before-break), an in-flight dial restarts (at most once per 200 ms), and a backoff wait ends at once.
+- While offline the client probes every 15 s, spending no `max_retries` and growing no backoff.
+- An attached link that the OS reports offline or unviable is dropped after 5 s with nothing received. Traffic proves the report wrong and keeps it.
+- A session that ends within 5 s of attaching counts as short. The first one is retried at once, the next ones back off, so a server that accepts and then drops the client is not hammered.
+- TCP and WSS links use TCP keepalive to find a peer that vanished, within about 15 s. QUIC does so by itself.
 
 On graceful `leave`, the client optionally sends `QST1` `FINAL`, sends `Close(LEAVE)`, waits up to 200 ms for peer close, shuts down tasks, and invokes `on_closed` once. Steady-state buffers are bounded: `LinkTx::tx_buf` shrinks above 8 KiB, `VarintFrameReader` shrinks above 16 KiB, and `CallStateStore` resets `pend_chunks` above 16 entries.
 
@@ -108,7 +125,7 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 228,368 B (223.0 KiB) | 102,305 B (99.9 KiB) | 117,996 B (115.2 KiB) | 46, all `_qa_signal_*` | 230,400 B |
+| `QuicAudioSignalCore.xcframework` | 233,192 B (227.7 KiB) | 104,371 B (101.9 KiB) | 120,624 B (117.8 KiB) | 48, all `_qa_signal_*` | 235,520 B |
 | `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,947 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 293,236 B (286.4 KiB) raw and 65,923 B (64.4 KiB) gzipped before minification.

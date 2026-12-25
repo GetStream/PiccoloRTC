@@ -9,7 +9,7 @@ PiccoloRTC targets mobile/edge real-time audio with strict binary size ceilings 
 - **Zero-copy borrow & in-place packing:** Borrow `&[u8]` directly from validated caller pointers and pack RTP/RED headers straight into the caller's output slab (`qa_signal_pack_rtp`, `qa_signal_pack_red`).
 - **Keep JSON off hot paths:** Reserve `json.rs` serialization for cold control/snapshot boundaries; never call `serde_json` or `format!` per RTP packet or audio frame.
 - **Protect `#![no_std]` binary size (`[profile.size]`):** Avoid pulling in `std`, regex engines, heavy `core::fmt` machinery, or generic monomorphization bloat under `--features bare`. CI budgets:
-  - `libquicaudio_signal_core.a` `<= 230,400` bytes (46 `_qa_signal_*` exports)
+  - `libquicaudio_signal_core.a` `<= 235,520` bytes (48 `_qa_signal_*` exports)
   - `libpiccolo_opus_core.a` `<= 460,800` bytes (11 `_qa_opus_*` exports)
   - Check via `./.agents/skills/rust/scripts/verify-rust.sh symbols` (macOS).
 
