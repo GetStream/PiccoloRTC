@@ -583,7 +583,14 @@ final class PiccoloTransportManager: @unchecked Sendable {
             self.acceptInboundUniStream(link: link, conn: conn)
         }
 
-        group.setReceiveHandler(maximumMessageSize: 1500, rejectOversizedMessages: true) { _, _, _ in }
+        // Network.framework delivers inbound datagrams to the group, not to the extracted
+        // datagram flow, which is kept for sending and still read in case an OS routes there.
+        group.setReceiveHandler(maximumMessageSize: 1500, rejectOversizedMessages: true) { [weak self, weak link] _, content, _ in
+            guard let self, let link, self.links[link.id] === link, !link.closed else { return }
+            if let content, !content.isEmpty {
+                self.onDatagram?(link.id, content)
+            }
+        }
 
         group.stateUpdateHandler = { [weak self, weak link] state in
             guard let self, let link, self.links[link.id] === link, !link.closed else { return }
@@ -939,21 +946,23 @@ final class PiccoloTransportManager: @unchecked Sendable {
         conn?.viabilityUpdateHandler = nil
         conn?.betterPathUpdateHandler = nil
         dgram?.stateUpdateHandler = nil
-        dgram?.cancel()
 
         guard let conn else {
+            dgram?.cancel()
             group?.cancel()
             return
         }
 
         if !link.connected {
             conn.cancel()
+            dgram?.cancel()
             group?.cancel()
             return
         }
 
-        let deadlineItem = DispatchWorkItem { [weak conn, weak group] in
-            conn?.forceCancel()
+        let deadlineItem = DispatchWorkItem {
+            conn.forceCancel()
+            dgram?.cancel()
             group?.cancel()
         }
         queue.asyncAfter(deadline: .now() + Self.shutdownTimeout, execute: deadlineItem)
@@ -969,6 +978,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         let finish: @Sendable (NWError?) -> Void = { _ in
             cancelBox.cancel()
             conn.cancel()
+            dgram?.cancel()
             group?.cancel()
         }
 
@@ -987,7 +997,26 @@ final class PiccoloTransportManager: @unchecked Sendable {
             let ctx = NWConnection.ContentContext(identifier: "ws-close", isFinal: true, metadata: [meta])
             conn.send(content: nil, contentContext: ctx, isComplete: true, completion: .contentProcessed(finish))
         } else {
-            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed(finish))
+            // `.contentProcessed` only means Network.framework took the bytes, and cancelling a QUIC group
+            // discards what it has not sent yet (e.g. LEAVE). Wait for the peer to close, up to the deadline.
+            let isQUIC = link.transport == .quic
+            conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                if isQUIC, error == nil {
+                    Self.drainUntilClosed(conn, then: finish)
+                } else {
+                    finish(error)
+                }
+            })
+        }
+    }
+
+    private static func drainUntilClosed(_ conn: NWConnection, then finish: @escaping @Sendable (NWError?) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                finish(error)
+            } else {
+                drainUntilClosed(conn, then: finish)
+            }
         }
     }
 
