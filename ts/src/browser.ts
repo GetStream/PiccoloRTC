@@ -42,7 +42,7 @@ export function createBrowserCall(config: BrowserCallConfig): PiccoloCall {
     }),
     audio: {
       ...audio,
-      adapter: audio?.adapter ?? new BrowserAudioAdapter({ dtx: audio?.publishOptions?.dtx ?? audio?.dtx ?? true }),
+      adapter: audio?.adapter ?? new BrowserAudioAdapter({ dtx: audio?.publishOptions?.dtx ?? audio?.dtx ?? false }),
       toneSource: audio?.toneSource ?? createToneSource,
     },
     ...(watchNetwork ? { networkWatcher: (client) => new BrowserNetworkWatcher(client) } : {}),

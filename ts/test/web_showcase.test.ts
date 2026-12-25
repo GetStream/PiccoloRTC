@@ -6,7 +6,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { startWebShowcaseServer } from "../../examples/showcase/web/server.ts";
-import { createBrowserPeer } from "../src/browser.ts";
+import { createBrowserCall, createBrowserPeer } from "../src/browser.ts";
 import { CodecId, TransportKind } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,6 +15,7 @@ const sfuDir = path.resolve(__dirname, "../../examples/showcase/sfu");
 interface StatusResp {
   call_cid: string;
   nodes: Array<{ id: string; addr: string; wss_url: string }>;
+  sessions: Array<{ session_id: string }>;
 }
 
 async function waitFor<T>(
@@ -156,7 +157,27 @@ describe("Web showcase sample end-to-end", () => {
       const rtpAfterDrop = rtpCount;
       await waitFor(5_000, "Aria Opus RTP continues after reconnect", () => rtpCount >= rtpAfterDrop + 3);
 
+      const present = async (sid: string): Promise<boolean> => {
+        const st = (await (await fetch(`${web.url}/api/status`)).json()) as StatusResp;
+        return st.sessions.some((s) => s.session_id === sid);
+      };
+      const sid = peer.sessionId;
+      assert.equal(await present(sid), true);
       await peer.leave();
+      await waitFor(2_000, "session removed after leave()", async () => !(await present(sid)));
+
+      // A closing tab only gets one synchronous close() call; it must still remove the participant.
+      const tab = createBrowserCall({
+        url: targetWss,
+        transformUrl: (t: string) => `ws://127.0.0.1:${web.port}/ws?target=${encodeURIComponent(t)}`,
+        callCid: status.call_cid,
+        auth: { user_id: "web-tab" },
+      });
+      await tab.join();
+      const tabSid = tab.sessionId!;
+      assert.equal(await present(tabSid), true);
+      tab.close();
+      await waitFor(2_000, "session removed after close()", async () => !(await present(tabSid)));
     } finally {
       await web.close();
       sfu.stop();

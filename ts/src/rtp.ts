@@ -182,6 +182,11 @@ export class RtpAudioPacketizer {
     return pkt;
   }
 
+  /** Advance the media clock over audio that was never sent, leaving the sequence contiguous. */
+  skip(durationSamples: number): void {
+    this.ts = (this.ts + (durationSamples >>> 0)) >>> 0;
+  }
+
   get nextSequence(): number {
     return this.seq;
   }
