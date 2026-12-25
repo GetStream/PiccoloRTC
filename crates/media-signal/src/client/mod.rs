@@ -22,6 +22,9 @@ use media_protocol::framing::{AudioHealthStats, TrackRxStats};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::connectivity::{
+    FlapGuard, NetworkMonitor, PathChange, LINK_GRACE_MS, REDIAL_DEBOUNCE_MS,
+};
 use crate::fsm::{valid_client_transition, ClientState};
 pub use crate::policy::AttachedInfo;
 use crate::policy::{validate_publish_tracks, validate_subscriptions, SubscriptionTracker};
@@ -568,6 +571,7 @@ struct MutableState {
     active_url: String,
     resume_token: Vec<u8>,
     lnk: Option<Arc<ClientLink>>,
+    flaps: FlapGuard,
     draining: Option<DrainingState>,
     media_sink: Option<Arc<dyn MediaSink>>,
     tracks: Arc<[Track]>,
@@ -594,6 +598,40 @@ struct ClientInner {
     closed_once: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    net: Mutex<NetworkMonitor>,
+    net_tx: watch::Sender<NetSignal>,
+    /// Anything received since [`ClientInner::watch_offline_link`] last looked.
+    rx_seen: AtomicBool,
+    started: tokio::time::Instant,
+}
+
+/// Network state the dial and backoff loops react to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct NetSignal {
+    /// Bumped on every network change.
+    pub(super) changes: u64,
+    pub(super) offline: bool,
+}
+
+/// Run one dial, giving up on it (`None`) when the network changes underneath. A dial younger
+/// than [`REDIAL_DEBOUNCE_MS`] gets until that age to finish first.
+pub(super) async fn unless_network_changes<T>(
+    net: &mut watch::Receiver<NetSignal>,
+    dial: impl core::future::Future<Output = T>,
+) -> Option<T> {
+    let redial_at = tokio::time::Instant::now() + Duration::from_millis(REDIAL_DEBOUNCE_MS);
+    let seen = net.borrow_and_update().changes;
+    tokio::pin!(dial);
+    tokio::select! {
+        biased;
+        r = &mut dial => return Some(r),
+        _ = net.wait_for(|s| s.changes != seen) => {}
+    }
+    tokio::select! {
+        biased;
+        r = &mut dial => Some(r),
+        _ = tokio::time::sleep_until(redial_at) => None,
+    }
 }
 
 impl ClientInner {
@@ -726,6 +764,56 @@ impl ClientInner {
                 return;
             }
         }
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn on_network_changed(self: &Arc<Self>) {
+        lock_mu(&self.mu).flaps.on_network_changed();
+        // Wakes backoffs and restarts in-flight dials; an attached link migrates below.
+        self.net_tx.send_modify(|s| s.changes += 1);
+        self.start_migrate(
+            None,
+            Migrate {
+                url: String::new(),
+                resume_token: Vec::new(),
+                deadline_ms: 0,
+                reason: GoAwayReason::Unspecified,
+            },
+            false,
+        );
+    }
+
+    /// Give up on the current link if the device stays offline and nothing arrives on it for
+    /// [`LINK_GRACE_MS`]. Traffic proves the offline report wrong and keeps the link.
+    fn watch_offline_link(self: &Arc<Self>) {
+        let Some(handle) = lock_mu(&self.mu).rt_handle.clone() else {
+            return; // Not joined yet, so there is no link to watch.
+        };
+        self.rx_seen.store(false, Ordering::Relaxed);
+        let inner = Arc::clone(self);
+        let mut net = self.net_tx.subscribe();
+        let mut shutdown = self.shutdown_rx.clone();
+        let seen = net.borrow().changes;
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(LINK_GRACE_MS)) => {}
+                    _ = net.wait_for(|s| !s.offline || s.changes != seen) => return,
+                    _ = shutdown.changed() => return,
+                }
+                if inner.rx_seen.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                let link_id = lock_mu(&inner.mu).lnk.as_ref().map(|l| l.id);
+                if let Some(id) = link_id {
+                    inner.handle_link_failure_bg(id, CloseCode::Unavailable);
+                }
+                return;
+            }
+        });
     }
 
     fn is_current(&self, link_id: u64) -> bool {
@@ -1264,7 +1352,7 @@ impl ClientInner {
         attempt_gen: u32,
         attach_meta: AttachMeta,
         handover: Option<(u64, u64)>,
-        handover_deadline: Option<std::time::Instant>,
+        handover_deadline: Option<tokio::time::Instant>,
     ) -> InstallOutcome {
         let session_update = att.session_update.clone();
         let want_snaps = self.listener.wants_state_snapshots();
@@ -1275,7 +1363,7 @@ impl ClientInner {
                 return InstallOutcome::Rejected;
             }
             if let Some(dl) = handover_deadline {
-                if std::time::Instant::now() >= dl {
+                if tokio::time::Instant::now() >= dl {
                     return InstallOutcome::Rejected;
                 }
             }
@@ -1289,6 +1377,8 @@ impl ClientInner {
                 st.handover_task = None;
                 st.handover_source_lost = false;
             }
+            st.flaps.on_attached(self.now_ms());
+            self.rx_seen.store(true, Ordering::Relaxed);
             let old = st.lnk.replace(Arc::clone(&lnk));
             let prev_gen = st.active_gen;
             if !active_url.is_empty() {
@@ -1595,6 +1685,9 @@ impl ClientInner {
                 }
                 _ = shutdown.changed() => break,
             };
+            if res.is_ok() && self.is_current(lnk.id) {
+                self.rx_seen.store(true, Ordering::Relaxed);
+            }
             if res.is_err() {
                 match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, false) {
                     LinkCloseOutcome::Stale => break,
@@ -1994,6 +2087,9 @@ impl ClientMediaBridge {
             if !is_primary && !is_draining {
                 return None;
             }
+            if is_primary {
+                inner.rx_seen.store(true, Ordering::Relaxed);
+            }
             if is_primary && allow_draining {
                 if let Some(d) = st.draining.as_mut() {
                     d.new_rtp_seen = d.new_rtp_seen.saturating_add(1);
@@ -2058,6 +2154,7 @@ impl MediaSink for ClientMediaBridge {
         if let Some(inner) = self.inner.upgrade() {
             if let Ok(ev) = decode_custom_event(frame, false) {
                 if inner.is_current(self.link_id) {
+                    inner.rx_seen.store(true, Ordering::Relaxed);
                     inner.listener.on_custom_event(ev);
                 }
             }
@@ -2074,6 +2171,7 @@ impl MediaSink for ClientMediaBridge {
                             && st.state != ClientState::Closed
                             && st.lnk.as_ref().is_some_and(|l| l.id == self.link_id)
                         {
+                            inner.rx_seen.store(true, Ordering::Relaxed);
                             st.transition_queue.push_back(TransitionEvent::CustomEvent {
                                 link_id: self.link_id,
                                 ev,
@@ -2134,6 +2232,7 @@ impl Client {
                 active_url,
                 resume_token: Vec::new(),
                 lnk: None,
+                flaps: FlapGuard::default(),
                 draining: None,
                 media_sink: None,
                 tracks: Arc::from([]),
@@ -2154,6 +2253,10 @@ impl Client {
             closed_once: AtomicBool::new(false),
             shutdown_tx,
             shutdown_rx,
+            net: Mutex::new(NetworkMonitor::new()),
+            net_tx: watch::channel(NetSignal::default()).0,
+            rx_seen: AtomicBool::new(false),
+            started: tokio::time::Instant::now(),
         });
         let owner = Arc::new(ClientOwnerGuard {
             inner: Arc::clone(&inner),
@@ -2320,11 +2423,12 @@ impl Client {
     /// Zero-allocation send for an RTP packet with leading `FLOW_RTP` byte reserved.
     pub fn send_rtp_bytes(&self, pkt_with_flow0: Bytes) -> bool {
         let (primary, draining) = self.send_rtp_pair();
-        let mut ok = primary.is_some_and(|m| m.send_rtp_bytes(pkt_with_flow0.clone()));
-        if let Some(d) = draining {
-            ok |= d.send_rtp_bytes(pkt_with_flow0);
-        }
-        ok
+        // Cloning a `Vec`-backed `Bytes` allocates, so only do it when there are two links.
+        let Some(d) = draining else {
+            return primary.is_some_and(|m| m.send_rtp_bytes(pkt_with_flow0));
+        };
+        let ok = primary.is_some_and(|m| m.send_rtp_bytes(pkt_with_flow0.clone()));
+        d.send_rtp_bytes(pkt_with_flow0) || ok
     }
 
     /// Zero-allocation send for an RTCP packet with leading `FLOW_RTCP` byte reserved.
@@ -2452,20 +2556,34 @@ impl Client {
         Ok(media.send_ephemeral(&buf))
     }
 
-    /// Trigger a make-before-break handover on the current `active_url` when
-    /// [`ClientState::Attached`] (instant Wi-Fi <-> 5G roaming). Safe to call
-    /// from native threads outside Tokio. Never supersedes an in-flight migration.
+    /// The network under the connection changed, or may have. Attached: make-before-break
+    /// handover on the current `active_url` (instant Wi-Fi <-> 5G roaming). Otherwise anything
+    /// in flight is redialed and a pending backoff is cut short; the target and deadline of a
+    /// server `Migrate` are kept. Safe to call from native threads outside Tokio.
     pub fn network_changed(&self) {
-        self.inner.start_migrate(
-            None,
-            Migrate {
-                url: String::new(),
-                resume_token: Vec::new(),
-                deadline_ms: 0,
-                reason: GoAwayReason::Unspecified,
-            },
-            false,
-        );
+        self.inner.on_network_changed();
+    }
+
+    /// Report the OS's current default network. Call on every OS path callback, in any state;
+    /// repeats are free. See [`NetworkMonitor::update`] for the arguments. Reconnects pause
+    /// while offline. Safe to call from native threads outside Tokio.
+    pub fn network_path(&self, online: bool, network: &str, addresses: Option<&str>) {
+        let change = {
+            let mut net = lock_mu(&self.inner.net);
+            let change = net.update(online, network, addresses);
+            let offline = net.is_offline();
+            self.inner.net_tx.send_if_modified(|s| {
+                let modified = s.offline != offline;
+                s.offline = offline;
+                modified
+            });
+            change
+        };
+        match change {
+            PathChange::Unchanged => {}
+            PathChange::Offline => self.inner.watch_offline_link(),
+            PathChange::Changed => self.inner.on_network_changed(),
+        }
     }
 
     /// Perform the initial cold `Attach(Join)` and start the event loop.
@@ -2519,15 +2637,25 @@ impl Client {
         let mut backoff = self.inner.cfg.reconnect_backoff;
         let max_retries = self.inner.cfg.max_retries;
         let mut attempt = 0usize;
+        let mut net = self.inner.net_tx.subscribe();
         let (lnk, reader, att, staged, staged_overflow, attach_meta, attempt_gen) = loop {
+            let dial = self.inner.dial_and_attach(
+                &self.inner.cfg.url,
+                true,
+                tok.clone(),
+                join_deadline,
+                None,
+            );
             let res = tokio::select! {
-                r = self
-                    .inner
-                    .dial_and_attach(&self.inner.cfg.url, true, tok.clone(), join_deadline, None) => r,
+                r = unless_network_changes(&mut net, dial) => r,
                 _ = shutdown.changed() => {
                     guard.armed = false;
                     return Err(SignalError::ClientClosed);
                 }
+            };
+            let Some(res) = res else {
+                backoff = self.inner.cfg.reconnect_backoff;
+                continue;
             };
             match res {
                 Ok(v) => break v,
@@ -2560,8 +2688,10 @@ impl Client {
                         return Err(e);
                     }
                     let sleep_for = backoff.min(join_deadline.saturating_duration_since(now));
+                    let seen = net.borrow_and_update().changes;
                     tokio::select! {
                         _ = tokio::time::sleep(sleep_for) => {}
+                        _ = net.wait_for(|s| s.changes != seen) => {}
                         _ = shutdown.changed() => {
                             guard.armed = false;
                             return Err(SignalError::ClientClosed);

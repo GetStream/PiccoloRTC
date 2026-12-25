@@ -27,5 +27,8 @@ anyhow = { workspace = true }
 rand = { workspace = true }
 jni = { version = "0.21.1", default-features = false }
 
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+
 [lints]
 workspace = true

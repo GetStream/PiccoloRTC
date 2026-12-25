@@ -1,6 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,9 +63,9 @@ use media_signal::wire::{
     decode_flow, encode_flow_into, write_varint_frame_into, VarintFrameReader,
 };
 use media_signal::{
-    AttachedInfo, AudioHealthStats, CallSnapshot, Client, ClientConfig, ClientState, Listener,
-    SignalError, TokenProvider, TrackRxStats, ALPN, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP,
-    FLOW_STATS,
+    decode_custom_event, encode_custom_event_payload_into, AttachedInfo, AudioHealthStats,
+    CallSnapshot, Client, ClientConfig, ClientState, Listener, SignalError, TokenProvider,
+    TrackRxStats, ALPN, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP, FLOW_STATS,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -683,44 +682,25 @@ async fn join_future_drop_transitions_to_closed() {
 }
 
 // -----------------------------------------------------------------------------
-// Real loopback QUIC & TLS/TCP tests (using dev/certs/ if present)
+// Real loopback QUIC & TLS/TCP tests
 // -----------------------------------------------------------------------------
 
-fn load_dev_tls() -> Option<(Arc<rustls::RootCertStore>, rustls::ServerConfig)> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dev/certs");
-    let ca_path = base.join("ca.pem");
-    let cert_path = base.join("server.pem");
-    let key_path = base.join("server.key");
-    if !ca_path.exists() && !cert_path.exists() && !key_path.exists() {
-        return None;
-    }
-    let ca_pem = std::fs::read(&ca_path).expect("failed to read dev CA pem");
-    let cert_pem = std::fs::read(&cert_path).expect("failed to read dev server pem");
-    let key_pem = std::fs::read(&key_path).expect("failed to read dev server key");
-
+/// A fresh certificate for `localhost`, and the roots that trust it.
+fn loopback_tls() -> (Arc<rustls::RootCertStore>, rustls::ServerConfig) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(&ca_pem) {
-        roots
-            .add(cert.expect("invalid dev CA cert PEM"))
-            .expect("failed to add dev CA cert");
-    }
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
-        .collect::<Result<_, _>>()
-        .expect("invalid dev server cert PEM");
-    let key = PrivateKeyDer::from_pem_slice(&key_pem).expect("invalid dev server key PEM");
+    roots.add(cert.cert.der().clone()).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut scfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3 config failed")
+        .unwrap()
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("invalid dev cert/key pair");
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
     scfg.alpn_protocols = vec![ALPN.to_vec()];
-    Some((Arc::new(roots), scfg))
+    (Arc::new(roots), scfg)
 }
 
 #[derive(Default)]
@@ -750,9 +730,7 @@ impl MediaSink for LoopbackMediaSink {
 
 #[tokio::test]
 async fn loopback_quic_signal_and_flows_0_to_3() {
-    let Some((roots, scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, scfg) = loopback_tls();
     let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();
     let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
     let ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -807,15 +785,9 @@ async fn loopback_quic_signal_and_flows_0_to_3() {
                         let _ = got_stats_tx.send((seq, is_final));
                     }
                     FLOW_EPHEMERAL => {
-                        if let Ok(Some(SfuRequest::CustomEvent(ev))) = SfuRequest::decode(body) {
-                            let mut ev_raw = Vec::new();
-                            let mut dg = Vec::new();
-                            SfuEvent::CustomEvent(ev)
-                                .encode_frame_into(&mut ev_raw)
-                                .unwrap();
-                            encode_flow_into(FLOW_EPHEMERAL, &ev_raw, &mut dg).unwrap();
-                            let _ = dg_conn.send_datagram(Bytes::from(dg));
-                        }
+                        // Flow 3 carries `[name_len][name][data]` with no frame type.
+                        decode_custom_event(body, false).unwrap();
+                        let _ = dg_conn.send_datagram(d);
                     }
                     _ => {}
                 }
@@ -834,11 +806,12 @@ async fn loopback_quic_signal_and_flows_0_to_3() {
                         for seq in [5u32, 6] {
                             let mut ev_raw = Vec::new();
                             let mut dg = Vec::new();
-                            SfuEvent::CustomEvent(CustomEvent {
-                                name: "call.telemetry".into(),
-                                data: format!("{seq}").into_bytes(),
-                            })
-                            .encode_frame_into(&mut ev_raw)
+                            encode_custom_event_payload_into(
+                                "call.telemetry",
+                                format!("{seq}").as_bytes(),
+                                false,
+                                &mut ev_raw,
+                            )
                             .unwrap();
                             encode_flow_into(FLOW_EPHEMERAL, &ev_raw, &mut dg).unwrap();
                             conn.send_datagram(Bytes::from(dg)).unwrap();
@@ -957,9 +930,7 @@ async fn loopback_quic_signal_and_flows_0_to_3() {
 
 #[tokio::test]
 async fn loopback_tcp_signal_alpn_and_varint() {
-    let Some((roots, scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, scfg) = loopback_tls();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1383,9 +1354,7 @@ async fn stalled_writer_invalidates_link_and_reconnects() {
 
 #[tokio::test]
 async fn migrate_real_quic_sends_leave_before_close() {
-    let Some((roots, scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, scfg) = loopback_tls();
     let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();
     let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
     let ep1 = quinn::Endpoint::server(srv_cfg.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1824,9 +1793,7 @@ async fn stress_concurrency_and_future_drop_storm() {
 
 #[tokio::test]
 async fn stress_real_quic_backpressure_and_multi_hop_migration() {
-    let Some((roots, scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, scfg) = loopback_tls();
     let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();
     let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
 
@@ -1871,7 +1838,7 @@ async fn stress_real_quic_backpressure_and_multi_hop_migration() {
                 for i in 0..20u32 {
                     let mut ev_raw = Vec::new();
                     let mut dg = Vec::new();
-                    media_signal::proto::encode_custom_event_payload_into(
+                    encode_custom_event_payload_into(
                         "call.telemetry",
                         &format!("{}", base_seq + i).into_bytes(),
                         false,
@@ -2642,9 +2609,7 @@ async fn reconnect_dead_active_url_alternates_to_entrypoint() {
 
 #[tokio::test]
 async fn send_rtp_bytes_and_rtcp_bytes_zero_alloc_validation() {
-    let Some((roots, scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, scfg) = loopback_tls();
     let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();
     let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
     let ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -5136,9 +5101,7 @@ async fn ws_write_binary_msg<S: AsyncWriteExt + Unpin>(stream: &mut S, payload: 
 
 #[tokio::test]
 async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
-    let Some((roots, scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, scfg) = loopback_tls();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5234,14 +5197,9 @@ async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
                         got_stats = true;
                     }
                     f if f == FLOW_EPHEMERAL as u8 => {
-                        if let Ok(Some(SfuRequest::CustomEvent(ev))) =
-                            SfuRequest::decode(&frame[1..])
-                        {
-                            let mut eph = vec![FLOW_EPHEMERAL as u8];
-                            SfuEvent::CustomEvent(ev).encode_into(&mut eph);
-                            write_varint_frame_into(&eph, &mut tx).unwrap();
-                            tls.write_all(&tx).await.unwrap();
-                        }
+                        decode_custom_event(&frame[1..], false).unwrap();
+                        write_varint_frame_into(&frame, &mut tx).unwrap();
+                        tls.write_all(&tx).await.unwrap();
                     }
                     _ => match SfuRequest::decode(&frame).unwrap().unwrap() {
                         SfuRequest::CustomEvent(ev) => {
@@ -5342,9 +5300,7 @@ async fn loopback_tls_tcp_media_tunnel_bidirectional_and_reserved_ignored() {
 
 #[tokio::test]
 async fn loopback_wss_media_tunnel_bidirectional_and_reserved_ignored() {
-    let Some((roots, mut scfg)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, mut scfg) = loopback_tls();
     scfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5412,11 +5368,8 @@ async fn loopback_wss_media_tunnel_bidirectional_and_reserved_ignored() {
                     got_stats = true;
                 }
                 f if f == FLOW_EPHEMERAL as u8 => {
-                    if let Ok(Some(SfuRequest::CustomEvent(ev))) = SfuRequest::decode(&msg[1..]) {
-                        let mut eph = vec![FLOW_EPHEMERAL as u8];
-                        SfuEvent::CustomEvent(ev).encode_into(&mut eph);
-                        ws_write_binary_msg(&mut tls, &eph).await;
-                    }
+                    decode_custom_event(&msg[1..], false).unwrap();
+                    ws_write_binary_msg(&mut tls, &msg).await;
                 }
                 _ => match SfuRequest::decode(&msg).unwrap().unwrap() {
                     SfuRequest::CustomEvent(ev) => {
@@ -5500,9 +5453,7 @@ async fn loopback_wss_media_tunnel_bidirectional_and_reserved_ignored() {
 
 #[tokio::test]
 async fn loopback_tcp_to_wss_handover_generation_fencing() {
-    let Some((roots, mut scfg_ws)) = load_dev_tls() else {
-        return;
-    };
+    let (roots, mut scfg_ws) = loopback_tls();
     let mut scfg_tcp = scfg_ws.clone();
     scfg_tcp.alpn_protocols = vec![ALPN.to_vec()];
     scfg_ws.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -5629,7 +5580,8 @@ async fn loopback_tcp_to_wss_handover_generation_fencing() {
     }
 
     let mut cfg = ClientConfig::new(
-        tcp_addr.to_string(),
+        // The same host as the WSS target, or the migration is refused.
+        format!("localhost:{}", tcp_addr.port()),
         "default:tcp-to-wss",
         Arc::new(DualConnector(roots)),
     );
@@ -6349,13 +6301,7 @@ async fn stress_rapid_migration_under_unreliable_event_and_rtp_traffic() {
     let push_custom = |hop: usize, name: &str| {
         if let Some(tx) = conn.hops.lock().unwrap().get(hop) {
             let mut ev_raw = Vec::new();
-            media_signal::proto::encode_custom_event_payload_into(
-                name,
-                &[hop as u8],
-                false,
-                &mut ev_raw,
-            )
-            .unwrap();
+            encode_custom_event_payload_into(name, &[hop as u8], false, &mut ev_raw).unwrap();
             let mut frame = Vec::with_capacity(1 + ev_raw.len());
             frame.push(FLOW_EPHEMERAL as u8);
             frame.extend_from_slice(&ev_raw);

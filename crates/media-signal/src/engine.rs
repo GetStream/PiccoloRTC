@@ -18,6 +18,9 @@ use media_protocol::framing::{
     TrackRxStats,
 };
 
+use crate::connectivity::{
+    FlapGuard, NetworkMonitor, PathChange, LINK_GRACE_MS, OFFLINE_PROBE_MS, REDIAL_DEBOUNCE_MS,
+};
 use crate::fsm::{
     is_valid_migrate_url, parse_connector_target, valid_client_transition, ClientState,
 };
@@ -275,6 +278,12 @@ struct Link {
     gen: u32,
     attach_deadline_ms: u64,
     transport_deadline_ms: u64,
+    dialed_at_ms: u64,
+    /// A network change hit this dial while it was too young to restart: redial then.
+    redial_at_ms: Option<u64>,
+    /// Set while the path under this link is down; the link is lost at this time if silent.
+    unviable_until_ms: Option<u64>,
+    rx_since_unviable: bool,
     attach_tracks_rev: u64,
     attach_subs_rev: u64,
     attach_sent_subs: bool,
@@ -323,6 +332,10 @@ impl Link {
             gen: 0,
             attach_deadline_ms: deadline_ms,
             transport_deadline_ms,
+            dialed_at_ms: now_ms,
+            redial_at_ms: None,
+            unviable_until_ms: None,
+            rx_since_unviable: false,
             attach_tracks_rev: 0,
             attach_subs_rev: 0,
             attach_sent_subs: false,
@@ -340,6 +353,32 @@ impl Link {
                 FRAME_SERVER_EVENT,
             ),
         }
+    }
+
+    fn set_viable(&mut self, viable: bool, now_ms: u64) {
+        if viable {
+            self.unviable_until_ms = None;
+        } else if self.unviable_until_ms.is_none() {
+            self.unviable_until_ms = Some(now_ms.saturating_add(LINK_GRACE_MS));
+            self.rx_since_unviable = false;
+        }
+    }
+
+    fn can_fall_back(&self, now_ms: u64) -> bool {
+        !self.connected && !self.fallback_transports.is_empty() && now_ms < self.attach_deadline_ms
+    }
+
+    /// Earliest time [`SignalEngine::poll_timers`] has to look at this link.
+    fn next_deadline_ms(&self) -> Option<u64> {
+        let dial = (!self.attached).then(|| {
+            let dl = if self.connected {
+                self.attach_deadline_ms
+            } else {
+                self.transport_deadline_ms.min(self.attach_deadline_ms)
+            };
+            self.redial_at_ms.map_or(dl, |at| at.min(dl))
+        });
+        [dial, self.unviable_until_ms].into_iter().flatten().min()
     }
 
     fn stage_call_state(&mut self, cs: CallState) {
@@ -362,27 +401,24 @@ impl Link {
 
 struct HandoverState {
     target: String,
+    /// Started by a server `Migrate`, whose deadline a network change must not extend.
+    from_server: bool,
+    /// Resume token for the target; empty once it is refused, which calls for a fresh join.
     tok: Vec<u8>,
     allow_fresh_on_unauth: bool,
     deadline_ms: u64,
     retry_delay_ms: u64,
     next_retry_ms: u64,
-    use_fresh: bool,
     waiting_token: bool,
-    source_lost: bool,
+    /// Why the source link went away, if it did.
     source_lost_code: CloseCode,
     terminal_code: Option<CloseCode>,
-    unauth_rejected: bool,
-    resume_expired: bool,
 }
 
 struct HandoverSeed {
     target: String,
     tok: Vec<u8>,
     allow_fresh_on_unauth: bool,
-    use_fresh: bool,
-    resume_expired: bool,
-    unauth_rejected: bool,
 }
 
 struct ReconnectState {
@@ -390,8 +426,6 @@ struct ReconnectState {
     primary_allow_fresh_on_unauth: bool,
     primary_resume_tok: Vec<u8>,
     entrypoint_resume_tok: Vec<u8>,
-    resume_expired_on_primary: bool,
-    primary_unauth_rejected: bool,
     primary_failures: usize,
     try_entrypoint: bool,
     need_fresh: bool,
@@ -424,6 +458,17 @@ struct DrainingLink {
     routes: RouteSnapshot,
 }
 
+impl DrainingLink {
+    /// The end of the overlap: sooner once enough media arrived on the new link.
+    fn retire_at_ms(&self) -> u64 {
+        if self.new_rtp_seen >= HANDOVER_OVERLAP_NEW_RTP {
+            self.min_retire_ms.min(self.deadline_ms)
+        } else {
+            self.deadline_ms
+        }
+    }
+}
+
 /// Sans-IO Signal v2 client engine.
 pub struct SignalEngine {
     cfg: EngineConfig,
@@ -442,6 +487,11 @@ pub struct SignalEngine {
     handover: Option<HandoverState>,
     reconnect: Option<ReconnectState>,
     pending_token: Option<PendingToken>,
+    net: NetworkMonitor,
+    flaps: FlapGuard,
+    /// The join token, kept only without a token provider: it is the one credential a retry
+    /// or a fresh join can use.
+    static_token: Vec<u8>,
     tracks: Vec<Track>,
     tracks_rev: u64,
     sub_tracker: SubscriptionTracker,
@@ -490,6 +540,9 @@ impl SignalEngine {
             handover: None,
             reconnect: None,
             pending_token: None,
+            net: NetworkMonitor::new(),
+            flaps: FlapGuard::default(),
+            static_token: Vec::new(),
             tracks: Vec::new(),
             tracks_rev: 0,
             sub_tracker: SubscriptionTracker::new(),
@@ -660,23 +713,8 @@ impl SignalEngine {
                 None => dl,
             });
         };
-        if let Some(p) = &self.primary {
-            if !p.attached {
-                let dl = if !p.connected {
-                    p.transport_deadline_ms.min(p.attach_deadline_ms)
-                } else {
-                    p.attach_deadline_ms
-                };
-                consider(dl);
-            }
-        }
-        if let Some(c) = &self.candidate {
-            if !c.attached {
-                let dl = if !c.connected {
-                    c.transport_deadline_ms.min(c.attach_deadline_ms)
-                } else {
-                    c.attach_deadline_ms
-                };
+        for l in [&self.primary, &self.candidate].into_iter().flatten() {
+            if let Some(dl) = l.next_deadline_ms() {
                 consider(dl);
             }
         }
@@ -695,7 +733,7 @@ impl SignalEngine {
             consider(pt.deadline_ms);
         }
         if let Some(d) = &self.draining {
-            consider(d.deadline_ms);
+            consider(d.retire_at_ms());
         }
         min_dl
     }
@@ -708,6 +746,9 @@ impl SignalEngine {
         self.initial_token = initial_token.filter(|t| !t.is_empty());
         self.transition(ClientState::Connecting);
         if let Some(tok) = self.initial_token.take() {
+            if !self.cfg.has_token_provider {
+                self.static_token = tok.clone();
+            }
             let url = self.cfg.url.clone();
             self.start_primary_link(url, true, true, true, tok, now_ms);
         } else {
@@ -753,16 +794,7 @@ impl SignalEngine {
                 let url = h.target.clone();
                 let allow_fresh = h.allow_fresh_on_unauth;
                 let deadline_ms = h.deadline_ms;
-                let on_entry = same_host(&self.cfg.url, &url) && url == self.cfg.url;
-                self.start_candidate_link(
-                    url,
-                    on_entry,
-                    allow_fresh,
-                    true,
-                    jwt,
-                    deadline_ms,
-                    now_ms,
-                );
+                self.start_candidate_link(url, allow_fresh, true, jwt, deadline_ms, now_ms);
             }
             TokenWaiter::Reconnect => {
                 let Some(r) = self.reconnect.as_mut() else {
@@ -853,25 +885,114 @@ impl SignalEngine {
         Ok(())
     }
 
-    /// Trigger a make-before-break handover on the current `active_url` (Wi-Fi <-> 5G),
-    /// or immediately wake reconnect backoff when [`ClientState::Reconnecting`].
+    /// The network under the connection changed, or may have (app foregrounded, better path).
+    ///
+    /// Attached: make-before-break handover on the current `active_url`. Anything in flight
+    /// was dialed on the old path, so it is redialed, and a pending backoff is cut short.
     pub fn network_changed(&mut self, now_ms: u64) {
-        if self.state == ClientState::Reconnecting {
-            if let Some(r) = self.reconnect.as_mut() {
-                r.backoff_ms = self.cfg.reconnect_backoff_ms;
-                r.next_attempt_ms = now_ms;
-                if self.primary.is_none() && !r.waiting_token {
-                    self.launch_reconnect_attempt(now_ms);
+        self.flaps.on_network_changed();
+        match self.state {
+            ClientState::Idle | ClientState::Closed => {}
+            ClientState::Attached => {
+                let target = self.active_url.clone();
+                let tok = self.resume_token.clone();
+                self.begin_handover(target, tok, 0, now_ms, false);
+            }
+            ClientState::Handover => {
+                if let Some(h) = self.handover.as_mut() {
+                    if !h.from_server {
+                        h.deadline_ms = now_ms.saturating_add(DEFAULT_MIGRATE_DEADLINE_MS);
+                    }
+                    h.retry_delay_ms = MIGRATE_RETRY_BASE_MS;
+                    h.next_retry_ms = now_ms;
+                    if self.candidate.is_none() && !h.waiting_token {
+                        self.launch_handover_attempt(now_ms);
+                        return;
+                    }
+                }
+                self.redial(LinkRole::Candidate, now_ms);
+            }
+            ClientState::Connecting | ClientState::Reconnecting => {
+                if let Some(r) = self.reconnect.as_mut() {
+                    r.backoff_ms = self.cfg.reconnect_backoff_ms;
+                    r.next_attempt_ms = now_ms;
+                    if self.primary.is_none() && !r.waiting_token {
+                        self.launch_reconnect_attempt(now_ms);
+                        return;
+                    }
+                }
+                self.redial(LinkRole::Primary, now_ms);
+            }
+        }
+    }
+
+    /// Report the OS's current default network. Call on every OS path callback, in any state;
+    /// repeats are free. See [`NetworkMonitor::update`] for the arguments.
+    pub fn network_path(
+        &mut self,
+        online: bool,
+        network: &str,
+        addresses: Option<&str>,
+        now_ms: u64,
+    ) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        match self.net.update(online, network, addresses) {
+            PathChange::Unchanged => {}
+            PathChange::Offline => {
+                if let Some(p) = self.primary.as_mut().filter(|p| p.attached) {
+                    p.set_viable(false, now_ms);
+                }
+                if let Some(r) = self.reconnect.as_mut() {
+                    r.next_attempt_ms = now_ms.saturating_add(OFFLINE_PROBE_MS);
                 }
             }
+            PathChange::Changed => {
+                if let Some(p) = self.primary.as_mut() {
+                    p.set_viable(true, now_ms);
+                }
+                self.network_changed(now_ms);
+            }
+        }
+    }
+
+    /// Report whether the OS can currently move data on `link_id` (connection waiting for a
+    /// path, or its interface went away). A link that stays unviable and silent for
+    /// [`LINK_GRACE_MS`] is closed and recovered.
+    pub fn on_link_viability(&mut self, link_id: u32, viable: bool, now_ms: u64) {
+        if let Some(l) = self.link_mut(link_id) {
+            l.set_viable(viable, now_ms);
+        }
+    }
+
+    /// Restart the un-attached dial in `role`, now or once it is [`REDIAL_DEBOUNCE_MS`] old.
+    fn redial(&mut self, role: LinkRole, now_ms: u64) {
+        let slot = match role {
+            LinkRole::Primary => &mut self.primary,
+            LinkRole::Candidate => &mut self.candidate,
+        };
+        let Some(l) = slot.as_mut().filter(|l| !l.attached) else {
+            return;
+        };
+        let at = l.dialed_at_ms.saturating_add(REDIAL_DEBOUNCE_MS);
+        if now_ms < at {
+            l.redial_at_ms = Some(at);
             return;
         }
-        if self.state != ClientState::Attached || self.handover.is_some() {
-            return;
+        let url = l.url.clone();
+        let (entry, allow, fresh) = (l.on_entrypoint, l.allow_fresh_on_unauth, l.is_fresh_join);
+        let tok = l.attach_token.clone();
+        match role {
+            LinkRole::Primary => self.start_primary_link(url, entry, allow, fresh, tok, now_ms),
+            LinkRole::Candidate => {
+                let dl = self
+                    .handover
+                    .as_ref()
+                    .map_or(l.attach_deadline_ms, |h| h.deadline_ms);
+                self.start_candidate_link(url, allow, fresh, tok, dl, now_ms);
+            }
         }
-        let target = self.active_url.clone();
-        let tok = self.resume_token.clone();
-        self.begin_handover(target, tok, 0, now_ms, false);
     }
 
     /// Send an RTP packet on `FLOW_RTP` (0) over the active link.
@@ -971,7 +1092,7 @@ impl SignalEngine {
         // Check absolute attempt and handover deadlines before sending Attach.
         let expired = match self.link_ref(link_id) {
             None => return,
-            Some(l) if l.attached => return,
+            Some(l) if l.attached || l.connected => return,
             Some(l) => {
                 now_ms >= l.attach_deadline_ms
                     || (l.role == LinkRole::Candidate
@@ -1083,13 +1204,14 @@ impl SignalEngine {
         {
             return;
         }
-        if !self
+        let Some(p) = self
             .primary
-            .as_ref()
-            .is_some_and(|p| p.id == link_id && p.attached)
-        {
+            .as_mut()
+            .filter(|p| p.id == link_id && p.attached)
+        else {
             return;
-        }
+        };
+        p.rx_since_unviable = true;
         if frame[0] != FRAME_SERVER_EVENT {
             return;
         }
@@ -1104,6 +1226,9 @@ impl SignalEngine {
     pub fn on_link_message(&mut self, link_id: u32, payload: &[u8], now_ms: u64) {
         if self.state == ClientState::Closed || payload.is_empty() {
             return;
+        }
+        if let Some(l) = self.link_mut(link_id) {
+            l.rx_since_unviable = true;
         }
         if payload[0] < 0x08
             && self
@@ -1191,6 +1316,7 @@ impl SignalEngine {
             let Some(link) = self.link_mut(link_id) else {
                 return;
             };
+            link.rx_since_unviable = true;
             link.reader.try_push(bytes)
         } {
             self.push_event(EngineEvent::Error {
@@ -1322,9 +1448,10 @@ impl SignalEngine {
     ) -> Option<InboundDatagram<'a>> {
         let (is_primary, uses_datagrams, gen) = if let Some(p) = self
             .primary
-            .as_ref()
+            .as_mut()
             .filter(|p| p.id == link_id && p.attached && p.transport.media_capable())
         {
+            p.rx_since_unviable = true;
             (true, p.transport.uses_datagrams(), p.gen)
         } else {
             let d = self.draining.as_ref().filter(|d| {
@@ -1469,41 +1596,8 @@ impl SignalEngine {
                 self.handle_token_failure(pt.waiter, now_ms);
             }
         }
-        if let Some(p_id) = self.primary.as_ref().filter(|l| !l.attached).map(|l| l.id) {
-            let (dl, tdl, has_fb, connected) = {
-                let p = self.primary.as_ref().unwrap();
-                (
-                    p.attach_deadline_ms,
-                    p.transport_deadline_ms,
-                    !p.fallback_transports.is_empty(),
-                    p.connected,
-                )
-            };
-            if now_ms >= dl || (!connected && has_fb && now_ms >= tdl) {
-                self.push_cmd(EngineCommand::CloseLink { link_id: p_id });
-                self.handle_link_failure(p_id, CloseCode::Unavailable, false, now_ms);
-            }
-        }
-        if let Some(c_id) = self
-            .candidate
-            .as_ref()
-            .filter(|l| !l.attached)
-            .map(|l| l.id)
-        {
-            let (dl, tdl, has_fb, connected) = {
-                let c = self.candidate.as_ref().unwrap();
-                (
-                    c.attach_deadline_ms,
-                    c.transport_deadline_ms,
-                    !c.fallback_transports.is_empty(),
-                    c.connected,
-                )
-            };
-            if now_ms >= dl || (!connected && has_fb && now_ms >= tdl) {
-                self.push_cmd(EngineCommand::CloseLink { link_id: c_id });
-                self.handle_link_failure(c_id, CloseCode::Unavailable, false, now_ms);
-            }
-        }
+        self.poll_link(LinkRole::Primary, now_ms);
+        self.poll_link(LinkRole::Candidate, now_ms);
         if let Some(dl) = self.handover.as_ref().map(|h| h.deadline_ms) {
             if now_ms >= dl {
                 self.abort_handover(now_ms);
@@ -1526,12 +1620,45 @@ impl SignalEngine {
                 self.launch_reconnect_attempt(now_ms);
             }
         }
-        if let Some(d) = self.draining.as_ref() {
-            if now_ms >= d.deadline_ms
-                || (d.new_rtp_seen >= HANDOVER_OVERLAP_NEW_RTP && now_ms >= d.min_retire_ms)
-            {
-                self.retire_draining(true);
+        if self
+            .draining
+            .as_ref()
+            .is_some_and(|d| now_ms >= d.retire_at_ms())
+        {
+            self.retire_draining(true);
+        }
+    }
+
+    fn poll_link(&mut self, role: LinkRole, now_ms: u64) {
+        let slot = match role {
+            LinkRole::Primary => &mut self.primary,
+            LinkRole::Candidate => &mut self.candidate,
+        };
+        let Some(l) = slot.as_mut() else {
+            return;
+        };
+        if !l.attached && l.redial_at_ms.is_some_and(|at| now_ms >= at) {
+            self.redial(role, now_ms);
+            return;
+        }
+        let dial_expired = !l.attached
+            && (now_ms >= l.attach_deadline_ms
+                || (!l.connected
+                    && !l.fallback_transports.is_empty()
+                    && now_ms >= l.transport_deadline_ms));
+        let silent = l.unviable_until_ms.is_some_and(|dl| now_ms >= dl) && {
+            // Traffic proves the report wrong: keep the link and check again later.
+            let alive = l.attached && l.rx_since_unviable;
+            if alive {
+                l.rx_since_unviable = false;
+                l.unviable_until_ms = Some(now_ms.saturating_add(LINK_GRACE_MS));
             }
+            !alive
+        };
+        if dial_expired || silent {
+            let link_id = l.id;
+            self.push_cmd(EngineCommand::CloseLink { link_id });
+            self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
         }
     }
 
@@ -1740,6 +1867,8 @@ impl SignalEngine {
             }
         }
         link.attached = true;
+        link.redial_at_ms = None;
+        self.flaps.on_attached(now_ms);
         let gen = link.gen;
         let url = link.url.clone();
         let transport = link.transport;
@@ -1976,18 +2105,15 @@ impl SignalEngine {
         };
         self.handover = Some(HandoverState {
             target,
+            from_server: supersede,
             tok,
             allow_fresh_on_unauth: allow_fresh,
             deadline_ms: now_ms.saturating_add(budget),
             retry_delay_ms: MIGRATE_RETRY_BASE_MS,
             next_retry_ms: now_ms,
-            use_fresh: false,
             waiting_token: false,
-            source_lost: false,
             source_lost_code: CloseCode::Unavailable,
             terminal_code: None,
-            unauth_rejected: false,
-            resume_expired: false,
         });
         self.transition(ClientState::Handover);
         self.launch_handover_attempt(now_ms);
@@ -2001,8 +2127,7 @@ impl SignalEngine {
             self.abort_handover(now_ms);
             return;
         }
-        let need_fresh = h.use_fresh || h.tok.is_empty();
-        if need_fresh {
+        if h.tok.is_empty() {
             if !self.cfg.has_token_provider {
                 self.abort_handover(now_ms);
                 return;
@@ -2015,8 +2140,7 @@ impl SignalEngine {
         let allow_fresh = h.allow_fresh_on_unauth;
         let tok = h.tok.clone();
         let dl = h.deadline_ms;
-        let on_entry = url == self.cfg.url;
-        self.start_candidate_link(url, on_entry, allow_fresh, false, tok, dl, now_ms);
+        self.start_candidate_link(url, allow_fresh, false, tok, dl, now_ms);
     }
 
     fn abort_handover(&mut self, now_ms: u64) {
@@ -2031,7 +2155,7 @@ impl SignalEngine {
         let Some(h) = self.handover.take() else {
             return;
         };
-        if h.source_lost || self.primary.is_none() {
+        if self.primary.is_none() {
             if let Some(term) = h.terminal_code {
                 self.force_close(term);
                 return;
@@ -2040,9 +2164,6 @@ impl SignalEngine {
                 target: h.target,
                 tok: h.tok,
                 allow_fresh_on_unauth: h.allow_fresh_on_unauth,
-                use_fresh: h.use_fresh,
-                resume_expired: h.resume_expired,
-                unauth_rejected: h.unauth_rejected,
             };
             self.start_reconnect(h.source_lost_code, Some(seed), now_ms);
         } else {
@@ -2058,74 +2179,65 @@ impl SignalEngine {
             self.force_close(code);
             return;
         }
-        let (
-            primary_url,
-            allow_fresh,
-            primary_tok,
-            need_fresh,
-            resume_expired_on_primary,
-            primary_unauth_rejected,
-        ) = if let Some(s) = seed {
-            let need_fresh = s.use_fresh
-                || s.resume_expired
-                || code == CloseCode::ResumeExpired
-                || code == CloseCode::Unauthorized
-                || s.tok.is_empty();
-            let tok = if need_fresh { Vec::new() } else { s.tok };
-            (
-                s.target,
-                s.allow_fresh_on_unauth,
-                tok,
-                need_fresh,
-                s.resume_expired || code == CloseCode::ResumeExpired,
-                s.unauth_rejected || code == CloseCode::Unauthorized,
-            )
+        let (primary_url, allow_fresh, mut primary_tok) = if let Some(s) = seed {
+            (s.target, s.allow_fresh_on_unauth, s.tok)
         } else {
             let url = self.active_url.clone();
             let allow_fresh = self.cfg.allow_cross_host_migrate || same_host(&self.cfg.url, &url);
-            let need_fresh = code == CloseCode::ResumeExpired
-                || code == CloseCode::Unauthorized
-                || self.resume_token.is_empty();
-            let tok = if need_fresh {
-                Vec::new()
-            } else {
-                self.resume_token.clone()
-            };
-            (
-                url,
-                allow_fresh,
-                tok,
-                need_fresh,
-                code == CloseCode::ResumeExpired,
-                code == CloseCode::Unauthorized,
-            )
+            (url, allow_fresh, self.resume_token.clone())
         };
-        if (code == CloseCode::Unauthorized || need_fresh) && !self.cfg.has_token_provider {
+        let need_fresh =
+            primary_tok.is_empty() || action_for_close_code(code) == CloseAction::RefreshToken;
+        let mut entry_tok = self.resume_token.clone();
+        if need_fresh {
+            primary_tok.clear();
+            entry_tok.clear();
+        }
+        if !self.cfg.has_token_provider
+            && (code == CloseCode::Unauthorized || (need_fresh && self.static_token.is_empty()))
+        {
             self.force_close(CloseCode::Unauthorized);
             return;
         }
-        let entry_tok = if primary_url == self.cfg.url {
-            primary_tok.clone()
+        let base = self.cfg.reconnect_backoff_ms;
+        let delay = if self.net.is_offline() {
+            OFFLINE_PROBE_MS
         } else {
-            Vec::new()
+            self.flaps.on_lost(now_ms, base, self.cfg.max_backoff_ms)
         };
         self.reconnect = Some(ReconnectState {
             primary_url,
             primary_allow_fresh_on_unauth: allow_fresh,
             primary_resume_tok: primary_tok,
             entrypoint_resume_tok: entry_tok,
-            resume_expired_on_primary,
-            primary_unauth_rejected,
             primary_failures: 0,
             try_entrypoint: false,
             need_fresh,
-            backoff_ms: self.cfg.reconnect_backoff_ms,
-            next_attempt_ms: now_ms,
+            backoff_ms: base,
+            next_attempt_ms: now_ms.saturating_add(delay),
             attempts: 0,
             waiting_token: false,
         });
         self.transition(ClientState::Reconnecting);
-        self.launch_reconnect_attempt(now_ms);
+        if delay == 0 {
+            self.launch_reconnect_attempt(now_ms);
+        }
+    }
+
+    /// Queue the next reconnect attempt after a failed one. Offline failures say nothing about
+    /// the server, so they neither spend `max_retries` nor grow the backoff.
+    fn schedule_reconnect(&mut self, now_ms: u64) {
+        let Some(r) = self.reconnect.as_mut() else {
+            return;
+        };
+        r.waiting_token = false;
+        if self.net.is_offline() {
+            r.attempts = r.attempts.saturating_sub(1);
+            r.next_attempt_ms = now_ms.saturating_add(OFFLINE_PROBE_MS);
+        } else {
+            r.next_attempt_ms = now_ms.saturating_add(r.backoff_ms);
+            r.backoff_ms = (r.backoff_ms.saturating_mul(2)).min(self.cfg.max_backoff_ms);
+        }
     }
 
     fn launch_reconnect_attempt(&mut self, now_ms: u64) {
@@ -2155,7 +2267,12 @@ impl SignalEngine {
         let use_fresh = r.need_fresh || tok.is_empty();
         if use_fresh {
             if !self.cfg.has_token_provider {
-                self.force_close(CloseCode::Unauthorized);
+                if self.static_token.is_empty() {
+                    self.force_close(CloseCode::Unauthorized);
+                    return;
+                }
+                let tok = self.static_token.clone();
+                self.start_primary_link(url, on_entry, allow_fresh, true, tok, now_ms);
                 return;
             }
             r.waiting_token = true;
@@ -2180,31 +2297,11 @@ impl SignalEngine {
             return;
         }
         if self.candidate.as_ref().is_some_and(|c| c.id == link_id) {
-            let mut c = self.candidate.take().unwrap();
+            let c = self.candidate.take().unwrap();
             self.clear_tunneled_for(link_id);
             // Transport fallback before spending handover retry budget.
-            if !from_server && !c.connected && !c.fallback_transports.is_empty() {
-                let next = c.fallback_transports.remove(0);
-                let new_id = self.alloc_link_id();
-                let mut fb = Link::new(
-                    new_id,
-                    LinkRole::Candidate,
-                    next,
-                    c.fallback_transports,
-                    c.url.clone(),
-                    c.on_entrypoint,
-                    c.allow_fresh_on_unauth,
-                    c.attach_deadline_ms,
-                    now_ms,
-                    c.attach_token,
-                );
-                fb.is_fresh_join = c.is_fresh_join;
-                self.push_cmd(EngineCommand::Dial {
-                    link_id: new_id,
-                    transport: next,
-                    url: Self::dial_url_for(&fb.url, next),
-                });
-                self.candidate = Some(fb);
+            if !from_server && c.can_fall_back(now_ms) {
+                self.candidate = Some(self.fall_back(c, now_ms));
                 return;
             }
             let Some(h) = self.handover.as_mut() else {
@@ -2217,21 +2314,13 @@ impl SignalEngine {
                     return;
                 }
                 CloseAction::RefreshToken => {
-                    if code == CloseCode::ResumeExpired {
-                        h.resume_expired = true;
-                        h.tok.clear();
-                        h.use_fresh = true;
-                    } else if code == CloseCode::Unauthorized {
-                        if h.unauth_rejected
-                            || !h.allow_fresh_on_unauth
-                            || !self.cfg.has_token_provider
-                        {
-                            self.abort_handover(now_ms);
-                            return;
-                        }
-                        h.unauth_rejected = true;
-                        h.use_fresh = true;
+                    h.tok.clear();
+                    if c.is_fresh_join || !h.allow_fresh_on_unauth || !self.cfg.has_token_provider {
+                        self.abort_handover(now_ms);
+                    } else {
+                        self.launch_handover_attempt(now_ms);
                     }
+                    return;
                 }
                 CloseAction::RetryBackoff => {}
             }
@@ -2246,31 +2335,11 @@ impl SignalEngine {
         if self.primary.as_ref().is_none_or(|p| p.id != link_id) {
             return;
         }
-        let mut p = self.primary.take().unwrap();
+        let p = self.primary.take().unwrap();
         self.clear_tunneled_for(link_id);
         // Transport fallback during initial/reconnect dial before marking failure.
-        if !from_server && !p.connected && !p.fallback_transports.is_empty() {
-            let next = p.fallback_transports.remove(0);
-            let new_id = self.alloc_link_id();
-            let mut fb = Link::new(
-                new_id,
-                LinkRole::Primary,
-                next,
-                p.fallback_transports,
-                p.url.clone(),
-                p.on_entrypoint,
-                p.allow_fresh_on_unauth,
-                p.attach_deadline_ms,
-                now_ms,
-                p.attach_token,
-            );
-            fb.is_fresh_join = p.is_fresh_join;
-            self.push_cmd(EngineCommand::Dial {
-                link_id: new_id,
-                transport: next,
-                url: Self::dial_url_for(&fb.url, next),
-            });
-            self.primary = Some(fb);
+        if !from_server && p.can_fall_back(now_ms) {
+            self.primary = Some(self.fall_back(p, now_ms));
             return;
         }
 
@@ -2286,7 +2355,6 @@ impl SignalEngine {
                 return;
             }
             if let Some(h) = self.handover.as_mut() {
-                h.source_lost = true;
                 h.source_lost_code = if code == CloseCode::Replaced {
                     CloseCode::Unavailable
                 } else {
@@ -2313,7 +2381,6 @@ impl SignalEngine {
                     r.need_fresh = true;
                 } else {
                     r.primary_resume_tok.clear();
-                    r.resume_expired_on_primary = true;
                     r.need_fresh = true;
                 }
             } else if code == CloseCode::Unauthorized {
@@ -2322,8 +2389,7 @@ impl SignalEngine {
                     return;
                 }
                 if !p.on_entrypoint {
-                    if !p.is_fresh_join && p.allow_fresh_on_unauth && !r.primary_unauth_rejected {
-                        r.primary_unauth_rejected = true;
+                    if !p.is_fresh_join && p.allow_fresh_on_unauth {
                         r.need_fresh = true;
                     } else if has_distinct_entry {
                         r.try_entrypoint = true;
@@ -2352,8 +2418,13 @@ impl SignalEngine {
                     r.need_fresh = true;
                 }
             }
-            r.next_attempt_ms = now_ms.saturating_add(r.backoff_ms);
-            r.backoff_ms = (r.backoff_ms.saturating_mul(2)).min(self.cfg.max_backoff_ms);
+            if Self::refresh_now(&p, code) {
+                // The same attempt again, with a fresh token.
+                r.attempts = r.attempts.saturating_sub(1);
+                self.launch_reconnect_attempt(now_ms);
+                return;
+            }
+            self.schedule_reconnect(now_ms);
             return;
         }
 
@@ -2368,6 +2439,36 @@ impl SignalEngine {
         self.start_reconnect(code, None, now_ms);
     }
 
+    /// A refused resume says nothing bad about the server, so the join that replaces it need not
+    /// back off. A refused join does.
+    fn refresh_now(l: &Link, code: CloseCode) -> bool {
+        !l.is_fresh_join && action_for_close_code(code) == CloseAction::RefreshToken
+    }
+
+    /// Dial the next transport for the same attempt, within its original deadline.
+    fn fall_back(&mut self, mut failed: Link, now_ms: u64) -> Link {
+        let transport = failed.fallback_transports.remove(0);
+        let mut l = Link::new(
+            self.alloc_link_id(),
+            failed.role,
+            transport,
+            failed.fallback_transports,
+            failed.url,
+            failed.on_entrypoint,
+            failed.allow_fresh_on_unauth,
+            failed.attach_deadline_ms,
+            now_ms,
+            failed.attach_token,
+        );
+        l.is_fresh_join = failed.is_fresh_join;
+        self.push_cmd(EngineCommand::Dial {
+            link_id: l.id,
+            transport,
+            url: Self::dial_url_for(&l.url, transport),
+        });
+        l
+    }
+
     fn handle_token_failure(&mut self, waiter: TokenWaiter, now_ms: u64) {
         match waiter {
             TokenWaiter::InitialJoin => {
@@ -2376,13 +2477,7 @@ impl SignalEngine {
             TokenWaiter::Handover => {
                 self.abort_handover(now_ms);
             }
-            TokenWaiter::Reconnect => {
-                if let Some(r) = self.reconnect.as_mut() {
-                    r.waiting_token = false;
-                    r.next_attempt_ms = now_ms.saturating_add(r.backoff_ms);
-                    r.backoff_ms = (r.backoff_ms.saturating_mul(2)).min(self.cfg.max_backoff_ms);
-                }
-            }
+            TokenWaiter::Reconnect => self.schedule_reconnect(now_ms),
         }
     }
 
@@ -2426,11 +2521,9 @@ impl SignalEngine {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_candidate_link(
         &mut self,
         url: String,
-        on_entrypoint: bool,
         allow_fresh_on_unauth: bool,
         is_fresh_join: bool,
         token: Vec<u8>,
@@ -2449,7 +2542,7 @@ impl SignalEngine {
             first,
             rest,
             url.clone(),
-            on_entrypoint,
+            false, // Only a reconnect falls back to the entrypoint.
             allow_fresh_on_unauth,
             deadline_ms,
             now_ms,
@@ -2695,7 +2788,7 @@ impl SignalEngine {
 
     fn transition(&mut self, to: ClientState) {
         let from = self.state;
-        if from == to || !valid_client_transition(from, to) {
+        if !valid_client_transition(from, to) {
             return;
         }
         self.state = to;

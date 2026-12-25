@@ -222,6 +222,8 @@ pub struct QASignal {
     eng: Option<SignalEngine>,
     last_tracks: Vec<Track>,
     pending_subs: Option<Vec<TrackSubscription>>,
+    /// Last path reported before `qa_signal_join`: (online, network, addresses).
+    pending_path: Option<(bool, String, Option<String>)>,
     cmd_queue: VecDeque<FfiCmd>,
     event_queue: VecDeque<String>,
     last_cmd_buf: Vec<u8>,
@@ -238,6 +240,7 @@ impl QASignal {
             eng: None,
             last_tracks: Vec::new(),
             pending_subs: None,
+            pending_path: None,
             cmd_queue: VecDeque::new(),
             event_queue: VecDeque::new(),
             last_cmd_buf: Vec::new(),
@@ -526,6 +529,9 @@ pub unsafe extern "C" fn qa_signal_join(
             return -4;
         }
     }
+    if let Some((online, network, addresses)) = h.pending_path.take() {
+        eng.network_path(online, &network, addresses.as_deref(), now_ms);
+    }
     let init_tok = if tok.is_empty() {
         None
     } else {
@@ -581,6 +587,42 @@ pub unsafe extern "C" fn qa_signal_network_changed(h: *mut QASignal, now_ms: u64
             eng.network_changed(now_ms);
             h.sync_queues();
         }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qa_signal_network_path(
+    h: *mut QASignal,
+    online: bool,
+    network: *const c_char,
+    addresses: *const c_char,
+    now_ms: u64,
+) {
+    // SAFETY: per the header, `h` is a live handle used from one serial context, and both
+    // strings are null or NUL-terminated and valid for this call.
+    let (h, network, addresses) = unsafe { (h.as_mut(), opt_cstr(network), opt_cstr(addresses)) };
+    let Some(h) = h else {
+        return;
+    };
+    let network = network.unwrap_or("");
+    if let Some(eng) = h.eng.as_mut() {
+        eng.network_path(online, network, addresses, now_ms);
+        h.sync_queues();
+    } else {
+        h.pending_path = Some((online, String::from(network), addresses.map(String::from)));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qa_signal_on_link_viability(
+    h: *mut QASignal,
+    link_id: u32,
+    viable: bool,
+    now_ms: u64,
+) {
+    // SAFETY: per the header, `h` is null or a live handle used from one serial context.
+    if let Some(eng) = unsafe { h.as_mut() }.and_then(|h| h.eng.as_mut()) {
+        eng.on_link_viability(link_id, viable, now_ms);
     }
 }
 

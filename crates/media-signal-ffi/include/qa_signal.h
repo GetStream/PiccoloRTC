@@ -257,7 +257,18 @@ bool qa_signal_supply_token(QASignal *h,
                             uint64_t now_ms);
 /* Report token fetch failure matching outstanding REQUEST_TOKEN req_id. Stale IDs return false. */
 bool qa_signal_fail_token(QASignal *h, uint64_t req_id, uint64_t now_ms);
+/* The network may have changed for a reason the OS path does not show (app foregrounded, a
+ * better path is available). Migrates, or redials whatever is in flight. */
 void qa_signal_network_changed(QASignal *h, uint64_t now_ms);
+/* Forward every OS default-network callback as is, including before qa_signal_join; the core
+ * decides what is a change and pauses reconnects while offline. `network` identifies the
+ * network (NULL when offline). `addresses` is a comma-separated set of its addresses and
+ * interface names, or NULL when unknown. Both are NUL-terminated and copied. */
+void qa_signal_network_path(QASignal *h,
+                            bool online,
+                            const char *network,
+                            const char *addresses,
+                            uint64_t now_ms);
 void qa_signal_leave(QASignal *h, uint64_t now_ms);
 void qa_signal_tick(QASignal *h, uint64_t now_ms);
 
@@ -293,6 +304,9 @@ bool qa_signal_resolve_ssrc_media(const QASignal *h,
 void qa_signal_on_link_connected(QASignal *h, uint32_t link_id, uint64_t now_ms);
 void qa_signal_on_link_closed(QASignal *h, uint32_t link_id, uint64_t now_ms);
 void qa_signal_on_link_failed(QASignal *h, uint32_t link_id, uint32_t close_code, uint64_t now_ms);
+/* Whether the OS can currently move data on link_id (NWConnection viability / waiting state).
+ * The core closes the link if it stays unviable with nothing received. */
+void qa_signal_on_link_viability(QASignal *h, uint32_t link_id, bool viable, uint64_t now_ms);
 /* Incremental varint-framed stream bytes (QUIC stream 0 / TLS-TCP). */
 void qa_signal_on_stream_bytes(QASignal *h,
                                uint32_t link_id,

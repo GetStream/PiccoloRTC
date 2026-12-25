@@ -596,6 +596,35 @@ static void test_signal_c_abi_and_regressions(void) {
     qa_signal_free(h);
 }
 
+/* Both strings are copied: the caller may free or reuse them at once. */
+static void test_network_signals(void) {
+    qa_signal_network_path(NULL, true, "en0", NULL, 0);
+    qa_signal_on_link_viability(NULL, 1, false, 0);
+
+    QASignalConfig cfg = make_cfg(QA_SIGNAL_TRANSPORT_TCP, false, false);
+    QASignal *h = qa_signal_new(&cfg);
+    CHECK(h != NULL);
+    char *network = strdup("en0");
+    char *addresses = strdup("10.0.0.2,10.0.0.3");
+    qa_signal_network_path(h, true, network, addresses, 0);
+    free(network);
+    free(addresses);
+    const uint8_t tok[3] = {'t', 'o', 'k'};
+    CHECK(qa_signal_join(h, "sfu.example.com:4433", "default:san", tok, sizeof(tok), NULL, 0) == 0);
+    uint32_t first = drain_and_find_dial(h);
+    CHECK(first != 0);
+
+    qa_signal_network_path(h, true, "en0", "10.0.0.2,10.0.0.3", 500);
+    CHECK(drain_and_find_dial(h) == 0);
+    qa_signal_network_path(h, false, NULL, NULL, 600);
+    qa_signal_network_path(h, true, "pdp_ip0", NULL, 700);
+    uint32_t second = drain_and_find_dial(h);
+    CHECK(second != 0 && second != first);
+    qa_signal_on_link_viability(h, second, false, 800);
+    qa_signal_on_link_viability(h, second, true, 900);
+    qa_signal_free(h);
+}
+
 static float pcm_rms(const float *pcm, size_t n) {
     double sum = 0.0;
     for (size_t i = 0; i < n; i++) {
@@ -712,10 +741,12 @@ int main(void) {
     @autoreleasepool {
         test_float_ring();
         test_signal_c_abi_and_regressions();
+        test_network_signals();
         test_opus_c_abi();
     }
 #else
     test_signal_c_abi_and_regressions();
+    test_network_signals();
     test_opus_c_abi();
 #endif
     printf("signal_ffi_san_test: PASS\n");

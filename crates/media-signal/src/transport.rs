@@ -1235,7 +1235,24 @@ async fn dial_tcp_one(sock_addr: SocketAddr) -> Result<TcpStream, SignalError> {
         .await
         .map_err(|e| SignalError::Transport(e.to_string()))?;
     let _ = tcp.set_nodelay(true);
+    let _ = detect_dead_peer(&tcp);
     Ok(tcp)
+}
+
+/// Fail a TCP connection whose path died silently in about 15 s, matching the QUIC idle
+/// timeout. By default the kernel keeps a half-open socket for minutes, or forever when idle.
+fn detect_dead_peer(tcp: &TcpStream) -> std::io::Result<()> {
+    let sock = socket2::SockRef::from(tcp);
+    sock.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(5))
+            .with_interval(Duration::from_secs(5))
+            .with_retries(2),
+    )?;
+    // Keepalive probes are not sent while data is unacknowledged; this covers that case.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    sock.set_tcp_user_timeout(Some(Duration::from_secs(15)))?;
+    Ok(())
 }
 
 async fn dial_tcp_happy_eyeballs(addr: &str) -> Result<TcpStream, SignalError> {
@@ -1882,5 +1899,24 @@ mod tests {
             assert_eq!(*count.lock().unwrap(), 1);
             tunnel.close();
         });
+    }
+
+    #[tokio::test]
+    async fn dialed_tcp_sockets_detect_a_dead_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = dial_tcp_one(listener.local_addr().unwrap()).await.unwrap();
+        let sock = socket2::SockRef::from(&tcp);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), Duration::from_secs(5));
+        assert_eq!(
+            sock.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 2);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        assert_eq!(
+            sock.tcp_user_timeout().unwrap(),
+            Some(Duration::from_secs(15))
+        );
     }
 }

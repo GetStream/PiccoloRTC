@@ -1654,3 +1654,88 @@ fn snapshot_json_cache_invalidates_on_equal_version_replacement_without_events()
     assert!(!s2.contains("alice"), "stale alice remained in {s2}");
     unsafe { qa_signal_free(h) };
 }
+
+fn dialed(h: *mut QASignal) -> Vec<u32> {
+    drain_cmds(h)
+        .iter()
+        .filter(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL)
+        .map(|(c, _)| c.link_id)
+        .collect()
+}
+
+#[test]
+fn network_path_and_viability_reach_the_engine() {
+    let wifi = CString::new("en0").unwrap();
+    let cell = CString::new("pdp_ip0").unwrap();
+    let addrs = CString::new("10.0.0.2,10.0.0.3").unwrap();
+    let fewer = CString::new("10.0.0.3").unwrap();
+    let bad_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+    let null = ptr::null();
+    let attached = make_attached("s1", 1, 0, 0, 0);
+
+    // Null handles and arguments are ignored.
+    unsafe {
+        qa_signal_network_path(ptr::null_mut(), true, wifi.as_ptr(), null, 0);
+        qa_signal_on_link_viability(ptr::null_mut(), 1, false, 0);
+    }
+
+    // The path is the baseline, so reporting it changes nothing; losing an address does.
+    let (h, link) = new_and_join_quic("sfu.example.com:4433", b"jwt", 0);
+    feed_event_chunked(h, link, &attached, 32, 10);
+    let _ = drain_cmds(h);
+    unsafe {
+        qa_signal_network_path(h, true, wifi.as_ptr(), addrs.as_ptr(), 1_000);
+        qa_signal_network_path(h, true, wifi.as_ptr(), addrs.as_ptr(), 1_001);
+    }
+    assert!(dialed(h).is_empty());
+    unsafe { qa_signal_network_path(h, true, wifi.as_ptr(), fewer.as_ptr(), 1_002) };
+    assert_eq!(dialed(h).len(), 1);
+    assert_eq!(unsafe { qa_signal_state(h) }, 3, "handover");
+    // Invalid text reads as unknown, never as undefined behavior.
+    unsafe {
+        qa_signal_network_path(h, true, bad_utf8.as_ptr(), bad_utf8.as_ptr(), 1_003);
+        qa_signal_network_path(h, false, null, null, 1_004);
+        qa_signal_free(h);
+    }
+
+    // An unviable, silent link is dropped after the grace period. Unknown links are ignored.
+    let (h, link) = new_and_join_quic("sfu.example.com:4433", b"jwt", 0);
+    feed_event_chunked(h, link, &attached, 32, 10);
+    let _ = drain_cmds(h);
+    unsafe {
+        qa_signal_on_link_viability(h, 9_999, false, 10_000);
+        qa_signal_tick(h, 20_000);
+    }
+    assert_eq!(unsafe { qa_signal_state(h) }, 2, "attached");
+    unsafe {
+        qa_signal_on_link_viability(h, link, false, 20_000);
+        qa_signal_tick(h, 24_999);
+    }
+    assert_eq!(unsafe { qa_signal_state(h) }, 2, "attached");
+    unsafe { qa_signal_tick(h, 25_000) };
+    assert_eq!(unsafe { qa_signal_state(h) }, 4, "reconnecting");
+    unsafe { qa_signal_free(h) };
+
+    // A path reported before the join is its baseline.
+    let cfg = default_cfg(1); // QUIC
+    let h = unsafe { qa_signal_new(&cfg) };
+    let url = CString::new("sfu.example.com:4433").unwrap();
+    let cid = CString::new("default:1").unwrap();
+    unsafe {
+        qa_signal_network_path(h, true, wifi.as_ptr(), null, 0);
+        qa_signal_on_link_viability(h, 1, false, 0);
+        assert_eq!(
+            qa_signal_join(h, url.as_ptr(), cid.as_ptr(), b"jwt".as_ptr(), 3, null, 0),
+            0
+        );
+    }
+    assert_eq!(dialed(h).len(), 1);
+    unsafe {
+        qa_signal_network_path(h, true, wifi.as_ptr(), null, 500);
+        qa_signal_tick(h, 500);
+    }
+    assert!(dialed(h).is_empty(), "same network as before the join");
+    unsafe { qa_signal_network_path(h, true, cell.as_ptr(), null, 501) };
+    assert_eq!(dialed(h).len(), 1);
+    unsafe { qa_signal_free(h) };
+}
