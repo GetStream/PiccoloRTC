@@ -998,20 +998,65 @@ impl Connector for DefaultConnector {
                 return Ok((link, None));
             }
 
+            // Happy-Eyeballs staggered QUIC -> TCP race: give QUIC a 280 ms head-start
+            // (with initial_rtt = 100 ms, QUIC gets two Initial attempts) so healthy and
+            // lossy cellular UDP handshakes win over TCP while blackholes fall back ~5x faster.
+            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(280);
             let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
+            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
+            let mut tcp_tried = false;
             if !quic_budget.is_zero() {
-                if let Ok(Ok((link, media))) = tokio::time::timeout(
+                let quic_fut = tokio::time::timeout(
                     quic_budget,
                     dial_quic(&parsed.host_port, &parsed.host, &self.roots),
-                )
-                .await
-                {
-                    return Ok((link, Some(media)));
+                );
+                tokio::pin!(quic_fut);
+                let stagger = QUIC_TCP_STAGGER.min(quic_budget);
+                let quic_early = tokio::select! {
+                    res = &mut quic_fut => Some(res),
+                    _ = tokio::time::sleep(stagger) => None,
+                };
+                match quic_early {
+                    Some(Ok(Ok((link, media)))) => return Ok((link, Some(media))),
+                    Some(_) => {
+                        // QUIC failed/timed out within stagger window -> dial TCP immediately.
+                    }
+                    None if !tcp_budget.is_zero() => {
+                        // QUIC still pending after stagger window -> race TCP concurrently.
+                        tcp_tried = true;
+                        let tcp_fut = tokio::time::timeout(
+                            tcp_budget,
+                            dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
+                        );
+                        tokio::pin!(tcp_fut);
+                        tokio::select! {
+                            q_res = &mut quic_fut => {
+                                if let Ok(Ok((link, media))) = q_res {
+                                    return Ok((link, Some(media)));
+                                }
+                                if let Ok(Ok(link)) = tcp_fut.await {
+                                    return Ok((link, None));
+                                }
+                            }
+                            t_res = &mut tcp_fut => {
+                                if let Ok(Ok(link)) = t_res {
+                                    return Ok((link, None));
+                                }
+                                if let Ok(Ok((link, media))) = quic_fut.await {
+                                    return Ok((link, Some(media)));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Ok(Ok((link, media))) = quic_fut.await {
+                            return Ok((link, Some(media)));
+                        }
+                    }
                 }
             }
 
-            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
-            if !tcp_budget.is_zero() {
+            if !tcp_tried && !tcp_budget.is_zero() {
                 if let Ok(Ok(link)) = tokio::time::timeout(
                     tcp_budget,
                     dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
@@ -1170,6 +1215,7 @@ pub async fn dial_quic(
         .map_err(|e| SignalError::Tls(e.to_string()))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut tc = quinn::TransportConfig::default();
+    tc.initial_rtt(Duration::from_millis(100));
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
     tc.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     tc.datagram_receive_buffer_size(Some(256 * 1024));

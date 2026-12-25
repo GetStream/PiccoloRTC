@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
@@ -214,21 +215,82 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 
-	qCtx, qCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
-	qCancel()
-	if err == nil {
-		return cc.ReliableConn(), qcMediaConn(qc), nil
+	// Happy-Eyeballs staggered QUIC/TCP race: give QUIC a 280 ms head-start so healthy
+	// and lossy cellular UDP handshakes win over TCP, while blackholed UDP falls back fast.
+	const quicTCPStagger = 280 * time.Millisecond
+	type dialResult struct {
+		isQUIC bool
+		fc     ReliableConn
+		mc     *quicmedia.Conn
+		err    error
 	}
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+	qCtx, qCancel := context.WithTimeout(raceCtx, attemptTimeout)
+	defer qCancel()
+
+	resCh := make(chan dialResult, 2)
+	var won atomic.Bool
+	closeLoser := func(fc ReliableConn, mc *quicmedia.Conn) {
+		if mc != nil {
+			mc.Close()
+		}
+		if fc != nil {
+			_ = fc.Close()
+		}
+	}
+	go func() {
+		cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
+		if err != nil {
+			resCh <- dialResult{isQUIC: true, err: err}
+			return
+		}
+		fc, mc := cc.ReliableConn(), qcMediaConn(qc)
+		if !won.CompareAndSwap(false, true) {
+			closeLoser(fc, mc)
+			return
+		}
+		resCh <- dialResult{isQUIC: true, fc: fc, mc: mc}
+	}()
+
+	tcpStarted := false
+	pending := 1
+	startTCP := func() {
+		if tcpStarted {
+			return
+		}
+		tcpStarted = true
+		pending++
+		tCtx, tCancel := context.WithTimeout(raceCtx, attemptTimeout)
+		go func() {
+			defer tCancel()
+			fc, mc, err := dialTCP(tCtx)
+			if err == nil && !won.CompareAndSwap(false, true) {
+				closeLoser(fc, mc)
+				return
+			}
+			resCh <- dialResult{isQUIC: false, fc: fc, mc: mc, err: err}
+		}()
 	}
 
-	tCtx, tCancel := context.WithTimeout(ctx, attemptTimeout)
-	fc, mc, err := dialTCP(tCtx)
-	tCancel()
-	if err == nil {
-		return fc, mc, nil
+	stagger := time.NewTimer(quicTCPStagger)
+	defer stagger.Stop()
+	for pending > 0 {
+		select {
+		case r := <-resCh:
+			pending--
+			if r.err == nil {
+				raceCancel()
+				return r.fc, r.mc, nil
+			}
+			if r.isQUIC && ctx.Err() == nil {
+				startTCP()
+			}
+		case <-stagger.C:
+			if ctx.Err() == nil {
+				startTCP()
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()

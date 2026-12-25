@@ -47,10 +47,10 @@ impl Default for JitterConfig {
     fn default() -> Self {
         JitterConfig {
             min_delay_ms: 20,
-            max_delay_ms: 100,
+            max_delay_ms: 120,
             start_delay_ms: 40,
             max_packets: 64,
-            max_plc_frames: 5,
+            max_plc_frames: 3,
             catchup: false,
             max_catchup_ms: 600,
             max_hold_ms: 300,
@@ -74,6 +74,17 @@ impl JitterConfig {
             max_hold_ms: 800,
         }
     }
+}
+
+/// Time-scale modification action recommended by [`JitterBuffer::pop_tsm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeScale {
+    /// Bit-exact decoded pass-through (zero modification).
+    Normal,
+    /// Smoothly lengthen a voiced/quiet frame by one pitch period (WSOLA expand).
+    Expand,
+    /// Smoothly shorten a voiced/quiet frame by one pitch period (WSOLA compress).
+    Compress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +176,8 @@ pub struct JitterBuffer {
     last_seq: Option<u64>,
     last_played_ts: Option<u64>,
     in_silence: bool,
+    /// True only after unplanned mid-speech starvation enters silence (not DTX).
+    starved: bool,
     plc_run: u32,
     /// Catch-up mode: frames held since the last one played.
     held: u32,
@@ -178,6 +191,9 @@ pub struct JitterBuffer {
     /// left none) would turn every slightly late packet into a loss for the rest of
     /// the call; the jitter estimate alone never adds margin back.
     grow: bool,
+    /// Q3 IIR-filtered post-pop cushion in ms (1/8 alpha) to gate `TimeScale::Compress`
+    /// against transient single-tick bursts.
+    filtered_cushion_q3: u32,
     /// Bitmask of the last 64 played frames relative to `last_played_ts` (bit 0 = `last_played_ts`).
     played_mask: u64,
     /// Relative arrival delay histogram and reorder cost optimizer.
@@ -196,6 +212,7 @@ impl JitterBuffer {
             last_seq: None,
             last_played_ts: None,
             in_silence: true,
+            starved: false,
             plc_run: 0,
             held: 0,
             started_at_ms: None,
@@ -203,6 +220,7 @@ impl JitterBuffer {
             floor_ms: 0,
             last_stretch_ms: None,
             grow: false,
+            filtered_cushion_q3: 0,
             played_mask: 0,
             delay: DelayEstimator::new(),
             stats: JitterStats::default(),
@@ -216,12 +234,14 @@ impl JitterBuffer {
         self.last_seq = None;
         self.last_played_ts = None;
         self.in_silence = true;
+        self.starved = false;
         self.plc_run = 0;
         self.held = 0;
         self.started_at_ms = None;
         self.target_ms = self.cfg.start_delay_ms;
         self.last_stretch_ms = None;
         self.grow = false;
+        self.filtered_cushion_q3 = 0;
         self.played_mask = 0;
         self.delay.reset();
     }
@@ -230,6 +250,23 @@ impl JitterBuffer {
     /// The receiver uses it to give lost packets time to be resent.
     pub fn set_floor_ms(&mut self, ms: u32) {
         self.floor_ms = ms;
+    }
+
+    /// Reset delay estimator and owner floor after a network path change (e.g. Wi-Fi to
+    /// cellular handover) while preserving buffered packets and playout sequence state.
+    pub fn on_path_changed(&mut self) {
+        self.delay.reset();
+        self.floor_ms = 0;
+        self.grow = false;
+        self.filtered_cushion_q3 = 0;
+    }
+
+    /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
+    pub fn note_expanded(&mut self) {
+        if self.grow {
+            self.grow = false;
+            self.stats.late_grows += 1;
+        }
     }
 
     pub fn target_ms(&self) -> u32 {
@@ -338,6 +375,15 @@ impl JitterBuffer {
             .last_played_ts
             .is_some_and(|l| l.saturating_sub(p.timestamp) >= 64 * FRAME_TS);
         if !is_dup && !is_ancient {
+            if self.in_silence
+                && !p.dtx
+                && self.last_seq.is_some_and(|s| p.ext_seq == s + 1)
+                && self
+                    .last_played_ts
+                    .is_some_and(|l| p.timestamp > l + 2 * FRAME_TS)
+            {
+                self.delay.on_talkspurt_start();
+            }
             self.delay.observe(p.timestamp, arrival_ms);
         }
         // Only for a slot concealed after the last played frame: a copy of a frame that
@@ -433,9 +479,24 @@ impl JitterBuffer {
     pub fn pop(&mut self, now_ms: u64) -> Playout {
         self.update_target();
         self.stats.target_ms = self.target_ms;
-        let r = self.pop_inner(now_ms);
+        let (r, _) = self.pop_inner(now_ms, None);
+        self.record_pop_stats(&r);
+        r
+    }
+
+    /// Produce the next 20 ms slot along with a WSOLA time-scale hint computed from
+    /// the pre-pop buffer level plus `pcm_fifo_ms` (decoded samples already queued).
+    pub fn pop_tsm(&mut self, now_ms: u64, pcm_fifo_ms: u32) -> (Playout, TimeScale) {
+        self.update_target();
+        self.stats.target_ms = self.target_ms;
+        let (r, scale) = self.pop_inner(now_ms, Some(pcm_fifo_ms));
+        self.record_pop_stats(&r);
+        (r, scale)
+    }
+
+    fn record_pop_stats(&mut self, r: &Playout) {
         self.stats.current_ms = self.level_ms();
-        match &r {
+        match r {
             Playout::Frame(_) => self.stats.frames += 1,
             Playout::Lost { .. } => self.stats.lost += 1,
             Playout::Silence => self.stats.silence += 1,
@@ -443,10 +504,9 @@ impl JitterBuffer {
             Playout::Hold => self.stats.held += 1,
             Playout::NotStarted => {}
         }
-        r
     }
 
-    fn pop_inner(&mut self, now_ms: u64) -> Playout {
+    fn pop_inner(&mut self, now_ms: u64, tsm_fifo_ms: Option<u32>) -> (Playout, TimeScale) {
         // Hard bound on playout delay: whatever the cause (late bursts after a congested
         // path, long gaps), never trail the newest buffered audio by more than
         // max_delay + 100 ms. Re-anchor at the target delay and drop what is older.
@@ -469,56 +529,111 @@ impl JitterBuffer {
                     self.buf.0.drain(..i);
                     self.stats.resyncs += 1;
                     self.plc_run = 0;
+                    self.filtered_cushion_q3 = 0;
                     self.unhold();
                     self.next_ts = Some(anchor);
-                    return self.take(anchor);
+                    return (self.take(anchor), TimeScale::Normal);
                 }
             }
         }
         let Some(next_ts) = self.next_ts else {
             // Start (or restart after silence) once the target delay has been buffered.
             let Some(started) = self.started_at_ms else {
-                return Playout::NotStarted;
+                return (
+                    if self.last_seq.is_some() {
+                        Playout::Silence
+                    } else {
+                        Playout::NotStarted
+                    },
+                    TimeScale::Normal,
+                );
             };
             let Some(first) = self.buf.first_ts() else {
-                return Playout::NotStarted;
+                return (
+                    if self.last_seq.is_some() {
+                        Playout::Silence
+                    } else {
+                        Playout::NotStarted
+                    },
+                    TimeScale::Normal,
+                );
             };
-            let prime_ms = if self.last_seq.is_some() {
-                self.target_ms.min(self.cfg.start_delay_ms.max(60))
+            let prime_ms = if self.starved && tsm_fifo_ms.is_some() {
+                // Post-outage recovery: 1-frame cushion prevents immediate re-starvation
+                // while keeping total recovery ~20-30 ms with the trimmed render ring.
+                self.target_ms.min(20)
+            } else if self.last_seq.is_some() {
+                if tsm_fifo_ms.is_some() {
+                    // Intentional DTX restart: preserve learned jitter target across pauses.
+                    self.target_ms.clamp(20, self.cfg.max_delay_ms)
+                } else {
+                    self.target_ms.min(self.cfg.start_delay_ms.max(60))
+                }
             } else {
                 self.target_ms
             };
             if now_ms.saturating_sub(started) < prime_ms as u64 && self.level_ms() < prime_ms + 20 {
-                return if self.last_seq.is_some() {
-                    Playout::Silence
-                } else {
-                    Playout::NotStarted
-                };
+                return (
+                    if self.last_seq.is_some() {
+                        Playout::Silence
+                    } else {
+                        Playout::NotStarted
+                    },
+                    TimeScale::Normal,
+                );
             }
             self.next_ts = Some(first);
             self.in_silence = false;
-            return self.take(first);
+            return (self.take(first), TimeScale::Normal);
         };
         if self.buf.contains_key(&next_ts) {
-            // Below the owner's floor while talking: grow by one concealed frame, at most
-            // every 100 ms (the floor only applies while losing packets, where the
-            // concealment is cheaper than the losses it gives time to repair).
-            let below_floor = self.floor_ms > 0 && self.level_ms() + 20 <= self.floor_ms;
-            let below_target = self.catchup()
-                && self.target_ms > self.cfg.start_delay_ms
-                && self.level_ms() + 20 <= self.target_ms;
-            let late = self.grow && self.level_ms() < self.cfg.max_delay_ms;
-            if (below_floor || below_target || late)
-                && self
-                    .last_stretch_ms
-                    .is_none_or(|t| now_ms.saturating_sub(t) >= 100)
-            {
-                if late {
-                    self.grow = false;
-                    self.stats.late_grows += 1;
+            let is_dtx_next = self.buffered_packet(next_ts).is_some_and(|p| p.dtx);
+            if let Some(fifo_ms) = tsm_fifo_ms {
+                if self.in_silence || is_dtx_next {
+                    return (self.take(next_ts), TimeScale::Normal);
                 }
-                self.last_stretch_ms = Some(now_ms);
-                return Playout::Stretch;
+                // True post-pop cushion (queued packets after popping next_ts + PCM FIFO).
+                let cushion_ms = self.level_ms().saturating_sub(20).saturating_add(fifo_ms);
+                let sample_q3 = cushion_ms << 3;
+                self.filtered_cushion_q3 = if self.filtered_cushion_q3 == 0 {
+                    sample_q3
+                } else {
+                    (self.filtered_cushion_q3 * 7 + sample_q3 + 4) >> 3
+                };
+                let filtered_ms = self.filtered_cushion_q3 >> 3;
+                let goal_ms = self.target_ms;
+                let scale = if (cushion_ms + 15 <= goal_ms)
+                    || (self.grow && cushion_ms < self.cfg.max_delay_ms)
+                {
+                    TimeScale::Expand
+                } else if cushion_ms > goal_ms.saturating_add(40)
+                    && filtered_ms > goal_ms.saturating_add(30)
+                {
+                    TimeScale::Compress
+                } else {
+                    TimeScale::Normal
+                };
+                return (self.take(next_ts), scale);
+            }
+            // Never stretch during silence or on a DTX frame.
+            if !self.in_silence && !is_dtx_next {
+                let below_floor = self.floor_ms > 0 && self.level_ms() + 20 <= self.floor_ms;
+                let below_target = self.catchup()
+                    && self.target_ms > self.cfg.start_delay_ms
+                    && self.level_ms() + 20 <= self.target_ms;
+                let late = self.grow && self.level_ms() < self.cfg.max_delay_ms;
+                if (below_floor || below_target || late)
+                    && self
+                        .last_stretch_ms
+                        .is_none_or(|t| now_ms.saturating_sub(t) >= 100)
+                {
+                    if late {
+                        self.grow = false;
+                        self.stats.late_grows += 1;
+                    }
+                    self.last_stretch_ms = Some(now_ms);
+                    return (Playout::Stretch, TimeScale::Normal);
+                }
             }
             // Trim excess delay while talking: drop one frame if far above target (in
             // catch-up mode the caller compresses time instead).
@@ -533,9 +648,9 @@ impl JitterBuffer {
                 self.stats.trimmed += 1;
                 let n = next_ts + FRAME_TS;
                 self.next_ts = Some(n);
-                return self.take(n);
+                return (self.take(n), TimeScale::Normal);
             } else {
-                return self.take(next_ts);
+                return (self.take(next_ts), TimeScale::Normal);
             }
         }
         #[cfg_attr(not(feature = "tsm"), allow(unused_mut))]
@@ -557,55 +672,76 @@ impl JitterBuffer {
                 next_ts += skip * FRAME_TS;
                 self.next_ts = Some(next_ts);
                 if ts == next_ts {
-                    return self.take(ts);
+                    return (self.take(ts), TimeScale::Normal);
                 }
             }
-            if contiguous || self.in_silence {
+            if contiguous {
                 // Intentional silence (timestamp gap, contiguous sequence): re-anchor to the
                 // next talkspurt so it plays out at the current target delay.
                 self.in_silence = true;
                 self.next_ts = None;
+                self.filtered_cushion_q3 = 0;
                 self.started_at_ms = Some(now_ms);
                 self.unhold();
-                return Playout::Silence;
+                return (Playout::Silence, TimeScale::Normal);
+            }
+            if self.in_silence {
+                // A non-contiguous jump while in silence means a real packet was lost at
+                // talkspurt onset: leave silence and emit Lost so FEC/PLC recovers onset.
+                self.in_silence = false;
             }
             #[cfg(not(feature = "tsm"))]
             let p = p.clone();
             self.next_ts = Some(next_ts + FRAME_TS);
             self.plc_run += 1;
-            return Playout::Lost {
-                timestamp: next_ts,
-                next: Some((p, ts - next_ts)),
-            };
+            return (
+                Playout::Lost {
+                    timestamp: next_ts,
+                    next: Some((p, ts - next_ts)),
+                },
+                TimeScale::Normal,
+            );
         }
         // Buffer empty.
         if self.in_silence {
-            return Playout::Silence;
+            // Clear next_ts so late/jittered DTX packets cannot freeze playout position.
+            self.next_ts = None;
+            self.filtered_cushion_q3 = 0;
+            self.started_at_ms = None;
+            return (Playout::Silence, TimeScale::Normal);
         }
         if self.catchup() && self.held < self.cfg.max_hold_ms / 20 {
             // Late or lost, it cannot be told yet: hold the position. Conceal the first
             // frames, then play silence (concealment past ~100 ms is no better).
             self.held += 1;
-            return if self.held <= self.cfg.max_plc_frames {
-                Playout::Hold
-            } else {
-                Playout::Silence
-            };
+            return (
+                if self.held <= self.cfg.max_plc_frames {
+                    Playout::Hold
+                } else {
+                    Playout::Silence
+                },
+                TimeScale::Normal,
+            );
         }
         if self.plc_run >= self.cfg.max_plc_frames || self.held() > 0 {
             // Stream stopped (outage or DTX without a DTX packet): stop concealing.
             self.in_silence = true;
+            self.starved = true;
             self.next_ts = None;
+            self.filtered_cushion_q3 = 0;
             self.started_at_ms = None;
             self.unhold();
-            return Playout::Silence;
+            return (Playout::Silence, TimeScale::Normal);
         }
         self.plc_run += 1;
         self.next_ts = Some(next_ts + FRAME_TS);
-        Playout::Lost {
-            timestamp: next_ts,
-            next: None,
-        }
+        (
+            Playout::Lost {
+                timestamp: next_ts,
+                next: None,
+            },
+            TimeScale::Normal,
+        )
     }
 
     fn take(&mut self, ts: u64) -> Playout {
@@ -626,6 +762,7 @@ impl JitterBuffer {
         }
         self.last_played_ts = Some(ts);
         self.plc_run = 0;
+        self.starved = false;
         self.unhold();
         if p.dtx {
             // The sender entered DTX: subsequent empty slots are silence, not loss.
@@ -771,7 +908,7 @@ mod tests {
         arr.extend((30..40).map(|i| (pkt(i, i), i * 20))); // 400 ms outage, seq gap
         let s: String = run(&mut jb, &arr, 50).into_iter().collect();
         let first_l = s.find('L').unwrap();
-        assert_eq!(&s[first_l..first_l + 5], "LLLLL", "{s}");
+        assert_eq!(&s[first_l..first_l + 3], "LLL", "{s}");
         assert!(s[first_l..].contains('S'), "{s}");
         assert!(s.matches('F').count() >= 18, "{s}");
     }
@@ -908,7 +1045,7 @@ mod tests {
             "{s}"
         );
         // The stall is held: concealed for max_plc_frames, then silent.
-        assert!(s.contains("HHHHHS"), "{s}");
+        assert!(s.contains("HHHS"), "{s}");
         // The clump left ~300 ms of excess for the caller to play out faster.
         let mut jb = catchup();
         run(&mut jb, &arr, 37);
@@ -1377,5 +1514,167 @@ mod tests {
         assert!(jb
             .buffered_packet(1_000_000 + (future_ts + 1) * FRAME_TS)
             .is_some());
+    }
+
+    #[test]
+    fn dtx_does_not_stretch_and_lost_onset_emits_lost() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.set_floor_ms(80);
+        let dtx_pkt = |seq: u64, i: u64| Packet {
+            ext_seq: seq,
+            timestamp: 1_000 + i * FRAME_TS,
+            payload: alloc::vec![0],
+            dtx: true,
+        };
+        jb.push(dtx_pkt(1, 0), 0);
+        // Play first DTX frame past prime window.
+        assert!(matches!(jb.pop(100), Playout::Frame(_)));
+        // Next DTX frame must NOT trigger runaway Playout::Stretch even with floor_ms=80.
+        jb.push(dtx_pkt(2, 1), 110);
+        assert!(matches!(jb.pop(120), Playout::Frame(_)));
+        // Lose seq 3 (first voiced packet after DTX) and arrive seq 4 -> emit Lost, not Silence.
+        jb.push(
+            Packet {
+                ext_seq: 4,
+                timestamp: 1_000 + 3 * FRAME_TS,
+                payload: alloc::vec![0xaa; 40],
+                dtx: false,
+            },
+            140,
+        );
+        assert!(matches!(jb.pop(140), Playout::Lost { .. }));
+    }
+
+    #[test]
+    fn pop_tsm_clean_passthrough_dtx_prime_starved_resume_and_path_change() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let speech = |seq: u64, i: u64| Packet {
+            ext_seq: seq,
+            timestamp: 50_000 + i * FRAME_TS,
+            payload: alloc::vec![0xbb; 40],
+            dtx: false,
+        };
+
+        // Clean stream: post-pop cushion (20..40 ms) stays strictly Normal with zero TSM,
+        // even while target_ms settles from start_delay_ms = 40 -> 20 ms.
+        let mut steady_ticks = 0usize;
+        for i in 0..30u64 {
+            let t = i * 20;
+            jb.push(speech(i, i), t);
+            let (p, scale) = jb.pop_tsm(t, 0);
+            if matches!(p, Playout::Frame(_)) {
+                assert_eq!(scale, TimeScale::Normal, "unexpected TSM at tick {i}");
+                if i >= 20 {
+                    steady_ticks += 1;
+                }
+            }
+        }
+        assert!(steady_ticks >= 10);
+
+        // Intentional DTX restart on clean link (target_ms = 20 ms) preserves target_ms.
+        jb.push(
+            Packet {
+                ext_seq: 30,
+                timestamp: 50_000 + 30 * FRAME_TS,
+                payload: alloc::vec![0],
+                dtx: true,
+            },
+            600,
+        );
+        // Drain frame 29, pop DTX frame 30, then pop empty silence slot so next_ts = None.
+        let _ = jb.pop_tsm(600, 0);
+        let _ = jb.pop_tsm(620, 0);
+        let _ = jb.pop_tsm(640, 0);
+        jb.push(speech(31, 40), 800);
+        assert!(matches!(
+            jb.pop_tsm(800, 0),
+            (Playout::Silence, TimeScale::Normal)
+        ));
+        assert!(matches!(
+            jb.pop_tsm(820, 0),
+            (Playout::Frame(_), TimeScale::Normal)
+        ));
+
+        // On jittery/lossy links (floor_ms = 80 ms), DTX restart preserves learned 80 ms target.
+        jb.push(
+            Packet {
+                ext_seq: 32,
+                timestamp: 50_000 + 41 * FRAME_TS,
+                payload: alloc::vec![0],
+                dtx: true,
+            },
+            840,
+        );
+        let _ = jb.pop_tsm(840, 0);
+        let _ = jb.pop_tsm(860, 0);
+        jb.set_floor_ms(80);
+        jb.push(speech(33, 50), 900);
+        assert!(matches!(
+            jb.pop_tsm(900, 0),
+            (Playout::Silence, TimeScale::Normal)
+        ));
+        assert!(matches!(
+            jb.pop_tsm(960, 0),
+            (Playout::Silence, TimeScale::Normal)
+        ));
+        assert!(matches!(
+            jb.pop_tsm(980, 0),
+            (Playout::Frame(_), TimeScale::Normal)
+        ));
+        jb.set_floor_ms(0);
+
+        // Force unplanned starvation/outage transition -> next packet primes 1 frame (20 ms).
+        for t in (1_000..1_340).step_by(20) {
+            let _ = jb.pop_tsm(t, 0);
+        }
+        assert!(jb.starved);
+        jb.push(speech(50, 69), 1_340);
+        assert!(matches!(
+            jb.pop_tsm(1_340, 0),
+            (Playout::Silence, TimeScale::Normal)
+        ));
+        assert!(matches!(jb.pop_tsm(1_360, 0), (Playout::Frame(_), _)));
+        assert!(!jb.starved);
+
+        // Expand/compress deadband + IIR persistence filter around target_ms = 80 (floor):
+        // post-pop cushion <= 65 is Expand; a single-tick burst spike does NOT Compress,
+        // while sustained excess (> goal + 40 and filtered > goal + 30) DOES Compress.
+        jb.set_floor_ms(80);
+        jb.push(speech(51, 70), 1_380);
+        jb.push(speech(52, 71), 1_380);
+        let (_, scale_expand) = jb.pop_tsm(1_380, 0); // cushion 20 <= 80 - 15
+        assert_eq!(scale_expand, TimeScale::Expand);
+
+        // Push a steady 100 ms post-pop cushion (6 frames total = 120 pre-pop -> 100 post-pop).
+        for seq in 53..58u64 {
+            jb.push(speech(seq, 72 + (seq - 53)), 1_400);
+        }
+        let (_, scale_normal) = jb.pop_tsm(1_400, 0);
+        assert_eq!(scale_normal, TimeScale::Normal);
+
+        // Single-tick spike (140 ms post-pop) must NOT immediately Compress while IIR lags.
+        for seq in 58..61u64 {
+            jb.push(speech(seq, 77 + (seq - 58)), 1_420);
+        }
+        let (_, scale_spike) = jb.pop_tsm(1_420, 0);
+        assert_eq!(scale_spike, TimeScale::Normal);
+
+        // Sustained excess drives filtered_ms > 110 -> Compress fires cleanly.
+        let mut compressed = false;
+        for (next_seq, step) in (61u64..).zip(1..20u64) {
+            jb.push(speech(next_seq, 77 + (next_seq - 58)), 1_420 + step * 20);
+            if jb.pop_tsm(1_420 + step * 20, 0).1 == TimeScale::Compress {
+                compressed = true;
+                break;
+            }
+        }
+        assert!(compressed, "expected Compress after sustained excess");
+
+        // Path change resets owner floor & delay estimator while preserving buffered packets.
+        jb.on_path_changed();
+        assert_eq!(jb.floor_ms, 0);
+        assert_eq!(jb.filtered_cushion_q3, 0);
+        assert!(jb.level_ms() > 0);
+        assert!(matches!(jb.pop_tsm(1_900, 0), (Playout::Frame(_), _)));
     }
 }

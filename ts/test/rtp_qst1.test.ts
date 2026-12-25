@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AdaptiveRed,
   encodeNackCompound,
   encodeRtpPacket,
   isPayloadTypeMuxSafe,
@@ -10,6 +11,7 @@ import {
   packRedPacket,
   packRtxPacket,
   parseNacks,
+  parseReceiverReportLoss,
   parseRtpPacket,
   RED_PAYLOAD_TYPE,
   rewriteRtpSsrc,
@@ -380,5 +382,52 @@ describe("RTP & QST1", () => {
       }),
       null,
     );
+  });
+
+  it("adapts RED depth from NACKs, RR fraction_lost, and decays cleanly", () => {
+    const ar = new AdaptiveRed();
+    assert.equal(ar.depth(0), 0);
+    ar.onReceiverReport(0, 100);
+    assert.equal(ar.depth(100), 0);
+    ar.onNack(1, 1_000);
+    assert.equal(ar.depth(1_000), 1);
+    assert.equal(ar.depth(6_999), 1);
+    assert.equal(ar.depth(7_000), 0);
+    ar.onNack(1, 10_000);
+    assert.equal(ar.depth(10_000), 1);
+    ar.onNack(1, 10_400);
+    assert.equal(ar.depth(10_400), 2);
+    assert.equal(ar.depth(16_399), 2);
+    assert.equal(ar.depth(16_400), 1);
+    assert.equal(ar.depth(22_400), 0);
+    ar.onNack(2, 25_000);
+    assert.equal(ar.depth(25_000), 2);
+    ar.onNack(3, 25_200);
+    assert.equal(ar.depth(25_200), 3);
+    assert.equal(ar.depth(31_200), 2);
+    assert.equal(ar.depth(37_200), 1);
+    assert.equal(ar.depth(43_200), 0);
+    ar.onReceiverReport(12, 50_000);
+    assert.equal(ar.depth(50_000), 1);
+    ar.onReceiverReport(25, 50_500);
+    assert.equal(ar.depth(50_500), 2);
+    ar.onReceiverReport(26, 51_000);
+    assert.equal(ar.depth(51_000), 3);
+    ar.reset();
+    assert.equal(ar.depth(51_000), 0);
+    ar.onUplinkDrop(40_000);
+    assert.equal(ar.depth(40_000), 1);
+
+    // Parse RFC 3550 RR fraction_lost matching target SSRC.
+    const rr = new Uint8Array(32);
+    const dv = new DataView(rr.buffer);
+    rr[0] = 0x81;
+    rr[1] = 201;
+    dv.setUint16(2, 7, false);
+    dv.setUint32(4, 0x9999, false);
+    dv.setUint32(8, 0x12345678, false);
+    rr[12] = 25;
+    assert.deepEqual(parseReceiverReportLoss(rr, 0x12345678), [25]);
+    assert.deepEqual(parseReceiverReportLoss(rr, 0xdeadbeef), []);
   });
 });

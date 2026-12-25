@@ -593,6 +593,126 @@ export function parseNacks(compound: Uint8Array): ParsedNack[] {
   return out;
 }
 
+/** Parse RFC 3550 RR/SR `fraction_lost` values (0..255) matching `mediaSsrc`. */
+export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number): number[] {
+  const out: number[] = [];
+  const target = mediaSsrc >>> 0;
+  const view = new DataView(compound.buffer, compound.byteOffset, compound.byteLength);
+  let off = 0;
+  while (off + 4 <= compound.length) {
+    const b0 = compound[off]!;
+    if (b0 >>> 6 !== 2) break;
+    const hasPadding = (b0 & 0x20) !== 0;
+    const rc = b0 & 0x1f;
+    const pt = compound[off + 1]!;
+    const lenBytes = (view.getUint16(off + 2, false) + 1) * 4;
+    if (off + lenBytes > compound.length) break;
+    let payloadEnd = lenBytes;
+    if (hasPadding) {
+      if (off + lenBytes !== compound.length || lenBytes <= 4) break;
+      const pad = compound[off + lenBytes - 1]!;
+      if (pad < 1 || pad > lenBytes - 4) break;
+      payloadEnd = lenBytes - pad;
+    }
+    if ((pt === 200 || pt === 201) && rc > 0) {
+      const rbStart = off + (pt === 200 ? 28 : 8);
+      for (let i = 0; i < rc; i++) {
+        const rb = rbStart + i * 24;
+        if (rb + 24 > off + payloadEnd) break;
+        if (view.getUint32(rb, false) === target) {
+          out.push(compound[rb + 4]!);
+        }
+      }
+    }
+    off += lenBytes;
+  }
+  return out;
+}
+
+/**
+ * Adaptive RFC 2198 RED depth controller (0, 1, or 2 redundant prior frames).
+ * Starts at 0 on clean links, steps up immediately on NACK, RTCP RR fraction_lost,
+ * or uplink drops, and decays one level per clean hold interval.
+ */
+export class AdaptiveRed {
+  static readonly MAX_DEPTH = 3;
+  static readonly BURST_WINDOW_MS = 1_000;
+  static readonly HOLD_MS = 6_000;
+  static readonly MED_LOSS_FRAC = 13;
+  static readonly HIGH_LOSS_FRAC = 26;
+
+  private _depth = 0;
+  private hasLoss = false;
+  private nacksInWindow = 0;
+  private windowStartMs = 0;
+  private lastLossMs = 0;
+  private lastStepDownMs = 0;
+
+  onNack(lostCount: number, nowMs: number): void {
+    if (lostCount <= 0) return;
+    if (this.nacksInWindow === 0 || (nowMs >= this.windowStartMs ? nowMs - this.windowStartMs : 0) > AdaptiveRed.BURST_WINDOW_MS) {
+      this.windowStartMs = nowMs;
+      this.nacksInWindow = 1;
+    } else if (this.nacksInWindow < 255) {
+      this.nacksInWindow++;
+    }
+    const target =
+      lostCount >= 3 || this.nacksInWindow >= 4
+        ? AdaptiveRed.MAX_DEPTH
+        : lostCount >= 2 || this.nacksInWindow >= 2
+          ? 2
+          : 1;
+    if (target > this._depth) {
+      this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
+    }
+    this.hasLoss = true;
+    this.lastLossMs = nowMs;
+    this.lastStepDownMs = nowMs;
+  }
+
+  onReceiverReport(fractionLost: number, nowMs: number): void {
+    if (fractionLost <= 0) return;
+    const target =
+      fractionLost >= AdaptiveRed.HIGH_LOSS_FRAC
+        ? AdaptiveRed.MAX_DEPTH
+        : fractionLost >= AdaptiveRed.MED_LOSS_FRAC
+          ? 2
+          : 1;
+    if (target > this._depth) {
+      this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
+    }
+    this.hasLoss = true;
+    this.lastLossMs = nowMs;
+    this.lastStepDownMs = nowMs;
+  }
+
+  onUplinkDrop(nowMs: number): void {
+    this.onNack(1, nowMs);
+  }
+
+  depth(nowMs: number): number {
+    if (this._depth > 0 && this.hasLoss) {
+      const sinceLoss = nowMs >= this.lastLossMs ? nowMs - this.lastLossMs : 0;
+      const sinceStep = nowMs >= this.lastStepDownMs ? nowMs - this.lastStepDownMs : 0;
+      if (sinceLoss >= AdaptiveRed.HOLD_MS && sinceStep >= AdaptiveRed.HOLD_MS) {
+        const steps = Math.min(Math.floor(sinceStep / AdaptiveRed.HOLD_MS), this._depth);
+        this._depth -= steps;
+        this.lastStepDownMs += steps * AdaptiveRed.HOLD_MS;
+      }
+    }
+    return this._depth;
+  }
+
+  reset(): void {
+    this._depth = 0;
+    this.hasLoss = false;
+    this.nacksInWindow = 0;
+    this.windowStartMs = 0;
+    this.lastLossMs = 0;
+    this.lastStepDownMs = 0;
+  }
+}
+
 export interface RtxHistoryEntry {
   readonly seq: number;
   readonly ts: number;

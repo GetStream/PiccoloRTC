@@ -24,6 +24,112 @@ pub const NACK_WINDOW_CAP: usize = 64;
 /// Maximum missing sequence numbers emitted in a single NACK call.
 pub const NACK_MAX_BATCH: usize = 16;
 
+/// Adaptive RFC 2198 RED depth controller (`0 -> 1 -> 2` redundant prior frames).
+///
+/// Starts at `0` (plain primary Opus on clean links), escalates immediately on
+/// NACK, RTCP Receiver Report `fraction_lost`, or local uplink drops, and steps
+/// down one level per clean `HOLD_MS` window. `#![no_std]`, zero allocations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdaptiveRed {
+    depth: u8,
+    has_loss: bool,
+    nacks_in_window: u8,
+    window_start_ms: u64,
+    last_loss_ms: u64,
+    last_step_down_ms: u64,
+}
+
+impl AdaptiveRed {
+    pub const MAX_DEPTH: u8 = 3;
+    pub const BURST_WINDOW_MS: u64 = 1_000;
+    pub const HOLD_MS: u64 = 6_000;
+    /// RFC 3550 `fraction_lost` threshold (`13/256 ≈ 5.1%`) that escalates directly to depth 2.
+    pub const MED_LOSS_FRAC: u8 = 13;
+    /// RFC 3550 `fraction_lost` threshold (`26/256 ≈ 10.2%`) that escalates directly to depth 3.
+    pub const HIGH_LOSS_FRAC: u8 = 26;
+
+    pub const fn new() -> Self {
+        Self {
+            depth: 0,
+            has_loss: false,
+            nacks_in_window: 0,
+            window_start_ms: 0,
+            last_loss_ms: 0,
+            last_step_down_ms: 0,
+        }
+    }
+
+    pub fn on_nack(&mut self, lost_count: usize, now_ms: u64) {
+        if lost_count == 0 {
+            return;
+        }
+        if self.nacks_in_window == 0
+            || now_ms.saturating_sub(self.window_start_ms) > Self::BURST_WINDOW_MS
+        {
+            self.window_start_ms = now_ms;
+            self.nacks_in_window = 1;
+        } else {
+            self.nacks_in_window = self.nacks_in_window.saturating_add(1);
+        }
+        let target = if lost_count >= 3 || self.nacks_in_window >= 4 {
+            Self::MAX_DEPTH
+        } else if lost_count >= 2 || self.nacks_in_window >= 2 {
+            2
+        } else {
+            1
+        };
+        if target > self.depth {
+            self.depth = target.min(Self::MAX_DEPTH);
+        }
+        self.has_loss = true;
+        self.last_loss_ms = now_ms;
+        self.last_step_down_ms = now_ms;
+    }
+
+    pub fn on_receiver_report(&mut self, fraction_lost: u8, now_ms: u64) {
+        if fraction_lost == 0 {
+            return;
+        }
+        let target = if fraction_lost >= Self::HIGH_LOSS_FRAC {
+            Self::MAX_DEPTH
+        } else if fraction_lost >= Self::MED_LOSS_FRAC {
+            2
+        } else {
+            1
+        };
+        if target > self.depth {
+            self.depth = target.min(Self::MAX_DEPTH);
+        }
+        self.has_loss = true;
+        self.last_loss_ms = now_ms;
+        self.last_step_down_ms = now_ms;
+    }
+
+    pub fn on_uplink_drop(&mut self, now_ms: u64) {
+        self.on_nack(1, now_ms);
+    }
+
+    pub fn depth(&mut self, now_ms: u64) -> u8 {
+        if self.depth > 0
+            && self.has_loss
+            && now_ms.saturating_sub(self.last_loss_ms) >= Self::HOLD_MS
+            && now_ms.saturating_sub(self.last_step_down_ms) >= Self::HOLD_MS
+        {
+            let elapsed = now_ms.saturating_sub(self.last_step_down_ms);
+            let steps = (elapsed / Self::HOLD_MS).min(self.depth as u64) as u8;
+            self.depth -= steps;
+            self.last_step_down_ms = self
+                .last_step_down_ms
+                .saturating_add(steps as u64 * Self::HOLD_MS);
+        }
+        self.depth
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// One parsed RFC 2198 block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedBlock<'a> {
@@ -400,6 +506,7 @@ impl RtxHistory {
 struct MissingEntry {
     active: bool,
     seq: u16,
+    first_seen_ms: u64,
     last_sent_ms: Option<u64>,
     retries: u8,
 }
@@ -414,6 +521,7 @@ pub struct NackTracker {
     highest_seq: u16,
     min_interval_ms: u64,
     retry_interval_ms: u64,
+    reorder_wait_ms: u64,
     max_retries: u8,
     last_emit_ms: Option<u64>,
     missing: [MissingEntry; NACK_WINDOW_CAP],
@@ -432,10 +540,24 @@ impl NackTracker {
             highest_seq: 0,
             min_interval_ms,
             retry_interval_ms,
+            reorder_wait_ms: 0,
             max_retries,
             last_emit_ms: None,
             missing: [MissingEntry::default(); NACK_WINDOW_CAP],
         }
+    }
+
+    /// Delay the initial NACK for single-packet gaps (`age < 2`) up to `ms` so
+    /// minor packet reordering settles without triggering spurious retransmissions.
+    /// Multi-packet bursts (`age >= 2`) still fire immediately.
+    pub fn with_reorder_wait_ms(mut self, ms: u64) -> Self {
+        self.reorder_wait_ms = ms;
+        self
+    }
+
+    /// Update per-sequence retry spacing (e.g. paced to smoothed RTT).
+    pub fn set_retry_interval_ms(&mut self, ms: u64) {
+        self.retry_interval_ms = ms.max(self.min_interval_ms);
     }
 
     /// Reset all tracked sequence state.
@@ -452,7 +574,7 @@ impl NackTracker {
     ///
     /// Gaps up to [`NACK_WINDOW_CAP`] are queued as missing; larger jumps re-anchor.
     /// Late arrivals clear their corresponding missing entry.
-    pub fn record(&mut self, seq: u16, _now_ms: u64) {
+    pub fn record(&mut self, seq: u16, now_ms: u64) {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
@@ -467,7 +589,7 @@ impl NackTracker {
             } else {
                 for d in 1..diff {
                     let gap_seq = self.highest_seq.wrapping_add(d as u16);
-                    self.insert_missing(gap_seq);
+                    self.insert_missing(gap_seq, now_ms);
                 }
             }
             self.highest_seq = seq;
@@ -490,8 +612,8 @@ impl NackTracker {
     /// Collect up to [`NACK_MAX_BATCH`] missing sequence numbers eligible for NACKing,
     /// ordered oldest-first for compact PID+BLP wire packing.
     ///
-    /// Enforces both per-SSRC `min_interval_ms` and per-sequence `retry_interval_ms` /
-    /// `max_retries`. Returns the count written into `out`.
+    /// Enforces per-SSRC `min_interval_ms`, single-packet `reorder_wait_ms`, and
+    /// per-sequence `retry_interval_ms` / `max_retries`. Returns the count written into `out`.
     pub fn collect_nacks(&mut self, now_ms: u64, out: &mut [u16; NACK_MAX_BATCH]) -> usize {
         if self.max_retries == 0 {
             return 0;
@@ -503,6 +625,7 @@ impl NackTracker {
             return 0;
         }
 
+        let active_missing = self.missing.iter().filter(|e| e.active).count();
         let mut candidates = [(0usize, 0u16, 0u16); NACK_WINDOW_CAP];
         let mut n_cand = 0usize;
         for (idx, entry) in self.missing.iter().enumerate() {
@@ -519,6 +642,13 @@ impl NackTracker {
                 continue;
             }
             let age = self.highest_seq.wrapping_sub(entry.seq);
+            if entry.retries == 0
+                && active_missing < 2
+                && age < 2
+                && now_ms.saturating_sub(entry.first_seen_ms) < self.reorder_wait_ms
+            {
+                continue;
+            }
             candidates[n_cand] = (idx, age, entry.seq);
             n_cand += 1;
         }
@@ -542,7 +672,7 @@ impl NackTracker {
         take
     }
 
-    fn insert_missing(&mut self, seq: u16) {
+    fn insert_missing(&mut self, seq: u16, now_ms: u64) {
         if self.missing.iter().any(|e| e.active && e.seq == seq) {
             return;
         }
@@ -550,6 +680,7 @@ impl NackTracker {
         self.missing[slot] = MissingEntry {
             active: true,
             seq,
+            first_seen_ms: now_ms,
             last_sent_ms: None,
             retries: 0,
         };
@@ -982,5 +1113,91 @@ mod tests {
         assert_eq!(n, 13);
         assert_eq!(out[0], 117);
         assert_eq!(out[12], 129);
+    }
+
+    #[test]
+    fn adaptive_red_escalates_on_loss_and_decays_cleanly() {
+        let mut ar = AdaptiveRed::new();
+        assert_eq!(ar.depth(0), 0);
+
+        // Clean RR leaves depth at 0.
+        ar.on_receiver_report(0, 100);
+        assert_eq!(ar.depth(100), 0);
+
+        // Single NACK steps to 1; clean hold keeps 1 until 6 s, then returns to 0.
+        ar.on_nack(1, 1_000);
+        assert_eq!(ar.depth(1_000), 1);
+        assert_eq!(ar.depth(6_999), 1);
+        assert_eq!(ar.depth(7_000), 0);
+
+        // Two single NACKs within 1 s escalate to 2; burst >= 3 escalates to 3.
+        ar.on_nack(1, 10_000);
+        assert_eq!(ar.depth(10_000), 1);
+        ar.on_nack(1, 10_400);
+        assert_eq!(ar.depth(10_400), 2);
+        // Decay 2 -> 1 at +6 s, 1 -> 0 at +12 s.
+        assert_eq!(ar.depth(16_399), 2);
+        assert_eq!(ar.depth(16_400), 1);
+        assert_eq!(ar.depth(22_399), 1);
+        assert_eq!(ar.depth(22_400), 0);
+
+        // Burst NACK (2) -> 2; burst NACK (>= 3) -> 3, decays 3 -> 2 -> 1 -> 0.
+        ar.on_nack(2, 30_000);
+        assert_eq!(ar.depth(30_000), 2);
+        ar.on_nack(3, 30_200);
+        assert_eq!(ar.depth(30_200), 3);
+        // Clock going backwards never underflows or drops depth early.
+        assert_eq!(ar.depth(29_000), 3);
+        assert_eq!(ar.depth(36_200), 2);
+        assert_eq!(ar.depth(42_200), 1);
+        assert_eq!(ar.depth(48_200), 0);
+        // Jump far ahead collapses directly to 0.
+        ar.on_nack(3, 50_000);
+        assert_eq!(ar.depth(80_000), 0);
+
+        // Receiver Report fraction_lost: 1..=12 -> 1, 13..=25 -> 2, >= 26 -> 3.
+        ar.on_receiver_report(12, 90_000);
+        assert_eq!(ar.depth(90_000), 1);
+        ar.on_receiver_report(25, 90_500);
+        assert_eq!(ar.depth(90_500), 2);
+        ar.on_receiver_report(26, 91_000);
+        assert_eq!(ar.depth(91_000), 3);
+        ar.reset();
+        assert_eq!(ar.depth(91_000), 0);
+
+        // Uplink drop escalates like a single NACK.
+        ar.on_uplink_drop(95_000);
+        assert_eq!(ar.depth(95_000), 1);
+
+        // An earlier RR must not leave window_start_ms = 0 for the first NACK.
+        ar.reset();
+        ar.on_receiver_report(5, 5_000);
+        ar.on_nack(1, 5_100);
+        ar.on_nack(1, 5_300);
+        ar.on_nack(1, 5_500);
+        assert_eq!(ar.depth(5_500), 2);
+        ar.on_nack(1, 5_700);
+        assert_eq!(ar.depth(5_700), 3);
+    }
+
+    #[test]
+    fn nack_reorder_wait_suppresses_single_packet_jitter_but_fires_bursts_immediately() {
+        let mut tracker = NackTracker::default().with_reorder_wait_ms(15);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        tracker.record(10, 100);
+        // Single-packet gap at t=120 (age == 1) is held off until t=135.
+        tracker.record(12, 120);
+        assert_eq!(tracker.collect_nacks(120, &mut out), 0);
+        assert_eq!(tracker.collect_nacks(134, &mut out), 0);
+        let n = tracker.collect_nacks(135, &mut out);
+        assert_eq!(&out[..n], &[11]);
+
+        // Multi-packet gap (age >= 2) emits immediately with 0 ms wait.
+        let mut burst = NackTracker::default().with_reorder_wait_ms(15);
+        burst.record(20, 100);
+        burst.record(23, 120);
+        let n = burst.collect_nacks(120, &mut out);
+        assert_eq!(&out[..n], &[21, 22]);
     }
 }
