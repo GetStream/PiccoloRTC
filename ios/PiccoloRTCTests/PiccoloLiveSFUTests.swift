@@ -11,10 +11,8 @@ import XCTest
 /// `video-sfu/test/piccololive/cmd/livepeer`) to run; skipped cleanly in CI.
 final class PiccoloLiveSFUTests: XCTestCase {
     private struct MintResponse: Decodable, Sendable {
-        let user_id: String
         let call_cid: String
         let sfu_host: String
-        let sfu_hostname: String
         let wss_url: String
         let token: String
         let companion_id: String
@@ -24,9 +22,6 @@ final class PiccoloLiveSFUTests: XCTestCase {
         private let lock = NSLock()
         private var _rxPackets: Int = 0
         private var _rxRedPackets: Int = 0
-        private var _rxRtxPackets: Int = 0
-        private var _sendRTCP: (@Sendable (Data) -> Void)?
-        private var _isQUIC: (@Sendable () -> Bool)?
         private var _red = true
         private var _rtx = true
         private var _rtxSSRC: UInt32 = 0
@@ -43,7 +38,6 @@ final class PiccoloLiveSFUTests: XCTestCase {
 
         var rxPackets: Int { lock.withLock { _rxPackets } }
         var rxRedPackets: Int { lock.withLock { _rxRedPackets } }
-        var rxRtxPackets: Int { lock.withLock { _rxRtxPackets } }
         var configuredRed: Bool { lock.withLock { _red } }
         var configuredRtx: Bool { lock.withLock { _rtx } }
         var configuredRtxSSRC: UInt32 { lock.withLock { _rtxSSRC } }
@@ -70,8 +64,6 @@ final class PiccoloLiveSFUTests: XCTestCase {
                 _red = red
                 _rtx = rtx
                 _rtxSSRC = rtxSSRC
-                _isQUIC = isQUIC
-                _sendRTCP = sendRTCP
             }
         }
 
@@ -94,7 +86,6 @@ final class PiccoloLiveSFUTests: XCTestCase {
             lock.withLock {
                 _rxPackets += 1
                 if pkt.isRED { _rxRedPackets += 1 }
-                if pkt.isRTX { _rxRtxPackets += 1 }
             }
         }
 

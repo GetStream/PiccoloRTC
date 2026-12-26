@@ -1,1 +1,0 @@
-{"v":1,"type":"MEDIA_HELLO","request_id":"h2","body":{"media_session_id":"m_1","grant":"grant-synthetic-1","attempt_id":"att_2","endpoint_generation":"1","transport":"quic","capabilities":{"codecs":["opus","red"],"dred_profiles":[],"e2ee_profiles":["qa-plain-dev/0"],"rtcp_fb":["nack"]},"publish":true,"attachment_generation":"2","ssrc":305419896,"rtp_mode":"stream-v1"}}

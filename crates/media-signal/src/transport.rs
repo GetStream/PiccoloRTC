@@ -482,20 +482,6 @@ impl QuicMediaConn {
         self.send_flow(FLOW_RTCP, pkt).is_ok()
     }
 
-    /// Send a caller-owned datagram that already includes its leading QUIC flow
-    /// varint and payload, avoiding payload copies and wrapper allocations
-    /// (`quinn-proto` may still grow its internal send queue).
-    pub fn send_flow_bytes(&self, datagram: Bytes) -> Result<(), SignalError> {
-        let (_flow, payload) = decode_flow(&datagram)?;
-        if payload.is_empty() {
-            return Err(SignalError::InvalidFrameLength(0));
-        }
-        self.check_datagram_size(datagram.len())?;
-        self.conn
-            .send_datagram(datagram)
-            .map_err(|e| SignalError::Unavailable(e.to_string()))
-    }
-
     /// Send an RTP packet whose caller buffer reserves a leading `FLOW_RTP`
     /// varint byte (`[0x00, rtp...]`), avoiding payload copies, wrapper
     /// allocations, and error-string formatting on failure.

@@ -480,7 +480,6 @@ name = "media-base"
 version = "0.1.0"
 dependencies = [
  "media-rtp",
- "rand 0.9.5",
 ]
 
 [[package]]
@@ -498,10 +497,6 @@ name = "media-protocol"
 version = "0.1.0"
 dependencies = [
  "hex",
- "media-rtp",
- "serde",
- "serde_json",
- "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -509,7 +504,6 @@ dependencies = [
 name = "media-rtp"
 version = "0.1.0"
 dependencies = [
- "hex",
  "thiserror 2.0.21",
 ]
 

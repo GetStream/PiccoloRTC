@@ -93,44 +93,7 @@ func ValidRED(red []byte) bool {
 // when pt == 0, each block preserves its embedded payload type.
 // Returns nil if red is malformed or any embedded payload type fails validation.
 func SplitRED(red []byte, pt uint8) [][]byte {
-	if pt > 0x7f {
-		return nil
-	}
-	body, n, ok := parseRED(red)
-	if !ok {
-		return nil
-	}
-	if pt != 0 {
-		for i := range n {
-			if body[4*i]&0x7f != pt {
-				return nil
-			}
-		}
-		if body[4*n]&0x7f != pt {
-			return nil
-		}
-	}
-	at := 4*n + 1
-	out := make([][]byte, 0, n+1)
-	block := func(marker uint8, blockPT uint8, back uint16, offset uint32, data []byte) {
-		p := make([]byte, MinRTP+len(data))
-		copy(p, red[:MinRTP])
-		p[0] = 0x80 // clean RTP v2 header without dangling P/X/CC bits
-		p[1] = marker | blockPT
-		binary.BigEndian.PutUint16(p[2:], binary.BigEndian.Uint16(red[2:])-back)
-		binary.BigEndian.PutUint32(p[4:], binary.BigEndian.Uint32(red[4:])-offset)
-		copy(p[MinRTP:], data)
-		out = append(out, p)
-	}
-	for i := range n {
-		h := binary.BigEndian.Uint32(body[4*i:])
-		size := int(h & 0x3ff)
-		blockPT := body[4*i] & 0x7f
-		block(0, blockPT, uint16(n-i), h>>10&0x3fff, body[at:at+size])
-		at += size
-	}
-	block(red[1]&0x80, body[4*n]&0x7f, 0, 0, body[at:])
-	return out
+	return SplitREDInto(nil, nil, red, pt)
 }
 
 // SplitREDInto splits an RFC 2198 RED packet into clean RTP v2 packets oldest-first,
@@ -180,8 +143,9 @@ func SplitREDInto(scratch []byte, out [][]byte, red []byte, pt uint8) [][]byte {
 	baseTS := binary.BigEndian.Uint32(red[4:])
 	pos := 0
 	block := func(marker uint8, blockPT uint8, back uint16, offset uint32, data []byte) {
-		p := scratch[pos : pos+MinRTP+len(data)]
-		pos += len(p)
+		end := pos + MinRTP + len(data)
+		p := scratch[pos:end:end] // capped, so appending to one packet cannot reach the next
+		pos = end
 		copy(p, red[:MinRTP])
 		p[0] = 0x80 // clean RTP v2 header without dangling P/X/CC bits
 		p[1] = marker | blockPT
@@ -256,37 +220,8 @@ func PackREDInto(
 	ts, ssrc, prevTS uint32,
 	prevPayload, currPayload []byte,
 ) ([]byte, bool) {
-	if redPT > 0x7f || primaryPT > 0x7f || len(prevPayload) == 0 || len(prevPayload) > 1023 || len(currPayload) == 0 {
-		return nil, false
-	}
-	offset := ts - prevTS
-	if offset >= 16384 {
-		return nil, false
-	}
-	total := MinRTP + 4 + 1 + len(prevPayload) + len(currPayload)
-	if total > MaxRTPDatagram {
-		return nil, false
-	}
-	if cap(dst) < total {
-		dst = make([]byte, total)
-	} else {
-		dst = dst[:total]
-	}
-	dst[0] = 0x80
-	if marker {
-		dst[1] = 0x80 | redPT
-	} else {
-		dst[1] = redPT
-	}
-	binary.BigEndian.PutUint16(dst[2:4], seq)
-	binary.BigEndian.PutUint32(dst[4:8], ts)
-	binary.BigEndian.PutUint32(dst[8:12], ssrc)
-	hdr := (uint32(0x80|primaryPT) << 24) | ((offset & 0x3fff) << 10) | uint32(len(prevPayload)&0x3ff)
-	binary.BigEndian.PutUint32(dst[MinRTP:MinRTP+4], hdr)
-	dst[MinRTP+4] = primaryPT
-	n := copy(dst[MinRTP+5:], prevPayload)
-	copy(dst[MinRTP+5+n:], currPayload)
-	return dst, true
+	prev := [1]REDBlock{{TS: prevTS, Payload: prevPayload}}
+	return PackREDMultiInto(dst, redPT, primaryPT, marker, seq, ts, ssrc, prev[:], currPayload)
 }
 
 // REDBlock holds one previous primary frame for PackREDMultiInto.

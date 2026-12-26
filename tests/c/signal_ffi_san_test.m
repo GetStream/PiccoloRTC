@@ -1,5 +1,5 @@
 /*
- * Sanitizer verification suite for qa_signal.h (C ABI v1) and, on Apple
+ * Sanitizer verification suite for qa_signal.h (C ABI v2) and, on Apple
  * platforms, PiccoloFloatRing (ios/PiccoloTransportBridge/PiccoloTransportBridge.m).
  *
  * Built and executed under both ASan+UBSan and TSan by tools/test-sanitizers.sh.
@@ -399,7 +399,7 @@ static void drain_cmds(QASignal *h) {
 static void test_signal_c_abi_and_regressions(void) {
     CHECK(qa_signal_abi_version() == QA_SIGNAL_ABI_VERSION);
 
-    /* Stateless RTP & QST1 round-trips with 0xAA-poisoned out-params. */
+    /* Stateless RTP round-trip with 0xAA-poisoned out-params. */
     uint8_t rtp_buf[256];
     const uint8_t payload[5] = {0xde, 0xad, 0xbe, 0xef, 0x01};
     size_t rtp_len = qa_signal_pack_rtp(
@@ -435,49 +435,17 @@ static void test_signal_c_abi_and_regressions(void) {
     tx_stats[1].played_ms = 3000;
     QASignalAudioHealthStats health = {.max_glitch_ms = 120, .uplink_drops = 2};
 
-    uint8_t qst_buf[256];
-    size_t qst_len = qa_signal_encode_qst1(42, true, tx_stats, 2, &health, qst_buf, sizeof(qst_buf));
-    CHECK(qst_len > 0);
-
-    /* R6: duplicate track_id rejected on encode. */
-    QASignalTrackRxStats dup_stats[2] = {tx_stats[0], tx_stats[0]};
-    CHECK(qa_signal_encode_qst1(43, false, dup_stats, 2, &health, qst_buf, sizeof(qst_buf)) == 0);
-
-    uint64_t dec_seq;
-    bool dec_final;
-    QASignalTrackRxStats dec_tracks[4];
-    size_t dec_count;
-    QASignalAudioHealthStats dec_health;
-    POISON(dec_seq);
-    POISON(dec_final);
-    POISON(dec_tracks);
-    POISON(dec_count);
-    POISON(dec_health);
-    CHECK(qa_signal_decode_qst1(
-        qst_buf, qst_len, &dec_seq, &dec_final, dec_tracks, 4, &dec_count, &dec_health));
-    CHECK(dec_seq == 42 && dec_final && dec_count == 2);
-    CHECK(dec_tracks[0].track_id == 7 && dec_tracks[0].played_ms == 5000);
-    CHECK(dec_tracks[1].track_id == 9 && dec_tracks[1].played_ms == 3000);
-    CHECK(dec_health.max_glitch_ms == 120 && dec_health.uplink_drops == 2);
-
-    /* Full engine lifecycle over TCP (tests tunneled media, R5 cache, R7 RTCP limit, CustomEvent bounds). */
+    /* Full engine lifecycle over TCP (tests stats, tunneled media, R7 RTCP limit, CustomEvent bounds). */
     QASignalConfig cfg = make_cfg(QA_SIGNAL_TRANSPORT_TCP, false, false);
     QASignal *h = qa_signal_new(&cfg);
     CHECK(h != NULL);
 
-    uint64_t dl;
-    POISON(dl);
-    CHECK(!qa_signal_next_deadline_ms(h, &dl));
     CHECK(qa_signal_active_link_id(h) == 0);
 
     const uint8_t tok[3] = {'t', 'o', 'k'};
     CHECK(qa_signal_join(h, "sfu.example.com:4433", "default:san", tok, sizeof(tok), NULL, 0) == 0);
     uint32_t link_id = drain_and_find_dial(h);
     CHECK(link_id != 0);
-
-    POISON(dl);
-    CHECK(qa_signal_next_deadline_ms(h, &dl));
-    CHECK(dl > 0);
 
     qa_signal_on_link_connected(h, link_id, 5);
     drain_cmds(h);
@@ -490,16 +458,15 @@ static void test_signal_c_abi_and_regressions(void) {
     CHECK(qa_signal_active_link_id(h) == link_id);
     CHECK(qa_signal_media_capable(h));
 
+    CHECK(qa_signal_send_stats(h, 42, true, tx_stats, 2, &health));
+    /* R6: duplicate track_id rejected on encode. */
+    QASignalTrackRxStats dup_stats[2] = {tx_stats[0], tx_stats[0]};
+    CHECK(!qa_signal_send_stats(h, 43, false, dup_stats, 2, &health));
+
     Buf snap1 = {0};
     build_snapshot_ev(&snap1, 1, 5, 2, "alice", "sess-alice", 0x11223344u, 0x55667788u);
     feed_varint_event(h, link_id, &snap1, 15);
     buf_free(&snap1);
-
-    uint32_t epoch, version;
-    POISON(epoch);
-    POISON(version);
-    qa_signal_cursor(h, &epoch, &version);
-    CHECK(epoch == 1 && version == 5);
 
     QASignalTrackRoute route;
     POISON(route);
@@ -509,24 +476,6 @@ static void test_signal_c_abi_and_regressions(void) {
     POISON(route);
     CHECK(qa_signal_resolve_ssrc_media(h, 0x11223344u, 111, &route));
     CHECK(route.participant_id == 2 && route.track_id == 7 && route.payload_type == 111 && !route.is_rtx);
-
-    /* R5: equal-version replacement snapshot invalidates cache even with events disabled. */
-    char json_buf[4096];
-    memset(json_buf, 0xAA, sizeof(json_buf));
-    size_t jn1 = qa_signal_snapshot_json(h, json_buf, sizeof(json_buf));
-    CHECK(jn1 > 0 && jn1 < sizeof(json_buf));
-    CHECK(strstr(json_buf, "alice") != NULL);
-
-    Buf snap2 = {0};
-    build_snapshot_ev(&snap2, 1, 5, 3, "bob", "sess-bob", 0x11223344u, 0x55667788u);
-    feed_varint_event(h, link_id, &snap2, 20);
-    buf_free(&snap2);
-
-    memset(json_buf, 0xAA, sizeof(json_buf));
-    size_t jn2 = qa_signal_snapshot_json(h, json_buf, sizeof(json_buf));
-    CHECK(jn2 > 0 && jn2 < sizeof(json_buf));
-    CHECK(strstr(json_buf, "bob") != NULL);
-    CHECK(strstr(json_buf, "alice") == NULL);
 
     /* R7: RTCP 1400B tunnel limit enforced over TCP. */
     drain_cmds(h);
@@ -635,7 +584,7 @@ static float pcm_rms(const float *pcm, size_t n) {
 }
 
 static void test_opus_c_abi(void) {
-    /* Invalid args & NULL safety across all 11 qa_opus_* entrypoints. */
+    /* Invalid args & NULL safety across all 10 qa_opus_* entrypoints. */
     qa_opus_encoder_destroy(NULL);
     qa_opus_decoder_destroy(NULL);
     CHECK(qa_opus_encoder_create(44100, 1, 24000) == NULL);
@@ -645,7 +594,6 @@ static void test_opus_c_abi(void) {
     CHECK(qa_opus_decoder_create(48000, 0) == NULL);
     CHECK(qa_opus_encoder_set_bitrate(NULL, 24000) < 0);
     CHECK(qa_opus_encoder_set_dtx(NULL, 1) < 0);
-    CHECK(qa_opus_encoder_set_inband_fec(NULL, 1) < 0);
     CHECK(qa_opus_encoder_set_packet_loss_perc(NULL, 10) < 0);
     CHECK(qa_opus_encode_float(NULL, NULL, 960, NULL, 1275) < 0);
     CHECK(qa_opus_decode_float(NULL, NULL, 0, NULL, 960, 0) < 0);
@@ -658,7 +606,6 @@ static void test_opus_c_abi(void) {
     CHECK(qa_opus_encoder_set_bitrate(enc, 32000) == 0);
     CHECK(qa_opus_encoder_set_packet_loss_perc(enc, 200) == 0); /* clamped to 50 */
     CHECK(qa_opus_encoder_set_packet_loss_perc(enc, 10) == 0);
-    CHECK(qa_opus_encoder_set_inband_fec(enc, 1) == 0);
     CHECK(qa_opus_encoder_set_dtx(enc, 0) == 0);
 
     float pcm[960];
@@ -692,10 +639,10 @@ static void test_opus_c_abi(void) {
     CHECK(qa_opus_decode_float(dec, pkts[11], lens[11], out, 960, 1) == 960);
     CHECK(pcm_rms(out, 960) > 0.05f);
 
-    /* Negative control: with in-band FEC disabled, decode_fec=1 must fail instead of running PLC. */
+    /* Negative control: at 0% expected loss the encoder adds no FEC, so decode_fec=1 must fail instead of running PLC. */
     QAOpusEncoder *enc_no_fec = qa_opus_encoder_create(48000, 1, 32000);
     CHECK(enc_no_fec != NULL);
-    CHECK(qa_opus_encoder_set_inband_fec(enc_no_fec, 0) == 0);
+    CHECK(qa_opus_encoder_set_packet_loss_perc(enc_no_fec, 0) == 0);
     CHECK(qa_opus_encoder_set_dtx(enc_no_fec, 0) == 0);
     uint8_t pkt_no_fec[1275];
     int32_t len_no_fec = 0;

@@ -9,7 +9,7 @@ import QuicAudioSignalCore
 /// - All Rust FFI and `Network.framework` operations execute strictly on `engineQueue`.
 /// - All application callbacks and `AsyncStream<CallEvent>` yields execute in order
 ///   on a separate serial `callbackQueue`, so callbacks may safely call any synchronous
-///   state getter (`state`, `generation`, `cursor()`, `capabilities`, `resolveSSRC`, etc.).
+///   state getter (`state`, `generation`, `capabilities`, `resolveSSRC`, etc.).
 /// - A queue-owned `Core` object holds the native handle, transport manager, and timer.
 ///   `deinit` uses a `DispatchSpecificKey` to avoid deadlocking if the final reference drops
 ///   on `engineQueue`.
@@ -20,7 +20,6 @@ public final class PiccoloClient: @unchecked Sendable {
     private let engineQueueKey = DispatchSpecificKey<Bool>()
     private let callbackQueue = DispatchQueue(label: "io.getstream.piccolo.callbacks")
     let core: Core
-    private let continuation: AsyncStream<CallEvent>.Continuation
 
     final class Core: @unchecked Sendable {
         let handle: OpaquePointer
@@ -151,12 +150,7 @@ public final class PiccoloClient: @unchecked Sendable {
                 drainPending = false
             }
 
-            var cmd = QASignalCommand(
-                kind: 0, link_id: 0, req_id: 0, transport: 0, generation: 0,
-                ssrc: 0, participant_id: 0, track_id: 0, receiver_id: 0,
-                layer_index: 0, track_type: 0, codec: 0, payload_type: 0,
-                is_rtx: false, is_red: false, _pad: 0, data: nil, len: 0
-            )
+            var cmd = QASignalCommand()
 
             repeat {
                 drainPending = false
@@ -216,30 +210,6 @@ public final class PiccoloClient: @unchecked Sendable {
                             reason = "join"
                         }
                         requestToken(reqID: cmd.req_id, reason: reason, engineQueue: engineQueue)
-                    case Int32(QA_SIGNAL_CMD_INBOUND_RTP.rawValue):
-                        if let cb = callbacks.onInboundRTP {
-                            let pkt = InboundRTPPacket(
-                                generation: cmd.generation,
-                                ssrc: cmd.ssrc,
-                                payloadType: cmd.payload_type,
-                                participantID: cmd.participant_id,
-                                trackID: cmd.track_id,
-                                receiverID: cmd.receiver_id,
-                                layerIndex: cmd.layer_index,
-                                trackType: TrackType(rawValue: cmd.track_type) ?? .unspecified,
-                                codec: CodecId(rawValue: cmd.codec) ?? .unspecified,
-                                isRTX: cmd.is_rtx,
-                                isRED: cmd.is_red,
-                                publisherSessionID: resolvePublisherSession(cmd.participant_id, generation: cmd.generation),
-                                data: ownedPayload()
-                            )
-                            callbackQueue.async { cb(pkt) }
-                        }
-                    case Int32(QA_SIGNAL_CMD_INBOUND_RTCP.rawValue):
-                        if let cb = callbacks.onInboundRTCP {
-                            let data = ownedPayload()
-                            callbackQueue.async { cb(data) }
-                        }
                     default:
                         break
                     }
@@ -479,7 +449,6 @@ public final class PiccoloClient: @unchecked Sendable {
         var streamCont: AsyncStream<CallEvent>.Continuation!
         let stream = AsyncStream<CallEvent>(bufferingPolicy: .bufferingNewest(256)) { streamCont = $0 }
         self.events = stream
-        self.continuation = streamCont
 
         let codecRaw: [UInt32] = options.codecs.map(\.rawValue)
         let created: OpaquePointer? = codecRaw.withUnsafeBufferPointer { cPtr in
@@ -1047,17 +1016,6 @@ public final class PiccoloClient: @unchecked Sendable {
         return snap.mediaCapable ? snap.maxMediaDatagramSize : 0
     }
 
-    func usableMediaDatagramSize() -> Int {
-        onEngineQueueSync { core in
-            guard !core.closed, qa_signal_media_capable(core.handle) else { return 0 }
-            let activeLinkID = qa_signal_active_link_id(core.handle)
-            guard activeLinkID != 0 else { return 0 }
-            let usable = core.transport.usableDatagramSize(for: activeLinkID)
-            let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
-            return tr == .quic ? max(0, usable - 1) : usable
-        }
-    }
-
     public var capabilities: TransportCapabilities {
         onEngineQueueSync { core in
             guard !core.closed else {
@@ -1080,16 +1038,6 @@ public final class PiccoloClient: @unchecked Sendable {
                 usableDatagramSize: usable,
                 url: url
             )
-        }
-    }
-
-    func cursor() -> (epoch: UInt32, version: UInt32) {
-        onEngineQueueSync { core in
-            guard !core.closed else { return (0, 0) }
-            var ep: UInt32 = 0
-            var ver: UInt32 = 0
-            qa_signal_cursor(core.handle, &ep, &ver)
-            return (ep, ver)
         }
     }
 
@@ -1117,37 +1065,4 @@ public final class PiccoloClient: @unchecked Sendable {
         }
     }
 
-    var snapshot: CallSnapshot {
-        get async {
-            let c = core
-            let eq = engineQueue
-            return await withCheckedContinuation { cont in
-                eq.async {
-                    guard !c.closed else {
-                        cont.resume(returning: CallSnapshot(epoch: 0, version: 0, rawJSON: "{}"))
-                        return
-                    }
-                    var ep: UInt32 = 0
-                    var ver: UInt32 = 0
-                    qa_signal_cursor(c.handle, &ep, &ver)
-                    let needed = qa_signal_snapshot_json(c.handle, nil, 0)
-                    var buf = [CChar](repeating: 0, count: needed + 1)
-                    let got = qa_signal_snapshot_json(c.handle, &buf, buf.count)
-                    let json = got <= needed ? String(cString: buf) : "{}"
-                    cont.resume(returning: CallSnapshot(epoch: ep, version: ver, rawJSON: json))
-                }
-            }
-        }
-    }
-
-    func snapshotJSON() -> String {
-        onEngineQueueSync { core in
-            guard !core.closed else { return "{}" }
-            let needed = qa_signal_snapshot_json(core.handle, nil, 0)
-            var buf = [CChar](repeating: 0, count: needed + 1)
-            let got = qa_signal_snapshot_json(core.handle, &buf, buf.count)
-            guard got <= needed else { return "{}" }
-            return String(cString: buf)
-        }
-    }
 }

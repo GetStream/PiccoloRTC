@@ -42,12 +42,12 @@ run_symbols() {
   for lib in ios/QuicAudioSignalCore.xcframework/*/libquicaudio_signal_core.a; do
     bytes=$(stat -f "%z" "$lib")
     echo "$lib: $bytes bytes"
-    test "$bytes" -le 235520
+    test "$bytes" -le 230400
     bad=$(nm -gU "$lib" | awk 'NF==3 && $3 !~ /^_qa_signal_/ {print $3}')
     test -z "$bad"
     cnt=$(nm -gU "$lib" | awk 'NF==3 && $3 ~ /^_qa_signal_/ {print $3}' | sort -u | wc -l | tr -d ' ')
     echo "  _qa_signal_* exports: $cnt"
-    test "$cnt" -eq 48
+    test "$cnt" -eq 38
   done
   for lib in ios/PiccoloOpusCore.xcframework/*/libpiccolo_opus_core.a; do
     bytes=$(stat -f "%z" "$lib")
@@ -57,7 +57,7 @@ run_symbols() {
     test -z "$bad"
     cnt=$(nm -gU "$lib" | awk 'NF==3 && $3 ~ /^_qa_opus_/ {print $3}' | sort -u | wc -l | tr -d ' ')
     echo "  _qa_opus_* exports: $cnt"
-    test "$cnt" -eq 11
+    test "$cnt" -eq 10
   done
 }
 

@@ -23,7 +23,6 @@ final class PiccoloClientTests: XCTestCase {
         let listener: NWListener
         let client: NWConnection
         let server: NWConnection
-        let queue: DispatchQueue
 
         func close() {
             client.cancel()
@@ -79,7 +78,7 @@ final class PiccoloClientTests: XCTestCase {
             XCTFail("no server connection")
             throw NSError(domain: "Loopback", code: 1)
         }
-        return TCPLoopback(listener: listener, client: client, server: server, queue: queue)
+        return TCPLoopback(listener: listener, client: client, server: server)
     }
 
     // Minimal Piccolo 1-byte wire + flat proto3 helpers matching piccolo.proto.
@@ -188,12 +187,7 @@ final class PiccoloClientTests: XCTestCase {
             }
             XCTAssertEqual(rc, 0)
 
-            var cmd = QASignalCommand(
-                kind: 0, link_id: 0, req_id: 0, transport: 0, generation: 0,
-                ssrc: 0, participant_id: 0, track_id: 0, receiver_id: 0,
-                layer_index: 0, track_type: 0, codec: 0, payload_type: 0,
-                is_rtx: false, is_red: false, _pad: 0, data: nil, len: 0
-            )
+            var cmd = QASignalCommand()
             while true {
                 let kind = qa_signal_poll_command(h, &cmd)
                 if kind == Int32(QA_SIGNAL_CMD_NONE.rawValue) { break }

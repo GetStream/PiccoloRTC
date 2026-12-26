@@ -9,14 +9,11 @@ publish.workspace = true
 
 [features]
 default = []
-# Random initial RTP sequence/timestamp via `rand` (std). Without it, callers seed them.
-rand = ["dep:rand"]
 # Time-scale modification (playout catch-up) and the jitter buffer's catch-up mode.
 tsm = []
 
 [dependencies]
 media-rtp = { workspace = true }
-rand = { workspace = true, optional = true }
 
 [lints]
 workspace = true

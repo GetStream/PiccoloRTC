@@ -511,6 +511,15 @@ enum InstallOutcome {
     Rejected,
 }
 
+/// What a client detaches under `mu` on its way to `Closed`.
+struct ClosedParts {
+    lnk: Option<Arc<ClientLink>>,
+    handover_cancel: Option<watch::Sender<bool>>,
+    handover_task: Option<JoinHandle<()>>,
+    retire_tasks: Vec<JoinHandle<()>>,
+    sink: Option<Arc<dyn MediaSink>>,
+}
+
 enum LinkCloseOutcome {
     Stale,
     SourceLost,
@@ -867,13 +876,7 @@ impl ClientInner {
         enum Inner {
             Stale,
             SourceLost(Option<Arc<ClientLink>>),
-            Closed(
-                Option<Arc<ClientLink>>,
-                Option<watch::Sender<bool>>,
-                Option<JoinHandle<()>>,
-                Vec<JoinHandle<()>>,
-                Option<Arc<dyn MediaSink>>,
-            ),
+            Closed(ClosedParts),
             Reconnect(
                 Option<Arc<ClientLink>>,
                 String,
@@ -910,17 +913,7 @@ impl ClientInner {
                     if st.closed_queued {
                         Inner::Stale
                     } else {
-                        let prev = st.state;
-                        st.state = ClientState::Closed;
-                        Self::push_closed_locked(&mut st, prev, code);
-                        let hc = st.handover_cancel.take();
-                        let ht = st.handover_task.take();
-                        let rt = core::mem::take(&mut st.retire_tasks);
-                        if let Some(d) = Self::take_draining_locked(&mut st) {
-                            d.retire_sync();
-                            d.close_media_sync();
-                        }
-                        Inner::Closed(st.lnk.take(), hc, ht, rt, st.media_sink.take())
+                        Inner::Closed(Self::close_locked(&mut st, code))
                     }
                 } else {
                     let hc = st.handover_cancel.take();
@@ -945,28 +938,8 @@ impl ClientInner {
                 }
                 LinkCloseOutcome::SourceLost
             }
-            Inner::Closed(lnk, hc, ht, rt, sink) => {
-                if let Some(tx) = hc {
-                    let _ = tx.send(true);
-                }
-                let _ = self.shutdown_tx.send(true);
-                if let Some(t) = ht {
-                    t.abort();
-                }
-                for t in rt {
-                    t.abort();
-                }
-                if let Some(l) = lnk {
-                    l.retire_sync();
-                    l.close_media_sync();
-                    tokio::spawn(async move {
-                        let deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN;
-                        let _ = tokio::time::timeout_at(deadline, l.close_all()).await;
-                        l.close_media_sync();
-                    });
-                }
-                drop(sink);
-                self.drain_transitions();
+            Inner::Closed(parts) => {
+                self.finish_closed_parts(parts);
                 LinkCloseOutcome::Closed
             }
             Inner::Reconnect(old, target, hc, ht) => LinkCloseOutcome::Reconnect {
@@ -1050,35 +1023,37 @@ impl ClientInner {
         tx.flush_buf().await
     }
 
-    fn finish_close(self: &Arc<Self>, code: CloseCode) {
-        let (lnk, handover_cancel, handover_task, retire_tasks, sink) = {
-            let mut st = lock_mu(&self.mu);
-            if st.closed_queued {
-                return;
-            }
-            let prev = st.state;
-            st.state = ClientState::Closed;
-            Self::push_closed_locked(&mut st, prev, code);
-            let hc = st.handover_cancel.take();
-            let ht = st.handover_task.take();
-            let rt = core::mem::take(&mut st.retire_tasks);
-            if let Some(d) = Self::take_draining_locked(&mut st) {
-                d.retire_sync();
-                d.close_media_sync();
-            }
-            (st.lnk.take(), hc, ht, rt, st.media_sink.take())
-        };
-        if let Some(tx) = handover_cancel {
+    /// Move to `Closed` and detach everything [`Self::finish_closed_parts`] tears down.
+    fn close_locked(st: &mut MutableState, code: CloseCode) -> ClosedParts {
+        let prev = st.state;
+        st.state = ClientState::Closed;
+        Self::push_closed_locked(st, prev, code);
+        if let Some(d) = Self::take_draining_locked(st) {
+            d.retire_sync();
+            d.close_media_sync();
+        }
+        ClosedParts {
+            lnk: st.lnk.take(),
+            handover_cancel: st.handover_cancel.take(),
+            handover_task: st.handover_task.take(),
+            retire_tasks: core::mem::take(&mut st.retire_tasks),
+            sink: st.media_sink.take(),
+        }
+    }
+
+    /// Tear down what [`Self::close_locked`] detached. Call without holding `mu`.
+    fn finish_closed_parts(self: &Arc<Self>, parts: ClosedParts) {
+        if let Some(tx) = parts.handover_cancel {
             let _ = tx.send(true);
         }
         let _ = self.shutdown_tx.send(true);
-        if let Some(t) = handover_task {
+        if let Some(t) = parts.handover_task {
             t.abort();
         }
-        for t in retire_tasks {
+        for t in parts.retire_tasks {
             t.abort();
         }
-        if let Some(l) = lnk {
+        if let Some(l) = parts.lnk {
             l.retire_sync();
             l.close_media_sync();
             tokio::spawn(async move {
@@ -1087,8 +1062,19 @@ impl ClientInner {
                 l.close_media_sync();
             });
         }
-        drop(sink);
+        drop(parts.sink);
         self.drain_transitions();
+    }
+
+    fn finish_close(self: &Arc<Self>, code: CloseCode) {
+        let parts = {
+            let mut st = lock_mu(&self.mu);
+            if st.closed_queued {
+                return;
+            }
+            Self::close_locked(&mut st, code)
+        };
+        self.finish_closed_parts(parts);
     }
 
     fn handle_link_failure_bg(self: &Arc<Self>, link_id: u64, code: CloseCode) {
@@ -1664,6 +1650,33 @@ impl ClientInner {
         }
     }
 
+    /// Handle the loss of `lnk` from its own read loop, which must return right after.
+    async fn close_from_reader(self: &Arc<Self>, lnk: &ClientLink, code: CloseCode, resync: bool) {
+        let outcome = self.handle_link_close_event(lnk.id, code, resync);
+        let _ = lnk.read_done_tx.send(true);
+        if let LinkCloseOutcome::Reconnect {
+            old,
+            target,
+            hc,
+            ht,
+        } = outcome
+        {
+            self.finish_reconnect_after_close(old, target, hc, ht, code)
+                .await;
+        }
+    }
+
+    /// Queue `ev` for the listener unless `link_id` has been superseded.
+    fn queue_if_current(&self, link_id: u64, ev: TransitionEvent) -> bool {
+        let mut st = lock_mu(&self.mu);
+        let current =
+            st.state != ClientState::Closed && st.lnk.as_ref().is_some_and(|l| l.id == link_id);
+        if current {
+            st.transition_queue.push_back(ev);
+        }
+        current
+    }
+
     async fn read_loop(self: Arc<Self>, lnk: Arc<ClientLink>, mut reader: Box<dyn ReliableReader>) {
         let mut rx_buf = Vec::with_capacity(INITIAL_RX_CAP);
         let mut assembler =
@@ -1689,29 +1702,10 @@ impl ClientInner {
                 self.rx_seen.store(true, Ordering::Relaxed);
             }
             if res.is_err() {
-                match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, false) {
-                    LinkCloseOutcome::Stale => break,
-                    LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                        let _ = lnk.read_done_tx.send(true);
-                        return;
-                    }
-                    LinkCloseOutcome::Reconnect {
-                        old,
-                        target,
-                        hc,
-                        ht,
-                    } => {
-                        let _ = lnk.read_done_tx.send(true);
-                        self.finish_reconnect_after_close(
-                            old,
-                            target,
-                            hc,
-                            ht,
-                            CloseCode::Unavailable,
-                        )
+                {
+                    self.close_from_reader(&lnk, CloseCode::Unavailable, false)
                         .await;
-                        return;
-                    }
+                    return;
                 }
             }
             if rx_buf.first() == Some(&FRAME_FRAGMENT) {
@@ -1736,45 +1730,17 @@ impl ClientInner {
                     Err(_) => Err(()),
                 };
                 let Ok(ev) = ev else {
-                    match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, true) {
-                        LinkCloseOutcome::Stale => break,
-                        LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                            let _ = lnk.read_done_tx.send(true);
-                            return;
-                        }
-                        LinkCloseOutcome::Reconnect {
-                            old,
-                            target,
-                            hc,
-                            ht,
-                        } => {
-                            let _ = lnk.read_done_tx.send(true);
-                            self.finish_reconnect_after_close(
-                                old,
-                                target,
-                                hc,
-                                ht,
-                                CloseCode::Unavailable,
-                            )
-                            .await;
-                            return;
-                        }
-                    }
-                };
-                let still_current = {
-                    let mut st = lock_mu(&self.mu);
-                    if st.state == ClientState::Closed
-                        || st.lnk.as_ref().is_none_or(|l| l.id != lnk.id)
                     {
-                        false
-                    } else {
-                        st.transition_queue.push_back(TransitionEvent::CustomEvent {
-                            link_id: lnk.id,
-                            ev,
-                        });
-                        true
+                        self.close_from_reader(&lnk, CloseCode::Unavailable, true)
+                            .await;
+                        return;
                     }
                 };
+                let queued = TransitionEvent::CustomEvent {
+                    link_id: lnk.id,
+                    ev,
+                };
+                let still_current = self.queue_if_current(lnk.id, queued);
                 if !still_current {
                     self.drain_retired(&mut reader, &mut rx_buf, &mut shutdown)
                         .await;
@@ -1787,58 +1753,16 @@ impl ClientInner {
                 Ok(Some(SfuEvent::CustomEvent(ev)))
                     if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA =>
                 {
-                    match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, true) {
-                        LinkCloseOutcome::Stale => break,
-                        LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                            let _ = lnk.read_done_tx.send(true);
-                            return;
-                        }
-                        LinkCloseOutcome::Reconnect {
-                            old,
-                            target,
-                            hc,
-                            ht,
-                        } => {
-                            let _ = lnk.read_done_tx.send(true);
-                            self.finish_reconnect_after_close(
-                                old,
-                                target,
-                                hc,
-                                ht,
-                                CloseCode::Unavailable,
-                            )
-                            .await;
-                            return;
-                        }
-                    }
+                    self.close_from_reader(&lnk, CloseCode::Unavailable, true)
+                        .await;
+                    return;
                 }
                 Ok(Some(ev)) => ev,
                 Ok(None) => continue,
                 Err(_) => {
-                    match self.handle_link_close_event(lnk.id, CloseCode::Unavailable, true) {
-                        LinkCloseOutcome::Stale => break,
-                        LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                            let _ = lnk.read_done_tx.send(true);
-                            return;
-                        }
-                        LinkCloseOutcome::Reconnect {
-                            old,
-                            target,
-                            hc,
-                            ht,
-                        } => {
-                            let _ = lnk.read_done_tx.send(true);
-                            self.finish_reconnect_after_close(
-                                old,
-                                target,
-                                hc,
-                                ht,
-                                CloseCode::Unavailable,
-                            )
-                            .await;
-                            return;
-                        }
-                    }
+                    self.close_from_reader(&lnk, CloseCode::Unavailable, true)
+                        .await;
+                    return;
                 }
             };
             if !self.is_current(lnk.id) {
@@ -1885,34 +1809,9 @@ impl ClientInner {
                     };
                     match outcome {
                         ApplyOutcome::ResyncNeeded => {
-                            match self.handle_link_close_event(
-                                lnk.id,
-                                CloseCode::Unavailable,
-                                false,
-                            ) {
-                                LinkCloseOutcome::Stale => break,
-                                LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                                    let _ = lnk.read_done_tx.send(true);
-                                    return;
-                                }
-                                LinkCloseOutcome::Reconnect {
-                                    old,
-                                    target,
-                                    hc,
-                                    ht,
-                                } => {
-                                    let _ = lnk.read_done_tx.send(true);
-                                    self.finish_reconnect_after_close(
-                                        old,
-                                        target,
-                                        hc,
-                                        ht,
-                                        CloseCode::Unavailable,
-                                    )
-                                    .await;
-                                    return;
-                                }
-                            }
+                            self.close_from_reader(&lnk, CloseCode::Unavailable, false)
+                                .await;
+                            return;
                         }
                         ApplyOutcome::Committed => {
                             let need_drain = delta.is_some() || snap.is_some();
@@ -1946,33 +1845,10 @@ impl ClientInner {
                                 && self.is_current(lnk.id)
                                 && self.resend_subscribe(&lnk).await.is_err()
                             {
-                                match self.handle_link_close_event(
-                                    lnk.id,
-                                    CloseCode::Unavailable,
-                                    false,
-                                ) {
-                                    LinkCloseOutcome::Stale => break,
-                                    LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                                        let _ = lnk.read_done_tx.send(true);
-                                        return;
-                                    }
-                                    LinkCloseOutcome::Reconnect {
-                                        old,
-                                        target,
-                                        hc,
-                                        ht,
-                                    } => {
-                                        let _ = lnk.read_done_tx.send(true);
-                                        self.finish_reconnect_after_close(
-                                            old,
-                                            target,
-                                            hc,
-                                            ht,
-                                            CloseCode::Unavailable,
-                                        )
+                                {
+                                    self.close_from_reader(&lnk, CloseCode::Unavailable, false)
                                         .await;
-                                        return;
-                                    }
+                                    return;
                                 }
                             }
                         }
@@ -2015,20 +1891,11 @@ impl ClientInner {
                     {
                         continue;
                     }
-                    let still_current = {
-                        let mut st = lock_mu(&self.mu);
-                        if st.state == ClientState::Closed
-                            || st.lnk.as_ref().is_none_or(|l| l.id != lnk.id)
-                        {
-                            false
-                        } else {
-                            st.transition_queue.push_back(TransitionEvent::CustomEvent {
-                                link_id: lnk.id,
-                                ev,
-                            });
-                            true
-                        }
+                    let queued = TransitionEvent::CustomEvent {
+                        link_id: lnk.id,
+                        ev,
                     };
+                    let still_current = self.queue_if_current(lnk.id, queued);
                     if !still_current {
                         self.drain_retired(&mut reader, &mut rx_buf, &mut shutdown)
                             .await;
@@ -2039,24 +1906,10 @@ impl ClientInner {
                 SfuEvent::Migrate(mig) => {
                     self.start_migrate(Some(&lnk), mig, true);
                 }
-                SfuEvent::Close(c) => match self.handle_link_close_event(lnk.id, c.code, false) {
-                    LinkCloseOutcome::Stale => break,
-                    LinkCloseOutcome::SourceLost | LinkCloseOutcome::Closed => {
-                        let _ = lnk.read_done_tx.send(true);
-                        return;
-                    }
-                    LinkCloseOutcome::Reconnect {
-                        old,
-                        target,
-                        hc,
-                        ht,
-                    } => {
-                        let _ = lnk.read_done_tx.send(true);
-                        self.finish_reconnect_after_close(old, target, hc, ht, c.code)
-                            .await;
-                        return;
-                    }
-                },
+                SfuEvent::Close(c) => {
+                    self.close_from_reader(&lnk, c.code, false).await;
+                    return;
+                }
                 SfuEvent::Attached(_) => {}
             }
         }

@@ -146,7 +146,6 @@ impl Sim {
                     self.open.remove(&link_id);
                 }
                 EngineCommand::RequestToken { req_id, .. } => self.tokens.push((self.now, req_id)),
-                _ => {}
             }
         }
         for ev in self.e.drain_events() {

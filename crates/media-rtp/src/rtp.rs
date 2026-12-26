@@ -35,82 +35,6 @@ pub struct RtpPacket<'a> {
     pub payload_offset: usize,
 }
 
-impl RtpHeader {
-    /// Serialized header length.
-    pub fn len(&self) -> usize {
-        RTP_FIXED_HEADER_LEN + 4 * self.csrcs.len() + self.ext_block_len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        false
-    }
-
-    fn two_byte(&self) -> bool {
-        self.extensions
-            .iter()
-            .any(|e| e.id > 14 || e.data.is_empty() || e.data.len() > 16)
-    }
-
-    fn ext_block_len(&self) -> usize {
-        if self.extensions.is_empty() {
-            return 0;
-        }
-        let per = if self.two_byte() { 2 } else { 1 };
-        let body: usize = self.extensions.iter().map(|e| per + e.data.len()).sum();
-        4 + body.div_ceil(4) * 4
-    }
-
-    /// Append the serialized header (no padding) to `out`.
-    pub fn write(&self, out: &mut Vec<u8>) -> Result<(), RtpError> {
-        if self.payload_type > 127 || self.csrcs.len() > 15 {
-            return Err(RtpError::Truncated);
-        }
-        let x = !self.extensions.is_empty();
-        out.push((RTP_VERSION << 6) | ((x as u8) << 4) | self.csrcs.len() as u8);
-        out.push(((self.marker as u8) << 7) | self.payload_type);
-        out.extend_from_slice(&self.sequence.to_be_bytes());
-        out.extend_from_slice(&self.timestamp.to_be_bytes());
-        out.extend_from_slice(&self.ssrc.to_be_bytes());
-        for c in &self.csrcs {
-            out.extend_from_slice(&c.to_be_bytes());
-        }
-        if x {
-            let two = self.two_byte();
-            let start = out.len();
-            out.extend_from_slice(
-                &if two {
-                    TWO_BYTE_PROFILE
-                } else {
-                    ONE_BYTE_PROFILE
-                }
-                .to_be_bytes(),
-            );
-            out.extend_from_slice(&[0, 0]);
-            for e in &self.extensions {
-                if two {
-                    if e.id == 0 || e.data.len() > 255 {
-                        return Err(RtpError::Extension);
-                    }
-                    out.push(e.id);
-                    out.push(e.data.len() as u8);
-                } else {
-                    if e.id == 0 || e.id == 15 {
-                        return Err(RtpError::Extension);
-                    }
-                    out.push((e.id << 4) | (e.data.len() as u8 - 1));
-                }
-                out.extend_from_slice(&e.data);
-            }
-            while (out.len() - start - 4) % 4 != 0 {
-                out.push(0);
-            }
-            let words = ((out.len() - start - 4) / 4) as u16;
-            out[start + 2..start + 4].copy_from_slice(&words.to_be_bytes());
-        }
-        Ok(())
-    }
-}
-
 impl<'a> RtpPacket<'a> {
     /// Parse and validate an RTP packet.
     pub fn parse(buf: &'a [u8]) -> Result<Self, RtpError> {
@@ -214,11 +138,25 @@ impl<'a> RtpPacket<'a> {
     }
 }
 
-/// Serialize header + payload into a new buffer.
-pub fn build(header: &RtpHeader, payload: &[u8], out: &mut Vec<u8>) -> Result<(), RtpError> {
-    header.write(out)?;
+/// Serializes test packets. `ext` is the RFC 8285 profile and its padded elements.
+#[cfg(test)]
+pub(crate) fn build(h: &RtpHeader, ext: Option<(u16, &[u8])>, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push((RTP_VERSION << 6) | (u8::from(ext.is_some()) << 4) | h.csrcs.len() as u8);
+    out.push((u8::from(h.marker) << 7) | h.payload_type);
+    out.extend_from_slice(&h.sequence.to_be_bytes());
+    out.extend_from_slice(&h.timestamp.to_be_bytes());
+    out.extend_from_slice(&h.ssrc.to_be_bytes());
+    for c in &h.csrcs {
+        out.extend_from_slice(&c.to_be_bytes());
+    }
+    if let Some((profile, data)) = ext {
+        out.extend_from_slice(&profile.to_be_bytes());
+        out.extend_from_slice(&((data.len() / 4) as u16).to_be_bytes());
+        out.extend_from_slice(data);
+    }
     out.extend_from_slice(payload);
-    Ok(())
+    out
 }
 
 #[cfg(test)]
@@ -226,24 +164,29 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    fn ext(id: u8, data: &[u8]) -> Extension {
+        Extension {
+            id,
+            data: data.to_vec(),
+        }
+    }
+
     #[test]
-    fn roundtrip_plain_and_ext() {
-        for exts in [
-            vec![],
-            vec![
-                Extension {
-                    id: 1,
-                    data: vec![0x80],
-                },
-                Extension {
-                    id: 3,
-                    data: vec![1, 2, 3],
-                },
-            ],
-            vec![Extension {
-                id: 20,
-                data: vec![9; 20],
-            }],
+    fn parses_header_csrcs_and_extensions() {
+        let mut two_byte = vec![20, 20];
+        two_byte.extend_from_slice(&[9; 20]);
+        two_byte.extend_from_slice(&[0, 0]);
+        for (block, extensions) in [
+            (None, vec![]),
+            // One-byte elements: id 1 (1 byte), id 3 (3 bytes), padding.
+            (
+                Some((0xBEDE, &[0x10, 0x80, 0x32, 1, 2, 3, 0, 0][..])),
+                vec![ext(1, &[0x80]), ext(3, &[1, 2, 3])],
+            ),
+            // Two-byte elements.
+            (Some((0x1000, &two_byte[..])), vec![ext(20, &[9; 20])]),
+            // Another profile is skipped.
+            (Some((0x1234, &[1, 2, 3, 4][..])), vec![]),
         ] {
             let h = RtpHeader {
                 marker: true,
@@ -252,15 +195,29 @@ mod tests {
                 timestamp: u32::MAX,
                 ssrc: 7,
                 csrcs: vec![1, 2],
-                extensions: exts,
+                extensions,
             };
-            let mut b = Vec::new();
-            build(&h, b"hello", &mut b).unwrap();
-            assert_eq!(b.len(), h.len() + 5);
+            let b = build(&h, block, b"hello");
             let p = RtpPacket::parse(&b).unwrap();
             assert_eq!(p.header, h);
             assert_eq!(p.payload, b"hello");
+            assert_eq!(p.payload_offset, b.len() - 5);
         }
+    }
+
+    #[test]
+    fn rejects_elements_past_the_extension_block() {
+        let h = RtpHeader::default();
+        for block in [
+            (0xBEDE, &[0x1f, 1, 2, 3][..]),
+            (0x1000, &[1, 9, 0, 0][..]),
+            (0x1000, &[0, 0, 0, 1][..]),
+        ] {
+            let b = build(&h, Some(block), b"hello");
+            assert_eq!(RtpPacket::parse(&b), Err(RtpError::Extension));
+        }
+        let b = build(&h, Some((0xBEDE, &[0; 8])), &[]);
+        assert_eq!(RtpPacket::parse(&b[..20]), Err(RtpError::Truncated));
     }
 
     #[test]
@@ -270,8 +227,7 @@ mod tests {
             ssrc: 1,
             ..Default::default()
         };
-        let mut b = Vec::new();
-        build(&h, b"abc", &mut b).unwrap();
+        let mut b = build(&h, None, b"abc");
         b[0] |= 0x20;
         b.extend_from_slice(&[0, 0, 3]);
         assert_eq!(RtpPacket::parse(&b).unwrap().payload, b"abc");

@@ -1,1 +1,0 @@
-{"v":1,"type":"QUALITY_REPORT","body":{"interval_ms":250,"received_ms":240,"late":0,"duplicate":0,"dred_ms":0,"plc_ms":20,"jitter_target_ms":40,"jitter_current_ms":38,"underruns":0}}

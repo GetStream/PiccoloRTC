@@ -1312,27 +1312,23 @@ object PiccoloJniTest {
             }
         }
 
-        // Capture overflow via pushCaptureDirect records exact dropped sample count (not 2x).
-        test("direct_buffer_capture_overflow_counts_exact_drops") {
+        // Capture overflow via pushCaptureDirect takes only what fits, then nothing.
+        test("direct_buffer_capture_overflow_takes_what_fits") {
             val client = newClient()
             try {
                 val direct = ByteBuffer.allocateDirect(480 * 4).order(ByteOrder.nativeOrder())
                 val floats = direct.asFloatBuffer()
                 for (i in 0 until 480) floats.put(i, 0.1f)
-                var expectedDropped = 0L
                 var sawOverflow = false
                 for (i in 0 until 100) {
                     val taken = client.pushCaptureDirect(direct, 480)
                     if (taken < 480) {
-                        expectedDropped += (480 - taken).toLong()
                         sawOverflow = true
                         break
                     }
                 }
                 checkTrue(sawOverflow, "capture ring should overflow after repeated pushes")
-                val takenFull = client.pushCaptureDirect(direct, 480)
-                expectedDropped += (480 - takenFull).toLong()
-                checkEq(expectedDropped, client.captureDroppedSamplesForTest(), "exact dropped samples recorded once")
+                checkEq(0, client.pushCaptureDirect(direct, 480), "a full capture ring takes nothing")
             } finally {
                 client.close()
             }

@@ -41,7 +41,6 @@ internal object NativeBridge {
     external fun nativeSendRtp(h: Long, pkt: ByteArray): Boolean
     external fun nativeSendRtcp(h: Long, pkt: ByteArray): Boolean
     external fun nativeResolveSsrcMediaJson(h: Long, ssrc: Int, payloadType: Int): String?
-    external fun nativeCaptureDroppedSamples(h: Long): Long
     external fun nativeSnapshotJson(h: Long): String?
     external fun nativePollEvent(h: Long, timeoutMs: Int): String?
     external fun nativeLeave(h: Long)

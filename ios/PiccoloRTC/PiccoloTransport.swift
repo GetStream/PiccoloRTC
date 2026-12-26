@@ -199,7 +199,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
             return .accepted
         }
         if Self.isTunneledMediaFrame(data, transport: link.transport) {
-            return sendTunneledMedia(link: link, conn: conn, data: data)
+            return sendTunneledMedia(link: link, data: data)
         }
         if link.transport == .quic {
             let ctx = NWConnection.ContentContext(identifier: "sig", priority: 1.0, isFinal: false)
@@ -215,7 +215,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         return .accepted
     }
 
-    private func sendTunneledMedia(link: LinkHandle, conn: NWConnection, data: Data) -> SendResult {
+    private func sendTunneledMedia(link: LinkHandle, data: Data) -> SendResult {
         guard link.pendingMediaWrites < Self.maxPendingMediaWrites else {
             return .dropped(.transportFailed("media queue full"))
         }
@@ -315,15 +315,15 @@ final class PiccoloTransportManager: @unchecked Sendable {
             })
             return .accepted
         case .tcp:
-            guard let conn = link.connection, link.connected else {
+            guard link.connection != nil, link.connected else {
                 return .dropped(.mediaUnavailable(transport: .tcp))
             }
-            return sendTunneledMedia(link: link, conn: conn, data: Self.encodeVarintPrefixed(data))
+            return sendTunneledMedia(link: link, data: Self.encodeVarintPrefixed(data))
         case .ws:
-            guard let conn = link.connection, link.connected else {
+            guard link.connection != nil, link.connected else {
                 return .dropped(.mediaUnavailable(transport: .ws))
             }
-            return sendTunneledMedia(link: link, conn: conn, data: data)
+            return sendTunneledMedia(link: link, data: data)
         }
     }
 

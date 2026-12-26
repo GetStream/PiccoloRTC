@@ -809,7 +809,7 @@ fn the_old_link_drains_for_the_overlap_and_no_longer() {
     let (mut s, old, new) = overlapping();
     let rtp = [0u8, 0x80, 111, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 1];
     for _ in 0..3 {
-        s.e.on_link_datagram(new, &rtp);
+        s.e.classify_datagram(new, &rtp);
         s.pump();
     }
     s.advance(39);
@@ -1005,7 +1005,7 @@ fn traffic_keeps_a_link_the_os_calls_offline() {
     let rtcp = [1u8, 0x80, 200, 0, 1, 0, 0, 0, 1];
     for _ in 0..10 {
         s.advance(4_000);
-        s.e.on_link_datagram(id, &rtcp);
+        s.e.classify_datagram(id, &rtcp);
         s.pump();
     }
     s.assert_state(Attached);
@@ -1113,7 +1113,7 @@ fn callbacks_for_links_that_are_gone_are_ignored() {
         s.e.on_link_stream_bytes(id, &[1, 2, 3], s.now);
         s.e.on_link_message(id, &[0x20], s.now);
         s.e.on_link_uni_frame(id, &[0x25, 1], s.now);
-        s.e.on_link_datagram(id, &[0, 0x80]);
+        s.e.classify_datagram(id, &[0, 0x80]);
         s.pump();
     }
     s.advance(60_000);
@@ -1239,7 +1239,9 @@ fn a_migration_target_that_refuses_a_fresh_join_sends_the_client_back_to_the_ent
 fn any_kind_of_inbound_traffic_keeps_an_unviable_link() {
     type Feed = fn(&mut Sim, u32);
     let feeds: [(&str, Feed); 3] = [
-        ("datagram", |s, id| s.e.on_link_datagram(id, &[0, 0x80])),
+        ("datagram", |s, id| {
+            s.e.classify_datagram(id, &[0, 0x80]);
+        }),
         ("uni stream", |s, id| {
             s.e.on_link_uni_frame(id, &[0x25, 1], s.now)
         }),

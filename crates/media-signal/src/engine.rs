@@ -31,7 +31,7 @@ use crate::proto::{
     decode_custom_event, encode_custom_event_into, encode_custom_event_payload_into,
     encode_fragment_into, validate_custom_event, AttachMode, Attached, CallState, Close, CloseCode,
     CodecId, CustomEvent, InboundTrack, Join, Resume, SessionUpdate, SfuEvent, SfuRequest, Track,
-    TrackSubscription, TrackType, WireFragmentAssembler, FRAME_CLIENT_EVENT, FRAME_FRAGMENT,
+    TrackSubscription, WireFragmentAssembler, FRAME_CLIENT_EVENT, FRAME_FRAGMENT,
     FRAME_SERVER_EVENT, MAX_CUSTOM_EVENT_SINGLE_DATA, MAX_TUNNEL_FRAGMENT_PAYLOAD,
     MAX_UNI_STREAM_MESSAGE_BYTES,
 };
@@ -183,33 +183,6 @@ pub enum EngineCommand {
         req_id: u64,
         link_id: u32,
         reason: &'static str,
-    },
-    InboundRtp {
-        link_id: u32,
-        generation: u32,
-        ssrc: u32,
-        payload_type: u8,
-        participant_id: u32,
-        track_id: u32,
-        receiver_id: u32,
-        layer_index: u32,
-        is_rtx: bool,
-        is_red: bool,
-        track_type: TrackType,
-        codec: CodecId,
-        bytes: Vec<u8>,
-    },
-    InboundRtcp {
-        link_id: u32,
-        generation: u32,
-        bytes: Vec<u8>,
-    },
-    InboundStats {
-        link_id: u32,
-        seq: u64,
-        is_final: bool,
-        tracks: Vec<TrackRxStats>,
-        health: AudioHealthStats,
     },
 }
 
@@ -1337,6 +1310,7 @@ impl SignalEngine {
                     .as_ref()
                     .is_some_and(|d| d.link.id == link_id && !d.link.transport.uses_datagrams());
             let step = {
+                // Not `link_mut`: this must leave `self.inbound_tunneled` free to borrow.
                 let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
                     self.primary.as_mut()
                 } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
@@ -1517,65 +1491,6 @@ impl SignalEngine {
                 Err(_) => None,
             },
             _ => None,
-        }
-    }
-
-    /// Feed one QUIC datagram (Flows 0–3) received on `link_id`, enqueueing owned
-    /// [`EngineCommand`] entries for callers that prefer queued dispatch.
-    /// Zero-allocation hosts should call [`Self::classify_datagram`] directly.
-    pub fn on_link_datagram(&mut self, link_id: u32, dg: &[u8]) {
-        let cmd = match self.classify_datagram(link_id, dg) {
-            Some(InboundDatagram::Rtp {
-                link_id,
-                generation,
-                ssrc,
-                payload_type,
-                route,
-                payload,
-            }) => {
-                let resolved = route.unwrap_or_default();
-                Some(EngineCommand::InboundRtp {
-                    link_id,
-                    generation,
-                    ssrc,
-                    payload_type,
-                    participant_id: resolved.participant_id,
-                    track_id: resolved.track_id,
-                    receiver_id: resolved.receiver_id,
-                    layer_index: resolved.layer_index,
-                    is_rtx: resolved.is_rtx,
-                    is_red: resolved.is_red,
-                    track_type: resolved.track_type,
-                    codec: resolved.codec,
-                    bytes: payload.to_vec(),
-                })
-            }
-            Some(InboundDatagram::Rtcp {
-                link_id,
-                generation,
-                payload,
-            }) => Some(EngineCommand::InboundRtcp {
-                link_id,
-                generation,
-                bytes: payload.to_vec(),
-            }),
-            Some(InboundDatagram::Stats {
-                link_id,
-                seq,
-                is_final,
-                tracks,
-                health,
-            }) => Some(EngineCommand::InboundStats {
-                link_id,
-                seq,
-                is_final,
-                tracks,
-                health,
-            }),
-            Some(InboundDatagram::CustomEvent { .. }) | None => None,
-        };
-        if let Some(c) = cmd {
-            self.push_cmd(c);
         }
     }
 
@@ -2820,12 +2735,6 @@ impl SignalEngine {
 
     fn push_cmd(&mut self, cmd: EngineCommand) {
         if self.commands.len() >= MAX_QUEUED_COMMANDS {
-            if matches!(
-                cmd,
-                EngineCommand::InboundRtp { .. } | EngineCommand::InboundRtcp { .. }
-            ) {
-                return;
-            }
             let _ = self.commands.pop_front();
         }
         self.commands.push_back(cmd);
@@ -2865,7 +2774,8 @@ fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame:
 mod tests {
     use super::*;
     use crate::proto::{
-        GoAwayReason, InboundTracks, Migrate, Participant, TrackList, MAX_CUSTOM_EVENT_DATA,
+        GoAwayReason, InboundTracks, Migrate, Participant, TrackList, TrackType,
+        MAX_CUSTOM_EVENT_DATA,
     };
     use crate::wire::write_varint_frame_into;
 

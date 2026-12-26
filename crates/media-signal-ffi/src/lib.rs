@@ -1,4 +1,4 @@
-//! C ABI v1 thin `#![no_std]` shim over [`media_signal::engine::SignalEngine`]
+//! C ABI v2 thin `#![no_std]` shim over [`media_signal::engine::SignalEngine`]
 //! (header: `include/qa_signal.h`).
 //!
 //! **Threading:** a handle is not thread-safe. Call every function for one
@@ -19,9 +19,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 
-use media_protocol::framing::{
-    decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
-};
+use media_protocol::framing::{AudioHealthStats, TrackRxStats};
 use media_signal::engine::{
     EngineCommand, EngineConfig, EngineEvent, InboundDatagram, SignalEngine, TransportKind,
     TransportMode,
@@ -65,7 +63,7 @@ mod bare {
     extern "C" fn rust_eh_personality() {}
 }
 
-pub const QA_SIGNAL_ABI_VERSION: u32 = 1;
+pub const QA_SIGNAL_ABI_VERSION: u32 = 2;
 pub const QA_SIGNAL_OK: i32 = 0;
 
 pub const QA_SIGNAL_CMD_NONE: i32 = 0;
@@ -74,8 +72,6 @@ pub const QA_SIGNAL_CMD_SEND_STREAM: i32 = 2;
 pub const QA_SIGNAL_CMD_SEND_DATAGRAM: i32 = 3;
 pub const QA_SIGNAL_CMD_CLOSE_LINK: i32 = 4;
 pub const QA_SIGNAL_CMD_REQUEST_TOKEN: i32 = 5;
-pub const QA_SIGNAL_CMD_INBOUND_RTP: i32 = 6;
-pub const QA_SIGNAL_CMD_INBOUND_RTCP: i32 = 7;
 pub const QA_SIGNAL_CMD_SEND_UNI_STREAM: i32 = 8;
 pub const QA_SIGNAL_CMD_CUSTOM_EVENT: i32 = 9;
 
@@ -180,18 +176,7 @@ pub struct QASignalCommand {
     pub link_id: u32,
     pub req_id: u64,
     pub transport: u32,
-    pub generation: u32,
-    pub ssrc: u32,
-    pub participant_id: u32,
-    pub track_id: u32,
-    pub receiver_id: u32,
-    pub layer_index: u32,
-    pub track_type: u32,
-    pub codec: u32,
-    pub payload_type: u8,
-    pub is_rtx: bool,
-    pub is_red: bool,
-    pub _pad: u8,
+    pub _pad: u32,
     pub data: *const u8,
     pub len: usize,
 }
@@ -227,7 +212,6 @@ pub struct QASignal {
     cmd_queue: VecDeque<FfiCmd>,
     event_queue: VecDeque<String>,
     last_cmd_buf: Vec<u8>,
-    cached_snapshot: Option<(u64, String)>,
 }
 
 impl QASignal {
@@ -244,7 +228,6 @@ impl QASignal {
             cmd_queue: VecDeque::new(),
             event_queue: VecDeque::new(),
             last_cmd_buf: Vec::new(),
-            cached_snapshot: None,
         }))
     }
 
@@ -260,9 +243,7 @@ impl QASignal {
             return;
         };
         for cmd in eng.drain_commands_iter() {
-            if !matches!(cmd, EngineCommand::InboundStats { .. }) {
-                self.cmd_queue.push_back(FfiCmd::Engine(cmd));
-            }
+            self.cmd_queue.push_back(FfiCmd::Engine(cmd));
         }
         let mut pending_events = Vec::new();
         let mut pending_custom = Vec::new();
@@ -270,7 +251,6 @@ impl QASignal {
             match ev {
                 EngineEvent::Attached(info) => pending_events.push(json::format_attached(&info)),
                 EngineEvent::CallState { snapshot, delta } => {
-                    self.cached_snapshot = None;
                     let had_snapshot = snapshot.is_some();
                     if let Some(s) = snapshot {
                         pending_events.push(json::format_snapshot(&s, "state_snapshot"));
@@ -379,19 +359,6 @@ fn to_rx_stats(s: &QASignalTrackRxStats) -> TrackRxStats {
     }
 }
 
-fn from_rx_stats(s: &TrackRxStats) -> QASignalTrackRxStats {
-    QASignalTrackRxStats {
-        track_id: s.track_id,
-        source_epoch: s.source_epoch,
-        played_ms: s.played_ms,
-        concealed_ms: s.concealed_ms,
-        underruns: s.underruns,
-        buffer_ms: s.buffer_ms,
-        packets_lost: s.packets_lost,
-        packets_recovered: s.packets_recovered,
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn qa_signal_abi_version() -> u32 {
     QA_SIGNAL_ABI_VERSION
@@ -441,40 +408,6 @@ pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASig
         token_timeout_ms: c.token_timeout_ms as u64,
         handover_overlap_ms: 200,
         codecs,
-        ..EngineConfig::default()
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qa_signal_new_json(config_json: *const c_char) -> *mut QASignal {
-    let Some(s) = (unsafe { opt_cstr(config_json) }) else {
-        return core::ptr::null_mut();
-    };
-    let Ok(parsed) = json::parse_config_json(s) else {
-        return core::ptr::null_mut();
-    };
-    let mode = match parsed.transport_mode {
-        0 => TransportMode::Auto,
-        1 => TransportMode::Quic,
-        2 => TransportMode::Tcp,
-        3 => TransportMode::Ws,
-        _ => return core::ptr::null_mut(),
-    };
-    QASignal::from_template(EngineConfig {
-        transport_mode: mode,
-        include_metadata: parsed.include_metadata,
-        e2ee: parsed.e2ee,
-        allow_cross_host_migrate: parsed.allow_cross_host_migrate,
-        has_token_provider: parsed.has_token_provider,
-        wants_state_snapshots: parsed.wants_state_snapshots,
-        wants_state_deltas: parsed.wants_state_deltas,
-        reconnect_backoff_ms: parsed.reconnect_backoff_ms as u64,
-        max_backoff_ms: parsed.max_backoff_ms as u64,
-        max_retries: parsed.max_retries,
-        attach_timeout_ms: parsed.attach_timeout_ms as u64,
-        token_timeout_ms: parsed.token_timeout_ms as u64,
-        handover_overlap_ms: 200,
-        codecs: parsed.codecs.into_iter().map(CodecId::from_u32).collect(),
         ..EngineConfig::default()
     })
 }
@@ -803,23 +736,6 @@ pub unsafe extern "C" fn qa_signal_generation(h: *const QASignal) -> u32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qa_signal_cursor(h: *const QASignal, epoch: *mut u32, version: *mut u32) {
-    let Some(h) = (unsafe { h.as_ref() }) else {
-        return;
-    };
-    let (e, v) = h.eng.as_ref().map_or((0, 0), |eng| {
-        let s = eng.snapshot();
-        (s.epoch, s.version)
-    });
-    if !epoch.is_null() {
-        unsafe { core::ptr::write(epoch, e) };
-    }
-    if !version.is_null() {
-        unsafe { core::ptr::write(version, v) };
-    }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn qa_signal_active_transport(h: *const QASignal) -> u32 {
     let Some(h) = (unsafe { h.as_ref() }) else {
         return 0;
@@ -862,21 +778,6 @@ pub unsafe extern "C" fn qa_signal_active_url(
         return 0;
     };
     write_str_out(eng.active_url(), buf, cap)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qa_signal_next_deadline_ms(h: *const QASignal, out_ms: *mut u64) -> bool {
-    if out_ms.is_null() {
-        return false;
-    }
-    let Some(h) = (unsafe { h.as_ref() }) else {
-        return false;
-    };
-    let Some(dl) = h.eng.as_ref().and_then(SignalEngine::next_deadline_ms) else {
-        return false;
-    };
-    unsafe { core::ptr::write(out_ms, dl) };
-    true
 }
 
 #[no_mangle]
@@ -967,13 +868,6 @@ pub unsafe extern "C" fn qa_signal_on_link_connected(h: *mut QASignal, link_id: 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn qa_signal_on_link_closed(h: *mut QASignal, link_id: u32, now_ms: u64) {
-    unsafe {
-        qa_signal_on_link_failed(h, link_id, CloseCode::Unavailable.to_u32(), now_ms);
-    }
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn qa_signal_on_link_failed(
     h: *mut QASignal,
     link_id: u32,
@@ -988,6 +882,26 @@ pub unsafe extern "C" fn qa_signal_on_link_failed(
     }
 }
 
+/// Hand `len` inbound bytes to the engine, then publish what it queued.
+///
+/// # Safety
+/// `h` must be null or a live, unaliased handle; `data` must be null or cover `len` bytes.
+unsafe fn feed(
+    h: *mut QASignal,
+    data: *const u8,
+    len: usize,
+    f: impl FnOnce(&mut SignalEngine, &[u8]),
+) {
+    // SAFETY: forwarded from the caller.
+    let (Some(h), Some(bytes)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
+        return;
+    };
+    if let Some(eng) = h.eng.as_mut() {
+        f(eng, bytes);
+        h.sync_queues();
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_on_stream_bytes(
     h: *mut QASignal,
@@ -996,12 +910,11 @@ pub unsafe extern "C" fn qa_signal_on_stream_bytes(
     len: usize,
     now_ms: u64,
 ) {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
-        return;
-    };
-    if let Some(eng) = h.eng.as_mut() {
-        eng.on_link_stream_bytes(link_id, slice, now_ms);
-        h.sync_queues();
+    // SAFETY: the caller guarantees `h` is live and unaliased, and `data` covers `len` bytes.
+    unsafe {
+        feed(h, data, len, |eng, bytes| {
+            eng.on_link_stream_bytes(link_id, bytes, now_ms)
+        })
     }
 }
 
@@ -1013,12 +926,11 @@ pub unsafe extern "C" fn qa_signal_on_ws_message(
     len: usize,
     now_ms: u64,
 ) {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
-        return;
-    };
-    if let Some(eng) = h.eng.as_mut() {
-        eng.on_link_message(link_id, slice, now_ms);
-        h.sync_queues();
+    // SAFETY: the caller guarantees `h` is live and unaliased, and `data` covers `len` bytes.
+    unsafe {
+        feed(h, data, len, |eng, bytes| {
+            eng.on_link_message(link_id, bytes, now_ms)
+        })
     }
 }
 
@@ -1030,29 +942,11 @@ pub unsafe extern "C" fn qa_signal_on_uni_frame(
     len: usize,
     now_ms: u64,
 ) {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
-        return;
-    };
-    if let Some(eng) = h.eng.as_mut() {
-        eng.on_link_uni_frame(link_id, slice, now_ms);
-        h.sync_queues();
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qa_signal_on_datagram(
-    h: *mut QASignal,
-    link_id: u32,
-    data: *const u8,
-    len: usize,
-    _now_ms: u64,
-) {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
-        return;
-    };
-    if let Some(eng) = h.eng.as_mut() {
-        eng.on_link_datagram(link_id, slice);
-        h.sync_queues();
+    // SAFETY: the caller guarantees `h` is live and unaliased, and `data` covers `len` bytes.
+    unsafe {
+        feed(h, data, len, |eng, bytes| {
+            eng.on_link_uni_frame(link_id, bytes, now_ms)
+        })
     }
 }
 
@@ -1286,17 +1180,6 @@ pub unsafe extern "C" fn qa_signal_poll_command(
         link_id: 0,
         req_id: 0,
         transport: 0,
-        generation: 0,
-        ssrc: 0,
-        participant_id: 0,
-        track_id: 0,
-        receiver_id: 0,
-        layer_index: 0,
-        track_type: 0,
-        codec: 0,
-        payload_type: 0,
-        is_rtx: false,
-        is_red: false,
         _pad: 0,
         data: core::ptr::null(),
         len: 0,
@@ -1371,54 +1254,6 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.data = h.last_cmd_buf.as_ptr();
             res.len = h.last_cmd_buf.len();
         }
-        FfiCmd::Engine(EngineCommand::InboundRtp {
-            link_id,
-            generation,
-            ssrc,
-            payload_type,
-            participant_id,
-            track_id,
-            receiver_id,
-            layer_index,
-            is_rtx,
-            is_red,
-            track_type,
-            codec,
-            bytes,
-        }) => {
-            h.last_cmd_buf = bytes;
-            res.kind = QA_SIGNAL_CMD_INBOUND_RTP;
-            res.link_id = link_id;
-            res.generation = generation;
-            res.ssrc = ssrc;
-            res.participant_id = participant_id;
-            res.track_id = track_id;
-            res.receiver_id = receiver_id;
-            res.layer_index = layer_index;
-            res.track_type = track_type.to_u32();
-            res.codec = codec.to_u32();
-            res.payload_type = payload_type;
-            res.is_rtx = is_rtx;
-            res.is_red = is_red;
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
-        }
-        FfiCmd::Engine(EngineCommand::InboundRtcp {
-            link_id,
-            generation,
-            bytes,
-        }) => {
-            h.last_cmd_buf = bytes;
-            res.kind = QA_SIGNAL_CMD_INBOUND_RTCP;
-            res.link_id = link_id;
-            res.generation = generation;
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
-        }
-        FfiCmd::Engine(EngineCommand::InboundStats { .. }) => {
-            unsafe { core::ptr::write(out, res) };
-            return QA_SIGNAL_CMD_NONE;
-        }
     }
     let kind = res.kind;
     unsafe { core::ptr::write(out, res) };
@@ -1444,29 +1279,6 @@ pub unsafe extern "C" fn qa_signal_poll_event(
     write_str_out(ev, buf, cap);
     let _ = h.event_queue.pop_front();
     len
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qa_signal_snapshot_json(
-    h: *mut QASignal,
-    buf: *mut c_char,
-    cap: usize,
-) -> usize {
-    let Some(h) = (unsafe { h.as_mut() }) else {
-        return 0;
-    };
-    let Some(eng) = h.eng.as_ref() else {
-        return write_str_out("{}", buf, cap);
-    };
-    let rev = eng.snapshot_rev();
-    let use_cache = h.cached_snapshot.as_ref().is_some_and(|(r, _)| *r == rev);
-    if !use_cache {
-        let snap = eng.snapshot();
-        let s = json::format_snapshot(&snap, "snapshot");
-        h.cached_snapshot = Some((rev, s));
-    }
-    let s = &h.cached_snapshot.as_ref().unwrap().1;
-    write_str_out(s, buf, cap)
 }
 
 // -----------------------------------------------------------------------------
@@ -1542,190 +1354,11 @@ pub unsafe extern "C" fn qa_signal_parse_rtp(
 }
 
 #[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn qa_signal_pack_red(
-    red_pt: u8,
-    seq: u16,
-    ts: u32,
-    ssrc: u32,
-    primary_pt: u8,
-    marker: bool,
-    primary: *const u8,
-    primary_len: usize,
-    prev_pt: u8,
-    prev_ts_offset: u16,
-    prev: *const u8,
-    prev_len: usize,
-    out: *mut u8,
-    out_cap: usize,
-) -> usize {
-    if out.is_null() || out_cap > isize::MAX as usize {
-        return 0;
-    }
-    if ranges_overlap(primary, primary_len, out as *const u8, out_cap)
-        || ranges_overlap(prev, prev_len, out as *const u8, out_cap)
-    {
-        return 0;
-    }
-    let (Some(prim), Some(prv)) = (unsafe { opt_slice(primary, primary_len) }, unsafe {
-        opt_slice(prev, prev_len)
-    }) else {
-        return 0;
-    };
-    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
-    media::pack_red(
-        red_pt,
-        seq,
-        ts,
-        ssrc,
-        primary_pt,
-        marker,
-        prim,
-        prev_pt,
-        prev_ts_offset,
-        prv,
-        dst,
-    )
-    .unwrap_or(0)
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn qa_signal_unpack_red(
-    pkt: *const u8,
-    len: usize,
-    primary_pt: *mut u8,
-    primary_off: *mut usize,
-    primary_len: *mut usize,
-    prev_pt: *mut u8,
-    prev_ts_offset: *mut u16,
-    prev_off: *mut usize,
-    prev_len: *mut usize,
-) -> usize {
-    let Some(slice) = (unsafe { opt_slice(pkt, len) }) else {
-        return 0;
-    };
-    let Some(u) = media::unpack_red(slice) else {
-        return 0;
-    };
-    if !primary_pt.is_null() {
-        unsafe { core::ptr::write(primary_pt, u.primary_pt) };
-    }
-    if !primary_off.is_null() {
-        unsafe { core::ptr::write(primary_off, u.primary_off) };
-    }
-    if !primary_len.is_null() {
-        unsafe { core::ptr::write(primary_len, u.primary_len) };
-    }
-    if !prev_pt.is_null() {
-        unsafe { core::ptr::write(prev_pt, u.prev_pt) };
-    }
-    if !prev_ts_offset.is_null() {
-        unsafe { core::ptr::write(prev_ts_offset, u.prev_ts_offset) };
-    }
-    if !prev_off.is_null() {
-        unsafe { core::ptr::write(prev_off, u.prev_off) };
-    }
-    if !prev_len.is_null() {
-        unsafe { core::ptr::write(prev_len, u.prev_len) };
-    }
-    u.count
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn qa_signal_validate_rtcp(pkt: *const u8, len: usize) -> bool {
     let Some(slice) = (unsafe { opt_slice(pkt, len) }) else {
         return false;
     };
     media::validate_rtcp(slice)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn qa_signal_encode_qst1(
-    seq: u64,
-    is_final: bool,
-    tracks: *const QASignalTrackRxStats,
-    count: usize,
-    health: *const QASignalAudioHealthStats,
-    out: *mut u8,
-    out_cap: usize,
-) -> usize {
-    let Some(raw_tracks) = (unsafe { opt_slice(tracks, count) }) else {
-        return 0;
-    };
-    if raw_tracks.len() > media_protocol::MAX_STATS_TRACKS || out.is_null() {
-        return 0;
-    }
-    let mut converted = [TrackRxStats::default(); media_protocol::MAX_STATS_TRACKS];
-    for (dst, src) in converted.iter_mut().zip(raw_tracks.iter()) {
-        *dst = to_rx_stats(src);
-    }
-    let converted = &converted[..raw_tracks.len()];
-    let ah =
-        unsafe { health.as_ref() }.map_or_else(AudioHealthStats::default, |x| AudioHealthStats {
-            max_glitch_ms: x.max_glitch_ms,
-            uplink_drops: x.uplink_drops,
-        });
-    let mut tmp = Vec::with_capacity(64 + converted.len() * 32);
-    if encode_stats_report(seq, is_final, converted, ah, &mut tmp).is_err() {
-        return 0;
-    }
-    if tmp.len() > out_cap {
-        return 0;
-    }
-    unsafe {
-        core::ptr::copy_nonoverlapping(tmp.as_ptr(), out, tmp.len());
-    }
-    tmp.len()
-}
-
-#[no_mangle]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn qa_signal_decode_qst1(
-    data: *const u8,
-    len: usize,
-    seq: *mut u64,
-    is_final: *mut bool,
-    tracks_out: *mut QASignalTrackRxStats,
-    tracks_cap: usize,
-    tracks_count: *mut usize,
-    health_out: *mut QASignalAudioHealthStats,
-) -> bool {
-    let Some(slice) = (unsafe { opt_slice(data, len) }) else {
-        return false;
-    };
-    let Ok((s, fin, tracks, health)) = decode_stats_report(slice) else {
-        return false;
-    };
-    if !seq.is_null() {
-        unsafe { core::ptr::write(seq, s) };
-    }
-    if !is_final.is_null() {
-        unsafe { core::ptr::write(is_final, fin) };
-    }
-    if !tracks_count.is_null() {
-        unsafe { core::ptr::write(tracks_count, tracks.len()) };
-    }
-    if !health_out.is_null() {
-        unsafe {
-            core::ptr::write(
-                health_out,
-                QASignalAudioHealthStats {
-                    max_glitch_ms: health.max_glitch_ms,
-                    uplink_drops: health.uplink_drops,
-                },
-            );
-        }
-    }
-    if !tracks.is_empty() {
-        if tracks_out.is_null() || tracks_cap < tracks.len() {
-            return false;
-        }
-        for (i, t) in tracks.iter().enumerate() {
-            unsafe { core::ptr::write(tracks_out.add(i), from_rx_stats(t)) };
-        }
-    }
-    true
 }
 
 #[cfg(test)]
@@ -1746,7 +1379,7 @@ mod tests {
     }
 
     #[test]
-    fn pack_rtp_and_red_reject_overlap_and_oversized_cap() {
+    fn pack_rtp_rejects_overlap_and_oversized_cap() {
         let mut buf = [0xAAu8; 64];
         let buf_len = buf.len();
         let base = buf.as_mut_ptr();
@@ -1768,70 +1401,6 @@ mod tests {
                 payload.as_ptr(),
                 payload.len(),
                 base,
-                (isize::MAX as usize) + 1,
-            )
-        };
-        assert_eq!(n, 0);
-
-        // RED overlap with primary.
-        let prev = [5u8, 6, 7, 8];
-        let n = unsafe {
-            qa_signal_pack_red(
-                63,
-                2,
-                1920,
-                0x1234,
-                111,
-                false,
-                base.add(4),
-                4,
-                111,
-                960,
-                prev.as_ptr(),
-                prev.len(),
-                base,
-                buf_len,
-            )
-        };
-        assert_eq!(n, 0);
-
-        // RED overlap with prev.
-        let n = unsafe {
-            qa_signal_pack_red(
-                63,
-                2,
-                1920,
-                0x1234,
-                111,
-                false,
-                payload.as_ptr(),
-                payload.len(),
-                111,
-                960,
-                base.add(10),
-                4,
-                base,
-                buf_len,
-            )
-        };
-        assert_eq!(n, 0);
-
-        // RED oversized out_cap.
-        let n = unsafe {
-            qa_signal_pack_red(
-                63,
-                2,
-                1920,
-                0x1234,
-                111,
-                false,
-                payload.as_ptr(),
-                payload.len(),
-                111,
-                960,
-                prev.as_ptr(),
-                prev.len(),
-                buf.as_mut_ptr(),
                 (isize::MAX as usize) + 1,
             )
         };
@@ -1987,7 +1556,7 @@ mod tests {
         // active_media_link_id matches attached link_id without allocating.
         assert_eq!(unsafe { qa_signal_active_link_id(h) }, link_id);
 
-        // Stack-buffered QST1 encode/send_stats work for valid track count.
+        // send_stats works for a valid track count.
         let track = QASignalTrackRxStats {
             track_id: 1,
             source_epoch: 1,
@@ -2002,11 +1571,6 @@ mod tests {
             max_glitch_ms: 0,
             uplink_drops: 0,
         };
-        let mut qst = [0u8; 128];
-        let qlen = unsafe {
-            qa_signal_encode_qst1(1, false, &track, 1, &health, qst.as_mut_ptr(), qst.len())
-        };
-        assert!(qlen > 0);
         assert!(unsafe { qa_signal_send_stats(h, 1, false, &track, 1, &health) });
 
         unsafe { qa_signal_free(h) };

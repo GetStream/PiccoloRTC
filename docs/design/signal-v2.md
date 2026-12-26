@@ -8,7 +8,7 @@ The canonical protobuf schema lives at [go/piccolopb/piccolo.proto](../../go/pic
 
 - `--no-default-features` (`#![no_std]` + `alloc`): `proto.rs` (single-pass proto3 codec), `wire.rs` (LEB128 framing and strict 1-byte flow helpers), `state.rs` (`CallStateStore`), `fsm.rs` (`ClientState`), `policy.rs` (target parser, migrate URL guard, subscription tracker), and `engine.rs` (sans-IO `SignalEngine`).
 - `transport` (default feature): `transport.rs` (`ReliableReader`/`ReliableWriter`, `EphemeralSender`/`EphemeralReceiver`, `QuicMediaConn`, `dial_quic`, `dial_tcp`, `dial_ws`, `DefaultConnector`) and `client.rs` (`Client`, `Listener`, `TokenProvider`).
-- `crates/media-signal-ffi`: `#![no_std]` C ABI v1 (`include/qa_signal.h`) wrapping `SignalEngine` for iOS.
+- `crates/media-signal-ffi`: `#![no_std]` C ABI v2 (`include/qa_signal.h`) wrapping `SignalEngine` for iOS.
 
 `media-signal` has zero dependency on Opus or platform audio stacks. On iOS, `PiccoloRTC` links `QuicAudioSignalCore` (codec-free) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). On Android, `media-android` links `media-codec-opus` with `default-features = false`.
 
@@ -125,10 +125,10 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 233,192 B (227.7 KiB) | 104,371 B (101.9 KiB) | 120,624 B (117.8 KiB) | 48, all `_qa_signal_*` | 235,520 B |
-| `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,947 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
+| `QuicAudioSignalCore.xcframework` | 215,856 B (210.8 KiB) | 96,848 B (94.6 KiB) | 111,520 B (108.9 KiB) | 38, all `_qa_signal_*` | 230,400 B |
+| `PiccoloOpusCore.xcframework` | 352,416 B (344.2 KiB) | 192,688 B (188.2 KiB) | 198,068 B (193.4 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
-TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 293,236 B (286.4 KiB) raw and 65,923 B (64.4 KiB) gzipped before minification.
+TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.
 
 Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 

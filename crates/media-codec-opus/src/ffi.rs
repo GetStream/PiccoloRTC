@@ -64,8 +64,6 @@ pub const OPUS_SET_SIGNAL_REQUEST: c_int = 4024;
 pub const OPUS_GET_LOOKAHEAD_REQUEST: c_int = 4027;
 pub const OPUS_RESET_STATE: c_int = 4028;
 pub const OPUS_SET_EXPERT_FRAME_DURATION_REQUEST: c_int = 4040;
-pub const OPUS_GET_LAST_PACKET_DURATION_REQUEST: c_int = 4039;
-pub const OPUS_GET_IN_DTX_REQUEST: c_int = 4049;
 pub const OPUS_SET_DRED_DURATION_REQUEST: c_int = 4050;
 pub const OPUS_GET_DRED_DURATION_REQUEST: c_int = 4051;
 pub const OPUS_SET_OSCE_BWE_REQUEST: c_int = 4054;
@@ -77,7 +75,6 @@ pub const OPUS_FRAMESIZE_20_MS: c_int = 5004;
 
 extern "C" {
     pub fn opus_get_version_string() -> *const c_char;
-    pub fn opus_strerror(error: c_int) -> *const c_char;
 
     pub fn opus_encoder_create(
         fs: i32,
