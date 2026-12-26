@@ -294,10 +294,6 @@ impl SubscriptionTracker {
         Self::default()
     }
 
-    pub fn is_set(&self) -> bool {
-        self.subs_set
-    }
-
     pub fn is_pending_remap(&self) -> bool {
         self.pending_sub_remap
     }

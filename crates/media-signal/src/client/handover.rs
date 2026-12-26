@@ -10,10 +10,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::{
-    lock_mu, AttachMeta, ClientInner, ClientLink, InstallOutcome, ATTACH_ATTEMPT_TIMEOUT,
-    DEFAULT_MIGRATE_DEADLINE, GRACEFUL_DRAIN, MAX_MIGRATE_DEADLINE, MIGRATE_RETRY_BASE,
-    MIGRATE_RETRY_MAX,
+    lock_mu, unless_network_changes, AttachMeta, ClientInner, ClientLink, InstallOutcome,
+    NetSignal, ATTACH_ATTEMPT_TIMEOUT, DEFAULT_MIGRATE_DEADLINE, GRACEFUL_DRAIN,
+    MAX_MIGRATE_DEADLINE, MIGRATE_RETRY_BASE, MIGRATE_RETRY_MAX,
 };
+use crate::connectivity::OFFLINE_PROBE_MS;
 use crate::fsm::{is_valid_migrate_url, ClientState};
 use crate::policy::same_host;
 use crate::proto::{Attached, CallState, CloseCode, Migrate};
@@ -41,7 +42,7 @@ impl ClientInner {
     /// live and can preserve or cancel handover cleanly.
     /// - `migrate_policy` is evaluated **outside** `self.mu` to prevent reentrancy deadlocks.
     /// - `supersede == false` (used by `network_changed()`) only runs from `ClientState::Attached`
-    ///   and never supersedes an existing migration.
+    ///   and never supersedes an existing migration; the running one redials instead.
     /// - Always spawns via the captured Tokio runtime handle so callers outside Tokio never panic.
     pub(super) fn start_migrate(
         self: &Arc<Self>,
@@ -56,7 +57,7 @@ impl ClientInner {
         } else {
             Duration::from_millis(mig.deadline_ms as u64).min(MAX_MIGRATE_DEADLINE)
         };
-        let abs_deadline_std = std::time::Instant::now() + deadline;
+        let abs_deadline = tokio::time::Instant::now() + deadline;
 
         let (expected_link_id, target, tok, rt_handle) = {
             let st = lock_mu(&self.mu);
@@ -107,7 +108,7 @@ impl ClientInner {
         } else if !same_host(&self.cfg.url, &target) {
             return;
         }
-        if std::time::Instant::now() >= abs_deadline_std {
+        if tokio::time::Instant::now() >= abs_deadline {
             return;
         }
         let Some(rt_handle) = rt_handle else {
@@ -128,7 +129,7 @@ impl ClientInner {
             if !eligible || st.lnk.as_ref().is_none_or(|l| l.id != expected_link_id) {
                 return;
             }
-            if std::time::Instant::now() >= abs_deadline_std {
+            if tokio::time::Instant::now() >= abs_deadline {
                 return;
             }
             let prev_task = Self::cancel_handover_locked(&mut st);
@@ -151,7 +152,6 @@ impl ClientInner {
             if start_rx.await.is_err() {
                 return;
             }
-            let abs_deadline = tokio::time::Instant::from_std(abs_deadline_std);
             inner
                 .run_migrate(
                     handover_id,
@@ -159,7 +159,7 @@ impl ClientInner {
                     target,
                     tok,
                     allow_fresh_on_unauth,
-                    abs_deadline_std,
+                    supersede,
                     abs_deadline,
                     cancel_rx,
                 )
@@ -194,8 +194,8 @@ impl ClientInner {
         target: String,
         tok: Vec<u8>,
         allow_fresh_on_unauth: bool,
-        abs_deadline_std: std::time::Instant,
-        abs_deadline: tokio::time::Instant,
+        from_server: bool,
+        mut abs_deadline: tokio::time::Instant,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
         let mut shutdown = self.shutdown_rx.clone();
@@ -205,6 +205,8 @@ impl ClientInner {
         let mut terminal_code: Option<CloseCode> = None;
         let mut unauth_rejected = false;
         let mut resume_expired = false;
+        let mut net = self.net_tx.subscribe();
+        let mut fresh_tok: Option<Vec<u8>> = None;
 
         let winner = loop {
             if *cancel_rx.borrow() || *shutdown.borrow() {
@@ -215,49 +217,62 @@ impl ClientInner {
                 break None;
             }
             if !immediate {
-                tokio::select! {
-                    _ = tokio::time::sleep(retry_delay.min(rem)) => {}
+                if retry_delay >= rem {
+                    // No other attempt fits: go back to the source, or reconnect, now.
+                    break None;
+                }
+                let seen = net.borrow_and_update().changes;
+                let changed = tokio::select! {
+                    _ = tokio::time::sleep(retry_delay) => false,
+                    _ = net.wait_for(|s| s.changes != seen) => true,
                     _ = cancel_rx.changed() => return,
                     _ = shutdown.changed() => return,
-                }
-                retry_delay = retry_delay.saturating_mul(2).min(MIGRATE_RETRY_MAX);
-                if abs_deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .is_zero()
-                {
-                    break None;
+                };
+                if changed {
+                    retry_delay = MIGRATE_RETRY_BASE;
+                    if !from_server {
+                        abs_deadline = tokio::time::Instant::now() + DEFAULT_MIGRATE_DEADLINE;
+                    }
+                } else {
+                    retry_delay = retry_delay.saturating_mul(2).min(MIGRATE_RETRY_MAX);
                 }
             }
             immediate = false;
 
-            let attempt = if use_fresh {
-                let Some(tokens) = &self.cfg.tokens else {
-                    break None;
+            let dial = async {
+                let jwt = if !use_fresh {
+                    tok.clone()
+                } else if let Some(t) = &fresh_tok {
+                    t.clone()
+                } else {
+                    let Some(tokens) = &self.cfg.tokens else {
+                        return Err(SignalError::Unauthorized);
+                    };
+                    let t = tokio::time::timeout_at(abs_deadline, tokens.token())
+                        .await
+                        .map_err(|_| SignalError::Timeout)??;
+                    fresh_tok.insert(t).clone()
                 };
-                tokio::select! {
-                    r = async {
-                        let jwt = tokio::time::timeout_at(abs_deadline, tokens.token())
-                            .await
-                            .map_err(|_| SignalError::Timeout)??;
-                        self.dial_and_attach(&target, true, jwt, abs_deadline, Some(handover_id))
-                            .await
-                    } => r,
-                    _ = cancel_rx.changed() => return,
-                    _ = shutdown.changed() => return,
-                }
-            } else {
-                tokio::select! {
-                    r = self.dial_and_attach(
-                        &target,
-                        false,
-                        tok.clone(),
-                        abs_deadline,
-                        Some(handover_id),
-                    ) => r,
-                    _ = cancel_rx.changed() => return,
-                    _ = shutdown.changed() => return,
-                }
+                self.dial_and_attach(&target, use_fresh, jwt, abs_deadline, Some(handover_id))
+                    .await
             };
+            let attempt = tokio::select! {
+                r = unless_network_changes(&mut net, dial) => r,
+                _ = cancel_rx.changed() => return,
+                _ = shutdown.changed() => return,
+            };
+            let Some(attempt) = attempt else {
+                // The dial was on a path that is gone. A server deadline still stands.
+                immediate = true;
+                retry_delay = MIGRATE_RETRY_BASE;
+                if !from_server {
+                    abs_deadline = tokio::time::Instant::now() + DEFAULT_MIGRATE_DEADLINE;
+                }
+                continue;
+            };
+            if attempt.is_err() {
+                fresh_tok = None;
+            }
 
             match attempt {
                 Ok(v) => break Some(v),
@@ -343,7 +358,7 @@ impl ClientInner {
             attempt_gen,
             attach_meta,
             Some((handover_id, old_link_id)),
-            Some(abs_deadline_std),
+            Some(abs_deadline),
         ) {
             InstallOutcome::Installed(retired) => retired,
             InstallOutcome::Superseded => return,
@@ -351,7 +366,7 @@ impl ClientInner {
                 new_lnk
                     .close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, &mut shutdown)
                     .await;
-                if std::time::Instant::now() >= abs_deadline_std
+                if tokio::time::Instant::now() >= abs_deadline
                     && self.is_active_handover(handover_id)
                 {
                     self.handle_handover_failure(
@@ -601,15 +616,40 @@ impl ClientInner {
             need_fresh = true;
         }
         let mut backoff = self.cfg.reconnect_backoff;
+        let mut net = self.net_tx.subscribe();
+        let mut fresh_tok: Option<Vec<u8>> = None;
+        let mut redial = false;
+        let mut pause = Duration::from_millis(lock_mu(&self.mu).flaps.on_lost(
+            self.now_ms(),
+            self.cfg.reconnect_backoff.as_millis() as u64,
+            self.cfg.max_backoff.as_millis() as u64,
+        ));
 
         let mut attempt = 0usize;
-        while self.cfg.max_retries == 0 || attempt < self.cfg.max_retries {
-            if attempt > 0 {
-                tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = shutdown.changed() => return,
+        loop {
+            if redial {
+                // The network changed mid-dial: same attempt again, right away.
+                redial = false;
+                attempt -= 1;
+                pause = Duration::ZERO;
+                backoff = self.cfg.reconnect_backoff;
+            } else if attempt > 0 {
+                fresh_tok = None;
+                if net.borrow().offline {
+                    // Says nothing about the server: spend no retry, grow no backoff.
+                    attempt -= 1;
+                } else {
+                    pause = backoff;
+                    backoff = backoff.saturating_mul(2).min(self.cfg.max_backoff);
                 }
-                backoff = backoff.saturating_mul(2).min(self.cfg.max_backoff);
+            }
+            if self.cfg.max_retries > 0 && attempt >= self.cfg.max_retries {
+                break;
+            }
+            match wait_to_reconnect(&mut net, &mut shutdown, pause).await {
+                Wake::Due => {}
+                Wake::NetworkChanged => backoff = self.cfg.reconnect_backoff,
+                Wake::Shutdown => return,
             }
             attempt += 1;
             if *shutdown.borrow() {
@@ -643,15 +683,15 @@ impl ClientInner {
 
             if !need_fresh && !active_resume_tok.is_empty() {
                 let deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
+                let dial =
+                    self.dial_and_attach(target, false, active_resume_tok.clone(), deadline, None);
                 let res = tokio::select! {
-                    r = self.dial_and_attach(
-                        target,
-                        false,
-                        active_resume_tok.clone(),
-                        deadline,
-                        None,
-                    ) => r,
+                    r = unless_network_changes(&mut net, dial) => r,
                     _ = shutdown.changed() => return,
+                };
+                let Some(res) = res else {
+                    redial = true;
+                    continue;
                 };
                 match res {
                     Ok(candidate) => {
@@ -718,15 +758,33 @@ impl ClientInner {
                 self.finish_close(CloseCode::Unauthorized);
                 return;
             };
-            let deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
-            let res = tokio::select! {
-                r = async {
-                    let tok = tokio::time::timeout(self.cfg.token_timeout, tokens.token())
-                        .await
-                        .map_err(|_| SignalError::Timeout)??;
-                    self.dial_and_attach(target, true, tok, deadline, None).await
-                } => r,
-                _ = shutdown.changed() => return,
+            // Fetching a token is not tied to a path, so a network change only restarts the
+            // dial, with the token already in hand.
+            let tok = match fresh_tok.take() {
+                Some(t) => Ok(t),
+                None => tokio::select! {
+                    r = tokio::time::timeout(self.cfg.token_timeout, tokens.token()) => {
+                        r.map_err(|_| SignalError::Timeout).and_then(|r| r)
+                    }
+                    _ = shutdown.changed() => return,
+                },
+            };
+            let res = match tok {
+                Err(e) => Err(e),
+                Ok(tok) => {
+                    let deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
+                    let dial = self.dial_and_attach(target, true, tok.clone(), deadline, None);
+                    let res = tokio::select! {
+                        r = unless_network_changes(&mut net, dial) => r,
+                        _ = shutdown.changed() => return,
+                    };
+                    let Some(res) = res else {
+                        fresh_tok = Some(tok);
+                        redial = true;
+                        continue;
+                    };
+                    res
+                }
             };
             match res {
                 Ok(candidate) => {
@@ -746,13 +804,14 @@ impl ClientInner {
                     self.finish_close(code);
                     return;
                 }
-                Err(SignalError::Closed(CloseCode::Unauthorized)) if !allow_fresh_on_unauth => {
+                // A fresh token was refused: asking for another will not help here.
+                Err(SignalError::Closed(CloseCode::Unauthorized)) => {
                     {
                         let mut st = lock_mu(&self.mu);
                         Self::transition_locked(&mut st, ClientState::Reconnecting);
                     }
                     self.drain_transitions();
-                    if has_distinct_entrypoint {
+                    if has_distinct_entrypoint && !on_entrypoint {
                         try_entrypoint = true;
                     } else {
                         self.finish_close(CloseCode::Unauthorized);
@@ -776,6 +835,40 @@ impl ClientInner {
         }
         if !*shutdown.borrow() {
             self.finish_close(CloseCode::Unavailable);
+        }
+    }
+}
+
+enum Wake {
+    Due,
+    NetworkChanged,
+    Shutdown,
+}
+
+/// Wait until the next reconnect attempt is due: after `pause`, or at the slow offline cadence
+/// while the device has no network. A network change ends the wait at once.
+async fn wait_to_reconnect(
+    net: &mut watch::Receiver<NetSignal>,
+    shutdown: &mut watch::Receiver<bool>,
+    pause: Duration,
+) -> Wake {
+    loop {
+        let seen = *net.borrow_and_update();
+        let delay = if seen.offline {
+            Duration::from_millis(OFFLINE_PROBE_MS)
+        } else {
+            pause
+        };
+        if delay.is_zero() {
+            return Wake::Due;
+        }
+        let now = tokio::select! {
+            _ = tokio::time::sleep(delay) => return Wake::Due,
+            r = net.wait_for(|s| *s != seen) => r.map_or(seen, |s| *s),
+            _ = shutdown.changed() => return Wake::Shutdown,
+        };
+        if now.changes != seen.changes {
+            return Wake::NetworkChanged;
         }
     }
 }

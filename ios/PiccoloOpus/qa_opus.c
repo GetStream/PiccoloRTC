@@ -65,13 +65,6 @@ int32_t qa_opus_encoder_set_dtx(QAOpusEncoder *enc, int32_t enabled) {
     return (int32_t)opus_encoder_ctl(enc->inner, OPUS_SET_DTX(enabled ? 1 : 0));
 }
 
-int32_t qa_opus_encoder_set_inband_fec(QAOpusEncoder *enc, int32_t enabled) {
-    if (enc == NULL) {
-        return OPUS_BAD_ARG;
-    }
-    return (int32_t)opus_encoder_ctl(enc->inner, OPUS_SET_INBAND_FEC(enabled ? 1 : 0));
-}
-
 int32_t qa_opus_encoder_set_packet_loss_perc(QAOpusEncoder *enc, int32_t pct) {
     if (enc == NULL) {
         return OPUS_BAD_ARG;

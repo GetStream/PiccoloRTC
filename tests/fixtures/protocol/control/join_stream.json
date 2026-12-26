@@ -1,1 +1,0 @@
-{"v":1,"type":"MEDIA_JOIN","request_id":"j1","body":{"token":"dev-token-1","room":"plain-demo","nonce":"n-join-1","transport":"quic","capabilities":{"codecs":["opus","red"],"dred_profiles":[],"e2ee_profiles":["qa-plain-dev/0"],"rtcp_fb":["nack"]},"publish":true,"ssrc":305419896,"rtp_mode":"stream-v1"}}

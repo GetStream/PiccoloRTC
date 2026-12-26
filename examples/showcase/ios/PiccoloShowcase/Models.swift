@@ -15,7 +15,6 @@ enum TransportChoice: String, CaseIterable, Identifiable, Sendable {
         if #available(iOS 16.0, *) { return true }
         return false
     }
-    var isSupported: Bool { self != .quic || Self.supportsQUIC }
     var label: String { self == .auto ? "Auto" : rawValue.uppercased() }
     var sdkMode: TransportMode {
         switch self {
@@ -37,10 +36,7 @@ enum QualityLevel: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct ControlQST1: Decodable, Sendable, Equatable {
-    var seq: UInt64?
     var rttMs: Double?
-    var maxGlitchMs: UInt32?
-    var uplinkDrops: UInt32?
 }
 
 struct ControlContinuity: Decodable, Sendable, Equatable {
@@ -69,14 +65,9 @@ struct ControlSession: Decodable, Sendable, Identifiable, Equatable {
     var muted: Bool?
     var moderatorMuted: Bool?
     var pinned: Bool?
-    var canPublishAudio: Bool?
-    var audioLevel: UInt8?
     var isSpeaking: Bool?
-    var connQuality: UInt8?
     var rxBytes: UInt64?
     var txBytes: UInt64?
-    var rxPackets: UInt64?
-    var txPackets: UInt64?
     var uplinkJitterMs: Double?
     var lastQst1: ControlQST1?
     var id: String { sessionId }
@@ -84,7 +75,6 @@ struct ControlSession: Decodable, Sendable, Identifiable, Equatable {
 
 struct PendingPerm: Decodable, Sendable, Identifiable, Equatable {
     var sessionId: String
-    var reason: String?
     var id: String { sessionId }
 }
 
@@ -99,14 +89,10 @@ struct ControlStatus: Decodable, Sendable {
 
 struct CallTelemetryPart: Decodable, Sendable, Equatable {
     var participantId: UInt32
-    var connQuality: UInt8
     var isSpeaking: Bool
-    var audioLevel: UInt8
 }
 
 struct CallTelemetry: Decodable, Sendable {
-    var seq: UInt32
-    var dominantSpeakerId: UInt32
     var participants: [CallTelemetryPart]
 }
 

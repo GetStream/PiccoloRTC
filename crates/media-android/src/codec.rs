@@ -122,6 +122,13 @@ pub fn roots_from_pem(pem: &[u8]) -> anyhow::Result<Arc<rustls::RootCertStore>> 
     Ok(Arc::new(roots))
 }
 
+/// A freshly made CA certificate, so TLS tests need nothing on disk.
+#[cfg(test)]
+pub(crate) fn test_ca_pem() -> Vec<u8> {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    cert.cert.pem().into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,17 +323,15 @@ mod tests {
         )
         .is_err());
 
-        let ca_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../dev/certs/ca.pem");
-        if let Ok(ca) = std::fs::read(ca_path) {
-            let store = roots_from_pem(&ca).unwrap();
-            assert!(!store.is_empty());
+        let ca = test_ca_pem();
+        let store = roots_from_pem(&ca).unwrap();
+        assert!(!store.is_empty());
 
-            // Valid cert followed by corrupt PEM block must fail closed.
-            let mut mixed = ca;
-            mixed.extend_from_slice(
-                b"\n-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
-            );
-            assert!(roots_from_pem(&mixed).is_err());
-        }
+        // Valid cert followed by corrupt PEM block must fail closed.
+        let mut mixed = ca;
+        mixed.extend_from_slice(
+            b"\n-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
+        );
+        assert!(roots_from_pem(&mixed).is_err());
     }
 }

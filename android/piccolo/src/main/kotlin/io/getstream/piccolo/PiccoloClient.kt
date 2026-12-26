@@ -649,21 +649,10 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         }
     }
 
-    internal fun currentLifecycleGenForTest(): Long = lifecycleGen.get()
-    internal fun currentHandleForTest(): Long = handle
-
     /** Start connecting (`Attach(Join)`). Non-blocking. */
     fun join() {
         val h = handle
         if (h != 0L) NativeBridge.nativeJoin(h)
-    }
-
-    /**
-     * Supply a fresh join JWT for [requestId]. Internal; prefer [PiccoloConfig.tokenProvider].
-     */
-    internal fun supplyToken(requestId: Long, jwt: String) {
-        val h = handle
-        if (h != 0L) NativeBridge.nativeSupplyToken(h, requestId, jwt)
     }
 
     private fun parseCallState(rawJson: String): CallState {
@@ -828,10 +817,16 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         return h != 0L && NativeBridge.nativeSendUnreliableEvent(h, name, data)
     }
 
-    /** Trigger make-before-break handover on the active endpoint (e.g. Wi-Fi to cellular). */
+    /** The network may have changed: migrate, or redial whatever is in flight. */
     fun networkChanged() {
         val h = handle
         if (h != 0L) NativeBridge.nativeNetworkChanged(h)
+    }
+
+    /** Forward the OS's default network; the core decides what is a change. See [NetworkWatcher]. */
+    internal fun networkPath(online: Boolean, network: String?, addresses: String?) {
+        val h = handle
+        if (h != 0L) NativeBridge.nativeNetworkPath(h, online, network, addresses)
     }
 
     /** Mute or unmute uplink Opus encoding (advances RTP timeline without sending silence). */
@@ -875,11 +870,6 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     internal fun pushCaptureDirect(buf: ByteBuffer, n: Int): Int {
         val h = handle
         return if (h != 0L) NativeBridge.nativePushCaptureDirect(h, buf, n) else 0
-    }
-
-    internal fun captureDroppedSamplesForTest(): Long {
-        val h = handle
-        return if (h != 0L) NativeBridge.nativeCaptureDroppedSamples(h) else 0L
     }
 
     internal fun pullRenderDirect(buf: ByteBuffer, n: Int): Int {

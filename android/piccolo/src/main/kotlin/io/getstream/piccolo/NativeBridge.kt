@@ -30,6 +30,7 @@ internal object NativeBridge {
     external fun nativeSendEvent(h: Long, name: String, data: ByteArray)
     external fun nativeSendUnreliableEvent(h: Long, name: String, data: ByteArray): Boolean
     external fun nativeNetworkChanged(h: Long)
+    external fun nativeNetworkPath(h: Long, online: Boolean, network: String?, addresses: String?)
     external fun nativeSetMuted(h: Long, muted: Boolean)
     external fun nativeSetParticipantMuted(h: Long, sessionId: String, muted: Boolean)
     external fun nativeMediaCapable(h: Long): Boolean
@@ -40,7 +41,6 @@ internal object NativeBridge {
     external fun nativeSendRtp(h: Long, pkt: ByteArray): Boolean
     external fun nativeSendRtcp(h: Long, pkt: ByteArray): Boolean
     external fun nativeResolveSsrcMediaJson(h: Long, ssrc: Int, payloadType: Int): String?
-    external fun nativeCaptureDroppedSamples(h: Long): Long
     external fun nativeSnapshotJson(h: Long): String?
     external fun nativePollEvent(h: Long, timeoutMs: Int): String?
     external fun nativeLeave(h: Long)

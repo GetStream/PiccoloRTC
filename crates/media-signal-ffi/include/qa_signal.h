@@ -1,5 +1,5 @@
 /*
- * qa_signal.h — C ABI v1 of the sans-IO Signal v2 + QUIC media core
+ * qa_signal.h — C ABI v2 of the sans-IO Signal v2 + QUIC media core
  * (crates/media-signal-ffi), a thin #![no_std] shim over
  * media_signal::engine::SignalEngine.
  *
@@ -11,8 +11,7 @@
  *
  * Loop: after any input or control call, drain qa_signal_poll_command() and
  * execute each command; drain qa_signal_poll_event() for JSON events. Call
- * qa_signal_tick() at or before qa_signal_next_deadline_ms() (e.g. every
- * 15 ms) to drive deadlines, retries, and backoff.
+ * qa_signal_tick() every 15 ms or so to drive deadlines, retries, and backoff.
  *
  * Zero-copy datagrams: qa_signal_classify_datagram() classifies Flows 0-3
  * with zero payload copies and zero heap allocations for RTP/RTCP; `payload`
@@ -36,7 +35,7 @@
 extern "C" {
 #endif
 
-#define QA_SIGNAL_ABI_VERSION 1u
+#define QA_SIGNAL_ABI_VERSION 2u
 #define QA_SIGNAL_OK 0
 
 #define QA_SIGNAL_FLOW_RTP 0u
@@ -69,8 +68,6 @@ typedef enum {
     QA_SIGNAL_CMD_SEND_DATAGRAM = 3, /* Send QUIC datagram (`data`/`len`) on `link_id`. */
     QA_SIGNAL_CMD_CLOSE_LINK = 4,    /* Close/cancel `link_id` (flush queued stream bytes if any). */
     QA_SIGNAL_CMD_REQUEST_TOKEN = 5, /* Fetch a fresh JWT for `req_id`; reason in `data`/`len`. */
-    QA_SIGNAL_CMD_INBOUND_RTP = 6,   /* Routed Flow 0 RTP packet (populated route fields). */
-    QA_SIGNAL_CMD_INBOUND_RTCP = 7,  /* Validated Flow 1 compound RTCP packet. */
     QA_SIGNAL_CMD_SEND_UNI_STREAM = 8, /* Write FIN-terminated `[type][payload]` (`data`/`len`) on a lower-priority QUIC uni-stream. */
     QA_SIGNAL_CMD_CUSTOM_EVENT = 9,  /* Decoded binary CustomEvent `[u8 name_len][utf8 name][data]` (`data`/`len`). */
 } QASignalCommandKind;
@@ -204,18 +201,7 @@ typedef struct {
     uint32_t link_id;
     uint64_t req_id;           /* REQUEST_TOKEN correlation ID */
     uint32_t transport;        /* QASignalTransport (for DIAL / SEND_STREAM) */
-    uint32_t generation;       /* INBOUND_RTP / INBOUND_RTCP */
-    uint32_t ssrc;             /* INBOUND_RTP */
-    uint32_t participant_id;   /* INBOUND_RTP (0 if unresolved) */
-    uint32_t track_id;         /* INBOUND_RTP (0 if unresolved) */
-    uint32_t receiver_id;      /* INBOUND_RTP */
-    uint32_t layer_index;      /* INBOUND_RTP */
-    uint32_t track_type;       /* INBOUND_RTP (QASignalTrackType) */
-    uint32_t codec;            /* INBOUND_RTP (QASignalCodecId) */
-    uint8_t payload_type;      /* INBOUND_RTP */
-    bool is_rtx;               /* INBOUND_RTP */
-    bool is_red;               /* INBOUND_RTP */
-    uint8_t _pad;
+    uint32_t _pad;
     const uint8_t *data;       /* Valid until next call on handle */
     size_t len;
 } QASignalCommand;
@@ -236,9 +222,6 @@ typedef struct {
 uint32_t qa_signal_abi_version(void);
 
 QASignal *qa_signal_new(const QASignalConfig *cfg);
-/* Construct from strict RFC 8259 JSON object (rejects unknown fields, wrong types,
- * truncated/overflow integers, duplicate keys, and e2ee: true). */
-QASignal *qa_signal_new_json(const char *config_json);
 void qa_signal_free(QASignal *h);
 
 /* Lifecycle: return 0 on success, negative on invalid args/state. */
@@ -257,7 +240,18 @@ bool qa_signal_supply_token(QASignal *h,
                             uint64_t now_ms);
 /* Report token fetch failure matching outstanding REQUEST_TOKEN req_id. Stale IDs return false. */
 bool qa_signal_fail_token(QASignal *h, uint64_t req_id, uint64_t now_ms);
+/* The network may have changed for a reason the OS path does not show (app foregrounded, a
+ * better path is available). Migrates, or redials whatever is in flight. */
 void qa_signal_network_changed(QASignal *h, uint64_t now_ms);
+/* Forward every OS default-network callback as is, including before qa_signal_join; the core
+ * decides what is a change and pauses reconnects while offline. `network` identifies the
+ * network (NULL when offline). `addresses` is a comma-separated set of its addresses and
+ * interface names, or NULL when unknown. Both are NUL-terminated and copied. */
+void qa_signal_network_path(QASignal *h,
+                            bool online,
+                            const char *network,
+                            const char *addresses,
+                            uint64_t now_ms);
 void qa_signal_leave(QASignal *h, uint64_t now_ms);
 void qa_signal_tick(QASignal *h, uint64_t now_ms);
 
@@ -275,14 +269,12 @@ int32_t qa_signal_set_muted(QASignal *h, uint32_t track_id, bool muted, uint64_t
 /* Read-only state queries. */
 uint32_t qa_signal_state(const QASignal *h);
 uint32_t qa_signal_generation(const QASignal *h);
-void qa_signal_cursor(const QASignal *h, uint32_t *epoch, uint32_t *version);
 /* Returns 0 if none/idle, else QA_SIGNAL_TRANSPORT_QUIC/TCP/WS. */
 uint32_t qa_signal_active_transport(const QASignal *h);
 /* Returns the active attached primary link_id (QUIC/TCP/WS), or 0 if not media-capable. */
 uint32_t qa_signal_active_link_id(const QASignal *h);
 bool qa_signal_media_capable(const QASignal *h);
 size_t qa_signal_active_url(const QASignal *h, char *buf, size_t cap);
-bool qa_signal_next_deadline_ms(const QASignal *h, uint64_t *out_ms);
 bool qa_signal_resolve_ssrc(const QASignal *h, uint32_t ssrc, QASignalTrackRoute *out);
 bool qa_signal_resolve_ssrc_media(const QASignal *h,
                                   uint32_t ssrc,
@@ -291,8 +283,10 @@ bool qa_signal_resolve_ssrc_media(const QASignal *h,
 
 /* Transport input callbacks. */
 void qa_signal_on_link_connected(QASignal *h, uint32_t link_id, uint64_t now_ms);
-void qa_signal_on_link_closed(QASignal *h, uint32_t link_id, uint64_t now_ms);
 void qa_signal_on_link_failed(QASignal *h, uint32_t link_id, uint32_t close_code, uint64_t now_ms);
+/* Whether the OS can currently move data on link_id (NWConnection viability / waiting state).
+ * The core closes the link if it stays unviable with nothing received. */
+void qa_signal_on_link_viability(QASignal *h, uint32_t link_id, bool viable, uint64_t now_ms);
 /* Incremental varint-framed stream bytes (QUIC stream 0 / TLS-TCP). */
 void qa_signal_on_stream_bytes(QASignal *h,
                                uint32_t link_id,
@@ -311,12 +305,6 @@ void qa_signal_on_uni_frame(QASignal *h,
                             const uint8_t *data,
                             size_t len,
                             uint64_t now_ms);
-/* Raw QUIC datagram (Flows 0/1/2/3), enqueueing owned commands. */
-void qa_signal_on_datagram(QASignal *h,
-                           uint32_t link_id,
-                           const uint8_t *data,
-                           size_t len,
-                           uint64_t now_ms);
 /* Pop one queued inbound tunneled media frame (Flows 0-3) received over TCP/WS.
  * Returns 0 when empty or on null handle.
  * If buf is null or cap < frame length, nothing is written, the frame remains queued,
@@ -359,11 +347,7 @@ int32_t qa_signal_poll_command(QASignal *h, QASignalCommand *out);
  * If length >= cap, nothing is written and the event remains queued. */
 size_t qa_signal_poll_event(QASignal *h, char *buf, size_t cap);
 
-/* Synchronous CallState snapshot as NUL-terminated compact JSON (cached per epoch/version).
- * Returns JSON byte length (excluding NUL); if length >= cap, nothing is written. */
-size_t qa_signal_snapshot_json(QASignal *h, char *buf, size_t cap);
-
-/* Stateless framing helpers for Flows 0/1/2. */
+/* Stateless framing helpers for Flows 0 and 1. */
 size_t qa_signal_pack_rtp(uint8_t pt,
                           bool marker,
                           uint16_t seq,
@@ -382,46 +366,7 @@ bool qa_signal_parse_rtp(const uint8_t *pkt,
                          uint32_t *ssrc,
                          size_t *payload_offset,
                          size_t *payload_len);
-size_t qa_signal_pack_red(uint8_t red_pt,
-                          uint16_t seq,
-                          uint32_t ts,
-                          uint32_t ssrc,
-                          uint8_t primary_pt,
-                          bool marker,
-                          const uint8_t *primary,
-                          size_t primary_len,
-                          uint8_t prev_pt,
-                          uint16_t prev_ts_offset,
-                          const uint8_t *prev,
-                          size_t prev_len,
-                          uint8_t *out,
-                          size_t out_cap);
-/* Returns block count (1 = primary only, 2 = redundant + primary, 0 = invalid). */
-size_t qa_signal_unpack_red(const uint8_t *pkt,
-                            size_t len,
-                            uint8_t *primary_pt,
-                            size_t *primary_off,
-                            size_t *primary_len,
-                            uint8_t *prev_pt,
-                            uint16_t *prev_ts_offset,
-                            size_t *prev_off,
-                            size_t *prev_len);
 bool qa_signal_validate_rtcp(const uint8_t *pkt, size_t len);
-size_t qa_signal_encode_qst1(uint64_t seq,
-                             bool is_final,
-                             const QASignalTrackRxStats *tracks,
-                             size_t count,
-                             const QASignalAudioHealthStats *health,
-                             uint8_t *out,
-                             size_t out_cap);
-bool qa_signal_decode_qst1(const uint8_t *data,
-                           size_t len,
-                           uint64_t *seq,
-                           bool *is_final,
-                           QASignalTrackRxStats *tracks_out,
-                           size_t tracks_cap,
-                           size_t *tracks_count,
-                           QASignalAudioHealthStats *health_out);
 
 #ifdef __cplusplus
 }

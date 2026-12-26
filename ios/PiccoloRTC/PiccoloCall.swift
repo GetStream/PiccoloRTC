@@ -254,21 +254,16 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var _isMuted: Bool
     private var _isOutputMuted: Bool
     private var _isEchoCancellationEnabled: Bool
-    private var _isRunning = false
+    private(set) var _isRunning = false
     private var _captureRunning = false
     private var _isPublished = false
-    private var _lifecycleEpoch: UInt64 = 0
+    private(set) var _lifecycleEpoch: UInt64 = 0
     private var _startupTask: Task<Void, Never>?
     private var _playedMs: UInt32 = 0
     private var _underruns: UInt32 = 0
-    private var _localSSRC: UInt32
-    private var _localRTXSSRC: UInt32
+    private(set) var _localSSRC: UInt32
+    private(set) var _localRTXSSRC: UInt32
     private var _mutedParticipants: Set<String> = []
-
-    var localSSRC: UInt32 { withLock { _localSSRC } }
-    var localRTXSSRC: UInt32 { withLock { _localRTXSSRC } }
-    var isRunning: Bool { withLock { _isRunning } }
-    var lifecycleEpoch: UInt64 { withLock { _lifecycleEpoch } }
 
     private static func allocateDistinctSSRC(avoiding primary: UInt32) -> UInt32 {
         var candidate = UInt32.random(in: 1...UInt32.max)
@@ -436,7 +431,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
 
     // MARK: - Internal lifecycle
 
-    private func withLock<T>(_ body: () -> T) -> T {
+    func withLock<T>(_ body: () -> T) -> T {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         return body()
@@ -575,12 +570,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
         prev?.cancel()
     }
 
-    private func startPlayoutOnly() {
-        let (epoch, running, ssrc, rtxSSRC) = withLock {
-            (_lifecycleEpoch, _isRunning, _localSSRC, _localRTXSSRC)
-        }
-        guard !running else { return }
-        configureAdapterRedundancy(rtxSSRC: rtxSSRC)
+    /// Starts playout without capture, and undoes it if the controller was stopped meanwhile.
+    private func startListening(epoch: UInt64, ssrc: UInt32) {
         let cli = client
         do {
             try adapter.start(
@@ -603,6 +594,15 @@ public final class PiccoloAudioController: @unchecked Sendable {
         }
     }
 
+    private func startPlayoutOnly() {
+        let (epoch, running, ssrc, rtxSSRC) = withLock {
+            (_lifecycleEpoch, _isRunning, _localSSRC, _localRTXSSRC)
+        }
+        guard !running else { return }
+        configureAdapterRedundancy(rtxSSRC: rtxSSRC)
+        startListening(epoch: epoch, ssrc: ssrc)
+    }
+
     func ensureStartedAndPublished() async {
         let (epoch, running, captureRunning, ssrc, rtxSSRC) = withLock {
             (_lifecycleEpoch, _isRunning, _captureRunning, _localSSRC, _localRTXSSRC)
@@ -615,25 +615,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             if !ok {
                 onError(.micPermissionDenied)
                 if !running {
-                    do {
-                        try adapter.start(
-                            ssrc: ssrc,
-                            payloadType: config.payloadType,
-                            captureEnabled: false
-                        ) { _ = cli.sendRTP($0) }
-                        adapter.setMuted(true)
-                        let stale = withLock { () -> Bool in
-                            if _lifecycleEpoch != epoch { return true }
-                            _isRunning = true
-                            _captureRunning = false
-                            return false
-                        }
-                        if stale {
-                            adapter.stop()
-                        }
-                    } catch {
-                        onError(.audioStartFailed(error.localizedDescription))
-                    }
+                    startListening(epoch: epoch, ssrc: ssrc)
                 }
                 return
             }
@@ -876,7 +858,7 @@ public final class PiccoloCall: @unchecked Sendable {
                 ref.get()?.notifyStateChange()
             }
         )
-        self.watcher = config.watchNetwork ? NetworkWatcher(client: client, observeForeground: true) : nil
+        self.watcher = config.watchNetwork ? NetworkWatcher(client: client) : nil
         ref.set(self)
         (audio as? DefaultAudioAdapter)?.engine.onRouteChange = {
             ref.get()?.notifyStateChange()

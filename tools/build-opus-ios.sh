@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build ios/PiccoloOpusCore.xcframework: plain libopus 1.6.1 (float + NEON, -Oz,
-# zero neural weights) behind the 11-function C11 wrapper ios/PiccoloOpus/qa_opus.c,
+# zero neural weights) behind the 10-function C11 wrapper ios/PiccoloOpus/qa_opus.c,
 # localized via `ld -r -exported_symbols_list` so ONLY `_qa_opus_*` symbols are
 # exported (zero raw `_opus_*` collisions), for iOS devices (arm64) and the
 # Apple-silicon simulator (arm64).
@@ -156,8 +156,8 @@ build_slice() {
   nm -gU "$raw_a" 2>/dev/null | awk '/_qa_opus_/ {print $3}' | sort -u > "$exports"
   local exp_count
   exp_count="$(wc -l < "$exports" | tr -d ' ')"
-  if [ "$exp_count" -ne 11 ]; then
-    echo "error: expected exactly 11 _qa_opus_* symbols in $raw_a, got $exp_count" >&2
+  if [ "$exp_count" -ne 10 ]; then
+    echo "error: expected exactly 10 _qa_opus_* symbols in $raw_a, got $exp_count" >&2
     cat "$exports" >&2
     exit 1
   fi

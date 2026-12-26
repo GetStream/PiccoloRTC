@@ -476,11 +476,8 @@ func (f funcToken) Token(ctx context.Context) ([]byte, error) { return f(ctx) }
 
 type slowLiveCountingListener struct {
 	NopListener
-	mu      sync.Mutex
-	count   int
-	lastSeq uint32
-	hasSeq  bool
-	bad     bool
+	mu    sync.Mutex
+	count int
 }
 
 func (l *slowLiveCountingListener) OnCustomEvent(CustomEvent) {

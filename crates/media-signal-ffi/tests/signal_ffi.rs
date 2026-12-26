@@ -7,7 +7,7 @@ use media_signal::proto::{
     SessionUpdate, SfuEvent, SfuRequest, Track, TrackList, TrackType,
 };
 use media_signal::wire::{decode_uvarint, encode_flow_into, UvarintRead};
-use media_signal::{FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP, FLOW_STATS};
+use media_signal::{FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP};
 use media_signal_ffi::*;
 
 fn default_cfg(mode: u32) -> QASignalConfig {
@@ -38,17 +38,6 @@ fn empty_cmd() -> QASignalCommand {
         link_id: 0,
         req_id: 0,
         transport: 0,
-        generation: 0,
-        ssrc: 0,
-        participant_id: 0,
-        track_id: 0,
-        receiver_id: 0,
-        layer_index: 0,
-        track_type: 0,
-        codec: 0,
-        payload_type: 0,
-        is_rtx: false,
-        is_red: false,
         _pad: 0,
         data: ptr::null(),
         len: 0,
@@ -230,7 +219,7 @@ fn make_audio_snapshot(epoch: u32, version: u32, ssrc: u32, rtx_ssrc: u32) -> Sf
 
 #[test]
 fn abi_null_e2ee_and_struct_size_safety() {
-    assert_eq!(qa_signal_abi_version(), 1);
+    assert_eq!(qa_signal_abi_version(), 2);
     assert!(unsafe { qa_signal_new(ptr::null()) }.is_null());
     let mut bad = default_cfg(0);
     bad.struct_size -= 1;
@@ -256,38 +245,6 @@ fn abi_null_e2ee_and_struct_size_safety() {
         assert_eq!(
             qa_signal_poll_tunneled_media(ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0),
             0
-        );
-    }
-}
-
-#[test]
-fn strict_json_config_parsing() {
-    let ok = CString::new(
-        r#"{"transport_mode":1,"include_metadata":true,"e2ee":false,"has_token_provider":true,"token_timeout_ms":2000,"codecs":[1]}"#,
-    )
-    .unwrap();
-    let h = unsafe { qa_signal_new_json(ok.as_ptr()) };
-    assert!(!h.is_null());
-    unsafe { qa_signal_free(h) };
-
-    for bad in [
-        r#"{"e2ee":true}"#,
-        r#"{"unknown":1}"#,
-        r#"{"transport_mode":1,"transport_mode":1}"#,
-        r#"{"transport_mode":9}"#,
-        r#"{"attach_timeout_ms":-1}"#,
-        r#"{"attach_timeout_ms":1.5}"#,
-        r#"{"attach_timeout_ms":99999999999999}"#,
-        r#"{"attach_timeout_ms":01}"#,
-        r#"{"include_metadata":"yes"}"#,
-        r#"{"transport_mode":1} trailing"#,
-        r#"{"codecs":[1,]}"#,
-        r#"{"codecs":[1"#,
-    ] {
-        let c = CString::new(bad).unwrap();
-        assert!(
-            unsafe { qa_signal_new_json(c.as_ptr()) }.is_null(),
-            "expected rejection for {bad}"
         );
     }
 }
@@ -352,11 +309,10 @@ fn attached_event_media_route_and_zero_copy_datagram() {
     assert_eq!(unsafe { qa_signal_active_transport(h) }, 1);
 
     // Snapshot preserves joined_at_offset_seconds and encodes non-UTF8 custom as base64.
-    let need = unsafe { qa_signal_snapshot_json(h, ptr::null_mut(), 0) };
-    let mut sbuf = vec![0i8; need + 1];
-    let got = unsafe { qa_signal_snapshot_json(h, sbuf.as_mut_ptr(), sbuf.len()) };
-    assert_eq!(got, need);
-    let snap = unsafe { CStr::from_ptr(sbuf.as_ptr()) }.to_str().unwrap();
+    let snap = events
+        .iter()
+        .find(|e| e.contains("\"type\":\"state_snapshot\""))
+        .unwrap();
     assert!(snap.contains("\"joined_at_offset_seconds\":12"), "{snap}");
     assert!(snap.contains("\"custom_b64\":\"/wD+\""), "{snap}");
 
@@ -707,9 +663,10 @@ fn regression_fixes_via_shared_engine() {
     let (h, link_id) = new_and_join_quic("sfu.example.com:4433", b"jwt-1", 0);
     feed_event_chunked(h, link_id, &make_audio_snapshot(1, 4, 0x2001, 0), 32, 10);
     feed_event_chunked(h, link_id, &make_attached("s1", 1, 4, 0x2001, 0), 32, 11);
-    let (mut ep, mut ver) = (0u32, 0u32);
-    unsafe { qa_signal_cursor(h, &mut ep, &mut ver) };
-    assert_eq!((ep, ver), (1, 4));
+    assert!(drain_events(h)
+        .iter()
+        .any(|e| e.contains("\"type\":\"state_snapshot\"")
+            && e.contains("\"epoch\":1,\"version\":4")));
     unsafe { qa_signal_free(h) };
 
     // 2. Source Close(REPLACED) during handover keeps candidate alive and attaches cleanly.
@@ -745,7 +702,7 @@ fn regression_fixes_via_shared_engine() {
     let (h, link_id) = new_and_join_quic("sfu.example.com:4433", b"jwt-1", 0);
     feed_event_chunked(h, link_id, &make_attached("s1", 1, 0, 0, 0), 32, 10);
     let _ = drain_cmds(h);
-    unsafe { qa_signal_on_link_closed(h, link_id, 20) };
+    unsafe { qa_signal_on_link_failed(h, link_id, CloseCode::Unavailable.to_u32(), 20) };
     let mut cmds = drain_cmds(h);
     if !cmds.iter().any(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL) {
         unsafe { qa_signal_tick(h, 100) };
@@ -816,7 +773,7 @@ fn regression_fixes_via_shared_engine() {
 }
 
 #[test]
-fn media_framing_strict_pt_red_rtcp_qst1() {
+fn media_framing_rejects_bad_rtp_and_rtcp() {
     let mut out = [0u8; 64];
     // Reject PT > 127.
     assert_eq!(
@@ -835,70 +792,6 @@ fn media_framing_strict_pt_red_rtcp_qst1() {
         },
         0
     );
-    assert_eq!(
-        unsafe {
-            qa_signal_pack_red(
-                128,
-                1,
-                0,
-                1,
-                111,
-                false,
-                b"a".as_ptr(),
-                1,
-                111,
-                960,
-                b"b".as_ptr(),
-                1,
-                out.as_mut_ptr(),
-                out.len(),
-            )
-        },
-        0
-    );
-    assert_eq!(
-        unsafe {
-            qa_signal_pack_red(
-                63,
-                1,
-                0,
-                1,
-                128,
-                false,
-                b"a".as_ptr(),
-                1,
-                111,
-                960,
-                b"b".as_ptr(),
-                1,
-                out.as_mut_ptr(),
-                out.len(),
-            )
-        },
-        0
-    );
-
-    // Symmetrical unpack_red rejects empty primary.
-    let empty_primary = [0x80u8, 63, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 111];
-    let (mut ppt, mut poff, mut plen, mut rpt, mut rtsoff, mut roff, mut rlen) =
-        (0, 0, 0, 0, 0, 0, 0);
-    assert_eq!(
-        unsafe {
-            qa_signal_unpack_red(
-                empty_primary.as_ptr(),
-                empty_primary.len(),
-                &mut ppt,
-                &mut poff,
-                &mut plen,
-                &mut rpt,
-                &mut rtsoff,
-                &mut roff,
-                &mut rlen,
-            )
-        },
-        0
-    );
-
     // Valid RTCP SR passes; invalid PT fails.
     let mut sr = [0u8; 28];
     sr[0] = 0x80;
@@ -907,58 +800,6 @@ fn media_framing_strict_pt_red_rtcp_qst1() {
     assert!(unsafe { qa_signal_validate_rtcp(sr.as_ptr(), sr.len()) });
     sr[1] = 96; // RTP PT, not RTCP
     assert!(!unsafe { qa_signal_validate_rtcp(sr.as_ptr(), sr.len()) });
-
-    // QST1 round-trip.
-    let tr = [QASignalTrackRxStats {
-        track_id: 7,
-        source_epoch: 2,
-        played_ms: 400,
-        concealed_ms: 20,
-        underruns: 1,
-        buffer_ms: 40,
-        packets_lost: 2,
-        packets_recovered: 1,
-    }];
-    let health = QASignalAudioHealthStats {
-        max_glitch_ms: 15,
-        uplink_drops: 0,
-    };
-    let mut qbuf = [0u8; 128];
-    let n = unsafe {
-        qa_signal_encode_qst1(
-            9,
-            true,
-            tr.as_ptr(),
-            1,
-            &health,
-            qbuf.as_mut_ptr(),
-            qbuf.len(),
-        )
-    };
-    assert!(n > 0);
-    let mut seq = 0u64;
-    let mut fin = false;
-    let mut out_tr = [QASignalTrackRxStats::default(); 2];
-    let mut cnt = 0usize;
-    let mut out_h = QASignalAudioHealthStats::default();
-    assert!(unsafe {
-        qa_signal_decode_qst1(
-            qbuf.as_ptr(),
-            n,
-            &mut seq,
-            &mut fin,
-            out_tr.as_mut_ptr(),
-            2,
-            &mut cnt,
-            &mut out_h,
-        )
-    });
-    assert_eq!(seq, 9);
-    assert!(fin);
-    assert_eq!(cnt, 1);
-    assert_eq!(out_tr[0].packets_recovered, 1);
-    assert_eq!(out_h.max_glitch_ms, 15);
-    assert_eq!((FLOW_RTCP, FLOW_STATS), (1, 2));
 }
 
 #[test]
@@ -1054,8 +895,6 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
     assert_eq!(unsafe { qa_signal_active_link_id(h) }, primary_id);
 
     // 3. Uninitialized C out-params work cleanly without forming &mut over uninit memory.
-    let mut uninit_dl = MaybeUninit::<u64>::uninit();
-    let _ = unsafe { qa_signal_next_deadline_ms(h, uninit_dl.as_mut_ptr()) };
     let mut uninit_route = MaybeUninit::<QASignalTrackRoute>::uninit();
     let _ = unsafe { qa_signal_resolve_ssrc(h, 0x4001, uninit_route.as_mut_ptr()) };
     let mut uninit_mroute = MaybeUninit::<QASignalTrackRoute>::uninit();
@@ -1436,221 +1275,87 @@ fn custom_event_reliable_and_unreliable_all_transports() {
     }
 }
 
-#[test]
-fn strict_json_parser_adversarial_stress() {
-    let assert_reject = |s: &str| {
-        let c = CString::new(s).unwrap();
-        assert!(
-            unsafe { qa_signal_new_json(c.as_ptr()) }.is_null(),
-            "expected rejection for len={} sample={:?}",
-            s.len(),
-            &s[..s.len().min(80)]
-        );
-    };
-    let assert_accept = |s: &str| {
-        let c = CString::new(s).unwrap();
-        let h = unsafe { qa_signal_new_json(c.as_ptr()) };
-        assert!(!h.is_null(), "expected accept for {s:?}");
-        unsafe { qa_signal_free(h) };
-    };
-
-    // Valid boundaries: empty object, u32::MAX, unicode-escaped valid key, trailing ws.
-    assert_accept("{}");
-    assert_accept("  \t\r\n { \n } \t ");
-    assert_accept(r#"{"attach_timeout_ms":4294967295,"max_retries":0,"codecs":[0,1,4294967295]}"#);
-    assert_accept(r#"{"\u00652ee":false}"#);
-
-    // 1. Deep nesting (must reject in O(1) stack without overflow).
-    let deep_obj = format!("{}{}", "{".repeat(1024), "}".repeat(1024));
-    let deep_arr_val = format!("{{\"codecs\":{}{}}}", "[".repeat(1024), "]".repeat(1024));
-    let deep_bool_obj = r#"{"include_metadata":{"a":{"b":true}}}"#;
-    assert_reject(&deep_obj);
-    assert_reject(&deep_arr_val);
-    assert_reject(deep_bool_obj);
-
-    // 2. Duplicate keys (literal and Unicode-escaped alias).
-    assert_reject(r#"{"e2ee":false,"\u00652ee":false}"#);
-    assert_reject(r#"{"include_metadata":true,"max_retries":1,"include_metadata":false}"#);
-    assert_reject(r#"{"codecs":[1],"\u0063odecs":[2]}"#);
-
-    // 3. Escaped & unescaped control chars.
-    for ctrl in 0x01u8..=0x1fu8 {
-        let mut s = String::from("{\"a");
-        s.push(ctrl as char);
-        s.push_str("\":1}");
-        assert_reject(&s);
-    }
-    assert_reject(r#"{"bad\xescape":1}"#);
-    assert_reject(r#"{"bad\q":1}"#);
-    assert_reject(r#"{"unterminated"#);
-    // Valid escapes in unknown key still cleanly reject as unknown field.
-    assert_reject(r#"{"a\"b\\c\/d\be\ff\ng\rh\ti":1}"#);
-    assert_reject(r#"{"\u0000":1}"#);
-
-    // 4. Surrogate pairs (valid pair, unpaired high, high+non-low, unpaired low, bad hex).
-    assert_reject(r#"{"\uD83D\uDE00":1}"#);
-    assert_reject(r#"{"\uD800":1}"#);
-    assert_reject(r#"{"\uD800\u0041":1}"#);
-    assert_reject(r#"{"\uD800\n":1}"#);
-    assert_reject(r#"{"\uD800\uDC":1}"#);
-    assert_reject(r#"{"\uDC00":1}"#);
-    assert_reject(r#"{"\uDFFF":1}"#);
-    assert_reject(r#"{"\u123g":1}"#);
-    assert_reject(r#"{"\u12":1}"#);
-
-    // 5. Integer overflows & invalid number grammar (u32::MAX + 1, u64::MAX, huge digits).
-    assert_reject(r#"{"attach_timeout_ms":4294967296}"#);
-    assert_reject(r#"{"attach_timeout_ms":18446744073709551615}"#);
-    assert_reject(&format!("{{\"attach_timeout_ms\":{}}}", "9".repeat(1000)));
-    assert_reject(r#"{"attach_timeout_ms":-0}"#);
-    assert_reject(r#"{"attach_timeout_ms":+1}"#);
-    assert_reject(r#"{"attach_timeout_ms":00}"#);
-    assert_reject(r#"{"attach_timeout_ms":01}"#);
-    assert_reject(r#"{"attach_timeout_ms":0.0}"#);
-    assert_reject(r#"{"attach_timeout_ms":0e1}"#);
-    assert_reject(r#"{"attach_timeout_ms":1e2}"#);
-    assert_reject(r#"{"attach_timeout_ms":1E2}"#);
-    assert_reject(r#"{"codecs":[4294967296]}"#);
-    assert_reject(r#"{"include_metadata":truefalse}"#);
-
-    // 6. Trailing garbage.
-    for tail in [",", "{}", "[]", "null", "0", "true", "\x01"] {
-        assert_reject(&format!("{{}}{tail}"));
-    }
-
-    // 7. Oversized strings and codecs array.
-    let big_key = format!("{{\"{}\":1}}", "k".repeat(100_000));
-    let big_key_escaped = format!("{{\"{}\":1}}", "\\u0061".repeat(20_000));
-    assert_reject(&big_key);
-    assert_reject(&big_key_escaped);
-    let mut too_many_codecs = String::from("{\"codecs\":[");
-    for i in 0..33 {
-        if i > 0 {
-            too_many_codecs.push(',');
-        }
-        too_many_codecs.push('1');
-    }
-    too_many_codecs.push_str("]}");
-    assert_reject(&too_many_codecs);
-
-    // 8. Seeded xorshift mutation stress over valid JSON config.
-    let seed = br#"{"transport_mode":1,"include_metadata":true,"e2ee":false,"codecs":[1,2]}"#;
-    let mut state: u64 = 0xfeed_face_cafe_f00d;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
-    let mut buf = Vec::with_capacity(seed.len() + 16);
-    for _ in 0..2000usize {
-        buf.clear();
-        buf.extend_from_slice(seed);
-        let flips = (next() as usize % 4) + 1;
-        for _ in 0..flips {
-            let idx = next() as usize % buf.len();
-            // Keep bytes valid ASCII non-NUL so CString is valid.
-            buf[idx] = 0x01 + (next() as u8 % 0x7e);
-        }
-        if next() & 3 == 0 {
-            let cut = next() as usize % buf.len();
-            buf.truncate(cut);
-        }
-        if let Ok(cs) = CString::new(buf.as_slice()) {
-            let h = unsafe { qa_signal_new_json(cs.as_ptr()) };
-            if !h.is_null() {
-                unsafe { qa_signal_free(h) };
-            }
-        }
-    }
+fn dialed(h: *mut QASignal) -> Vec<u32> {
+    drain_cmds(h)
+        .iter()
+        .filter(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL)
+        .map(|(c, _)| c.link_id)
+        .collect()
 }
 
 #[test]
-fn snapshot_json_cache_invalidates_on_equal_version_replacement_without_events() {
-    let mut cfg = default_cfg(1);
-    cfg.wants_state_snapshots = false;
-    cfg.wants_state_deltas = false;
-    let h = unsafe { qa_signal_new(&cfg) };
-    assert!(!h.is_null());
-    let u = CString::new("sfu.example.com:4433").unwrap();
-    let cid = CString::new("default:r5").unwrap();
-    assert_eq!(
-        unsafe {
-            qa_signal_join(
-                h,
-                u.as_ptr(),
-                cid.as_ptr(),
-                b"tok".as_ptr(),
-                3,
-                ptr::null(),
-                0,
-            )
-        },
-        0
-    );
-    let link_id = drain_cmds(h)
-        .into_iter()
-        .find(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL)
-        .unwrap()
-        .0
-        .link_id;
-    unsafe { qa_signal_on_link_connected(h, link_id, 5) };
+fn network_path_and_viability_reach_the_engine() {
+    let wifi = CString::new("en0").unwrap();
+    let cell = CString::new("pdp_ip0").unwrap();
+    let addrs = CString::new("10.0.0.2,10.0.0.3").unwrap();
+    let fewer = CString::new("10.0.0.3").unwrap();
+    let bad_utf8 = CString::new(vec![0xff, 0xfe]).unwrap();
+    let null = ptr::null();
+    let attached = make_attached("s1", 1, 0, 0, 0);
+
+    // Null handles and arguments are ignored.
+    unsafe {
+        qa_signal_network_path(ptr::null_mut(), true, wifi.as_ptr(), null, 0);
+        qa_signal_on_link_viability(ptr::null_mut(), 1, false, 0);
+    }
+
+    // The path is the baseline, so reporting it changes nothing; losing an address does.
+    let (h, link) = new_and_join_quic("sfu.example.com:4433", b"jwt", 0);
+    feed_event_chunked(h, link, &attached, 32, 10);
     let _ = drain_cmds(h);
-    feed_event_chunked(
-        h,
-        link_id,
-        &make_attached("sess-r5", 1, 1, 0x1111, 0x1112),
-        128,
-        10,
-    );
-    feed_event_chunked(
-        h,
-        link_id,
-        &SfuEvent::CallState(CallState {
-            epoch: 1,
-            version: 5,
-            is_snapshot: true,
-            participants: vec![Participant {
-                participant_id: 2,
-                user_id: "alice".into(),
-                session_id: "sess-alice".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }),
-        128,
-        15,
-    );
+    unsafe {
+        qa_signal_network_path(h, true, wifi.as_ptr(), addrs.as_ptr(), 1_000);
+        qa_signal_network_path(h, true, wifi.as_ptr(), addrs.as_ptr(), 1_001);
+    }
+    assert!(dialed(h).is_empty());
+    unsafe { qa_signal_network_path(h, true, wifi.as_ptr(), fewer.as_ptr(), 1_002) };
+    assert_eq!(dialed(h).len(), 1);
+    assert_eq!(unsafe { qa_signal_state(h) }, 3, "handover");
+    // Invalid text reads as unknown, never as undefined behavior.
+    unsafe {
+        qa_signal_network_path(h, true, bad_utf8.as_ptr(), bad_utf8.as_ptr(), 1_003);
+        qa_signal_network_path(h, false, null, null, 1_004);
+        qa_signal_free(h);
+    }
 
-    let mut buf = vec![0i8; 4096];
-    let n1 = unsafe { qa_signal_snapshot_json(h, buf.as_mut_ptr(), buf.len()) };
-    assert!(n1 > 0 && n1 < buf.len());
-    let s1 = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
-    assert!(s1.contains("alice"), "expected alice in {s1}");
+    // An unviable, silent link is dropped after the grace period. Unknown links are ignored.
+    let (h, link) = new_and_join_quic("sfu.example.com:4433", b"jwt", 0);
+    feed_event_chunked(h, link, &attached, 32, 10);
+    let _ = drain_cmds(h);
+    unsafe {
+        qa_signal_on_link_viability(h, 9_999, false, 10_000);
+        qa_signal_tick(h, 20_000);
+    }
+    assert_eq!(unsafe { qa_signal_state(h) }, 2, "attached");
+    unsafe {
+        qa_signal_on_link_viability(h, link, false, 20_000);
+        qa_signal_tick(h, 24_999);
+    }
+    assert_eq!(unsafe { qa_signal_state(h) }, 2, "attached");
+    unsafe { qa_signal_tick(h, 25_000) };
+    assert_eq!(unsafe { qa_signal_state(h) }, 4, "reconnecting");
+    unsafe { qa_signal_free(h) };
 
-    // Replace with equal (epoch=1, version=5) snapshot carrying bob instead.
-    feed_event_chunked(
-        h,
-        link_id,
-        &SfuEvent::CallState(CallState {
-            epoch: 1,
-            version: 5,
-            is_snapshot: true,
-            participants: vec![Participant {
-                participant_id: 3,
-                user_id: "bob".into(),
-                session_id: "sess-bob".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }),
-        128,
-        20,
-    );
-    let n2 = unsafe { qa_signal_snapshot_json(h, buf.as_mut_ptr(), buf.len()) };
-    assert!(n2 > 0 && n2 < buf.len());
-    let s2 = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
-    assert!(s2.contains("bob"), "expected bob in {s2}");
-    assert!(!s2.contains("alice"), "stale alice remained in {s2}");
+    // A path reported before the join is its baseline.
+    let cfg = default_cfg(1); // QUIC
+    let h = unsafe { qa_signal_new(&cfg) };
+    let url = CString::new("sfu.example.com:4433").unwrap();
+    let cid = CString::new("default:1").unwrap();
+    unsafe {
+        qa_signal_network_path(h, true, wifi.as_ptr(), null, 0);
+        qa_signal_on_link_viability(h, 1, false, 0);
+        assert_eq!(
+            qa_signal_join(h, url.as_ptr(), cid.as_ptr(), b"jwt".as_ptr(), 3, null, 0),
+            0
+        );
+    }
+    assert_eq!(dialed(h).len(), 1);
+    unsafe {
+        qa_signal_network_path(h, true, wifi.as_ptr(), null, 500);
+        qa_signal_tick(h, 500);
+    }
+    assert!(dialed(h).is_empty(), "same network as before the join");
+    unsafe { qa_signal_network_path(h, true, cell.as_ptr(), null, 501) };
+    assert_eq!(dialed(h).len(), 1);
     unsafe { qa_signal_free(h) };
 }
