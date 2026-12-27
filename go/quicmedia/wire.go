@@ -454,6 +454,7 @@ const rtxHistorySize = 64
 
 type rtxEntry struct {
 	occupied bool
+	nacked   bool
 	seq      uint16
 	ts       uint32
 	marker   bool
@@ -474,10 +475,22 @@ func (h *RTXHistory) Store(seq uint16, ts uint32, marker bool, payload []byte) {
 	}
 	e := &h.slots[seq&(rtxHistorySize-1)]
 	e.occupied = true
+	e.nacked = false
 	e.seq = seq
 	e.ts = ts
 	e.marker = marker
 	e.length = copy(e.payload[:], payload)
+}
+
+// MarkNACKed marks a retained sequence as NACKed, returning true only the first
+// time it is reported so repeated or multi-subscriber NACKs do not inflate RED.
+func (h *RTXHistory) MarkNACKed(seq uint16) bool {
+	e := &h.slots[seq&(rtxHistorySize-1)]
+	if e.occupied && e.seq == seq && !e.nacked {
+		e.nacked = true
+		return true
+	}
+	return false
 }
 
 // Lookup returns the cached primary payload for seq, or ok=false if absent or overwritten.
@@ -493,6 +506,7 @@ func (h *RTXHistory) Lookup(seq uint16) (ts uint32, marker bool, payload []byte,
 func (h *RTXHistory) Reset() {
 	for i := range h.slots {
 		h.slots[i].occupied = false
+		h.slots[i].nacked = false
 	}
 }
 

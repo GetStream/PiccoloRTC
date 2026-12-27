@@ -592,6 +592,7 @@ struct ClientInner {
     store: RwLock<CallStateStore>,
     mu: Mutex<MutableState>,
     closed_once: AtomicBool,
+    reconnect_wake: tokio::sync::Notify,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -2152,6 +2153,7 @@ impl Client {
                 closed_queued: false,
             }),
             closed_once: AtomicBool::new(false),
+            reconnect_wake: tokio::sync::Notify::new(),
             shutdown_tx,
             shutdown_rx,
         });
@@ -2456,6 +2458,7 @@ impl Client {
     /// [`ClientState::Attached`] (instant Wi-Fi <-> 5G roaming). Safe to call
     /// from native threads outside Tokio. Never supersedes an in-flight migration.
     pub fn network_changed(&self) {
+        self.inner.reconnect_wake.notify_one();
         self.inner.start_migrate(
             None,
             Migrate {

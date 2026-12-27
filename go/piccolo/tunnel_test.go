@@ -372,14 +372,14 @@ func TestMediaTunnelStrictSignalingPriorityAndBoundedDrop(t *testing.T) {
 	require.True(t, mc.SendRTP(rtp))
 	<-inner.writeStarted
 
-	// Fill media queue completely (cap 64) and verify excess packets are dropped without blocking.
+	// Fill media queue beyond cap 64: fresh RTP evicts oldest queued RTP without blocking.
 	queued := 0
 	for range 100 {
 		if mc.SendRTP(rtp) {
 			queued++
 		}
 	}
-	require.Equal(t, tunnelMediaQueueCap, queued)
+	require.Equal(t, 100, queued)
 
 	// Start signaling WriteFrame while media queue is saturated.
 	sigFrame := []byte{0x0a, 0x01, 0x02} // proto3 field 1 bytes
@@ -397,7 +397,7 @@ func TestMediaTunnelStrictSignalingPriorityAndBoundedDrop(t *testing.T) {
 	require.Eventually(t, func() bool {
 		inner.mu.Lock()
 		defer inner.mu.Unlock()
-		return len(inner.written) == 1+queued+1
+		return len(inner.written) == 1+tunnelMediaQueueCap+1
 	}, 2*time.Second, 10*time.Millisecond)
 
 	inner.mu.Lock()

@@ -19,24 +19,30 @@ func TestAdaptiveREDTransitionsAndDecay(t *testing.T) {
 	require.Equal(t, uint8(1), ar.Depth(6_999))
 	require.Equal(t, uint8(0), ar.Depth(7_000))
 
-	// Two single NACKs within 1 s -> 2, decays 2 -> 1 -> 0.
+	// Two single NACKs within 1 s -> 2; burst tiers expire independently (4 s vs 6 s).
 	ar.OnNACK(1, 10_000)
 	require.Equal(t, uint8(1), ar.Depth(10_000))
 	ar.OnNACK(1, 10_400)
 	require.Equal(t, uint8(2), ar.Depth(10_400))
-	require.Equal(t, uint8(2), ar.Depth(16_399))
-	require.Equal(t, uint8(1), ar.Depth(16_400))
-	require.Equal(t, uint8(1), ar.Depth(22_399))
-	require.Equal(t, uint8(0), ar.Depth(22_400))
+	require.Equal(t, uint8(2), ar.Depth(14_399))
+	require.Equal(t, uint8(1), ar.Depth(14_400))
+	require.Equal(t, uint8(1), ar.Depth(16_399))
+	require.Equal(t, uint8(0), ar.Depth(16_400))
 
-	// Burst NACK (2) -> 2, (>= 3) -> 3, decays 3 -> 2 -> 1 -> 0; backwards clock safe.
-	ar.OnNACK(2, 30_000)
-	require.Equal(t, uint8(2), ar.Depth(30_000))
-	ar.OnNACK(3, 30_200)
-	require.Equal(t, uint8(3), ar.Depth(29_000))
-	require.Equal(t, uint8(2), ar.Depth(36_200))
-	require.Equal(t, uint8(1), ar.Depth(42_200))
-	require.Equal(t, uint8(0), ar.Depth(48_200))
+	// Burst NACK (3) -> 3; later single NACK only refreshes tier 1 and must not pin tier 3.
+	ar.OnNACK(3, 30_000)
+	require.Equal(t, uint8(3), ar.Depth(30_000))
+	ar.OnNACK(1, 33_000)
+	require.Equal(t, uint8(3), ar.Depth(33_999))
+	require.Equal(t, uint8(1), ar.Depth(34_000))
+	require.Equal(t, uint8(1), ar.Depth(38_999))
+	require.Equal(t, uint8(0), ar.Depth(39_000))
+
+	// Backwards clock safe + long jump collapses to 0.
+	ar.OnNACK(3, 40_000)
+	require.Equal(t, uint8(3), ar.Depth(39_000))
+	require.Equal(t, uint8(1), ar.Depth(44_000))
+	require.Equal(t, uint8(0), ar.Depth(46_000))
 	ar.OnNACK(3, 50_000)
 	require.Equal(t, uint8(0), ar.Depth(80_000))
 
@@ -51,4 +57,17 @@ func TestAdaptiveREDTransitionsAndDecay(t *testing.T) {
 	require.Equal(t, uint8(0), ar.Depth(91_000))
 	ar.OnUplinkDrop(95_000)
 	require.Equal(t, uint8(1), ar.Depth(95_000))
+}
+
+func TestRTXHistoryMarkNACKed(t *testing.T) {
+	var h RTXHistory
+	h.Store(10, 9600, false, []byte("pkt"))
+	require.True(t, h.MarkNACKed(10))
+	require.False(t, h.MarkNACKed(10))
+	require.False(t, h.MarkNACKed(11))
+	h.Store(74, 71040, false, []byte("new"))
+	require.True(t, h.MarkNACKed(74))
+	require.False(t, h.MarkNACKed(10))
+	h.Reset()
+	require.False(t, h.MarkNACKed(74))
 }

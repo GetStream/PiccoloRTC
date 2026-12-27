@@ -30,27 +30,23 @@ async function waitForFile(p, timeoutMs = 30_000) {
   throw new Error(`timed out waiting for ${p}`);
 }
 
-function writeWavMonoI16(path, sampleRate, samples) {
-  const dataBytes = samples.length * 2;
-  const buf = Buffer.alloc(44 + dataBytes);
-  buf.write("RIFF", 0);
-  buf.writeUInt32LE(36 + dataBytes, 4);
-  buf.write("WAVE", 8);
-  buf.write("fmt ", 12);
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(1, 22);
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);
-  buf.writeUInt16LE(16, 34);
-  buf.write("data", 36);
-  buf.writeUInt32LE(dataBytes, 40);
-  for (let i = 0; i < samples.length; i++) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    buf.writeInt16LE(Math.round(s * 32767), 44 + i * 2);
-  }
-  fs.writeFileSync(path, buf);
+function writeWavMonoI16Bytes(path, sampleRate, pcmBytes) {
+  const dataBytes = pcmBytes.length;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + dataBytes, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(dataBytes, 40);
+  fs.writeFileSync(path, Buffer.concat([header, pcmBytes]));
 }
 
 async function postJson(url, body) {
@@ -58,6 +54,7 @@ async function postJson(url, body) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(1000),
   });
   if (!res.ok) throw new Error(`POST ${url} -> ${res.status}`);
 }
@@ -65,11 +62,58 @@ async function postJson(url, body) {
 async function pollJson(url, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const res = await fetch(url);
-    if (res.status === 200) return res.json();
-    await sleep(50);
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
+      if (res.status === 200) return res.json();
+    } catch {
+      // Retry transient fetch error until deadline.
+    }
+    await sleep(5);
   }
   throw new Error(`timed out polling ${url}`);
+}
+
+function startCandidatePump(page, signalUrl, sendPath, recvPath, state) {
+  let stop = false;
+  let since = 0;
+  const pump = (async () => {
+    while (!stop) {
+      try {
+        const res = await fetch(`${signalUrl}${recvPath}?since=${since}`, { signal: AbortSignal.timeout(1000) });
+        if (res.status === 200) {
+          const data = await res.json();
+          const cands = data.candidates || [];
+          if (cands.length > 0) {
+            since = data.next ?? since + cands.length;
+            await page.evaluate(async (items) => {
+              const { pc, pendingRemote } = window.__bench;
+              for (const cand of items) {
+                if (pc.remoteDescription) {
+                  try {
+                    await pc.addIceCandidate(cand);
+                  } catch {
+                    // Ignore stale candidate from previous ICE generation.
+                  }
+                } else {
+                  pendingRemote.push(cand);
+                }
+              }
+            }, cands);
+          }
+        }
+      } catch {
+        // Ignore transient poll errors while ICE transitions.
+      }
+      await sleep(10);
+    }
+  })();
+  state.sendCandidate = (cand) => {
+    postJson(`${signalUrl}${sendPath}`, cand).catch(() => {});
+  };
+  return () => {
+    stop = true;
+    return pump.catch(() => {});
+  };
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -102,6 +146,11 @@ const browser = await chromium.launch({
 try {
   const context = await browser.newContext();
   const page = await context.newPage();
+  const bridge = {};
+  await page.exposeFunction("__benchEmitCand", (cand) => {
+    if (bridge.sendCandidate) bridge.sendCandidate(cand);
+  });
+
   // Serve over http://127.0.0.1 so AudioWorklet has a secure context.
   await page.route("http://127.0.0.1/", (route) =>
     route.fulfill({
@@ -111,8 +160,6 @@ try {
   );
   await page.goto("http://127.0.0.1/");
 
-  // Match Piccolo's Opus parameters (48 kHz mono, 32 kbps, in-band FEC, DTX)
-  // while keeping Chrome's native audio/red, NACK, and RTX negotiation intact.
   const helperScript = `
     function mungeOpusFmtp(sdp) {
       const lines = sdp.split(/\\r?\\n/);
@@ -153,30 +200,63 @@ try {
       return out.join("\\r\\n");
     }
 
-    function summarizeSdp(sdp) {
-      if (!sdp) return { red: false, opusFmtp: "" };
-      const lines = sdp.split(/\\r?\\n/);
-      const hasRed = lines.some((l) => /^a=rtpmap:\\d+ red\\/48000\\/2/i.test(l));
-      let opusPt = null;
-      for (const l of lines) {
-        const m = l.match(/^a=rtpmap:(\\d+) opus\\/48000\\/2/i);
-        if (m) { opusPt = m[1]; break; }
-      }
-      const fmtp = opusPt ? (lines.find((l) => l.startsWith("a=fmtp:" + opusPt + " ")) || "") : "";
-      return { red: hasRed, opusPt, opusFmtp: fmtp };
+    function preferAudioRed(transceiver) {
+      if (!transceiver || typeof transceiver.setCodecPreferences !== "function") return null;
+      const caps = RTCRtpSender.getCapabilities && RTCRtpSender.getCapabilities("audio");
+      if (!caps || !caps.codecs || caps.codecs.length === 0) return null;
+      const red = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "audio/red");
+      const opus = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "audio/opus");
+      const rest = caps.codecs.filter((c) => {
+        const m = c.mimeType.toLowerCase();
+        return m !== "audio/red" && m !== "audio/opus";
+      });
+      if (red.length === 0 || opus.length === 0) return { applied: false, codecs: caps.codecs };
+      const ordered = [...red, ...opus, ...rest];
+      transceiver.setCodecPreferences(ordered);
+      return { applied: true, redFirst: ordered[0].mimeType.toLowerCase() === "audio/red", codecs: ordered };
     }
 
-    function waitIceComplete(pc, timeoutMs = 6000) {
-      if (pc.iceGatheringState === "complete") return Promise.resolve();
-      return new Promise((resolve) => {
-        const timer = setTimeout(resolve, timeoutMs);
-        pc.addEventListener("icegatheringstatechange", () => {
-          if (pc.iceGatheringState === "complete") {
-            clearTimeout(timer);
-            resolve();
-          }
-        });
-      });
+    function summarizeSdp(sdp) {
+      if (!sdp) {
+        return { red: false, redFirst: false, opusPt: null, redPt: null, opusFmtp: "", hasAudioRtx: false, hasAudioNackFb: false };
+      }
+      const lines = sdp.split(/\\r?\\n/);
+      const mLine = lines.find((l) => l.startsWith("m=audio ")) || "";
+      const mPts = mLine.trim().split(/\\s+/).slice(3);
+      let redPt = null;
+      let opusPt = null;
+      let hasAudioRtx = false;
+      for (const l of lines) {
+        const rm = l.match(/^a=rtpmap:(\\d+) red\\/48000\\/2/i);
+        if (rm && !redPt) redPt = rm[1];
+        const om = l.match(/^a=rtpmap:(\\d+) opus\\/48000\\/2/i);
+        if (om && !opusPt) opusPt = om[1];
+        if (/^a=rtpmap:\\d+ rtx\\/48000/i.test(l)) hasAudioRtx = true;
+      }
+      const fmtp = opusPt ? (lines.find((l) => l.startsWith("a=fmtp:" + opusPt + " ")) || "") : "";
+      const hasAudioNackFb = lines.some((l) => /^a=rtcp-fb:(\\d+|\\*) nack(\\s|$)/i.test(l));
+      const redIdx = redPt ? mPts.indexOf(redPt) : -1;
+      const opusIdx = opusPt ? mPts.indexOf(opusPt) : -1;
+      return {
+        red: !!redPt,
+        redFirst: redIdx >= 0 && (opusIdx < 0 || redIdx < opusIdx),
+        redPt,
+        opusPt,
+        opusFmtp: fmtp,
+        hasAudioRtx,
+        hasAudioNackFb,
+      };
+    }
+
+    async function flushPendingCandidates(pc, pending) {
+      while (pending.length > 0) {
+        const cand = pending.shift();
+        try {
+          await pc.addIceCandidate(cand);
+        } catch {
+          // Ignore stale candidate from previous generation.
+        }
+      }
     }
 
     function waitConnected(pc, timeoutMs = 15000) {
@@ -202,18 +282,26 @@ try {
       const report = await pc.getStats();
       const inbound = [];
       const outbound = [];
+      const codecs = new Map();
       const candidates = new Map();
-      let selectedPair = null;
+      const pairs = new Map();
+      let selectedPairId = null;
       report.forEach((s) => {
-        if (s.type === "local-candidate" || s.type === "remote-candidate") candidates.set(s.id, s);
+        if (s.type === "codec") codecs.set(s.id, { mimeType: s.mimeType, payloadType: s.payloadType, sdpFmtpLine: s.sdpFmtpLine });
+        else if (s.type === "local-candidate" || s.type === "remote-candidate") candidates.set(s.id, s);
+        else if (s.type === "candidate-pair") pairs.set(s.id, s);
+        else if (s.type === "transport" && s.selectedCandidatePairId) selectedPairId = s.selectedCandidatePairId;
       });
       report.forEach((s) => {
         if (s.type === "inbound-rtp" && s.kind === "audio") {
           inbound.push({
+            codecId: s.codecId,
+            codec: codecs.get(s.codecId) || null,
             packetsReceived: s.packetsReceived,
             packetsLost: s.packetsLost,
             bytesReceived: s.bytesReceived,
             jitter: s.jitter,
+            nackCount: s.nackCount,
             concealedSamples: s.concealedSamples,
             silentConcealedSamples: s.silentConcealedSamples,
             concealmentEvents: s.concealmentEvents,
@@ -225,25 +313,41 @@ try {
           });
         } else if (s.type === "outbound-rtp" && s.kind === "audio") {
           outbound.push({
+            codecId: s.codecId,
+            codec: codecs.get(s.codecId) || null,
             packetsSent: s.packetsSent,
             bytesSent: s.bytesSent,
+            nackCount: s.nackCount,
+            retransmittedPacketsSent: s.retransmittedPacketsSent,
+            retransmittedBytesSent: s.retransmittedBytesSent,
             targetBitrate: s.targetBitrate,
           });
-        } else if (s.type === "candidate-pair" && (s.nominated || s.state === "succeeded") && s.bytesReceived > 0) {
-          const lc = candidates.get(s.localCandidateId) || {};
-          const rc = candidates.get(s.remoteCandidateId) || {};
-          selectedPair = {
-            currentRoundTripTime: s.currentRoundTripTime,
-            bytesSent: s.bytesSent,
-            bytesReceived: s.bytesReceived,
-            localCandidateType: lc.candidateType,
-            localProtocol: lc.protocol,
-            relayProtocol: lc.relayProtocol,
-            remoteCandidateType: rc.candidateType,
-            remoteProtocol: rc.protocol,
-          };
         }
       });
+      let p = selectedPairId ? pairs.get(selectedPairId) : null;
+      if (!p) {
+        pairs.forEach((candPair) => {
+          if (!p && candPair.nominated && candPair.state === "succeeded") p = candPair;
+        });
+      }
+      let selectedPair = null;
+      if (p) {
+        const lc = candidates.get(p.localCandidateId) || {};
+        const rc = candidates.get(p.remoteCandidateId) || {};
+        selectedPair = {
+          id: p.id,
+          currentRoundTripTime: p.currentRoundTripTime,
+          bytesSent: p.bytesSent,
+          bytesReceived: p.bytesReceived,
+          localCandidateType: lc.candidateType,
+          localProtocol: lc.protocol,
+          localAddress: lc.address,
+          relayProtocol: lc.relayProtocol,
+          remoteCandidateType: rc.candidateType,
+          remoteProtocol: rc.protocol,
+          remoteAddress: rc.address,
+        };
+      }
       return { inbound, outbound, selectedPair };
     }
   `;
@@ -252,6 +356,7 @@ try {
   if (role === "sender") {
     const inputWav = req(args, "input-wav");
     const wavB64 = fs.readFileSync(inputWav).toString("base64");
+    const stopCandPump = startCandidatePump(page, signalUrl, "/cand_s", "/cand_r", bridge);
 
     const initInfo = await page.evaluate(
       async ({ wavB64, iceServers }) => {
@@ -260,7 +365,6 @@ try {
         await ctx.resume();
         const audioBuf = await ctx.decodeAudioData(raw.buffer.slice(0));
         const dest = ctx.createMediaStreamDestination();
-        // Keep the track hot with silence while ICE/DTLS settles.
         const keepAlive = ctx.createConstantSource();
         const zeroGain = ctx.createGain();
         zeroGain.gain.value = 0;
@@ -268,20 +372,27 @@ try {
         keepAlive.start();
 
         const pc = new RTCPeerConnection({ iceServers });
+        const pendingRemote = [];
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate) window.__benchEmitCand(ev.candidate.toJSON());
+        };
         dest.stream.getAudioTracks().forEach((tr) => pc.addTrack(tr, dest.stream));
+        const audioTr = pc.getTransceivers().find((t) => t.sender?.track?.kind === "audio");
+        const codecPref = preferAudioRed(audioTr);
 
         const tJoin = performance.now();
         const offer = await pc.createOffer({ offerToReceiveAudio: false });
         offer.sdp = mungeOpusFmtp(offer.sdp);
         await pc.setLocalDescription(offer);
-        await waitIceComplete(pc);
 
-        window.__bench = { ctx, audioBuf, dest, pc, tJoin };
+        window.__bench = { ctx, audioBuf, dest, pc, tJoin, pendingRemote, audioTr };
         return {
           sdp: pc.localDescription.sdp,
           type: pc.localDescription.type,
           sampleRate: ctx.sampleRate,
           durationSec: audioBuf.duration,
+          codecPrefApplied: !!codecPref?.applied,
+          redFirstPref: !!codecPref?.redFirst,
         };
       },
       { wavB64, iceServers },
@@ -291,16 +402,16 @@ try {
     const answer = await pollJson(`${signalUrl}/answer`);
 
     const connInfo = await page.evaluate(async (answer) => {
-      const { pc, tJoin } = window.__bench;
+      const { pc, tJoin, pendingRemote } = window.__bench;
       answer.sdp = mungeOpusFmtp(answer.sdp);
       await pc.setRemoteDescription(answer);
+      await flushPendingCandidates(pc, pendingRemote);
       await waitConnected(pc);
       const joinMs = performance.now() - tJoin;
       const sdpInfo = summarizeSdp(pc.currentRemoteDescription?.sdp || "");
       return { joinMs, sdpInfo };
     }, answer);
 
-    // Let ICE/DTLS and BWE stabilize briefly before GO barrier.
     await sleep(250);
     fs.writeFileSync(readyFile, "ready\n");
     await waitForFile(goFile);
@@ -332,7 +443,7 @@ try {
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
       src.connect(dest);
-      const sendStartUnixMs = Date.now() + (performance.now() % 1);
+      const sendStartUnixMs = performance.timeOrigin + performance.now();
       src.start();
       const totalWaitMs = Math.ceil(audioBuf.duration * 1000) + 1500;
       window.__bench.sendEndAt = performance.now() + totalWaitMs;
@@ -343,36 +454,37 @@ try {
       return { sendStartUnixMs };
     });
 
-    // Poll for optional ICE restart re-offer during playback.
     let reofferHandled = false;
     while (true) {
       const remaining = await page.evaluate(() => Math.max(0, window.__bench.sendEndAt - performance.now()));
       if (remaining <= 0) break;
       if (!reofferHandled) {
         try {
-          const r = await fetch(`${signalUrl}/reoffer`);
+          const r = await fetch(`${signalUrl}/reoffer`, { signal: AbortSignal.timeout(1000) });
           if (r.status === 200) {
-            reofferHandled = true;
             const reoffer = await r.json();
             const reanswer = await page.evaluate(async (offer) => {
-              const { pc } = window.__bench;
+              const { pc, pendingRemote, audioTr } = window.__bench;
+              preferAudioRed(audioTr);
               offer.sdp = mungeOpusFmtp(offer.sdp);
               await pc.setRemoteDescription(offer);
+              await flushPendingCandidates(pc, pendingRemote);
               const ans = await pc.createAnswer();
               ans.sdp = mungeOpusFmtp(ans.sdp);
               await pc.setLocalDescription(ans);
-              await waitIceComplete(pc, 4000);
               return { sdp: pc.localDescription.sdp, type: pc.localDescription.type };
             }, reoffer);
             await postJson(`${signalUrl}/reanswer`, reanswer);
+            reofferHandled = true;
           }
         } catch {
-          // Ignore transient poll errors while waiting for playback completion.
+          // Retry on next loop iteration while playback continues.
         }
       }
-      await sleep(Math.min(150, remaining));
+      await sleep(Math.min(15, remaining));
     }
 
+    await stopCandPump();
     const senderDone = await page.evaluate(async () => {
       const { ctx, pc, lifecycle } = window.__bench;
       const stats = await collectStats(pc);
@@ -388,6 +500,8 @@ try {
       join_ms: connInfo.joinMs,
       send_start_unix_ms: runMeta.sendStartUnixMs,
       audio_ctx_sample_rate: initInfo.sampleRate,
+      codec_pref_applied: initInfo.codecPrefApplied,
+      red_first_pref: initInfo.redFirstPref,
       negotiated: connInfo.sdpInfo,
       stats: senderDone.stats,
       disconnect_count: senderDone.lc.disconnectCount,
@@ -399,6 +513,7 @@ try {
   } else if (role === "receiver") {
     const outputWav = req(args, "output-wav");
     const durationMs = Number(req(args, "duration-ms"));
+    const stopCandPump = startCandidatePump(page, signalUrl, "/cand_r", "/cand_s", bridge);
     const offer = await pollJson(`${signalUrl}/offer`);
 
     const ansInfo = await page.evaluate(
@@ -438,12 +553,15 @@ try {
         tap.port.onmessage = (e) => chunks.push(e.data);
 
         const pc = new RTCPeerConnection({ iceServers });
+        const pendingRemote = [];
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate) window.__benchEmitCand(ev.candidate.toJSON());
+        };
         const tJoin = performance.now();
         let trackReadyResolve;
         const trackReady = new Promise((r) => (trackReadyResolve = r));
         pc.ontrack = (ev) => {
           const stream = ev.streams[0] || new MediaStream([ev.track]);
-          // Chromium #933677: attach remote stream to an audio element so WebRTC pulls playout.
           const el = document.getElementById("sink");
           el.srcObject = stream;
           el.play().catch(() => {});
@@ -454,16 +572,20 @@ try {
 
         offer.sdp = mungeOpusFmtp(offer.sdp);
         await pc.setRemoteDescription(offer);
+        await flushPendingCandidates(pc, pendingRemote);
+        const audioTr = pc.getTransceivers().find((t) => t.receiver?.track?.kind === "audio");
+        const codecPref = preferAudioRed(audioTr);
         const answer = await pc.createAnswer();
         answer.sdp = mungeOpusFmtp(answer.sdp);
         await pc.setLocalDescription(answer);
-        await waitIceComplete(pc);
 
-        window.__bench = { ctx, pc, tap, chunks, tJoin, trackReady };
+        window.__bench = { ctx, pc, tap, chunks, tJoin, trackReady, pendingRemote, audioTr };
         return {
           sdp: pc.localDescription.sdp,
           type: pc.localDescription.type,
           sampleRate: ctx.sampleRate,
+          codecPrefApplied: !!codecPref?.applied,
+          redFirstPref: !!codecPref?.redFirst,
         };
       },
       { offer, iceServers },
@@ -508,7 +630,7 @@ try {
       pc.addEventListener("iceconnectionstatechange", recordState);
 
       const statsBefore = await collectStats(pc);
-      const recvStartUnixMs = Date.now() + (performance.now() % 1);
+      const recvStartUnixMs = performance.timeOrigin + performance.now();
       tap.port.postMessage("start");
       window.__bench.recvEndAt = performance.now() + durationMs;
       window.__bench.lifecycle = {
@@ -520,6 +642,7 @@ try {
     let netchangeTriggeredUnixMs = null;
     let iceRestartCount = 0;
     let iceRestartMs = null;
+    let iceRestartError = null;
     let netchangeDone = false;
     while (true) {
       const remaining = await page.evaluate(() => Math.max(0, window.__bench.recvEndAt - performance.now()));
@@ -529,32 +652,41 @@ try {
         netchangeTriggeredUnixMs = Date.now();
         const tRestart = Date.now();
         try {
+          const prevPairId = await page.evaluate(async () => (await collectStats(window.__bench.pc)).selectedPair?.id || null);
           const reoffer = await page.evaluate(async () => {
-            const { pc } = window.__bench;
+            const { pc, audioTr } = window.__bench;
+            preferAudioRed(audioTr);
             if (typeof pc.restartIce === "function") pc.restartIce();
             const offer = await pc.createOffer({ iceRestart: true });
             offer.sdp = mungeOpusFmtp(offer.sdp);
             await pc.setLocalDescription(offer);
-            await waitIceComplete(pc, 4000);
             return { sdp: pc.localDescription.sdp, type: pc.localDescription.type };
           });
           await postJson(`${signalUrl}/reoffer`, reoffer);
           const reanswer = await pollJson(`${signalUrl}/reanswer`, 8000);
-          await page.evaluate(async (ans) => {
-            const { pc } = window.__bench;
+          await page.evaluate(async ({ ans, prevPairId }) => {
+            const { pc, pendingRemote } = window.__bench;
             ans.sdp = mungeOpusFmtp(ans.sdp);
             await pc.setRemoteDescription(ans);
+            await flushPendingCandidates(pc, pendingRemote);
             await waitConnected(pc, 8000);
-          }, reanswer);
+            const deadline = performance.now() + 8000;
+            while (performance.now() < deadline) {
+              const st = await collectStats(pc);
+              if (st.selectedPair && (!prevPairId || st.selectedPair.id !== prevPairId)) break;
+              await new Promise((r) => setTimeout(r, 25));
+            }
+          }, { ans: reanswer, prevPairId });
           iceRestartCount++;
           iceRestartMs = Date.now() - tRestart;
-        } catch {
-          // Leave disconnect/reconnect counters and WAV gap to report failure honestly.
+        } catch (err) {
+          iceRestartError = String(err);
         }
       }
-      await sleep(Math.min(50, remaining));
+      await sleep(Math.min(10, remaining));
     }
 
+    await stopCandPump();
     const runResult = await page.evaluate(async () => {
       const { ctx, pc, tap, chunks, lifecycle } = window.__bench;
       tap.port.postMessage("stop");
@@ -571,7 +703,6 @@ try {
       }
       pc.close();
       await ctx.close();
-      // Encode as base64 int16 to cross page boundary cleanly & fast.
       const i16 = new Int16Array(merged.length);
       for (let i = 0; i < merged.length; i++) {
         i16[i] = Math.round(Math.max(-1, Math.min(1, merged[i])) * 32767);
@@ -591,11 +722,7 @@ try {
     });
 
     const pcmBytes = Buffer.from(runResult.pcmI16B64, "base64");
-    const samples = new Float32Array(pcmBytes.length / 2);
-    for (let i = 0; i < samples.length; i++) {
-      samples[i] = pcmBytes.readInt16LE(i * 2) / 32768.0;
-    }
-    writeWavMonoI16(outputWav, ansInfo.sampleRate, samples);
+    writeWavMonoI16Bytes(outputWav, ansInfo.sampleRate, pcmBytes);
 
     const meta = {
       role: "receiver",
@@ -603,14 +730,17 @@ try {
       join_ms: connInfo.joinMs,
       recv_start_unix_ms: recvInit.recvStartUnixMs,
       audio_ctx_sample_rate: ansInfo.sampleRate,
-      samples_written: samples.length,
+      samples_written: pcmBytes.length / 2,
+      codec_pref_applied: ansInfo.codecPrefApplied,
+      red_first_pref: ansInfo.redFirstPref,
       negotiated: connInfo.sdpInfo,
       stats_before: recvInit.statsBefore,
       stats_after: runResult.statsAfter,
       disconnect_count: runResult.lc.disconnectCount,
-      reconnect_count: runResult.lc.reconnectCount + (iceRestartCount > 0 && runResult.lc.reconnectCount === 0 ? iceRestartCount : 0),
+      reconnect_count: runResult.lc.reconnectCount,
       ice_restart_count: iceRestartCount,
       ice_restart_ms: iceRestartMs,
+      ice_restart_error: iceRestartError,
       netchange_triggered_unix_ms: netchangeTriggeredUnixMs,
       state_transitions: runResult.lc.stateTransitions,
       codec: `${connInfo.sdpInfo.opusFmtp}${connInfo.sdpInfo.red ? " + audio/red" : ""}`,

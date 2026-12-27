@@ -143,14 +143,17 @@ type Session struct {
 	nextReceiverID  uint32
 	lastQST1        *QST1Snapshot
 	resumeToken     []byte
+	resumeIssuedAt  time.Time
 	conn            *activeConn
 	drainingConn    *activeConn
 	drainingTimer   *time.Timer
 	detachedAt      time.Time
 	closed          bool
 
-	dedupMu     sync.Mutex
-	uplinkDedup map[uint32]*quicmedia.RTPSeqDedup
+	dedupMu      sync.Mutex
+	uplinkDedup  map[uint32]*quicmedia.RTPSeqDedup
+	rtxDedup     map[uint32]*quicmedia.RTPSeqDedup
+	nackCoalesce map[nackKey]time.Time
 
 	meterMu     sync.Mutex
 	opusDec     *gopus.Decoder
@@ -308,6 +311,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 		canPublishAudio: !slices.Contains(roles, "listener"), inbound: make(map[uint32]*piccolopb.InboundTrack), conn: ac,
 	}
 	sess.resumeToken = h.issueResumeToken(sid)
+	sess.resumeIssuedAt = time.Now()
 	h.sessions[sid] = sess
 	_, remoteMutes, ver := h.applyAttachUpdatesLocked(sess, att, true)
 	h.finishAttachLocked(node, ac, sess, att.Generation, remoteMutes, true, ver)
@@ -360,6 +364,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach,
 	sess.conn, sess.detachedAt = ac, time.Time{}
 	sess.nodeID, sess.transport, sess.generation = node.id, ac.transport, att.Generation
 	sess.resumeToken = h.issueResumeToken(sid)
+	sess.resumeIssuedAt = time.Now()
 	tracksChanged, remoteMutes, ver := h.applyAttachUpdatesLocked(sess, att, false)
 	sendSnap := res.Epoch == 0 || res.Epoch != node.epoch || res.StateVersion != ver
 	h.finishAttachLocked(node, ac, sess, att.Generation, remoteMutes, sendSnap, ver)
@@ -524,11 +529,15 @@ func (h *Hub) handleCustomEvent(sender *Session, ev piccolo.CustomEvent, reliabl
 }
 
 func (h *Hub) handleLeave(sess *Session, ac *activeConn) {
+	var drain *activeConn
 	h.mu.Lock()
 	if !sess.closed && sess.conn == ac {
-		h.removeSessionLocked(sess)
+		drain = h.removeSessionLocked(sess)
 	}
 	h.mu.Unlock()
+	if drain != nil && drain != ac {
+		go drain.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
+	}
 }
 
 func (h *Hub) detachConn(sess *Session, ac *activeConn) {
@@ -554,11 +563,12 @@ func (h *Hub) isCurrentConn(sess *Session, ac *activeConn) bool {
 	return !sess.closed && sess.conn == ac
 }
 
-func (h *Hub) removeSessionLocked(sess *Session) {
+func (h *Hub) removeSessionLocked(sess *Session) *activeConn {
 	if sess.drainingTimer != nil {
 		sess.drainingTimer.Stop()
 		sess.drainingTimer = nil
 	}
+	drain := sess.drainingConn
 	sess.drainingConn, sess.closed, sess.conn = nil, true, nil
 	delete(h.sessions, sess.sessionID)
 	delete(h.pendingPermissions, sess.sessionID)
@@ -577,6 +587,7 @@ func (h *Hub) removeSessionLocked(sess *Session) {
 	h.version++
 	h.broadcastDeltaLocked(h.version, nil, []uint32{sess.participantID}, pinsChanged, sess.sessionID)
 	h.reconcileOtherInboundLocked(sess.sessionID)
+	return drain
 }
 
 func (h *Hub) filterTracksLocked(sess *Session, tracks []*piccolopb.Track) (accepted []*piccolopb.Track, remoteMutes []*piccolopb.RemoteMute) {
@@ -958,8 +969,11 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		return nil
 	case "kick":
 		conn := sess.conn
-		h.removeSessionLocked(sess)
+		drain := h.removeSessionLocked(sess)
 		h.mu.Unlock()
+		if drain != nil && drain != conn {
+			go drain.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_KICKED)
+		}
 		if conn != nil {
 			conn.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_KICKED)
 		}

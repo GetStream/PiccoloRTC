@@ -215,6 +215,7 @@ fn main() -> Result<()> {
     // Keep draining events briefly while signaling ready.
     let mut active_tracking = false;
     let mut run_t0: Option<Instant> = None;
+    let mut in_outage = false;
     let mut disconnect_count = 0u64;
     let mut reconnect_count = 0u64;
     let mut handover_count = 0u64;
@@ -226,6 +227,7 @@ fn main() -> Result<()> {
                         auth: &str,
                         active: bool,
                         t0: Option<Instant>,
+                        in_outage: &mut bool,
                         disc: &mut u64,
                         reconn: &mut u64,
                         ho: &mut u64,
@@ -248,14 +250,20 @@ fn main() -> Result<()> {
                         let from = ev.get("from").and_then(Value::as_str).unwrap_or("");
                         let to = ev.get("to").and_then(Value::as_str).unwrap_or("");
                         if to == "reconnecting" || to == "closed" {
-                            *disc += 1;
+                            if !*in_outage {
+                                *in_outage = true;
+                                *disc += 1;
+                            }
                         } else if to == "handover" {
                             *ho += 1;
                         }
                         trans.push(json!({ "t_ms": t_ms, "from": from, "to": to }));
                     }
                     Some("attached") if active => {
-                        *reconn += 1;
+                        if *in_outage {
+                            *in_outage = false;
+                            *reconn += 1;
+                        }
                         if let Some(tr) = ev.get("transport").and_then(Value::as_str) {
                             if !tr.is_empty() {
                                 *fin_tr = tr.to_owned();
@@ -274,7 +282,19 @@ fn main() -> Result<()> {
         }
     };
 
-    // Prime 250 ms of silence so transport & session updates settle before GO.
+    // Preload sender WAV before ready barrier so disk I/O never delays GO.
+    let preloaded_sender = if role == "sender" {
+        let input_wav = req(&args, "input-wav")?;
+        let (sr, samples) = read_wav_mono_f32(input_wav)?;
+        if sr as usize != SAMPLE_RATE {
+            bail!("expected {SAMPLE_RATE} Hz input WAV, got {sr}");
+        }
+        Some(samples)
+    } else {
+        None
+    };
+
+    // Prime 250 ms of silence so transport & session updates settle before ready.
     let silence = [0.0f32; FRAME_SAMPLES];
     let mut discard = [0.0f32; FRAME_SAMPLES];
     for _ in 0..25 {
@@ -290,6 +310,7 @@ fn main() -> Result<()> {
             &auth_json,
             active_tracking,
             run_t0,
+            &mut in_outage,
             &mut disconnect_count,
             &mut reconnect_count,
             &mut handover_count,
@@ -302,18 +323,41 @@ fn main() -> Result<()> {
     // Write exact session_id so orchestrator always binds qst1_before/after deterministically.
     fs::write(ready_file, format!("{session_id}\n"))
         .with_context(|| format!("write {ready_file}"))?;
-    wait_for_file(go_file, Duration::from_secs(30))?;
+    // Keep pushing/pulling 10 ms silence continuously until GO so both stacks start hot.
+    let go_deadline = Instant::now() + Duration::from_secs(30);
+    let go_path = Path::new(go_file);
+    while !go_path.exists() {
+        if Instant::now() >= go_deadline {
+            bail!("timed out waiting for go file: {go_file}");
+        }
+        if role == "sender" {
+            host.push_capture(&silence);
+        } else {
+            host.pull_render(&mut discard);
+        }
+        drain_events(
+            &host,
+            &mut events_count,
+            &mut errors,
+            &auth_json,
+            active_tracking,
+            run_t0,
+            &mut in_outage,
+            &mut disconnect_count,
+            &mut reconnect_count,
+            &mut handover_count,
+            &mut final_transport,
+            &mut state_transitions,
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
     active_tracking = true;
     let mut netchange_done = false;
     let mut netchange_triggered_unix_ms: Option<f64> = None;
 
     let meta = match role {
         "sender" => {
-            let input_wav = req(&args, "input-wav")?;
-            let (sr, samples) = read_wav_mono_f32(input_wav)?;
-            if sr as usize != SAMPLE_RATE {
-                bail!("expected {SAMPLE_RATE} Hz input WAV, got {sr}");
-            }
+            let samples = preloaded_sender.expect("preloaded sender WAV");
             let send_start_unix_ms = now_unix_ms();
             let t0 = Instant::now();
             run_t0 = Some(t0);
@@ -351,6 +395,7 @@ fn main() -> Result<()> {
                     &auth_json,
                     active_tracking,
                     run_t0,
+                    &mut in_outage,
                     &mut disconnect_count,
                     &mut reconnect_count,
                     &mut handover_count,
@@ -390,6 +435,8 @@ fn main() -> Result<()> {
             let total_ticks = duration_ms.div_ceil(10);
             let mut recorded = Vec::with_capacity((total_ticks as usize) * FRAME_SAMPLES);
             let mut buf = [0.0f32; FRAME_SAMPLES];
+            let mut render_short_reads = 0u64;
+            let mut render_short_samples = 0u64;
             let recv_start_unix_ms = now_unix_ms();
             let t0 = Instant::now();
             run_t0 = Some(t0);
@@ -408,7 +455,11 @@ fn main() -> Result<()> {
                 if target > now {
                     thread::sleep(target - now);
                 }
-                host.pull_render(&mut buf);
+                let rendered = host.pull_render(&mut buf);
+                if rendered < FRAME_SAMPLES {
+                    render_short_reads += 1;
+                    render_short_samples += (FRAME_SAMPLES - rendered) as u64;
+                }
                 recorded.extend_from_slice(&buf);
                 drain_events(
                     &host,
@@ -417,6 +468,7 @@ fn main() -> Result<()> {
                     &auth_json,
                     active_tracking,
                     run_t0,
+                    &mut in_outage,
                     &mut disconnect_count,
                     &mut reconnect_count,
                     &mut handover_count,
@@ -435,6 +487,8 @@ fn main() -> Result<()> {
                 "join_ms": join_ms,
                 "recv_start_unix_ms": recv_start_unix_ms,
                 "samples_written": recorded.len(),
+                "render_short_reads": render_short_reads,
+                "render_short_samples": render_short_samples,
                 "events_count": events_count,
                 "errors": errors,
                 "disconnect_count": disconnect_count,

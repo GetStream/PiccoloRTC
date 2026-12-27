@@ -806,11 +806,6 @@ func (c *Client) attachWithRetry(
 		}
 	}
 
-	// Drain any stale wake signal from an earlier StateAttached/StateIdle call.
-	select {
-	case <-c.reconnectWake:
-	default:
-	}
 	var lastErr error
 	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
 		if !skipBackoff && (attempt > 0 || !immediateFirst) {
@@ -1014,6 +1009,12 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCod
 	c.migCancel = nil
 	c.handoverTarget = ""
 	c.sourceDead = false
+	// Drain any stale wake signal before exposing StateReconnecting so a wake
+	// fired from a state-change callback is never lost.
+	select {
+	case <-c.reconnectWake:
+	default:
+	}
 	c.transitionLocked(StateReconnecting)
 	c.attempt++
 	ownerAttempt := c.attempt

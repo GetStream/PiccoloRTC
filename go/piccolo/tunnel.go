@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 )
@@ -15,7 +16,13 @@ const (
 	mediaTunnelPrefixMax = 0x08
 	tunnelMediaQueueCap  = 64
 	tunnelMaxPooledBytes = 1 + quicmedia.MaxRTPDatagram
+	tunnelMaxRTPAge      = 250 * time.Millisecond
 )
+
+type tunnelMediaItem struct {
+	bp         *[]byte
+	enqueuedAt time.Time
+}
 
 var tunnelBufPool = sync.Pool{
 	New: func() any {
@@ -36,7 +43,7 @@ type tunnelConn struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	sigCh   chan tunnelWriteReq
-	mediaCh chan *[]byte
+	mediaCh chan tunnelMediaItem
 	stopCh  chan struct{}
 	doneCh  chan struct{}
 
@@ -59,7 +66,7 @@ func WrapMediaTunnel(ctx context.Context, inner ReliableConn) (ReliableConn, *qu
 		ctx:     tCtx,
 		cancel:  cancel,
 		sigCh:   make(chan tunnelWriteReq),
-		mediaCh: make(chan *[]byte, tunnelMediaQueueCap),
+		mediaCh: make(chan tunnelMediaItem, tunnelMediaQueueCap),
 		stopCh:  make(chan struct{}),
 		doneCh:  make(chan struct{}),
 	}
@@ -166,10 +173,24 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 	}
 	bp := tunnelBufPool.Get().(*[]byte)
 	*bp = append((*bp)[:0], frame...)
+	item := tunnelMediaItem{bp: bp, enqueuedAt: time.Now()}
 	select {
-	case t.mediaCh <- bp:
+	case t.mediaCh <- item:
 		return true
 	default:
+		if frame[0] == quicmedia.FlowRTP {
+			// Drop oldest queued media frame so fresh audio survives congestion.
+			select {
+			case old := <-t.mediaCh:
+				t.putBuf(old.bp)
+			default:
+			}
+			select {
+			case t.mediaCh <- item:
+				return true
+			default:
+			}
+		}
 		t.putBuf(bp)
 		return false
 	}
@@ -185,8 +206,8 @@ func (t *tunnelConn) putBuf(bp *[]byte) {
 func (t *tunnelConn) drainMedia() {
 	for {
 		select {
-		case bp := <-t.mediaCh:
-			t.putBuf(bp)
+		case item := <-t.mediaCh:
+			t.putBuf(item.bp)
 		default:
 			return
 		}
@@ -203,9 +224,14 @@ func (t *tunnelConn) writeSig(req tunnelWriteReq) error {
 	return err
 }
 
-func (t *tunnelConn) writeMedia(bp *[]byte) error {
-	err := t.inner.WriteFrame(t.ctx, *bp)
-	t.putBuf(bp)
+func (t *tunnelConn) writeMedia(item tunnelMediaItem) error {
+	frame := *item.bp
+	if len(frame) > 0 && frame[0] == quicmedia.FlowRTP && time.Since(item.enqueuedAt) > tunnelMaxRTPAge {
+		t.putBuf(item.bp)
+		return nil
+	}
+	err := t.inner.WriteFrame(t.ctx, frame)
+	t.putBuf(item.bp)
 	return err
 }
 
@@ -250,16 +276,16 @@ func (t *tunnelConn) writerLoop() {
 			if err := t.writeSig(req); err != nil {
 				return
 			}
-		case bp := <-t.mediaCh:
+		case item := <-t.mediaCh:
 			// Drain any signaling frames that arrived concurrently before writing media.
 			for {
 				select {
 				case <-t.stopCh:
-					t.putBuf(bp)
+					t.putBuf(item.bp)
 					return
 				case req := <-t.sigCh:
 					if err := t.writeSig(req); err != nil {
-						t.putBuf(bp)
+						t.putBuf(item.bp)
 						return
 					}
 					continue
@@ -267,7 +293,7 @@ func (t *tunnelConn) writerLoop() {
 				}
 				break
 			}
-			if err := t.writeMedia(bp); err != nil {
+			if err := t.writeMedia(item); err != nil {
 				return
 			}
 		}

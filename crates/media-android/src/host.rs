@@ -27,11 +27,14 @@ use media_base::mixer::Mixer;
 use media_base::packetizer::Packetizer;
 use media_base::{tsm, AudioProcessor, FRAME_SAMPLES, SAMPLE_RATE};
 use media_protocol::{DEFAULT_PAYLOAD_TYPE, OPUS_FMTP, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE};
-use media_rtp::rtcp::{for_each_nack, parse_compound, write_nack_compound, RtcpPacket};
+use media_rtp::rtcp::{
+    for_each_nack, parse_compound, write_compound, write_nack_compound, ReportBlock, RtcpPacket,
+};
 use media_rtp::rtx::{
     pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, AdaptiveRed, NackTracker,
     RtxHistory, NACK_MAX_BATCH,
 };
+use media_rtp::source::SourceStats;
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
 use media_signal::{
     is_valid_migrate_url, parse_connector_target, validate_custom_event, validate_publish_tracks,
@@ -1281,6 +1284,7 @@ struct RxTrackState {
     track_id: u32,
     primary_ssrc: u32,
     nack: NackTracker,
+    source_stats: Option<SourceStats>,
     last_nack_ms: u64,
     last_floor_decay_ms: u64,
     active_floor_ms: u32,
@@ -1324,6 +1328,7 @@ impl RxTrackState {
             track_id,
             primary_ssrc: 0,
             nack: NackTracker::default().with_reorder_wait_ms(15),
+            source_stats: None,
             last_nack_ms: 0,
             last_floor_decay_ms: 0,
             active_floor_ms: 0,
@@ -2173,7 +2178,16 @@ impl AudioPipeline {
             }
         }
 
-        if client.send_rtp(wire_pkt) {
+        let sent = if client.send_rtp(wire_pkt) {
+            true
+        } else if sent_red {
+            // Fall back once to the smaller plain primary RTP packet before counting a drop.
+            sent_red = false;
+            client.send_rtp(&self.rtp_buf[..pkt_len])
+        } else {
+            false
+        };
+        if sent {
             #[cfg(test)]
             if sent_red {
                 self.tx_red_sent = self.tx_red_sent.saturating_add(1);
@@ -2181,9 +2195,8 @@ impl AudioPipeline {
             let _ = sent_red;
             self.packetizer.commit(n, dtx);
         } else {
-            // Failed send is a real packet loss, not intentional DTX silence: advance sequence.
+            // Local send refusal is not evidence of network loss: count drop without escalating RED.
             self.uplink_drops = self.uplink_drops.saturating_add(1);
-            self.adaptive_red.on_uplink_drop(now_ms);
             self.packetizer.commit(0, false);
         }
 
@@ -2269,15 +2282,19 @@ impl AudioPipeline {
         }
 
         let mut count = 0usize;
+        let mut unique_lost = 0usize;
         let mut seqs = [0u16; NACK_MAX_BATCH];
         for_each_nack(pkt, |media_ssrc, seq| {
             if media_ssrc == local_ssrc && count < NACK_MAX_BATCH {
                 seqs[count] = seq;
                 count += 1;
+                if self.rtx_history.mark_nacked(seq) {
+                    unique_lost += 1;
+                }
             }
         });
-        if count > 0 {
-            self.adaptive_red.on_nack(count, now_ms);
+        if unique_lost > 0 {
+            self.adaptive_red.on_nack(unique_lost, now_ms);
         }
 
         if !self.rtx || self.rtx_pt == 0 || self.rtx_ssrc == 0 || self.rtx_ssrc == local_ssrc {
@@ -2407,6 +2424,11 @@ impl AudioPipeline {
             if tr.first_20ms_arrival_ms.is_none() {
                 tr.first_20ms_arrival_ms = Some(arrival_ms);
             }
+            if matches!(kind, RxFrameKind::Redundant)
+                && (!tr.jitter.accepts(ext_ts) || tr.jitter.has(ext_ts))
+            {
+                return (false, ext_ts);
+            }
             let pkt = Packet {
                 ext_seq,
                 timestamp: ext_ts,
@@ -2455,28 +2477,19 @@ impl AudioPipeline {
             tr.nack
                 .set_retry_interval_ms((rtt.as_millis() as u64 + 15).clamp(40, 200));
         }
-        let mut raw_seqs = [0u16; NACK_MAX_BATCH];
-        let raw_n = tr.nack.collect_nacks(now_ms, &mut raw_seqs);
-        if raw_n == 0 {
-            return;
-        }
-        let mut seqs = [0u16; NACK_MAX_BATCH];
-        let mut n = 0usize;
-        for &miss_seq in &raw_seqs[..raw_n] {
-            if tr.var_jitter.is_none() {
+        if tr.var_jitter.is_none() {
+            tr.nack.prune_expired(|miss_seq| {
                 let back = ref_seq.wrapping_sub(miss_seq) as i16;
                 if back > 0 {
                     let est_ext_ts = ref_ext_ts
                         .saturating_sub((back as u64).saturating_mul(FRAME_SAMPLES as u64));
-                    if !tr.jitter.wants(est_ext_ts) {
-                        tr.nack.mark_received(miss_seq);
-                        continue;
-                    }
+                    return tr.jitter.wants(est_ext_ts);
                 }
-            }
-            seqs[n] = miss_seq;
-            n += 1;
+                true
+            });
         }
+        let mut seqs = [0u16; NACK_MAX_BATCH];
+        let (n, has_fresh) = tr.nack.collect_nacks_with_fresh(now_ms, &mut seqs);
         if n == 0 {
             return;
         }
@@ -2487,13 +2500,12 @@ impl AudioPipeline {
         };
         nack_buf.clear();
         write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], nack_buf);
-        if client.send_rtcp(nack_buf) {
+        if client.send_rtcp(nack_buf) && has_fresh {
             tr.last_nack_ms = now_ms;
-            // Single-packet reorders are already filtered by reorder_wait_ms = 15 ms,
-            // so any emitted NACK (including burst tails where RED covered earlier frames)
-            // updates the owner floor to RTT + 20 ms (capped at 100 ms).
+            // Only raise the owner floor on fresh repairable NACKs (capped at 80 ms)
+            // so retries never pin extra playout latency.
             if let Some(rtt) = rtt_opt {
-                let target = (rtt.as_millis() as u32).saturating_add(20).clamp(40, 100);
+                let target = (rtt.as_millis() as u32).saturating_add(20).clamp(40, 80);
                 if target > tr.active_floor_ms {
                     tr.active_floor_ms = target;
                     tr.last_floor_decay_ms = now_ms;
@@ -2787,6 +2799,16 @@ impl AudioPipeline {
             return;
         };
         tr.last_used_ms = now_ms;
+        let arrival_rtp_ts = arrival_ms.wrapping_mul(SAMPLE_RATE as u64 / 1000) as u32;
+        if let Some(ss) = tr.source_stats.as_mut() {
+            ss.update_seq(pkt.seq);
+            ss.update_jitter(pkt.ts, arrival_rtp_ts);
+        } else {
+            let mut ss = SourceStats::new(pkt.seq);
+            ss.update_seq(pkt.seq);
+            ss.update_jitter(pkt.ts, arrival_rtp_ts);
+            tr.source_stats = Some(ss);
+        }
         if is_quic {
             tr.nack.record(pkt.seq, now_ms);
         }
@@ -3105,6 +3127,29 @@ impl AudioPipeline {
         }
         if now_ms.saturating_sub(self.last_stats_ms) < STATS_INTERVAL_MS {
             return;
+        }
+        let mut reports: Vec<ReportBlock> = Vec::with_capacity(self.rx_tracks.len().min(31));
+        for tr in self.rx_tracks.values_mut() {
+            if reports.len() >= 31 {
+                break;
+            }
+            if tr.primary_ssrc != 0 {
+                if let Some(ss) = tr.source_stats.as_mut() {
+                    if ss.received > 0 {
+                        reports.push(ss.report_block(tr.primary_ssrc, now_ms));
+                    }
+                }
+            }
+        }
+        if !reports.is_empty() {
+            let rr = [RtcpPacket::ReceiverReport {
+                ssrc: self.packetizer.ssrc,
+                reports,
+            }];
+            self.nack_buf.clear();
+            if write_compound(&rr, &mut self.nack_buf).is_ok() {
+                let _ = client.send_rtcp(&self.nack_buf);
+            }
         }
         let next_seq = self.stats_seq.wrapping_add(1).max(1);
         let (tracks, health) = self.stats_snapshot(next_seq);
@@ -3913,11 +3958,13 @@ fn drain_capture(
     t: u64,
 ) {
     // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
+    let mut dropped_backlog_frames = 0u64;
     while capture.slots() > MAX_CAPTURE_BACKLOG_SAMPLES {
         if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
             c.commit_all();
             audio.capture_drops = audio.capture_drops.saturating_add(1);
             audio.packetizer.skip_frame();
+            dropped_backlog_frames = dropped_backlog_frames.saturating_add(1);
         } else {
             break;
         }
@@ -3929,7 +3976,8 @@ fn drain_capture(
         *last_capture_ms = None;
     } else if client.media_capable() && capture.slots() >= FRAME_SAMPLES {
         if let Some(prev_ms) = *last_capture_ms {
-            let buffered_ms = (capture.slots() / FRAME_SAMPLES) as u64 * FRAME_MS;
+            let buffered_ms =
+                ((capture.slots() / FRAME_SAMPLES) as u64 + dropped_backlog_frames) * FRAME_MS;
             let missing_ms = t.saturating_sub(prev_ms).saturating_sub(buffered_ms);
             if missing_ms >= 60 {
                 let skipped = (missing_ms / FRAME_MS).min(500);
@@ -6966,6 +7014,9 @@ mod tests {
                             assert_eq!(rid, 7);
                             saw_stats = true;
                         }
+                        media_signal::FLOW_RTCP => {
+                            // Periodic RTCP Receiver Report emitted on the 1 s tick.
+                        }
                         other => panic!("unexpected tunneled flow id {other}"),
                     }
                 }
@@ -8621,13 +8672,18 @@ mod tests {
             assert_eq!(blocks1.redundant_count, 1);
             assert_eq!(audio.tx_red_sent, 1);
 
-            // Burst NACK (3 seqs) escalates RED to depth 3 (packs all 2 available prior frames here,
-            // then 3 once seq 3 is sent).
+            // Burst NACK of 3 unique unseen seqs (seq1, seq2, seq3) escalates RED to depth 3.
+            let seq2 = seq1.wrapping_add(1);
+            audio.capture_frame(&tone, &client, 1_140);
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
             let mut nack = Vec::new();
             write_nack_compound(
                 99,
                 primary_ssrc,
-                &[seq0, seq1, seq1.wrapping_add(1)],
+                &[seq1, seq2, seq2.wrapping_add(1)],
                 &mut nack,
             );
             audio.ingest_rtcp(1, &nack, &client, 1_200);
@@ -8649,7 +8705,7 @@ mod tests {
             let (h1, osn1, _) = unwrap_rtx(rtx1).unwrap();
             assert_eq!(h1.payload_type, RTX_PAYLOAD_TYPE);
             assert_eq!(h1.ssrc, rtx_ssrc);
-            assert_eq!(osn1, seq1);
+            assert_eq!(osn1, seq2);
 
             audio.capture_frame(&tone, &client, 1_220);
             let raw4 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
@@ -8666,20 +8722,14 @@ mod tests {
             assert_eq!(red3[2].0, 1);
             assert_eq!(red3[2].1.ts_offset, FRAME_SAMPLES as u16);
 
-            // Clean decay: +6 s -> depth 2, +12 s -> depth 1, +18 s -> plain Opus (depth 0).
-            audio.capture_frame(&tone, &client, 7_200);
+            // Independent tier decay: burst tiers expire at +4 s (depth 1), tier 1 at +6 s (plain Opus).
+            audio.capture_frame(&tone, &client, 5_200);
             let raw5 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(unpack_red(&raw5[1..]).unwrap().redundant_count, 2);
-            audio.capture_frame(&tone, &client, 13_200);
-            let raw5b = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(unpack_red(&raw5b[1..]).unwrap().redundant_count, 1);
-            audio.capture_frame(&tone, &client, 19_200);
+            assert_eq!(unpack_red(&raw5[1..]).unwrap().redundant_count, 1);
+            audio.capture_frame(&tone, &client, 7_200);
             let raw6 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
                 .await
                 .unwrap()

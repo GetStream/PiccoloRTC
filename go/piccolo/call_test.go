@@ -921,8 +921,8 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	require.Equal(t, []byte{0x05, 0x06}, split1[0][12:])
 	require.Equal(t, []byte{0x07, 0x08}, split1[1][12:])
 
-	// Burst NACK (3 seqs) escalates RED to depth 2 (n-2, n-1, n).
-	burstNack, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{0, 1, 2})
+	// Burst NACK of 3 unique unseen seqs (0, 2, 3) escalates RED to depth 3 (n-3, n-2, n-1, n).
+	burstNack, err := quicmedia.BuildNACKCompound(0x777, primarySSRC, []uint16{0, 2, 3})
 	require.NoError(t, err)
 	require.True(t, srv.mc.SendRTCP(burstNack))
 	require.Eventually(t, func() bool {

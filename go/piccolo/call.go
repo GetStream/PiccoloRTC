@@ -288,6 +288,9 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	}
 	c := a.call
 	conn := c.client.State()
+	if conn != StateAttached && conn != StateHandover {
+		return false
+	}
 	c.mu.Lock()
 	if !c.published || !c.canPublishLocked(conn) {
 		c.txPrevLen = 0
@@ -397,9 +400,6 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	ok := c.client.SendRTP(pkt)
 	if !ok {
 		c.uplinkDrops.Add(1)
-		c.mu.Lock()
-		c.adaptiveRed.OnUplinkDrop(nowMs)
-		c.mu.Unlock()
 	}
 	return ok
 }
@@ -644,7 +644,10 @@ func (c *Call) Leave(ctx context.Context) error {
 		close(stopCh)
 	}
 	if statsDone != nil {
-		<-statsDone
+		select {
+		case <-statsDone:
+		case <-ctx.Done():
+		}
 	}
 	final := c.buildStatsReport(true)
 	return c.client.Leave(ctx, &final)
@@ -1113,30 +1116,43 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 			if msg.MediaSSRC != c.audio.SSRC {
 				continue
 			}
-			lostCount := 0
+			uniqueLost := 0
+			c.mu.Lock()
 			for _, pair := range msg.Nacks {
-				pair.Range(func(uint16) bool {
-					lostCount++
+				pair.Range(func(seq uint16) bool {
+					if c.txHistory.MarkNACKed(seq) {
+						uniqueLost++
+					}
 					return true
 				})
 			}
-			if lostCount > 0 {
-				c.mu.Lock()
-				c.adaptiveRed.OnNACK(lostCount, nowMs)
-				c.mu.Unlock()
+			if uniqueLost > 0 {
+				c.adaptiveRed.OnNACK(uniqueLost, nowMs)
 			}
+			c.mu.Unlock()
 		}
 	}
 	if c.audio.DisableRTX || c.audio.RTXSSRC == 0 {
 		return
 	}
+	const maxRTXPerNack = 16
+	sentRTX := 0
 	for _, p := range pkts {
+		if sentRTX >= maxRTXPerNack {
+			break
+		}
 		nack, ok := p.(*rtcp.TransportLayerNack)
 		if !ok || nack.MediaSSRC != c.audio.SSRC {
 			continue
 		}
 		for _, pair := range nack.Nacks {
+			if sentRTX >= maxRTXPerNack {
+				break
+			}
 			pair.Range(func(seq uint16) bool {
+				if sentRTX >= maxRTXPerNack {
+					return false
+				}
 				var rtxBuf [quicmedia.MaxRTPDatagram]byte
 				c.mu.Lock()
 				if !c.published {
@@ -1165,6 +1181,7 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 				c.mu.Unlock()
 				if packed {
 					c.client.SendRTP(rtxPkt)
+					sentRTX++
 				}
 				return true
 			})

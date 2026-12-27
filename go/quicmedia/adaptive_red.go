@@ -4,26 +4,50 @@ const (
 	AdaptiveREDMaxDepth      = 3
 	AdaptiveREDBurstWindowMs = uint64(1_000)
 	AdaptiveREDHoldMs        = uint64(6_000)
+	AdaptiveREDBurstHoldMs   = uint64(4_000)
 	AdaptiveREDMedLossFrac   = uint8(13) // >= 5.1% RFC 3550 fraction_lost / 256
 	AdaptiveREDHighLossFrac  = uint8(26) // >= 10.2% RFC 3550 fraction_lost / 256
 )
 
-// AdaptiveRED tracks RFC 2198 redundant block depth (0, 1, or 2) from loss signals.
-// It starts at 0 on clean links, steps up immediately on NACK, RTCP RR fraction_lost,
-// or uplink drops, and decays one level per clean AdaptiveREDHoldMs interval.
+// AdaptiveRED tracks RFC 2198 redundant block depth (0..=3) from loss signals.
+// It starts at 0 on clean links, escalates immediately on NACK or RTCP RR
+// fraction_lost, and holds each depth tier independently so a single isolated
+// loss never pins burst depth indefinitely.
 type AdaptiveRED struct {
-	depth          uint8
-	hasLoss        bool
-	nacksInWindow  uint8
-	windowStartMs  uint64
-	lastLossMs     uint64
-	lastStepDownMs uint64
+	tierUntilMs   [AdaptiveREDMaxDepth]uint64
+	nacksInWindow uint8
+	windowStartMs uint64
+}
+
+func (a *AdaptiveRED) expire(nowMs uint64) {
+	for i := range a.tierUntilMs {
+		if a.tierUntilMs[i] != 0 && nowMs >= a.tierUntilMs[i] {
+			a.tierUntilMs[i] = 0
+		}
+	}
+}
+
+func (a *AdaptiveRED) raiseTo(target uint8, nowMs uint64) {
+	if target > AdaptiveREDMaxDepth {
+		target = AdaptiveREDMaxDepth
+	}
+	for d := uint8(1); d <= target; d++ {
+		hold := AdaptiveREDHoldMs
+		if d > 1 {
+			hold = AdaptiveREDBurstHoldMs
+		}
+		until := nowMs + hold
+		if until > a.tierUntilMs[d-1] {
+			a.tierUntilMs[d-1] = until
+		}
+	}
 }
 
 func (a *AdaptiveRED) OnNACK(lostCount int, nowMs uint64) {
 	if lostCount <= 0 {
 		return
 	}
+	a.expire(nowMs)
 	if a.nacksInWindow == 0 || subSatU64(nowMs, a.windowStartMs) > AdaptiveREDBurstWindowMs {
 		a.windowStartMs = nowMs
 		a.nacksInWindow = 1
@@ -36,30 +60,21 @@ func (a *AdaptiveRED) OnNACK(lostCount int, nowMs uint64) {
 	} else if lostCount >= 2 || a.nacksInWindow >= 2 {
 		target = 2
 	}
-	if target > a.depth {
-		a.depth = target
-	}
-	a.hasLoss = true
-	a.lastLossMs = nowMs
-	a.lastStepDownMs = nowMs
+	a.raiseTo(target, nowMs)
 }
 
 func (a *AdaptiveRED) OnReceiverReport(fractionLost uint8, nowMs uint64) {
 	if fractionLost == 0 {
 		return
 	}
+	a.expire(nowMs)
 	target := uint8(1)
 	if fractionLost >= AdaptiveREDHighLossFrac {
 		target = AdaptiveREDMaxDepth
 	} else if fractionLost >= AdaptiveREDMedLossFrac {
 		target = 2
 	}
-	if target > a.depth {
-		a.depth = target
-	}
-	a.hasLoss = true
-	a.lastLossMs = nowMs
-	a.lastStepDownMs = nowMs
+	a.raiseTo(target, nowMs)
 }
 
 func (a *AdaptiveRED) OnUplinkDrop(nowMs uint64) {
@@ -67,18 +82,14 @@ func (a *AdaptiveRED) OnUplinkDrop(nowMs uint64) {
 }
 
 func (a *AdaptiveRED) Depth(nowMs uint64) uint8 {
-	if a.depth > 0 && a.hasLoss &&
-		subSatU64(nowMs, a.lastLossMs) >= AdaptiveREDHoldMs &&
-		subSatU64(nowMs, a.lastStepDownMs) >= AdaptiveREDHoldMs {
-		elapsed := subSatU64(nowMs, a.lastStepDownMs)
-		steps := elapsed / AdaptiveREDHoldMs
-		if steps > uint64(a.depth) {
-			steps = uint64(a.depth)
+	a.expire(nowMs)
+	var d uint8
+	for i, until := range a.tierUntilMs {
+		if until > nowMs {
+			d = uint8(i + 1)
 		}
-		a.depth -= uint8(steps)
-		a.lastStepDownMs += steps * AdaptiveREDHoldMs
 	}
-	return a.depth
+	return d
 }
 
 func (a *AdaptiveRED) Reset() {

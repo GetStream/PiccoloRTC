@@ -606,10 +606,14 @@ impl ClientInner {
         while self.cfg.max_retries == 0 || attempt < self.cfg.max_retries {
             if attempt > 0 {
                 tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(backoff) => {
+                        backoff = backoff.saturating_mul(2).min(self.cfg.max_backoff);
+                    }
+                    _ = self.reconnect_wake.notified() => {
+                        backoff = self.cfg.reconnect_backoff;
+                    }
                     _ = shutdown.changed() => return,
                 }
-                backoff = backoff.saturating_mul(2).min(self.cfg.max_backoff);
             }
             attempt += 1;
             if *shutdown.borrow() {

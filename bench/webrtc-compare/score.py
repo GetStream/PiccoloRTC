@@ -73,7 +73,7 @@ def log_spectral_distance_db(ref: np.ndarray, deg: np.ndarray, sr: int) -> float
     win = np.hanning(n_fft)
     vals = []
     min_len = min(ref.size, deg.size)
-    for start in range(0, min_len - n_fft, hop):
+    for start in range(0, min_len - n_fft + 1, hop):
         r = ref[start : start + n_fft]
         d = deg[start : start + n_fft]
         if np.sqrt(np.mean(r * r)) < 1e-3:
@@ -90,7 +90,7 @@ def segmental_snr_db(ref: np.ndarray, deg: np.ndarray, sr: int) -> float:
     frame = int(0.02 * sr)
     vals = []
     min_len = min(ref.size, deg.size)
-    for start in range(0, min_len - frame, frame):
+    for start in range(0, min_len - frame + 1, frame):
         r = ref[start : start + frame]
         d = deg[start : start + frame]
         e_sig = float(np.sum(r * r))
@@ -102,66 +102,83 @@ def segmental_snr_db(ref: np.ndarray, deg: np.ndarray, sr: int) -> float:
     return round(float(np.mean(vals)), 2) if vals else float("nan")
 
 
-def active_dropout_stats(ref: np.ndarray, deg: np.ndarray, sr: int) -> tuple[int, float]:
-    """Count 20 ms active-speech dropout frames and longest continuous silent gap."""
+def active_dropout_stats(
+    ref: np.ndarray, deg: np.ndarray, sr: int
+) -> tuple[int, int, float | None, float]:
+    """Measure active-speech dropout on continuous time with 20 ms window and 10 ms hop.
+
+    Never bridges gaps across reference silence. Returns
+    (dropout_frames_10ms, active_ref_frames_10ms, dropout_pct, max_gap_ms).
+    """
     frame = int(0.02 * sr)
+    hop = int(0.01 * sr)
     min_len = min(ref.size, deg.size)
+    if min_len < frame:
+        return 0, 0, None, 0.0
     drop_frames = 0
-    gap_start: int | None = None
-    gap_last_active_drop: int = 0
-    max_gap_frames = 0
-    for idx, start in enumerate(range(0, min_len - frame, frame)):
+    active_frames = 0
+    cur_gap = 0
+    max_gap = 0
+    for start in range(0, min_len - frame + 1, hop):
         r = ref[start : start + frame]
         d = deg[start : start + frame]
         r_rms = float(np.sqrt(np.mean(r * r)))
-        d_rms = float(np.sqrt(np.mean(d * d)))
         if r_rms > 0.015:
+            active_frames += 1
+            d_rms = float(np.sqrt(np.mean(d * d)))
             if d_rms < 0.002:
                 drop_frames += 1
-                if gap_start is None:
-                    gap_start = idx
-                gap_last_active_drop = idx
-                span = gap_last_active_drop - gap_start + 1
-                if span > max_gap_frames:
-                    max_gap_frames = span
+                cur_gap += 1
+                if cur_gap > max_gap:
+                    max_gap = cur_gap
             else:
-                gap_start = None
-        elif d_rms >= 0.002:
-            gap_start = None
-    return drop_frames, round(max_gap_frames * 20.0, 1)
+                cur_gap = 0
+        else:
+            cur_gap = 0
+    dropout_pct = round(100.0 * drop_frames / active_frames, 2) if active_frames > 0 else None
+    max_gap_ms = round(max_gap * 10.0 + (10.0 if max_gap > 0 else 0.0), 1)
+    return drop_frames, active_frames, dropout_pct, max_gap_ms
 
 
-def align_speech_offset(ref_seg: np.ndarray, deg_window: np.ndarray, sr: int) -> tuple[int, float]:
-    """Coarse-to-fine alignment returning (sample_offset_in_deg_window, peak_ncc)."""
-    if deg_window.size <= ref_seg.size or ref_seg.size == 0:
+def _best_ncc_lag(ref_sig: np.ndarray, deg_sig: np.ndarray) -> tuple[int, float]:
+    if deg_sig.size < ref_sig.size or ref_sig.size == 0:
         return 0, 0.0
-    factor = max(1, sr // 8000)
-    r8 = resample_poly(ref_seg, 1, factor).astype(np.float64)
-    d8 = resample_poly(deg_window, 1, factor).astype(np.float64)
-    if d8.size < r8.size or r8.size == 0:
-        return 0, 0.0
-    xc = correlate(d8, r8, mode="valid", method="fft")
-    r_energy = float(np.dot(r8, r8)) + 1e-12
-    sq = d8 * d8
+    r = ref_sig.astype(np.float64)
+    d = deg_sig.astype(np.float64)
+    xc = correlate(d, r, mode="valid", method="fft")
+    r_energy = float(np.dot(r, r)) + 1e-12
+    sq = d * d
     csum = np.empty(sq.size + 1, dtype=np.float64)
     csum[0] = 0.0
     np.cumsum(sq, out=csum[1:])
-    local_e = np.maximum(csum[r8.size :] - csum[: -r8.size], 0.0)
+    local_e = np.maximum(csum[r.size :] - csum[: -r.size], 0.0)
+    amp_ratio = xc / r_energy
     ncc_arr = xc / (np.sqrt(local_e) * math.sqrt(r_energy) + 1e-12)
-    idx8 = int(np.argmax(xc))
+    masked = np.where(amp_ratio >= 0.05, ncc_arr, -1.0)
+    idx = int(np.argmax(masked))
+    best_ncc = float(ncc_arr[idx]) if masked[idx] > -1.0 else 0.0
+    return idx, best_ncc
+
+
+def align_speech_offset(ref_seg: np.ndarray, deg_window: np.ndarray, sr: int) -> tuple[int, float]:
+    """Coarse-to-fine NCC alignment returning (sample_offset_in_deg_window, refined_ncc)."""
+    if deg_window.size <= ref_seg.size or ref_seg.size == 0:
+        return 0, 0.0
+    factor = max(1, sr // 8000)
+    r8 = resample_poly(ref_seg, 1, factor)
+    d8 = resample_poly(deg_window, 1, factor)
+    if d8.size < r8.size or r8.size == 0:
+        return 0, 0.0
+    idx8, coarse_ncc = _best_ncc_lag(r8, d8)
     coarse = idx8 * factor
-    coarse_ncc = float(ncc_arr[idx8])
-    # Refine within +/- 20 ms at full sample rate for sub-ms latency accuracy.
+    # Refine within +/- 20 ms at full sample rate using NCC.
     refine_pad = int(0.02 * sr)
     r_lo = max(0, coarse - refine_pad)
     r_hi = min(deg_window.size, coarse + ref_seg.size + refine_pad)
-    if r_hi - r_lo <= ref_seg.size:
+    if r_hi - r_lo < ref_seg.size:
         return coarse, round(coarse_ncc, 4)
-    rf = ref_seg.astype(np.float64)
-    df = deg_window[r_lo:r_hi].astype(np.float64)
-    xc_f = correlate(df, rf, mode="valid", method="fft")
-    best_local = int(np.argmax(xc_f))
-    return r_lo + best_local, round(coarse_ncc, 4)
+    best_local, fine_ncc = _best_ncc_lag(ref_seg, deg_window[r_lo:r_hi])
+    return r_lo + best_local, round(fine_ncc, 4)
 
 
 def detect_sentence_spans(ref: np.ndarray, speech_start: int, speech_end: int, sr: int) -> list[tuple[int, int]]:
@@ -214,16 +231,28 @@ def compute_blackout_recovery_ms(
 ) -> float | None:
     if recv_start_unix_ms is None or blackout_end_unix_ms is None:
         return None
+    if blackout_end_unix_ms < recv_start_unix_ms:
+        return None
     start_sample = int(round((blackout_end_unix_ms - recv_start_unix_ms) * sr / 1000.0))
-    start_sample = max(0, start_sample)
+    if start_sample >= out.size:
+        return None
     win = int(0.02 * sr)
     hop = int(0.005 * sr)
     threshold = 10.0 ** (-35.0 / 20.0)  # -35 dBFS (~0.0178)
+    required_consecutive = 3  # 3 consecutive 20 ms windows (30 ms sustained speech)
+    streak = 0
+    streak_start = start_sample
     limit = min(out.size - win, start_sample + int(5.0 * sr))
-    for pos in range(start_sample, max(start_sample, limit), hop):
+    for pos in range(start_sample, max(start_sample, limit) + 1, hop):
         rms = float(np.sqrt(np.mean(out[pos : pos + win] ** 2)))
         if rms >= threshold:
-            return round((pos - start_sample) * 1000.0 / sr, 1)
+            if streak == 0:
+                streak_start = pos
+            streak += 1
+            if streak >= required_consecutive:
+                return round((streak_start - start_sample) * 1000.0 / sr, 1)
+        else:
+            streak = 0
     return None
 
 
@@ -240,15 +269,14 @@ def psnr_db(ref: np.ndarray, deg: np.ndarray) -> float:
 
 
 def emodel_mos(latency_ms: float | None, conceal_pct: float | None) -> float | None:
-    """ITU-T G.107 simplified E-Model conversational MOS (1.0..4.5).
+    """ITU-T G.107 simplified E-Model diagnostic heuristic (1.0..4.5).
 
-    Models Opus wideband (Ie=0, Bpl=10 for bursty PLC) with one-way delay
-    impairment Id and effective packet-loss/concealment impairment Ie_eff.
+    Returns None when either latency_ms or conceal_pct is missing.
     """
-    if latency_ms is None and conceal_pct is None:
+    if latency_ms is None or conceal_pct is None:
         return None
-    d = max(0.0, float(latency_ms or 0.0))
-    p = max(0.0, float(conceal_pct or 0.0))
+    d = max(0.0, float(latency_ms))
+    p = max(0.0, float(conceal_pct))
     r0 = 93.2
     id_imp = 0.024 * d + 0.11 * max(0.0, d - 177.3)
     ie_eff = 95.0 * p / (p + 10.0)
@@ -349,7 +377,8 @@ def score_capture(
     utterance_pad = int(0.35 * sr)
     aligned_ref_parts: list[np.ndarray] = []
     aligned_deg_parts: list[np.ndarray] = []
-    sentence_latencies_ms: list[float] = []
+    sentence_latencies_ms: list[float | None] = []
+    sentence_nccs: list[float] = []
     valid_sentence_lats: list[float] = []
     for s_start, s_end in spans:
         r_seg = ref[s_start:s_end]
@@ -358,19 +387,20 @@ def score_capture(
         est = s_start + global_shift
         w_lo = max(0, est - utterance_pad)
         w_hi = min(out.size, est + r_seg.size + utterance_pad)
+        lat_opt: float | None = None
+        local_ncc = 0.0
         if w_hi - w_lo >= r_seg.size:
             local_off, local_ncc = align_speech_offset(r_seg, out[w_lo:w_hi], sr)
             if local_ncc >= 0.25:
                 d_start = w_lo + local_off
-                lat_ms = round((d_start - s_start) * 1000.0 / sr + (clock_delta_ms or 0.0), 2)
-                valid_sentence_lats.append(lat_ms)
+                lat_opt = round((d_start - s_start) * 1000.0 / sr + (clock_delta_ms or 0.0), 2)
+                valid_sentence_lats.append(lat_opt)
             else:
                 d_start = est
-                lat_ms = latency_speech_ms
         else:
             d_start = est
-            lat_ms = latency_speech_ms
-        sentence_latencies_ms.append(lat_ms)
+        sentence_latencies_ms.append(lat_opt)
+        sentence_nccs.append(local_ncc)
         aligned_ref_parts.append(r_seg)
         aligned_deg_parts.append(slice_with_pad(out, d_start, r_seg.size))
 
@@ -386,14 +416,15 @@ def score_capture(
         if valid_sentence_lats
         else latency_speech_ms
     )
+    adj_steps = [
+        abs(sentence_latencies_ms[i] - sentence_latencies_ms[i - 1])
+        for i in range(1, len(sentence_latencies_ms))
+        if sentence_latencies_ms[i] is not None and sentence_latencies_ms[i - 1] is not None
+    ]
+    max_jitter_step_ms = round(max(adj_steps), 2) if adj_steps else None
     if len(valid_sentence_lats) >= 2:
-        max_jitter_step_ms = round(
-            max(abs(valid_sentence_lats[i] - valid_sentence_lats[i - 1]) for i in range(1, len(valid_sentence_lats))),
-            2,
-        )
         drift_ms = round(valid_sentence_lats[-1] - valid_sentence_lats[0], 2)
     else:
-        max_jitter_step_ms = 0.0
         drift_ms = (
             round(latency_end_ms - latency_start_ms, 2)
             if latency_start_ms is not None and latency_end_ms is not None
@@ -406,10 +437,10 @@ def score_capture(
     # Downsample to 16 kHz for ITU-T P.862.2 WB-PESQ and ESTOI.
     ref16 = resample_poly(ref_eval, 1, sr // 16000)
     deg16 = resample_poly(deg_eval, 1, sr // 16000)
-    pesq_wb = None
+    pesq_wb_aligned = None
     pesq_err = None
     try:
-        pesq_wb = round(float(pesq(16000, ref16, deg16, "wb")), 3)
+        pesq_wb_aligned = round(float(pesq(16000, ref16, deg16, "wb")), 3)
     except Exception as exc:
         pesq_err = str(exc)
 
@@ -420,12 +451,20 @@ def score_capture(
 
     ref16_g = resample_poly(ref_speech, 1, sr // 16000)
     deg16_g = resample_poly(deg_speech_global, 1, sr // 16000)
+    pesq_wb_global = None
+    pesq_global_err = None
+    try:
+        pesq_wb_global = round(float(pesq(16000, ref16_g, deg16_g, "wb")), 3)
+    except Exception as exc:
+        pesq_global_err = str(exc)
     try:
         estoi_global = round(float(stoi(ref16_g, deg16_g, 16000, extended=True)), 4)
     except Exception:
         estoi_global = None
 
-    drop_frames, max_gap_ms = active_dropout_stats(ref_eval, deg_eval, sr)
+    drop_frames, active_ref_frames, dropout_pct, max_gap_ms = active_dropout_stats(
+        ref_speech, deg_speech_global, sr
+    )
     recovery_ms = compute_blackout_recovery_ms(
         out, sr, recv_start_unix_ms, blackout_end_unix_ms
     )
@@ -433,9 +472,10 @@ def score_capture(
     mos_emodel = emodel_mos(latency_ms, conceal_pct)
 
     return {
-        "wb_pesq": pesq_wb,
+        "wb_pesq": pesq_wb_global,
+        "wb_pesq_aligned": pesq_wb_aligned,
         "mos_emodel": mos_emodel,
-        "pesq_error": pesq_err,
+        "pesq_error": pesq_global_err or pesq_err,
         "estoi": estoi,
         "estoi_global": estoi_global,
         "psnr_db": psnr,
@@ -448,11 +488,14 @@ def score_capture(
         "latency_drift_ms": drift_ms,
         "max_jitter_step_ms": max_jitter_step_ms,
         "sentence_latencies_ms": sentence_latencies_ms,
+        "sentence_nccs": sentence_nccs,
         "start_chirp_snr_db": start_snr,
         "end_chirp_snr_db": end_snr,
         "start_chirp_ncc": start_ncc,
         "end_chirp_ncc": end_ncc,
         "dropout_frames_20ms": drop_frames,
+        "active_ref_frames": active_ref_frames,
+        "dropout_pct": dropout_pct,
         "max_gap_ms": max_gap_ms,
         "recovery_ms": recovery_ms,
         "blackout_recovery_ms": recovery_ms,
