@@ -18,6 +18,13 @@ fn now_unix_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn write_file_atomic(path: &str, data: impl AsRef<[u8]>) -> Result<()> {
+    let tmp = format!("{path}.tmp");
+    fs::write(&tmp, data).with_context(|| format!("write {tmp}"))?;
+    fs::rename(&tmp, path).with_context(|| format!("rename {tmp} -> {path}"))?;
+    Ok(())
+}
+
 fn parse_args() -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     let mut args = std::env::args().skip(1);
@@ -321,8 +328,7 @@ fn main() -> Result<()> {
     }
 
     // Write exact session_id so orchestrator always binds qst1_before/after deterministically.
-    fs::write(ready_file, format!("{session_id}\n"))
-        .with_context(|| format!("write {ready_file}"))?;
+    write_file_atomic(ready_file, format!("{session_id}\n"))?;
     // Keep pushing/pulling 10 ms silence continuously until GO so both stacks start hot.
     let go_deadline = Instant::now() + Duration::from_secs(30);
     let go_path = Path::new(go_file);
@@ -506,6 +512,6 @@ fn main() -> Result<()> {
     thread::sleep(Duration::from_millis(150));
     host.close();
 
-    fs::write(meta_out, serde_json::to_string_pretty(&meta)?)?;
+    write_file_atomic(meta_out, serde_json::to_string_pretty(&meta)?)?;
     Ok(())
 }

@@ -49,21 +49,39 @@ function writeWavMonoI16Bytes(path, sampleRate, pcmBytes) {
   fs.writeFileSync(path, Buffer.concat([header, pcmBytes]));
 }
 
-async function postJson(url, body) {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(1000),
-  });
-  if (!res.ok) throw new Error(`POST ${url} -> ${res.status}`);
+function writeFileAtomic(path, content) {
+  const tmp = `${path}.tmp`;
+  fs.writeFileSync(tmp, content);
+  fs.renameSync(tmp, path);
+}
+
+async function postJson(url, body, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  const payload = JSON.stringify(body);
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) return;
+      lastErr = new Error(`POST ${url} -> ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(50);
+  }
+  throw lastErr || new Error(`timed out posting ${url}`);
 }
 
 async function pollJson(url, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(1000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(2500) });
       if (res.status === 200) return res.json();
     } catch {
       // Retry transient fetch error until deadline.
@@ -79,13 +97,13 @@ function startCandidatePump(page, signalUrl, sendPath, recvPath, state) {
   const pump = (async () => {
     while (!stop) {
       try {
-        const res = await fetch(`${signalUrl}${recvPath}?since=${since}`, { signal: AbortSignal.timeout(1000) });
+        const res = await fetch(`${signalUrl}${recvPath}?since=${since}`, { signal: AbortSignal.timeout(1500) });
         if (res.status === 200) {
           const data = await res.json();
           const cands = data.candidates || [];
           if (cands.length > 0) {
-            since = data.next ?? since + cands.length;
-            await page.evaluate(async (items) => {
+            const applied = await page.evaluate(async (items) => {
+              if (!window.__bench) return false;
               const { pc, pendingRemote } = window.__bench;
               for (const cand of items) {
                 if (pc.remoteDescription) {
@@ -98,7 +116,9 @@ function startCandidatePump(page, signalUrl, sendPath, recvPath, state) {
                   pendingRemote.push(cand);
                 }
               }
+              return true;
             }, cands);
+            if (applied) since = data.next ?? since + cands.length;
           }
         }
       } catch {
@@ -108,7 +128,7 @@ function startCandidatePump(page, signalUrl, sendPath, recvPath, state) {
     }
   })();
   state.sendCandidate = (cand) => {
-    postJson(`${signalUrl}${sendPath}`, cand).catch(() => {});
+    postJson(`${signalUrl}${sendPath}`, cand, 15_000).catch(() => {});
   };
   return () => {
     stop = true;
@@ -259,10 +279,10 @@ try {
       }
     }
 
-    function waitConnected(pc, timeoutMs = 15000) {
+    function waitConnected(pc, timeoutMs = 20000) {
       if (pc.connectionState === "connected") return Promise.resolve();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("pc connect timeout, state=" + pc.connectionState)), timeoutMs);
+        const timer = setTimeout(() => reject(new Error("pc connect timeout, state=" + pc.connectionState + ", ice=" + pc.iceConnectionState)), timeoutMs);
         const onState = () => {
           if (pc.connectionState === "connected") {
             clearTimeout(timer);
@@ -413,7 +433,7 @@ try {
     }, answer);
 
     await sleep(250);
-    fs.writeFileSync(readyFile, "ready\n");
+    writeFileAtomic(readyFile, "ready\n");
     await waitForFile(goFile);
 
     const runMeta = await page.evaluate(async () => {
@@ -460,7 +480,7 @@ try {
       if (remaining <= 0) break;
       if (!reofferHandled) {
         try {
-          const r = await fetch(`${signalUrl}/reoffer`, { signal: AbortSignal.timeout(1000) });
+          const r = await fetch(`${signalUrl}/reoffer`, { signal: AbortSignal.timeout(2000) });
           if (r.status === 200) {
             const reoffer = await r.json();
             const reanswer = await page.evaluate(async (offer) => {
@@ -509,7 +529,7 @@ try {
       state_transitions: senderDone.lc.stateTransitions,
       codec: `${connInfo.sdpInfo.opusFmtp}${connInfo.sdpInfo.red ? " + audio/red" : ""}`,
     };
-    fs.writeFileSync(metaOut, JSON.stringify(meta, null, 2));
+    writeFileAtomic(metaOut, JSON.stringify(meta, null, 2));
   } else if (role === "receiver") {
     const outputWav = req(args, "output-wav");
     const durationMs = Number(req(args, "duration-ms"));
@@ -602,7 +622,7 @@ try {
     });
 
     await sleep(250);
-    fs.writeFileSync(readyFile, "ready\n");
+    writeFileAtomic(readyFile, "ready\n");
     await waitForFile(goFile);
 
     const recvInit = await page.evaluate(async (durationMs) => {
@@ -745,7 +765,7 @@ try {
       state_transitions: runResult.lc.stateTransitions,
       codec: `${connInfo.sdpInfo.opusFmtp}${connInfo.sdpInfo.red ? " + audio/red" : ""}`,
     };
-    fs.writeFileSync(metaOut, JSON.stringify(meta, null, 2));
+    writeFileAtomic(metaOut, JSON.stringify(meta, null, 2));
   } else {
     throw new Error(`unknown --role ${role}`);
   }

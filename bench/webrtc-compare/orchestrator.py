@@ -157,8 +157,11 @@ def read_eth0_bytes(container: str) -> tuple[int, int, float]:
 def wait_for_path(path: Path, timeout_s: float = 35.0, procs: list[subprocess.Popen[str]] = ()) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if path.exists():
-            return
+        try:
+            if path.exists() and path.stat().st_size > 0:
+                return
+        except FileNotFoundError:
+            pass
         for p in procs:
             if p.poll() is not None and p.returncode != 0:
                 out, err = p.communicate()
@@ -220,7 +223,7 @@ def maybe_blackout(scenario: Scenario, stop_evt: threading.Event, state_box: dic
         state_box["error"] = str(exc)
 
 
-def get_eth0_ipv4_cidr(container: str) -> tuple[str, str, str]:
+def get_eth0_ipv4_cidr(container: str) -> tuple[str, str, str, str]:
     raw = dexec(container, "ip -4 -o addr show dev eth0 scope global | head -n 1").stdout.strip()
     parts = raw.split()
     cidr = next(p for p in parts if "/" in p)
@@ -232,17 +235,20 @@ def get_eth0_ipv4_cidr(container: str) -> tuple[str, str, str]:
         subnet = f"{octets[0]}.{octets[1]}.{octets[2]}.0/24"
     else:
         subnet = dexec(container, "ip -4 route show dev eth0 proto kernel | awk '{print $1}' | head -n 1").stdout.strip()
-    return ip, plen, subnet
+    gw = dexec(container, "ip -4 route show default dev eth0 | awk '{print $3}' | head -n 1").stdout.strip()
+    return ip, plen, subnet, gw
 
 
-def restore_receiver_ip(old_ip: str, new_ip: str, plen: str, subnet: str) -> None:
+def restore_receiver_ip(old_ip: str, new_ip: str, plen: str, subnet: str, gw: str = "") -> None:
+    gw_cmd = f" && ip route replace default via {gw} dev eth0" if gw else ""
     dexec(
         RECEIVER,
         f"iptables -F INPUT 2>/dev/null || true; "
         f"iptables -F OUTPUT 2>/dev/null || true; "
+        f"ip addr del {new_ip}/{plen} dev eth0 2>/dev/null || true; "
         f"ip addr add {old_ip}/{plen} dev eth0 2>/dev/null || true; "
-        f"ip route replace {subnet} dev eth0 proto kernel scope link src {old_ip} 2>/dev/null || true; "
-        f"ip addr del {new_ip}/{plen} dev eth0 2>/dev/null || true",
+        f"ip route replace {subnet} dev eth0 proto kernel scope link src {old_ip} 2>/dev/null || true"
+        f"{gw_cmd}",
         check=False,
     )
 
@@ -251,6 +257,7 @@ def maybe_network_change(
     scenario: Scenario,
     stop_evt: threading.Event,
     netchange_file: Path,
+    sender_ip: str,
     state_box: dict[str, Any],
 ) -> None:
     if scenario.network_change_at_s <= 0:
@@ -258,7 +265,7 @@ def maybe_network_change(
     if stop_evt.wait(scenario.network_change_at_s):
         return
     try:
-        old_ip, plen, subnet = get_eth0_ipv4_cidr(RECEIVER)
+        old_ip, plen, subnet, gw = get_eth0_ipv4_cidr(RECEIVER)
         octets = old_ip.split(".")
         last = int(octets[3])
         new_last = 200 + (last % 40)
@@ -269,37 +276,57 @@ def maybe_network_change(
         state_box["new_ip"] = new_ip
         state_box["plen"] = plen
         state_box["subnet"] = subnet
+        state_box["gw"] = gw
         state_box["event_start_unix_ms"] = round(time.time() * 1000.0, 2)
 
-        # Real OS IP replacement: add new IP, switch source route, remove old IP,
-        # and block any residual traffic bound to old_ip.
-        dexec(
-            RECEIVER,
-            f"ip addr add {new_ip}/{plen} dev eth0 && "
-            f"ip route replace {subnet} dev eth0 proto kernel scope link src {new_ip} && "
-            f"ip addr del {old_ip}/{plen} dev eth0 && "
-            f"iptables -I OUTPUT 1 -o eth0 -s {old_ip} -j DROP && "
-            f"iptables -I INPUT 1 -i eth0 -d {old_ip} -j DROP",
-            check=True,
-        )
         if scenario.network_change_netem:
-            for c in (SENDER, RECEIVER):
-                dexec(c, f"tc qdisc change dev eth0 root netem {scenario.network_change_netem}", check=True)
-                q_after = dexec(c, "tc -s -d qdisc show dev eth0").stdout.strip()
-                if "netem" not in q_after:
-                    raise RuntimeError(f"cellular qdisc verification failed on {c}: {q_after}")
-                state_box[f"netem_after_{c}"] = q_after
+            dexec(SENDER, f"tc qdisc change dev eth0 root netem {scenario.network_change_netem}", check=True)
+            q_sender = dexec(SENDER, "tc -s -d qdisc show dev eth0").stdout.strip()
+            if "netem" not in q_sender:
+                raise RuntimeError(f"cellular qdisc verification failed on {SENDER}: {q_sender}")
+            state_box[f"netem_after_{SENDER}"] = q_sender
 
-        netchange_file.write_text("netchange\n", encoding="utf-8")
+        # Run receiver IP replacement, old-IP DROP rules, cellular qdisc switch, and
+        # verification in ONE exec so netchange_file fires right away with no exec lag.
+        # Delete old_ip before adding new_ip so promote_secondaries=0 never removes both.
+        script = (
+            "import json, subprocess\n"
+            f"old_ip, new_ip, plen, gw, sender_ip = {old_ip!r}, {new_ip!r}, {plen!r}, {gw!r}, {sender_ip!r}\n"
+            f"netem_args = {scenario.network_change_netem!r}\n"
+            "def sh(cmd, check=True):\n"
+            "    return subprocess.run(['sh', '-c', cmd], check=check, text=True, capture_output=True)\n"
+            "gw_cmd = f' && ip route replace default via {gw} dev eth0' if gw else ''\n"
+            "sh(f'ip addr del {old_ip}/{plen} dev eth0 && ip addr add {new_ip}/{plen} dev eth0{gw_cmd} && "
+            "iptables -I OUTPUT 1 -o eth0 -s {old_ip} -j DROP && iptables -I INPUT 1 -i eth0 -d {old_ip} -j DROP')\n"
+            "q_after = ''\n"
+            "if netem_args:\n"
+            "    sh(f'tc qdisc change dev eth0 root netem {netem_args}')\n"
+            "    q_after = sh('tc -s -d qdisc show dev eth0').stdout.strip()\n"
+            "addr_after = sh('ip -4 -o addr show dev eth0 scope global').stdout.strip()\n"
+            "route_after = sh(f'ip -4 route get {sender_ip}').stdout.strip()\n"
+            "print(json.dumps({'eth0_after': addr_after, 'route_after': route_after, 'q_after': q_after}))\n"
+        )
+        res = dexec(RECEIVER, f"python3 -c {shlex.quote(script)}", check=True)
+        info = json.loads(res.stdout.strip().splitlines()[-1])
+
+        tmp_nc = netchange_file.with_suffix(netchange_file.suffix + ".tmp")
+        tmp_nc.write_text("netchange\n", encoding="utf-8")
+        os.replace(tmp_nc, netchange_file)
         state_box["event_end_unix_ms"] = round(time.time() * 1000.0, 2)
-        if not stop_evt.wait(1.5):
-            raw_cnt = dexec(RECEIVER, "iptables -L INPUT -v -n; iptables -L OUTPUT -v -n", check=False).stdout
-            dropped = 0
-            for line in raw_cnt.splitlines():
-                parts = line.split()
-                if len(parts) >= 3 and parts[0].isdigit() and "DROP" in parts:
-                    dropped += int(parts[0])
-            state_box["old_ip_dropped_packets"] = dropped
+
+        addr_after = info.get("eth0_after", "")
+        route_after = info.get("route_after", "")
+        if f" {new_ip}/" not in f" {addr_after}" or f" {old_ip}/" in f" {addr_after}":
+            raise RuntimeError(f"IP replacement verification failed: {addr_after!r}")
+        if f"src {new_ip}" not in route_after:
+            raise RuntimeError(f"source route verification failed: {route_after!r}")
+        state_box["eth0_after"] = addr_after
+        state_box["route_after"] = route_after
+        if scenario.network_change_netem:
+            q_after = info.get("q_after", "")
+            if "netem" not in q_after:
+                raise RuntimeError(f"cellular qdisc verification failed on {RECEIVER}: {q_after}")
+            state_box[f"netem_after_{RECEIVER}"] = q_after
     except Exception as exc:
         state_box["error"] = str(exc)
 
@@ -378,7 +405,9 @@ def run_piccolo_once(
         wait_for_path(ready_r, procs=[p_send, p_recv])
 
         recv_sid = ready_r.read_text(encoding="utf-8").strip()
-        pre_sess = fetch_sfu_session(recv_sid) if recv_sid else None
+        if not recv_sid:
+            raise RuntimeError("empty piccolo ready_r session_id")
+        pre_sess = fetch_sfu_session(recv_sid)
         qst1_before: dict[str, Any] | None = pre_sess.get("last_qst1") if pre_sess else None
 
         rx0, tx0, ts0 = read_eth0_bytes(RECEIVER)
@@ -387,7 +416,7 @@ def run_piccolo_once(
 
         bt = threading.Thread(target=maybe_blackout, args=(scenario, stop_evt, blackout_info), daemon=True)
         bt.start()
-        nt = threading.Thread(target=maybe_network_change, args=(scenario, stop_evt, nc_file, netchange_info), daemon=True)
+        nt = threading.Thread(target=maybe_network_change, args=(scenario, stop_evt, nc_file, sender_ip, netchange_info), daemon=True)
         nt.start()
 
         status_box: dict[str, Any] = {"buffer_samples": [], "sfu_session": None, "qst1_after": None}
@@ -432,7 +461,13 @@ def run_piccolo_once(
         if st is not None:
             st.join(timeout=5)
         if netchange_info.get("new_ip"):
-            restore_receiver_ip(netchange_info["old_ip"], netchange_info["new_ip"], netchange_info["plen"], netchange_info["subnet"])
+            restore_receiver_ip(
+                netchange_info["old_ip"],
+                netchange_info["new_ip"],
+                netchange_info["plen"],
+                netchange_info["subnet"],
+                netchange_info.get("gw", ""),
+            )
         kill_container_peers()
 
     if blackout_info.get("error"):
@@ -570,7 +605,8 @@ def run_webrtc_once(
         "        b = json.loads(self.rfile.read(n).decode())\n"
         "        with cond:\n"
         "            if path in ('cand_s', 'cand_r'):\n"
-        "                st[path].append(b)\n"
+        "                if b not in st[path]:\n"
+        "                    st[path].append(b)\n"
         "            else:\n"
         "                st[path] = b\n"
         "            cond.notify_all()\n"
@@ -647,7 +683,7 @@ def run_webrtc_once(
 
         bt = threading.Thread(target=maybe_blackout, args=(scenario, stop_evt, blackout_info), daemon=True)
         bt.start()
-        nt = threading.Thread(target=maybe_network_change, args=(scenario, stop_evt, nc_file, netchange_info), daemon=True)
+        nt = threading.Thread(target=maybe_network_change, args=(scenario, stop_evt, nc_file, sender_ip, netchange_info), daemon=True)
         nt.start()
 
         wait_for_procs([("webrtc-sender", p_send), ("webrtc-receiver", p_recv)], timeout_s=75.0)
@@ -662,7 +698,13 @@ def run_webrtc_once(
         if nt is not None:
             nt.join(timeout=5)
         if netchange_info.get("new_ip"):
-            restore_receiver_ip(netchange_info["old_ip"], netchange_info["new_ip"], netchange_info["plen"], netchange_info["subnet"])
+            restore_receiver_ip(
+                netchange_info["old_ip"],
+                netchange_info["new_ip"],
+                netchange_info["plen"],
+                netchange_info["subnet"],
+                netchange_info.get("gw", ""),
+            )
         sig_proc.terminate()
         try:
             sig_proc.wait(timeout=2)
