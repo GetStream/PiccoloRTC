@@ -239,20 +239,15 @@ def compute_blackout_recovery_ms(
     win = int(0.02 * sr)
     hop = int(0.005 * sr)
     threshold = 10.0 ** (-35.0 / 20.0)  # -35 dBFS (~0.0178)
-    required_consecutive = 3  # 3 consecutive 20 ms windows (30 ms sustained speech)
-    streak = 0
-    streak_start = start_sample
-    limit = min(out.size - win, start_sample + int(5.0 * sr))
+    # Require two disjoint consecutive 20 ms windows >= threshold (40 ms sustained)
+    # so a single impulse can never trigger false recovery.
+    limit = min(out.size - 2 * win, start_sample + int(5.0 * sr))
     for pos in range(start_sample, max(start_sample, limit) + 1, hop):
-        rms = float(np.sqrt(np.mean(out[pos : pos + win] ** 2)))
-        if rms >= threshold:
-            if streak == 0:
-                streak_start = pos
-            streak += 1
-            if streak >= required_consecutive:
-                return round((streak_start - start_sample) * 1000.0 / sr, 1)
-        else:
-            streak = 0
+        rms1 = float(np.sqrt(np.mean(out[pos : pos + win] ** 2)))
+        if rms1 >= threshold:
+            rms2 = float(np.sqrt(np.mean(out[pos + win : pos + 2 * win] ** 2)))
+            if rms2 >= threshold:
+                return round((pos - start_sample) * 1000.0 / sr, 1)
     return None
 
 

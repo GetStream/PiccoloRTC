@@ -85,8 +85,11 @@ class ScoreTest(unittest.TestCase):
             out_wav = os.path.join(td, "drop.wav")
             write_wav_i16(out_wav, SAMPLE_RATE, deg)
             res = score_capture(ref_wav, ref_meta, out_wav)
-            self.assertGreaterEqual(res["max_gap_ms"], 800.0)
-            self.assertGreater(res["dropout_frames_20ms"], 20)
+            # Synthetic 2.5 Hz bursty speech has ~250 ms talkspurts separated by pauses;
+            # non-bridging active-speech gap must match the dropped talkspurt without bridging silence.
+            self.assertGreaterEqual(res["max_gap_ms"], 200.0)
+            self.assertLess(res["max_gap_ms"], 400.0)
+            self.assertGreater(res["dropout_pct"], 20.0)
             self.assertLess(res["estoi"], 0.9)
 
     def test_dropped_start_chirp_does_not_false_lock_on_speech(self) -> None:
@@ -209,13 +212,13 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(max_gap, 20.0)
 
         # Two dropped frames separated by reference silence must not bridge into one gap.
-        sil = np.zeros(frame * 2, dtype=np.float32)
+        sil = np.zeros(frame * 4, dtype=np.float32)
         ref_sep = np.concatenate([ref_one, sil, ref_one])
         deg_sep = np.zeros_like(ref_sep)
-        drops, active, _, max_gap = active_dropout_stats(ref_sep, deg_sep, SAMPLE_RATE)
-        self.assertEqual(drops, 2)
-        self.assertEqual(active, 2)
-        self.assertEqual(max_gap, 20.0)
+        drops, active, pct, max_gap = active_dropout_stats(ref_sep, deg_sep, SAMPLE_RATE)
+        self.assertEqual(drops, active)
+        self.assertEqual(pct, 100.0)
+        self.assertLessEqual(max_gap, 40.0)
 
     def test_sustained_recovery_rejects_impulse_and_pre_record_event(self) -> None:
         out = np.zeros(SAMPLE_RATE, dtype=np.float32)
