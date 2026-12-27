@@ -11,7 +11,7 @@ Apply these rules whenever parsing untrusted network bytes, crossing C ABI / JNI
 | Credential leak / downgrade on migrate | `media-signal`, `media-android` | Reject `ws://` downgrade, no fresh JWT to unapproved cross-host targets, redact tokens |
 | RTCP / NACK / fragment flood (DoS) | `media-rtp`, `media-signal`, `media-android` | Bounded queues/maps, pre-charged byte budgets, dedup/rate limits, eviction |
 | Panic unwinding across ABI | `media-android` / `media-signal-ffi` | `catch_unwind` + `throw_if_clear` (JNI); error return codes only (`bare` iOS aborts) |
-| Leaked/colliding static symbols | `ios/*.xcframework` | Export strictly `_qa_signal_*` (46) and `_qa_opus_*` (11), verify via `nm -gU` |
+| Leaked/colliding static symbols | `ios/*.xcframework` | Export strictly `_qa_signal_*` (48) and `_qa_opus_*` (11), verify via `nm -gU` |
 
 ## Untrusted Wire & Parser Discipline
 

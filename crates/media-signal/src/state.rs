@@ -445,14 +445,6 @@ impl CallStateStore {
         self.inbound.is_empty()
     }
 
-    /// Atomically transition the store on a new `Attached` event. When `epoch`
-    /// is non-zero and differs from the committed epoch, all stale call state
-    /// (participants, pins, counts, pending chunks, publisher and inbound
-    /// routes) is cleared before applying `upd`.
-    pub fn apply_attached(&mut self, epoch: u32, upd: Option<&InboundTracks>) -> bool {
-        self.apply_attached_session("", epoch, upd)
-    }
-
     /// Atomically transition the store on a new `Attached` event with session
     /// identity tracking. Clears pending chunks unconditionally, clears all call
     /// state on epoch change, and clears subscriber-scoped `inbound` bindings
@@ -1798,8 +1790,8 @@ mod tests {
         ));
         assert!(store.inbound_track(7).unwrap().paused);
 
-        // apply_attached with new epoch wipes stale participants and routes atomically.
-        assert!(store.apply_attached(2, None));
+        // A new epoch wipes stale participants and routes atomically.
+        assert!(store.apply_attached_session("", 2, None));
         assert_eq!(store.epoch(), 2);
         assert_eq!(store.resolve_ssrc(7001), None);
         assert!(store.snapshot().participants.is_empty());

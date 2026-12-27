@@ -436,17 +436,22 @@ func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 	return b, err
 }
 
+// writeDeadline is writeTimeout from now, or the deadline of ctx if that comes first.
+func writeDeadline(ctx context.Context) time.Time {
+	dl := time.Now().Add(writeTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		return ctxDL
+	}
+	return dl
+}
+
 func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	dl := time.Now().Add(writeTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = c.conn.SetWriteDeadline(dl)
+	_ = c.conn.SetWriteDeadline(writeDeadline(ctx))
 	if err := WriteVarintFrame(c.conn, frame); err != nil {
 		c.writeErr = err
 		return err
@@ -648,11 +653,7 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	dl := time.Now().Add(writeTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = c.conn.SetWriteDeadline(dl)
+	_ = c.conn.SetWriteDeadline(writeDeadline(ctx))
 	if err := wsutil.WriteMessage(c.conn, c.state, ws.OpBinary, frame); err != nil {
 		c.writeErr = err
 		return err

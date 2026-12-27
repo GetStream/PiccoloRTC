@@ -16,7 +16,6 @@ void qa_opus_encoder_destroy(QAOpusEncoder *enc);
 
 int32_t qa_opus_encoder_set_bitrate(QAOpusEncoder *enc, int32_t bitrate_bps);
 int32_t qa_opus_encoder_set_dtx(QAOpusEncoder *enc, int32_t enabled);
-int32_t qa_opus_encoder_set_inband_fec(QAOpusEncoder *enc, int32_t enabled);
 int32_t qa_opus_encoder_set_packet_loss_perc(QAOpusEncoder *enc, int32_t pct);
 
 /* Encode one float32 frame; returns encoded byte count (> 0) or negative error code. */

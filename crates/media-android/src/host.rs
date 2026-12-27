@@ -25,7 +25,7 @@ use crate::codec::{roots_from_pem, Codec, OpusCodec};
 use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::mixer::Mixer;
 use media_base::packetizer::Packetizer;
-use media_base::{AudioProcessor, FRAME_SAMPLES, SAMPLE_RATE};
+use media_base::{FRAME_SAMPLES, SAMPLE_RATE};
 use media_protocol::{DEFAULT_PAYLOAD_TYPE, OPUS_FMTP, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE};
 use media_rtp::rtcp::{for_each_nack, parse_compound, write_nack_compound, RtcpPacket};
 use media_rtp::rtx::{
@@ -111,6 +111,15 @@ impl std::fmt::Display for HostError {
 }
 
 impl std::error::Error for HostError {}
+
+impl From<SignalError> for HostError {
+    fn from(e: SignalError) -> Self {
+        match e {
+            SignalError::Invalid(m) => Self::InvalidArgument(m.into()),
+            other => Self::State(other.to_string()),
+        }
+    }
+}
 
 /// Android updatable Conscrypt and legacy system CA certificate directories.
 const ANDROID_CA_DIRS: &[&str] = &[
@@ -534,7 +543,7 @@ impl Listener for HostListener {
         if !self.closed_once.swap(true, Ordering::AcqRel) {
             let ev = json!({
                 "type": "closed",
-                "code": close_code_str(code),
+                "code": code.as_str(),
             });
             self.events
                 .push_reliable(EventPriority::Critical, ev.to_string());
@@ -999,7 +1008,7 @@ impl SeqUnwrapper {
     }
 }
 
-/// Matches `media_rtp::source::TimestampUnwrapper` backward headroom semantics.
+/// Extends 32-bit RTP timestamps to 64 bits, tolerating reordering before the first wrap.
 #[derive(Default)]
 struct TsUnwrapper {
     last: Option<u64>,
@@ -1130,6 +1139,24 @@ impl VarJitter {
         }
     }
 
+    /// Run Opus PLC for about `step` samples from `next_ts`.
+    fn conceal(
+        &mut self,
+        codec: &mut OpusCodec,
+        ssrc: u32,
+        dec_scratch: &mut [f32],
+        next_ts: u64,
+        step: usize,
+    ) {
+        let step = (step / 120).max(1) * 120;
+        let buf = &mut dec_scratch[..step];
+        buf.fill(0.0);
+        let _ = codec.decode(ssrc, None, buf);
+        self.pending_pcm.extend(buf.iter().copied());
+        self.next_ts = Some(next_ts + step as u64);
+        self.plc_run += 1;
+    }
+
     fn render_20ms(
         &mut self,
         now_ms: u64,
@@ -1208,13 +1235,7 @@ impl VarJitter {
                     .min(gap)
                     .min(dec_scratch.len())
                     .min(FRAME_SAMPLES);
-                let step = (step / 120).max(1) * 120;
-                let buf = &mut dec_scratch[..step];
-                buf.fill(0.0);
-                let _ = codec.decode(ssrc, None, buf);
-                self.pending_pcm.extend(buf.iter().copied());
-                self.next_ts = Some(next_ts + step as u64);
-                self.plc_run += 1;
+                self.conceal(codec, ssrc, dec_scratch, next_ts, step);
                 concealed_any = true;
                 lost_any = true;
                 continue;
@@ -1234,13 +1255,7 @@ impl VarJitter {
                 .last_duration_samples
                 .clamp(120, FRAME_SAMPLES)
                 .min(dec_scratch.len());
-            let step = (step / 120).max(1) * 120;
-            let buf = &mut dec_scratch[..step];
-            buf.fill(0.0);
-            let _ = codec.decode(ssrc, None, buf);
-            self.pending_pcm.extend(buf.iter().copied());
-            self.next_ts = Some(next_ts + step as u64);
-            self.plc_run += 1;
+            self.conceal(codec, ssrc, dec_scratch, next_ts, step);
             concealed_any = true;
             lost_any = true;
         }
@@ -1529,8 +1544,6 @@ struct AudioPipeline {
     dec_buf: Vec<f32>,
     dec_scratch: Vec<f32>,
     mix_out: Vec<f32>,
-    proc_buf: Vec<f32>,
-    capture_processor: Option<Box<dyn AudioProcessor>>,
     publish_audio: bool,
     pub_dtx: bool,
     red: bool,
@@ -1573,6 +1586,21 @@ struct AudioPipeline {
     last_stats_ms: u64,
 }
 
+fn update_muted_set(
+    set: &Mutex<HashSet<String>>,
+    has_any: &AtomicBool,
+    session_id: &str,
+    muted: bool,
+) {
+    let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+    if muted {
+        set.insert(session_id.to_owned());
+    } else {
+        set.remove(session_id);
+    }
+    has_any.store(!set.is_empty(), Ordering::Release);
+}
+
 impl AudioPipeline {
     fn new(
         codec: OpusCodec,
@@ -1581,14 +1609,7 @@ impl AudioPipeline {
         media_blocked: Arc<AtomicBool>,
         capture_dropped_samples: Arc<AtomicU64>,
     ) -> Self {
-        let packetizer = Packetizer::with_initial(
-            local_ssrc,
-            OPUS_PT,
-            1,
-            format!("android-{local_ssrc}"),
-            rand::random(),
-            rand::random(),
-        );
+        let packetizer = Packetizer::new(local_ssrc, OPUS_PT, 1, rand::random(), rand::random());
         Self {
             codec,
             packetizer,
@@ -1606,8 +1627,6 @@ impl AudioPipeline {
             dec_buf: vec![0f32; FRAME_SAMPLES],
             dec_scratch: vec![0f32; MAX_OPUS_PACKET_SAMPLES],
             mix_out: vec![0f32; FRAME_SAMPLES],
-            proc_buf: vec![0f32; FRAME_SAMPLES],
-            capture_processor: None,
             publish_audio,
             pub_dtx: true,
             red: true,
@@ -1719,26 +1738,15 @@ impl AudioPipeline {
         if session_id.is_empty() {
             return;
         }
-        {
-            let mut set = self
-                .muted_participants
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if muted {
-                set.insert(session_id.to_owned());
-            } else {
-                set.remove(session_id);
-            }
-            self.has_muted_participants
-                .store(!set.is_empty(), Ordering::Release);
-        }
+        update_muted_set(
+            &self.muted_participants,
+            &self.has_muted_participants,
+            session_id,
+            muted,
+        );
         if muted {
             self.evict_muted_session(session_id);
         }
-    }
-
-    fn set_capture_processor(&mut self, processor: Option<Box<dyn AudioProcessor>>) {
-        self.capture_processor = processor;
     }
 
     fn sync_authoritative_inbound(&mut self) {
@@ -1784,11 +1792,10 @@ impl AudioPipeline {
                 if self.packetizer.ssrc != spec.ssrc {
                     let inc = self.alloc_source_epoch();
                     self.pub_track_id = spec.track_id;
-                    self.packetizer = Packetizer::with_initial(
+                    self.packetizer = Packetizer::new(
                         spec.ssrc,
                         spec.payload_type,
                         inc,
-                        format!("android-{}", spec.ssrc),
                         rand::random(),
                         rand::random(),
                     );
@@ -1804,6 +1811,39 @@ impl AudioPipeline {
                     self.packetizer.payload_type = spec.payload_type;
                 }
             }
+        }
+    }
+
+    /// Follow the active link generation, then ingest everything the media sinks queued.
+    fn drain_inbound(
+        &mut self,
+        client: &SigClient,
+        rtp_q: &InboundRtpQueue,
+        rtcp_q: &InboundRtcpQueue,
+        inbound_dirty: &AtomicBool,
+        t0: Instant,
+        t: u64,
+    ) {
+        let q_gen = rtp_q.active_generation();
+        let q_min = rtp_q.min_generation();
+        if q_gen > self.generation {
+            if q_min > 0 && q_min < q_gen && client.is_draining() {
+                self.on_hitless_handover(q_min, q_gen);
+            } else {
+                self.on_generation_changed(q_gen);
+            }
+        } else if self.draining_gen != 0 && !client.is_draining() {
+            self.draining_gen = 0;
+            rtp_q.tighten_min_generation(self.generation);
+        }
+        if inbound_dirty.swap(false, Ordering::AcqRel) {
+            self.reconcile_inbound(client, t);
+        }
+        while let Some(pkt) = rtp_q.pop() {
+            self.ingest_rtp(pkt, client, t0, t);
+        }
+        while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
+            self.ingest_rtcp(gen, &rtcp_pkt, client);
         }
     }
 
@@ -2012,14 +2052,7 @@ impl AudioPipeline {
             self.packetizer.skip_frame();
             return;
         }
-        let encoded = if let Some(proc) = self.capture_processor.as_mut() {
-            self.proc_buf.copy_from_slice(pcm);
-            proc.process_capture(&mut self.proc_buf);
-            self.codec.encode(&self.proc_buf, &mut self.enc_buf)
-        } else {
-            self.codec.encode(pcm, &mut self.enc_buf)
-        };
-        let Some(n) = encoded else {
+        let Some(n) = self.codec.encode(pcm, &mut self.enc_buf) else {
             self.clear_red_history();
             self.packetizer.skip_frame();
             return;
@@ -2091,11 +2124,11 @@ impl AudioPipeline {
                 self.tx_red_sent = self.tx_red_sent.saturating_add(1);
             }
             let _ = sent_red;
-            self.packetizer.commit(n, dtx);
+            self.packetizer.commit(dtx);
         } else {
             // Failed send is a real packet loss, not intentional DTX silence: advance sequence.
             self.uplink_drops = self.uplink_drops.saturating_add(1);
-            self.packetizer.commit(0, false);
+            self.packetizer.commit(false);
         }
 
         // Advance consecutive 2-frame RED history, reusing existing Vec allocations.
@@ -2814,9 +2847,6 @@ impl AudioPipeline {
             }
         }
         self.mixer.finish(&mut self.mix_out);
-        if let Some(proc) = self.capture_processor.as_mut() {
-            proc.feed_render(&self.mix_out);
-        }
         &self.mix_out
     }
 
@@ -2929,14 +2959,47 @@ impl AudioPipeline {
 // Host control commands + Host
 // -----------------------------------------------------------------------------
 
+/// The host-thread end of a blocking control call; see [`Host::request`].
+struct CtlRequest {
+    reply: std_mpsc::SyncSender<Result<(), HostError>>,
+    cancelled: Arc<AtomicBool>,
+    cancel: Arc<Notify>,
+    deadline: Instant,
+}
+
+impl CtlRequest {
+    fn expired(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline
+    }
+
+    /// Run `fut` until it finishes, or `None` once the caller gave up.
+    async fn run<T>(&self, fut: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancel.notified() => None,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline)) => None,
+            r = fut => Some(r),
+        }
+    }
+
+    fn finish(&self, res: Result<(), HostError>) {
+        let _ = self.reply.try_send(res);
+    }
+
+    /// Answer with the outcome of [`Self::run`].
+    fn finish_run(&self, what: &str, outcome: Option<Result<(), SignalError>>) {
+        self.finish(match outcome {
+            Some(res) => res.map_err(HostError::from),
+            None => Err(HostError::State(format!("{what} timed out"))),
+        });
+    }
+}
+
 enum Ctl {
     Join,
     Publish {
         tracks: Vec<Track>,
-        reply: std_mpsc::SyncSender<Result<(), HostError>>,
-        cancelled: Arc<AtomicBool>,
-        cancel: Arc<Notify>,
-        deadline: Instant,
+        req: CtlRequest,
     },
     PublishCommitted {
         seq: u64,
@@ -2944,22 +3007,15 @@ enum Ctl {
     },
     Subscribe {
         subs: Vec<TrackSubscription>,
-        reply: std_mpsc::SyncSender<Result<(), HostError>>,
-        cancelled: Arc<AtomicBool>,
-        cancel: Arc<Notify>,
-        deadline: Instant,
+        req: CtlRequest,
     },
     SendEvent {
         name: String,
         data: Vec<u8>,
-        reply: std_mpsc::SyncSender<Result<(), HostError>>,
-        cancelled: Arc<AtomicBool>,
-        cancel: Arc<Notify>,
-        deadline: Instant,
+        req: CtlRequest,
     },
     Mute(bool),
     SetParticipantMuted(String, bool),
-    SetCaptureProcessor(Option<Box<dyn AudioProcessor>>),
     TerminalE2ee,
     RemoteClosed,
     Leave,
@@ -3067,7 +3123,9 @@ pub struct Host {
     call_cid: String,
     unified_session_id: String,
     codecs: Vec<CodecId>,
+    #[cfg(test)]
     local_ssrc: u32,
+    #[cfg(test)]
     local_rtx_ssrc: u32,
     #[cfg(test)]
     active_pub_ssrc: Arc<AtomicU32>,
@@ -3269,21 +3327,13 @@ impl Host {
             call_cid: cfg.call_cid,
             unified_session_id: cfg.unified_session_id,
             codecs,
+            #[cfg(test)]
             local_ssrc,
+            #[cfg(test)]
             local_rtx_ssrc,
             #[cfg(test)]
             active_pub_ssrc,
         })
-    }
-
-    /// Local uplink SSRC reserved when `publish_audio` is enabled.
-    pub fn local_ssrc(&self) -> u32 {
-        self.local_ssrc
-    }
-
-    /// Local uplink RTX SSRC (`0` when `rtx` is disabled).
-    pub fn local_rtx_ssrc(&self) -> u32 {
-        self.local_rtx_ssrc
     }
 
     /// Returns `true` when the active signaling link supports media flows (`RTP`, `RTCP`, `QST1`)
@@ -3324,30 +3374,7 @@ impl Host {
             &self.codecs,
         )
         .map_err(|e| HostError::InvalidArgument(e.to_string()))?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::new(Notify::new());
-        let (tx, rx) = std_mpsc::sync_channel(1);
-        self.ctl
-            .send(Ctl::Publish {
-                tracks,
-                reply: tx,
-                cancelled: Arc::clone(&cancelled),
-                cancel: Arc::clone(&cancel),
-                deadline: Instant::now() + timeout,
-            })
-            .map_err(|_| HostError::State("host closed".into()))?;
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e.into()),
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                cancelled.store(true, Ordering::Release);
-                cancel.notify_one();
-                Err(HostError::State("publish timed out".into()).into())
-            }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                Err(HostError::State("host closed".into()).into())
-            }
-        }
+        Ok(self.request("publish", timeout, |req| Ctl::Publish { tracks, req })?)
     }
 
     /// Declaratively replace desired subscriptions from a strict JSON array of descriptors.
@@ -3373,29 +3400,36 @@ impl Host {
             )
             .into());
         }
+        Ok(self.request("subscribe", timeout, |req| Ctl::Subscribe { subs, req })?)
+    }
+
+    /// Hand a control request to the host thread and wait up to `timeout` for its answer.
+    fn request(
+        &self,
+        what: &str,
+        timeout: Duration,
+        ctl: impl FnOnce(CtlRequest) -> Ctl,
+    ) -> Result<(), HostError> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(Notify::new());
-        let (tx, rx) = std_mpsc::sync_channel(1);
+        let (reply, rx) = std_mpsc::sync_channel(1);
+        let closed = || HostError::State("host closed".into());
         self.ctl
-            .send(Ctl::Subscribe {
-                subs,
-                reply: tx,
+            .send(ctl(CtlRequest {
+                reply,
                 cancelled: Arc::clone(&cancelled),
                 cancel: Arc::clone(&cancel),
                 deadline: Instant::now() + timeout,
-            })
-            .map_err(|_| HostError::State("host closed".into()))?;
+            }))
+            .map_err(|_| closed())?;
         match rx.recv_timeout(timeout) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e.into()),
+            Ok(res) => res,
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
                 cancelled.store(true, Ordering::Release);
                 cancel.notify_one();
-                Err(HostError::State("subscribe timed out".into()).into())
+                Err(HostError::State(format!("{what} timed out")))
             }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                Err(HostError::State("host closed".into()).into())
-            }
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => Err(closed()),
         }
     }
 
@@ -3404,30 +3438,11 @@ impl Host {
         if !validate_custom_event(name, data, true) {
             return Err(HostError::InvalidArgument("invalid custom event".into()));
         }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::new(Notify::new());
-        let (tx, rx) = std_mpsc::sync_channel(1);
-        self.ctl
-            .send(Ctl::SendEvent {
-                name: name.to_owned(),
-                data: data.to_vec(),
-                reply: tx,
-                cancelled: Arc::clone(&cancelled),
-                cancel: Arc::clone(&cancel),
-                deadline: Instant::now() + CTL_TIMEOUT,
-            })
-            .map_err(|_| HostError::State("host closed".into()))?;
-        match rx.recv_timeout(CTL_TIMEOUT) {
-            Ok(res) => res,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => {
-                cancelled.store(true, Ordering::Release);
-                cancel.notify_one();
-                Err(HostError::State("send_event timed out".into()))
-            }
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
-                Err(HostError::State("host closed".into()))
-            }
-        }
+        self.request("send_event", CTL_TIMEOUT, |req| Ctl::SendEvent {
+            name: name.to_owned(),
+            data: data.to_vec(),
+            req,
+        })
     }
 
     /// Send an unreliable `CustomEvent` on `FLOW_EPHEMERAL`. Returns `Ok(false)` if dropped.
@@ -3437,15 +3452,17 @@ impl Host {
         }
         self.client
             .send_unreliable_event(name, data)
-            .map_err(|e| match e {
-                SignalError::Invalid(m) => HostError::InvalidArgument(m.into()),
-                other => HostError::State(other.to_string()),
-            })
+            .map_err(HostError::from)
     }
 
-    /// Trigger a make-before-break handover on the active endpoint (Wi-Fi <-> cellular).
+    /// Migrate, or redial whatever is in flight, because the network may have changed.
     pub fn network_changed(&self) {
         self.client.network_changed();
+    }
+
+    /// Forward the OS's current default network; the core decides what is a change.
+    pub fn network_path(&self, online: bool, network: &str, addresses: Option<&str>) {
+        self.client.network_path(online, network, addresses);
     }
 
     /// Mute or unmute uplink audio encoding (advances RTP timeline without sending silence).
@@ -3461,27 +3478,15 @@ impl Host {
         if session_id.is_empty() {
             return;
         }
-        {
-            let mut set = self
-                .muted_participants
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if muted {
-                set.insert(session_id.to_owned());
-            } else {
-                set.remove(session_id);
-            }
-            self.has_muted_participants
-                .store(!set.is_empty(), Ordering::Release);
-        }
+        update_muted_set(
+            &self.muted_participants,
+            &self.has_muted_participants,
+            session_id,
+            muted,
+        );
         let _ = self
             .ctl
             .send(Ctl::SetParticipantMuted(session_id.to_owned(), muted));
-    }
-
-    /// Installs or clears an in-place capture processor (runs before Opus encode).
-    pub fn set_capture_processor(&self, processor: Option<Box<dyn AudioProcessor>>) {
-        let _ = self.ctl.send(Ctl::SetCaptureProcessor(processor));
     }
 
     /// Push 48 kHz mono float capture PCM. Returns samples taken (drops excess when full).
@@ -3519,11 +3524,6 @@ impl Host {
             self.capture_dropped_samples
                 .fetch_add(samples, Ordering::Relaxed);
         }
-    }
-
-    /// Total capture samples dropped before entering the encode pipeline.
-    pub fn capture_dropped_samples(&self) -> u64 {
-        self.capture_dropped_samples.load(Ordering::Relaxed)
     }
 
     /// Pull 48 kHz mono float playout PCM. Fills `out` (zeroing any unfilled tail).
@@ -3574,21 +3574,6 @@ impl Host {
                 "track_type": track_type_str(r.track_type),
                 "codec": codec_id_str(r.codec),
                 "payload_type": r.payload_type,
-            })
-            .to_string(),
-            None => "null".into(),
-        }
-    }
-
-    /// Resolve an inbound RTP or RTX SSRC to its track route JSON (`"null"` if unknown).
-    pub fn resolve_ssrc_json(&self, ssrc: u32) -> String {
-        match self.client.resolve_ssrc(ssrc) {
-            Some(r) => json!({
-                "participant_id": r.participant_id,
-                "track_id": r.track_id,
-                "receiver_id": r.receiver_id,
-                "layer_index": r.layer_index,
-                "is_rtx": r.is_rtx,
             })
             .to_string(),
             None => "null".into(),
@@ -3715,12 +3700,9 @@ async fn host_loop(
                 }
                 Some(Ctl::Publish {
                     tracks,
-                    reply,
-                    cancelled,
-                    cancel,
-                    deadline,
+                    req,
                 }) => {
-                    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    if req.expired() {
                         continue;
                     }
                     let seq = next_pub_seq;
@@ -3734,10 +3716,10 @@ async fn host_loop(
                                 explicit_publish = true;
                                 published_tracks = Some(tracks.clone());
                                 audio.apply_publication(&tracks);
-                                let _ = reply.try_send(Ok(()));
+                                req.finish(Ok(()));
                             }
                             Err(SignalError::Invalid(m)) => {
-                                let _ = reply.try_send(Err(HostError::InvalidArgument(m.into())));
+                                req.finish(Err(HostError::InvalidArgument(m.into())));
                             }
                             Err(e) => {
                                 if !matches!(e, SignalError::ClientClosed) {
@@ -3748,14 +3730,14 @@ async fn host_loop(
                                     published_tracks = Some(tracks.clone());
                                     audio.apply_publication(&tracks);
                                 }
-                                let _ = reply.try_send(Err(HostError::State(e.to_string())));
+                                req.finish(Err(HostError::State(e.to_string())));
                             }
                         }
                     } else {
                         let c2 = client.clone();
                         let ctl2 = ctl_tx.clone();
                         tokio::spawn(async move {
-                            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                            if req.expired() {
                                 return;
                             }
                             let pub_started = Arc::new(AtomicBool::new(false));
@@ -3767,44 +3749,22 @@ async fn host_loop(
                                     fut.as_mut().poll(cx)
                                 }
                             });
-                            let outcome = tokio::select! {
-                                biased;
-                                _ = cancel.notified() => None,
-                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
-                                r = pub_fut => Some(r),
-                            };
-                            match outcome {
-                                Some(Ok(())) => {
-                                    let _ = ctl2.send(Ctl::PublishCommitted { seq, tracks });
-                                    let _ = reply.try_send(Ok(()));
-                                }
-                                Some(Err(e)) => {
-                                    // SigClient::publish commits desired tracks before writing;
-                                    // keep encoder/SSRC aligned for reconnect unless client closed.
-                                    if !matches!(e, SignalError::ClientClosed) {
-                                        let _ = ctl2.send(Ctl::PublishCommitted { seq, tracks });
-                                    }
-                                    let err = match e {
-                                        SignalError::Invalid(m) => {
-                                            HostError::InvalidArgument(m.into())
-                                        }
-                                        other => HostError::State(other.to_string()),
-                                    };
-                                    let _ = reply.try_send(Err(err));
-                                }
+                            let outcome = req.run(pub_fut).await;
+                            // SigClient::publish commits desired tracks synchronously before its
+                            // first `.await`, so keep encoder/SSRC aligned for reconnect even when
+                            // the write failed or timed out, unless the client closed.
+                            let committed = match &outcome {
+                                Some(Ok(())) => true,
+                                Some(Err(e)) => !matches!(e, SignalError::ClientClosed),
                                 None => {
-                                    // Cancelled/timed out: if poll started, SigClient already committed
-                                    // desired tracks synchronously before its first .await.
-                                    if pub_started.load(Ordering::Acquire)
+                                    pub_started.load(Ordering::Acquire)
                                         && c2.state() != ClientState::Closed
-                                    {
-                                        let _ = ctl2.send(Ctl::PublishCommitted { seq, tracks });
-                                    }
-                                    let _ = reply.try_send(Err(HostError::State(
-                                        "publish timed out".into(),
-                                    )));
                                 }
+                            };
+                            if committed {
+                                let _ = ctl2.send(Ctl::PublishCommitted { seq, tracks });
                             }
+                            req.finish_run("publish", outcome);
                         });
                     }
                 }
@@ -3833,87 +3793,30 @@ async fn host_loop(
                         }
                     }
                 }
-                Some(Ctl::Subscribe {
-                    subs,
-                    reply,
-                    cancelled,
-                    cancel,
-                    deadline,
-                }) => {
-                    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                Some(Ctl::Subscribe { subs, req }) => {
+                    if req.expired() {
                         continue;
                     }
                     if !joined {
-                        let res = client.subscribe(subs).await.map_err(|e| match e {
-                            SignalError::Invalid(m) => HostError::InvalidArgument(m.into()),
-                            other => HostError::State(other.to_string()),
-                        });
-                        let _ = reply.try_send(res);
+                        req.finish(client.subscribe(subs).await.map_err(HostError::from));
                     } else {
                         let c2 = client.clone();
                         tokio::spawn(async move {
-                            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                                return;
-                            }
-                            let outcome = tokio::select! {
-                                biased;
-                                _ = cancel.notified() => None,
-                                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
-                                r = c2.subscribe(subs) => Some(r),
-                            };
-                            match outcome {
-                                Some(Ok(())) => {
-                                    let _ = reply.try_send(Ok(()));
-                                }
-                                Some(Err(e)) => {
-                                    let err = match e {
-                                        SignalError::Invalid(m) => {
-                                            HostError::InvalidArgument(m.into())
-                                        }
-                                        other => HostError::State(other.to_string()),
-                                    };
-                                    let _ = reply.try_send(Err(err));
-                                }
-                                None => {
-                                    let _ = reply.try_send(Err(HostError::State(
-                                        "subscribe timed out".into(),
-                                    )));
-                                }
+                            if !req.expired() {
+                                req.finish_run("subscribe", req.run(c2.subscribe(subs)).await);
                             }
                         });
                     }
                 }
-                Some(Ctl::SendEvent {
-                    name,
-                    data,
-                    reply,
-                    cancelled,
-                    cancel,
-                    deadline,
-                }) => {
-                    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                Some(Ctl::SendEvent { name, data, req }) => {
+                    if req.expired() {
                         continue;
                     }
                     let c2 = client.clone();
                     tokio::spawn(async move {
-                        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                            return;
+                        if !req.expired() {
+                            req.finish_run("send_event", req.run(c2.send_event(&name, &data)).await);
                         }
-                        let outcome = tokio::select! {
-                            biased;
-                            _ = cancel.notified() => None,
-                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
-                            r = c2.send_event(&name, &data) => Some(r),
-                        };
-                        let res = match outcome {
-                            Some(Ok(())) => Ok(()),
-                            Some(Err(SignalError::Invalid(m))) => {
-                                Err(HostError::InvalidArgument(m.into()))
-                            }
-                            Some(Err(other)) => Err(HostError::State(other.to_string())),
-                            None => Err(HostError::State("send_event timed out".into())),
-                        };
-                        let _ = reply.try_send(res);
                     });
                 }
                 Some(Ctl::Mute(m)) => {
@@ -3952,9 +3855,6 @@ async fn host_loop(
                         audio.evict_muted_session(&session_id);
                     }
                 }
-                Some(Ctl::SetCaptureProcessor(processor)) => {
-                    audio.set_capture_processor(processor);
-                }
                 Some(Ctl::TerminalE2ee) => {
                     e2ee_fatal = true;
                     leaving = true;
@@ -3980,28 +3880,8 @@ async fn host_loop(
                 }
             }
             _ = rtp_notified => {
-                let q_gen = rtp_q.active_generation();
-                let q_min = rtp_q.min_generation();
-                if q_gen > audio.generation {
-                    if q_min > 0 && q_min < q_gen && client.is_draining() {
-                        audio.on_hitless_handover(q_min, q_gen);
-                    } else {
-                        audio.on_generation_changed(q_gen);
-                    }
-                } else if audio.draining_gen != 0 && !client.is_draining() {
-                    audio.draining_gen = 0;
-                    rtp_q.tighten_min_generation(audio.generation);
-                }
                 let t = now_ms();
-                if inbound_dirty.swap(false, Ordering::AcqRel) {
-                    audio.reconcile_inbound(&client, t);
-                }
-                while let Some(pkt) = rtp_q.pop() {
-                    audio.ingest_rtp(pkt, &client, t0, t);
-                }
-                while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
-                    audio.ingest_rtcp(gen, &rtcp_pkt, &client);
-                }
+                audio.drain_inbound(&client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
             }
             _ = tick.tick(), if joined => {
                 if client.state() == ClientState::Closed {
@@ -4009,27 +3889,7 @@ async fn host_loop(
                     continue;
                 }
                 let t = now_ms();
-                let q_gen = rtp_q.active_generation();
-                let q_min = rtp_q.min_generation();
-                if q_gen > audio.generation {
-                    if q_min > 0 && q_min < q_gen && client.is_draining() {
-                        audio.on_hitless_handover(q_min, q_gen);
-                    } else {
-                        audio.on_generation_changed(q_gen);
-                    }
-                } else if audio.draining_gen != 0 && !client.is_draining() {
-                    audio.draining_gen = 0;
-                    rtp_q.tighten_min_generation(audio.generation);
-                }
-                if inbound_dirty.swap(false, Ordering::AcqRel) {
-                    audio.reconcile_inbound(&client, t);
-                }
-                while let Some(pkt) = rtp_q.pop() {
-                    audio.ingest_rtp(pkt, &client, t0, t);
-                }
-                while let Some((gen, rtcp_pkt)) = rtcp_q.pop() {
-                    audio.ingest_rtcp(gen, &rtcp_pkt, &client);
-                }
+                audio.drain_inbound(&client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
                 // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
                 while capture.slots() > MAX_CAPTURE_BACKLOG_SAMPLES {
                     if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
@@ -4212,26 +4072,6 @@ fn default_connector(ca_pem: &[u8]) -> anyhow::Result<Arc<dyn Connector>> {
 // -----------------------------------------------------------------------------
 // Strict JSON parsing & serialization helpers
 // -----------------------------------------------------------------------------
-
-fn close_code_str(code: CloseCode) -> &'static str {
-    match code {
-        CloseCode::Unspecified => "unspecified",
-        CloseCode::Leave => "leave",
-        CloseCode::Replaced => "replaced",
-        CloseCode::Kicked => "kicked",
-        CloseCode::CallEnded => "call_ended",
-        CloseCode::Drain => "drain",
-        CloseCode::ResumeExpired => "resume_expired",
-        CloseCode::Unauthorized => "unauthorized",
-        CloseCode::Forbidden => "forbidden",
-        CloseCode::CallFull => "call_full",
-        CloseCode::E2eeRequired => "e2ee_required",
-        CloseCode::StaleGeneration => "stale_generation",
-        CloseCode::Invalid => "invalid",
-        CloseCode::Unavailable => "unavailable",
-        CloseCode::Unknown(_) => "unknown",
-    }
-}
 
 fn track_type_str(tt: TrackType) -> &'static str {
     match tt {
@@ -5065,14 +4905,9 @@ mod tests {
         c.call_cid = "default:call".into();
         c.ca_pem = b"not-a-valid-pem".to_vec();
         assert!(Host::new(c.clone()).is_err());
-        if let Ok(ca) = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../dev/certs/ca.pem"
-        )) {
-            c.ca_pem = ca;
-            let host = Host::new(c).unwrap();
-            host.close();
-        }
+        c.ca_pem = crate::codec::test_ca_pem();
+        let host = Host::new(c).unwrap();
+        host.close();
     }
 
     #[test]
@@ -5084,15 +4919,10 @@ mod tests {
         assert!(empty_out.is_empty());
 
         std::fs::write(tmp.join("garbage.0"), b"not a pem").unwrap();
-        if let Ok(ca) = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../dev/certs/ca.pem"
-        )) {
-            std::fs::write(tmp.join("10531352.0"), &ca).unwrap();
-            let mut out = Vec::new();
-            assert_eq!(load_pem_from_dir(&tmp, &mut out), 1);
-            assert!(roots_from_pem(&out).is_ok());
-        }
+        std::fs::write(tmp.join("10531352.0"), crate::codec::test_ca_pem()).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(load_pem_from_dir(&tmp, &mut out), 1);
+        assert!(roots_from_pem(&out).is_ok());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5167,7 +4997,7 @@ mod tests {
         assert!(matches!(att1.mode, Some(AttachMode::Join(_))));
         let active = att1.active_tracks.as_deref().unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc());
+        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc);
 
         attach_ok(
             &srv1,
@@ -5259,7 +5089,8 @@ mod tests {
             );
         }
 
-        let r2: Value = serde_json::from_str(&host.resolve_ssrc_json(0x9988_7766)).unwrap();
+        let r2: Value =
+            serde_json::from_str(&host.resolve_ssrc_media_json(0x9988_7766, OPUS_PT)).unwrap();
         assert_eq!(r2["participant_id"], 77);
         assert_eq!(r2["track_id"], 14);
         assert_eq!(r2["receiver_id"], 99);
@@ -5348,7 +5179,7 @@ mod tests {
         };
         let active = att.active_tracks.as_deref().unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc());
+        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc);
         host.close();
     }
 
@@ -6658,7 +6489,7 @@ mod tests {
                             let (pt, _, _, ssrc, payload) =
                                 decode_rtp(&frame[1..]).expect("valid tunneled uplink RTP");
                             assert_eq!(pt, OPUS_PT);
-                            assert_eq!(ssrc, host.local_ssrc());
+                            assert_eq!(ssrc, host.local_ssrc);
                             assert!(!payload.is_empty());
                             saw_rtp = true;
                         }
@@ -6992,7 +6823,7 @@ mod tests {
         audio.apply_publication(&pub_track(1, 96, 0x5555));
         assert_eq!(audio.packetizer.payload_type, 96);
         for _ in 0..3 {
-            audio.packetizer.commit(60, false);
+            audio.packetizer.commit(false);
         }
         let before = audio.packetizer.next_header();
         let epoch_before = audio.packetizer.source_epoch;
@@ -7007,7 +6838,7 @@ mod tests {
         assert_eq!(audio.packetizer.source_epoch, epoch_before);
 
         // Change track_id 1 -> 2 with same SSRC: seq/ts still preserved, epoch bumps.
-        audio.packetizer.commit(60, false);
+        audio.packetizer.commit(false);
         let before_tid = audio.packetizer.next_header();
         audio.apply_publication(&pub_track(2, 96, 0x5555));
         let after_tid = audio.packetizer.next_header();
@@ -8091,85 +7922,6 @@ mod tests {
     }
 
     #[test]
-    fn host_capture_processor_order_and_bypass() {
-        struct RecordingProcessor {
-            events: Arc<Mutex<Vec<&'static str>>>,
-            gain: f32,
-        }
-        impl AudioProcessor for RecordingProcessor {
-            fn feed_render(&mut self, _pcm: &[f32]) {
-                self.events.lock().unwrap().push("render");
-            }
-            fn process_capture(&mut self, pcm: &mut [f32]) {
-                self.events.lock().unwrap().push("capture");
-                for s in pcm {
-                    *s *= self.gain;
-                }
-            }
-        }
-
-        // Verify Host control method runs cleanly without panics.
-        let host = Host::new(test_cfg("wss://127.0.0.1:1/signal/v2", Some("tok"))).unwrap();
-        host.set_capture_processor(None);
-        host.close();
-
-        // Verify render feeds before capture and processor modifies PCM before Opus encode.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let blocked = Arc::new(AtomicBool::new(false));
-            let codec = OpusCodec::new(DEFAULT_BITRATE).unwrap();
-            let mut audio =
-                AudioPipeline::new(codec, 1001, true, blocked, Arc::new(AtomicU64::new(0)));
-            audio.set_capture_processor(Some(Box::new(RecordingProcessor {
-                events: Arc::clone(&events),
-                gain: 0.0,
-            })));
-            assert!(audio.capture_processor.is_some());
-
-            let _ = audio.render_frame(20);
-            let tone: Vec<f32> = (0..FRAME_SAMPLES)
-                .map(|i| (i as f32 * 0.1).sin() * 0.5)
-                .collect();
-            let conn = Arc::new(TunnelMockConnector::new("ws"));
-            let mut cfg =
-                SigClientConfig::new("wss://sfu-a.example:4433", "default:proc", conn.clone());
-            cfg.tokens = Some(Arc::new(StaticToken("test-jwt")));
-            let client = SigClient::new(cfg);
-            let mut srv = conn.push("wss://sfu-a.example:4433");
-            let c = client.clone();
-            let join = tokio::spawn(async move { c.join().await });
-            let _ = tokio::time::timeout(Duration::from_secs(2), srv.req_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            srv.send_event(&SfuEvent::Attached(Attached {
-                session_id: "self-s".into(),
-                resume_token: b"res".to_vec(),
-                resume_ttl_seconds: 60,
-                self_participant_id: 1,
-                epoch: 1,
-                started_at_unix: 100,
-                e2ee_enabled: false,
-                session_update: None,
-            }));
-            join.await.unwrap().unwrap();
-            audio.capture_frame(&tone, &client);
-            assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
-
-            // Clearing bypasses the processor cleanly.
-            audio.set_capture_processor(None);
-            assert!(audio.capture_processor.is_none());
-            audio.capture_frame(&tone, &client);
-            assert_eq!(*events.lock().unwrap(), vec!["render", "capture"]);
-            let _ = client.leave(None).await;
-        });
-    }
-
-    #[test]
     fn red_rtx_defaults_and_opt_out_advertise_expected_track() {
         let def = HostConfig::default();
         assert!(def.red);
@@ -8180,8 +7932,8 @@ mod tests {
         let mut srv = conn.push("wss://sfu.example:4433");
         let host = Host::new_with_connector(test_cfg("wss://sfu.example:4433", Some("jwt")), conn)
             .unwrap();
-        assert_ne!(host.local_rtx_ssrc(), 0);
-        assert_ne!(host.local_rtx_ssrc(), host.local_ssrc());
+        assert_ne!(host.local_rtx_ssrc, 0);
+        assert_ne!(host.local_rtx_ssrc, host.local_ssrc);
         host.join();
         let SfuRequest::Attach(att) = wait_req(&mut srv.req_rx) else {
             panic!("expected Attach");
@@ -8196,8 +7948,8 @@ mod tests {
             RTX_PAYLOAD_TYPE as u32
         );
         assert_eq!(active[0].encodings[0].fmtp, OPUS_FMTP);
-        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc());
-        assert_eq!(active[0].layers[0].rtx_ssrc, host.local_rtx_ssrc());
+        assert_eq!(active[0].layers[0].ssrc, host.local_ssrc);
+        assert_eq!(active[0].layers[0].rtx_ssrc, host.local_rtx_ssrc);
         host.close();
 
         // Explicit opt-out: advertises 0 for red/rtx PTs and rtx_ssrc.
@@ -8207,7 +7959,7 @@ mod tests {
         off_cfg.red = false;
         off_cfg.rtx = false;
         let host2 = Host::new_with_connector(off_cfg, conn2).unwrap();
-        assert_eq!(host2.local_rtx_ssrc(), 0);
+        assert_eq!(host2.local_rtx_ssrc, 0);
         host2.join();
         let SfuRequest::Attach(att2) = wait_req(&mut srv2.req_rx) else {
             panic!("expected Attach");

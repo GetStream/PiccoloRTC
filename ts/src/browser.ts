@@ -8,18 +8,20 @@ import { BrowserNetworkWatcher } from "./network-browser.ts";
 import { PiccoloPeer, type PiccoloPeerConfig } from "./peer.ts";
 import { WebSocketConnector, type WebSocketConnectorOptions } from "./transports/websocket.ts";
 
+/** Drops unset keys, as `exactOptionalPropertyTypes` rejects an explicit `undefined`. */
+function definedOptions(opts: {
+  [K in keyof WebSocketConnectorOptions]-?: WebSocketConnectorOptions[K] | undefined;
+}): WebSocketConnectorOptions {
+  return Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined));
+}
+
 export interface BrowserPeerConfig extends Omit<PiccoloPeerConfig, "connector">, WebSocketConnectorOptions {}
 
 export function createBrowserPeer(config: BrowserPeerConfig): PiccoloPeer {
   const { wsPath, dialTimeoutMs, WebSocket, transformUrl, ...rest } = config;
   return new PiccoloPeer({
     ...rest,
-    connector: new WebSocketConnector({
-      ...(wsPath !== undefined ? { wsPath } : {}),
-      ...(dialTimeoutMs !== undefined ? { dialTimeoutMs } : {}),
-      ...(WebSocket !== undefined ? { WebSocket } : {}),
-      ...(transformUrl !== undefined ? { transformUrl } : {}),
-    }),
+    connector: new WebSocketConnector(definedOptions({ wsPath, dialTimeoutMs, WebSocket, transformUrl })),
   });
 }
 
@@ -34,12 +36,7 @@ export function createBrowserCall(config: BrowserCallConfig): PiccoloCall {
   const { wsPath, dialTimeoutMs, WebSocket, transformUrl, watchNetwork = true, audio, ...rest } = config;
   return new PiccoloCall({
     ...rest,
-    connector: new WebSocketConnector({
-      ...(wsPath !== undefined ? { wsPath } : {}),
-      ...(dialTimeoutMs !== undefined ? { dialTimeoutMs } : {}),
-      ...(WebSocket !== undefined ? { WebSocket } : {}),
-      ...(transformUrl !== undefined ? { transformUrl } : {}),
-    }),
+    connector: new WebSocketConnector(definedOptions({ wsPath, dialTimeoutMs, WebSocket, transformUrl })),
     audio: {
       ...audio,
       adapter: audio?.adapter ?? new BrowserAudioAdapter({ dtx: audio?.publishOptions?.dtx ?? audio?.dtx ?? false }),

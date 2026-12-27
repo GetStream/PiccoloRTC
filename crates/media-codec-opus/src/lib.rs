@@ -26,8 +26,6 @@ include!(concat!(env!("OUT_DIR"), "/build_info.rs"));
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 /// Samples per 20 ms frame at 48 kHz mono.
 pub const FRAME_SAMPLES: usize = 960;
-/// Frame duration.
-pub const FRAME_DURATION_MS: u32 = 20;
 /// A packet buffer of this size is always large enough for one 20 ms frame
 /// including the DRED extension (DRED payload is capped at 1000 bytes
 /// upstream and the encoder never exceeds the buffer it is given).
@@ -62,13 +60,6 @@ pub enum Error {
     DredUnavailable,
 }
 
-impl Error {
-    /// True if libopus rejected the packet as malformed.
-    pub fn is_invalid_packet(&self) -> bool {
-        matches!(self, Error::Opus { code } if *code == ffi::OPUS_INVALID_PACKET)
-    }
-}
-
 /// Result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -84,15 +75,6 @@ fn opus_error_name(code: i32) -> &'static str {
         ffi::OPUS_ALLOC_FAIL => "OPUS_ALLOC_FAIL",
         _ => "unknown",
     }
-}
-
-/// libopus' own message for an error code (`opus_strerror`).
-pub fn opus_strerror(code: i32) -> &'static str {
-    // SAFETY: opus_strerror returns a pointer to a static NUL-terminated string
-    // for every input value.
-    unsafe { CStr::from_ptr(ffi::opus_strerror(code)) }
-        .to_str()
-        .unwrap_or("unknown")
 }
 
 fn check(ret: c_int) -> Result<c_int> {
@@ -141,7 +123,7 @@ pub struct EncoderConfig {
     ///
     /// libopus 1.6.1 sizes DRED from the bitrate and
     /// [`expected_loss_pct`](Self::expected_loss_pct), not only from this
-    /// duration (measured on speech, `examples/dred_sweep.rs`):
+    /// duration (measured on speech):
     /// * 0 % expected loss: no DRED is emitted at all.
     /// * ≤16 kbps: no DRED at any loss percentage.
     /// * 24 kbps: coverage is budget-limited to ~55 ms (10 % loss) /
@@ -283,26 +265,6 @@ impl Encoder {
         Ok(check(n)? as usize)
     }
 
-    /// Sets the target bitrate (6000..=510000 bit/s).
-    pub fn set_bitrate(&mut self, bitrate_bps: i32) -> Result<()> {
-        if !(6_000..=510_000).contains(&bitrate_bps) {
-            return Err(Error::InvalidArgument("bitrate out of range"));
-        }
-        self.ctl_set(ffi::OPUS_SET_BITRATE_REQUEST, bitrate_bps)?;
-        self.cfg.bitrate_bps = bitrate_bps;
-        Ok(())
-    }
-
-    /// Sets encoder complexity (0..=10).
-    pub fn set_complexity(&mut self, complexity: u8) -> Result<()> {
-        if complexity > 10 {
-            return Err(Error::InvalidArgument("complexity must be 0..=10"));
-        }
-        self.ctl_set(ffi::OPUS_SET_COMPLEXITY_REQUEST, complexity as i32)?;
-        self.cfg.complexity = complexity;
-        Ok(())
-    }
-
     /// Enables or disables DTX.
     pub fn set_dtx(&mut self, dtx: bool) -> Result<()> {
         self.ctl_set(ffi::OPUS_SET_DTX_REQUEST, dtx as i32)?;
@@ -368,11 +330,6 @@ impl Encoder {
         Ok(self.ctl_get(ffi::OPUS_GET_LOOKAHEAD_REQUEST)? as u32)
     }
 
-    /// True if the encoder is currently in DTX (`OPUS_GET_IN_DTX`).
-    pub fn in_dtx(&self) -> Result<bool> {
-        Ok(self.ctl_get(ffi::OPUS_GET_IN_DTX_REQUEST)? != 0)
-    }
-
     /// DRED duration as libopus currently has it (10 ms units).
     pub fn dred_duration(&self) -> Result<u8> {
         Ok(self.ctl_get(ffi::OPUS_GET_DRED_DURATION_REQUEST)? as u8)
@@ -391,11 +348,6 @@ impl Encoder {
     /// Packet-loss percentage as libopus currently has it.
     pub fn packet_loss_perc(&self) -> Result<u8> {
         Ok(self.ctl_get(ffi::OPUS_GET_PACKET_LOSS_PERC_REQUEST)? as u8)
-    }
-
-    /// Current configuration (as last applied through this wrapper).
-    pub fn config(&self) -> &EncoderConfig {
-        &self.cfg
     }
 }
 
@@ -586,11 +538,6 @@ impl Decoder {
         self.apply_features()
     }
 
-    /// Current local features.
-    pub fn features(&self) -> DecoderFeatures {
-        self.features
-    }
-
     /// Decodes one packet into `out` (capacity in samples; 960 for a 20 ms
     /// packet, up to 5760 for 120 ms). Returns samples written. A 1-byte DTX
     /// packet yields libopus' classic concealment/comfort-noise output; Deep
@@ -737,11 +684,6 @@ impl Decoder {
         self.apply_features()
     }
 
-    /// Duration in samples of the last decoded/concealed packet.
-    pub fn last_packet_duration(&self) -> Result<u32> {
-        Ok(self.ctl_get(ffi::OPUS_GET_LAST_PACKET_DURATION_REQUEST)? as u32)
-    }
-
     /// Decoder complexity currently set in libopus (diagnostics).
     pub fn current_complexity(&self) -> Result<i32> {
         self.ctl_get(ffi::OPUS_GET_COMPLEXITY_REQUEST)
@@ -787,15 +729,6 @@ impl DredInfo {
             && offset_samples <= self.available_samples
             && offset_samples >= frame_samples
             && offset_samples > self.end_samples
-    }
-
-    /// Number of whole frames of `frame_samples` immediately before the packet
-    /// that are covered.
-    pub fn covered_frames(&self, frame_samples: u32) -> u32 {
-        if frame_samples == 0 {
-            return 0;
-        }
-        self.available_samples / frame_samples
     }
 }
 

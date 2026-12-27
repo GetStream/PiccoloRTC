@@ -1,4 +1,5 @@
 import type { PiccoloClient } from "./client.ts";
+import { newSeqWindow, recordSeq, type SeqWindow } from "./seq-window.ts";
 import { PiccoloPeer, type PiccoloPeerConfig, type PublishAudioOptions } from "./peer.ts";
 import {
   encodeNackCompound,
@@ -227,7 +228,7 @@ export class PiccoloAudioController {
   private statsNotifyTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mutedParticipants = new Set<string>();
   private readonly ssrcToSession = new Map<number, string>();
-  private readonly rxSeqDedup = new Map<string, { maxSeq: number; hi: number; lo: number }>();
+  private readonly rxSeqDedup = new Map<string, SeqWindow>();
   private readonly rxTrackStats = new Map<
     number,
     {
@@ -987,56 +988,16 @@ export class PiccoloAudioController {
   }
 
   private allowRxSeq(key: string, seq: number): boolean {
-    const s = seq & 0xffff;
     const st = this.rxSeqDedup.get(key);
     if (!st) {
       if (this.rxSeqDedup.size >= 256) {
         const oldest = this.rxSeqDedup.keys().next().value;
         if (oldest !== undefined) this.rxSeqDedup.delete(oldest);
       }
-      this.rxSeqDedup.set(key, { maxSeq: s, hi: 0, lo: 1 });
+      this.rxSeqDedup.set(key, newSeqWindow(seq));
       return true;
     }
-    let diff = (s - st.maxSeq) & 0xffff;
-    if (diff >= 0x8000) diff -= 0x10000;
-    if (diff > 0) {
-      if (diff > 3000) {
-        st.maxSeq = s;
-        st.hi = 0;
-        st.lo = 1;
-        return true;
-      }
-      if (diff >= 64) {
-        st.hi = 0;
-        st.lo = 1;
-      } else if (diff >= 32) {
-        st.hi = (st.lo << (diff - 32)) >>> 0;
-        st.lo = 1;
-      } else {
-        st.hi = ((st.hi << diff) | (st.lo >>> (32 - diff))) >>> 0;
-        st.lo = ((st.lo << diff) | 1) >>> 0;
-      }
-      st.maxSeq = s;
-      return true;
-    }
-    const ago = -diff;
-    if (ago > 3000) {
-      st.maxSeq = s;
-      st.hi = 0;
-      st.lo = 1;
-      return true;
-    }
-    if (ago >= 64) return false;
-    if (ago >= 32) {
-      const bit = (1 << (ago - 32)) >>> 0;
-      if ((st.hi & bit) !== 0) return false;
-      st.hi = (st.hi | bit) >>> 0;
-      return true;
-    }
-    const bit = (1 << ago) >>> 0;
-    if ((st.lo & bit) !== 0) return false;
-    st.lo = (st.lo | bit) >>> 0;
-    return true;
+    return recordSeq(st, seq) !== undefined;
   }
 
   private async ensurePublished(): Promise<void> {

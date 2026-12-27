@@ -135,12 +135,67 @@ fn throw_if_clear(env: &mut JNIEnv, class: &str, msg: &str) {
     }
 }
 
+fn throw_illegal_argument(env: &mut JNIEnv, err: &anyhow::Error) {
+    throw_if_clear(
+        env,
+        "java/lang/IllegalArgumentException",
+        &format!("{err:#}"),
+    );
+}
+
 fn throw_for_ctl_error(env: &mut JNIEnv, err: &anyhow::Error) {
     let class = match err.downcast_ref::<HostError>() {
         Some(HostError::InvalidArgument(_)) => "java/lang/IllegalArgumentException",
         Some(HostError::State(_)) | None => "java/lang/IllegalStateException",
     };
     throw_if_clear(env, class, &format!("{err:#}"));
+}
+
+/// Runs `f`. A panic becomes a Java exception and `dflt`.
+fn guard_panic<'l, T>(env: &mut JNIEnv<'l>, dflt: T, f: impl FnOnce(&mut JNIEnv<'l>) -> T) -> T {
+    catch_unwind(AssertUnwindSafe(|| f(env))).unwrap_or_else(|_| {
+        throw_if_clear(env, "java/lang/IllegalStateException", "piccolo: panic");
+        dflt
+    })
+}
+
+/// Runs `f`. An error (through `on_err`) or a panic becomes a Java exception and `dflt`.
+fn guard_throw<'l, T: Copy>(
+    env: &mut JNIEnv<'l>,
+    dflt: T,
+    on_err: fn(&mut JNIEnv, &anyhow::Error),
+    f: impl FnOnce(&mut JNIEnv<'l>) -> anyhow::Result<T>,
+) -> T {
+    guard_panic(env, dflt, |env| {
+        f(env).unwrap_or_else(|e| {
+            on_err(env, &e);
+            dflt
+        })
+    })
+}
+
+fn open_client(h: jlong) -> Result<Arc<Host>, HostError> {
+    get(h).ok_or_else(|| HostError::State("client closed".into()))
+}
+
+fn required_string(env: &mut JNIEnv, s: &JString, field: &str) -> Result<String, HostError> {
+    string_checked(env, s, field)
+        .map_err(|e| HostError::InvalidArgument(format!("{e:#}")))?
+        .ok_or_else(|| HostError::InvalidArgument(format!("{field} is required")))
+}
+
+/// Checks an event payload against `max` before anything is copied.
+fn check_event_data(env: &JNIEnv, data: &JByteArray, max: usize) -> Result<(), HostError> {
+    if env.exception_check().unwrap_or(false) || data.is_null() {
+        return Err(HostError::InvalidArgument("data is required".into()));
+    }
+    let len = env
+        .get_array_length(data)
+        .map_err(|e| HostError::InvalidArgument(format!("invalid data: {e}")))?;
+    if len < 0 || len as usize > max {
+        return Err(HostError::InvalidArgument("invalid custom event".into()));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,14 +215,12 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
     rtx: jboolean,
     allow_cross_host_migrate: jboolean,
 ) -> jlong {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<jlong> {
-        let url = string_checked(&mut env, &url, "url")?
-            .ok_or_else(|| anyhow::anyhow!("url is required"))?;
-        let call_cid = string_checked(&mut env, &call_cid, "callCid")?
-            .ok_or_else(|| anyhow::anyhow!("callCid is required"))?;
+    guard_throw(&mut env, 0, throw_illegal_argument, |env| {
+        let url = required_string(env, &url, "url")?;
+        let call_cid = required_string(env, &call_cid, "callCid")?;
         let unified_session_id =
-            string_checked(&mut env, &unified_session_id, "unifiedSessionId")?.unwrap_or_default();
-        let initial_token = string_checked(&mut env, &initial_token, "initialToken")?;
+            string_checked(env, &unified_session_id, "unifiedSessionId")?.unwrap_or_default();
+        let initial_token = string_checked(env, &initial_token, "initialToken")?;
         if env.exception_check().unwrap_or(false) {
             anyhow::bail!("pending Java exception before reading 'caPem'");
         }
@@ -196,26 +249,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
             .map_err(|_| anyhow::anyhow!("registry"))?
             .insert(id, Arc::new(host));
         Ok(id)
-    }));
-    match r {
-        Ok(Ok(id)) => id,
-        Ok(Err(e)) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalArgumentException",
-                &format!("{e:#}"),
-            );
-            0
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-            0
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -239,34 +273,17 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSupplyToken<
     request_id: jlong,
     jwt: JString<'l>,
 ) {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+    guard_throw(&mut env, (), throw_illegal_argument, |env| {
         if request_id < 0 {
             anyhow::bail!("requestId must be >= 0");
         }
         let Some(c) = get(h) else {
             return Ok(());
         };
-        let tok = string_checked(&mut env, &jwt, "jwt")?.unwrap_or_default();
+        let tok = string_checked(env, &jwt, "jwt")?.unwrap_or_default();
         c.supply_token(request_id as u64, tok);
         Ok(())
-    }));
-    match r {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalArgumentException",
-                &format!("{e:#}"),
-            );
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -276,28 +293,11 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePublishJson<
     h: jlong,
     tracks_json: JString<'l>,
 ) {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
-        let Some(c) = get(h) else {
-            return Err(HostError::State("client closed".into()).into());
-        };
-        let tracks_json = string_checked(&mut env, &tracks_json, "tracksJson")
-            .map_err(|e| HostError::InvalidArgument(format!("{e:#}")))?
-            .ok_or_else(|| HostError::InvalidArgument("tracksJson is required".into()))?;
+    guard_throw(&mut env, (), throw_for_ctl_error, |env| {
+        let c = open_client(h)?;
+        let tracks_json = required_string(env, &tracks_json, "tracksJson")?;
         c.publish_json(&tracks_json)
-    }));
-    match r {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            throw_for_ctl_error(&mut env, &e);
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -307,28 +307,11 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSubscribeJso
     h: jlong,
     subs_json: JString<'l>,
 ) {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
-        let Some(c) = get(h) else {
-            return Err(HostError::State("client closed".into()).into());
-        };
-        let subs_json = string_checked(&mut env, &subs_json, "subsJson")
-            .map_err(|e| HostError::InvalidArgument(format!("{e:#}")))?
-            .ok_or_else(|| HostError::InvalidArgument("subsJson is required".into()))?;
+    guard_throw(&mut env, (), throw_for_ctl_error, |env| {
+        let c = open_client(h)?;
+        let subs_json = required_string(env, &subs_json, "subsJson")?;
         c.subscribe_json(&subs_json)
-    }));
-    match r {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            throw_for_ctl_error(&mut env, &e);
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -339,40 +322,15 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendEvent<'l
     name: JString<'l>,
     data: JByteArray<'l>,
 ) {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
-        let Some(c) = get(h) else {
-            return Err(HostError::State("client closed".into()).into());
-        };
-        let name = string_checked(&mut env, &name, "name")
-            .map_err(|e| HostError::InvalidArgument(format!("{e:#}")))?
-            .ok_or_else(|| HostError::InvalidArgument("name is required".into()))?;
-        if env.exception_check().unwrap_or(false) || data.is_null() {
-            return Err(HostError::InvalidArgument("data is required".into()).into());
-        }
-        let data_len = env
-            .get_array_length(&data)
-            .map_err(|e| HostError::InvalidArgument(format!("invalid data: {e}")))?;
-        if data_len < 0 || data_len as usize > media_signal::MAX_CUSTOM_EVENT_DATA {
-            return Err(HostError::InvalidArgument("invalid custom event".into()).into());
-        }
+    guard_throw(&mut env, (), throw_for_ctl_error, |env| {
+        let c = open_client(h)?;
+        let name = required_string(env, &name, "name")?;
+        check_event_data(env, &data, media_signal::MAX_CUSTOM_EVENT_DATA)?;
         let bytes = env
             .convert_byte_array(&data)
             .map_err(|e| HostError::InvalidArgument(format!("invalid data: {e}")))?;
         c.send_event(&name, &bytes).map_err(Into::into)
-    }));
-    match r {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            throw_for_ctl_error(&mut env, &e);
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -383,42 +341,14 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendUnreliab
     name: JString<'l>,
     data: JByteArray<'l>,
 ) -> jboolean {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<jboolean> {
-        let Some(c) = get(h) else {
-            return Err(HostError::State("client closed".into()).into());
-        };
-        let name = string_checked(&mut env, &name, "name")
-            .map_err(|e| HostError::InvalidArgument(format!("{e:#}")))?
-            .ok_or_else(|| HostError::InvalidArgument("name is required".into()))?;
-        if env.exception_check().unwrap_or(false) || data.is_null() {
-            return Err(HostError::InvalidArgument("data is required".into()).into());
-        }
-        let data_len = env
-            .get_array_length(&data)
-            .map_err(|e| HostError::InvalidArgument(format!("invalid data: {e}")))?;
-        if data_len < 0 || data_len as usize > media_signal::MAX_UNRELIABLE_CUSTOM_EVENT_DATA {
-            return Err(HostError::InvalidArgument("invalid custom event".into()).into());
-        }
-        let sent =
-            with_byte_array_bytes(&env, &data, |bytes| c.send_unreliable_event(&name, bytes))
-                .ok_or_else(|| HostError::InvalidArgument("invalid data".into()))??;
+    guard_throw(&mut env, JNI_FALSE, throw_for_ctl_error, |env| {
+        let c = open_client(h)?;
+        let name = required_string(env, &name, "name")?;
+        check_event_data(env, &data, media_signal::MAX_UNRELIABLE_CUSTOM_EVENT_DATA)?;
+        let sent = with_byte_array_bytes(env, &data, |bytes| c.send_unreliable_event(&name, bytes))
+            .ok_or_else(|| HostError::InvalidArgument("invalid data".into()))??;
         Ok(if sent { JNI_TRUE } else { JNI_FALSE })
-    }));
-    match r {
-        Ok(Ok(ok)) => ok,
-        Ok(Err(e)) => {
-            throw_for_ctl_error(&mut env, &e);
-            JNI_FALSE
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-            JNI_FALSE
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -431,6 +361,26 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeNetworkChang
         if let Some(c) = get(h) {
             c.network_changed();
         }
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeNetworkPath<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    h: jlong,
+    online: jboolean,
+    network: JString<'l>,
+    addresses: JString<'l>,
+) {
+    guard_throw(&mut env, (), throw_illegal_argument, |env| {
+        let Some(c) = get(h) else {
+            return Ok(());
+        };
+        let network = string_checked(env, &network, "network")?.unwrap_or_default();
+        let addresses = string_checked(env, &addresses, "addresses")?;
+        c.network_path(online == JNI_TRUE, &network, addresses.as_deref());
+        Ok(())
     })
 }
 
@@ -456,31 +406,14 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetParticipa
     session_id: JString<'l>,
     muted: jboolean,
 ) {
-    let r = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+    guard_throw(&mut env, (), throw_illegal_argument, |env| {
         let Some(c) = get(h) else {
             return Ok(());
         };
-        let sid = string_checked(&mut env, &session_id, "sessionId")?.unwrap_or_default();
+        let sid = string_checked(env, &session_id, "sessionId")?.unwrap_or_default();
         c.set_participant_muted(&sid, muted == JNI_TRUE);
         Ok(())
-    }));
-    match r {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalArgumentException",
-                &format!("{e:#}"),
-            );
-        }
-        Err(_) => {
-            throw_if_clear(
-                &mut env,
-                "java/lang/IllegalStateException",
-                "piccolo: panic",
-            );
-        }
-    }
+    })
 }
 
 #[no_mangle]
@@ -508,13 +441,13 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCapture<
     pcm: JFloatArray<'l>,
     n: jint,
 ) -> jint {
-    let r = catch_unwind(AssertUnwindSafe(|| -> jint {
+    guard_panic(&mut env, 0, |env| {
         if env.exception_check().unwrap_or(false) {
             return 0;
         }
         if pcm.is_null() {
             throw_if_clear(
-                &mut env,
+                env,
                 "java/lang/IllegalArgumentException",
                 "pcm array is null",
             );
@@ -525,7 +458,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCapture<
         };
         if n < 0 || n > arr_len {
             throw_if_clear(
-                &mut env,
+                env,
                 "java/lang/IndexOutOfBoundsException",
                 &format!("n={n} out of bounds for pcm.size={arr_len}"),
             );
@@ -556,14 +489,6 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCapture<
             }
         }
         pushed_total as jint
-    }));
-    r.unwrap_or_else(|_| {
-        throw_if_clear(
-            &mut env,
-            "java/lang/IllegalStateException",
-            "piccolo: panic",
-        );
-        0
     })
 }
 
@@ -577,13 +502,13 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
     out: JFloatArray<'l>,
     n: jint,
 ) -> jint {
-    let r = catch_unwind(AssertUnwindSafe(|| -> jint {
+    guard_panic(&mut env, 0, |env| {
         if env.exception_check().unwrap_or(false) {
             return 0;
         }
         if out.is_null() {
             throw_if_clear(
-                &mut env,
+                env,
                 "java/lang/IllegalArgumentException",
                 "out array is null",
             );
@@ -594,7 +519,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
         };
         if n < 0 || n > arr_len {
             throw_if_clear(
-                &mut env,
+                env,
                 "java/lang/IndexOutOfBoundsException",
                 &format!("n={n} out of bounds for out.size={arr_len}"),
             );
@@ -624,14 +549,6 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
             offset += chunk;
         }
         got_total as jint
-    }));
-    r.unwrap_or_else(|_| {
-        throw_if_clear(
-            &mut env,
-            "java/lang/IllegalStateException",
-            "piccolo: panic",
-        );
-        0
     })
 }
 
@@ -722,8 +639,8 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCaptureD
     buf: JByteBuffer<'l>,
     n: jint,
 ) -> jint {
-    let r = catch_unwind(AssertUnwindSafe(|| -> jint {
-        let Some((ptr, count)) = direct_buffer_f32_ptr(&mut env, &buf, n) else {
+    guard_panic(&mut env, 0, |env| {
+        let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n) else {
             return 0;
         };
         let Some(c) = get(h) else { return 0 };
@@ -735,14 +652,6 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCaptureD
             unsafe { std::slice::from_raw_parts(ptr.cast_const(), count) }
         };
         c.push_capture(samples) as jint
-    }));
-    r.unwrap_or_else(|_| {
-        throw_if_clear(
-            &mut env,
-            "java/lang/IllegalStateException",
-            "piccolo: panic",
-        );
-        0
     })
 }
 
@@ -755,8 +664,8 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRenderDi
     buf: JByteBuffer<'l>,
     n: jint,
 ) -> jint {
-    let r = catch_unwind(AssertUnwindSafe(|| -> jint {
-        let Some((ptr, count)) = direct_buffer_f32_ptr(&mut env, &buf, n) else {
+    guard_panic(&mut env, 0, |env| {
+        let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n) else {
             return 0;
         };
         let samples: &mut [f32] = if count == 0 {
@@ -771,14 +680,23 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRenderDi
             return 0;
         };
         c.pull_render(samples) as jint
-    }));
-    r.unwrap_or_else(|_| {
-        throw_if_clear(
-            &mut env,
-            "java/lang/IllegalStateException",
-            "piccolo: panic",
-        );
-        0
+    })
+}
+
+fn send_packet(
+    env: &JNIEnv,
+    h: jlong,
+    pkt: &JByteArray,
+    send: fn(&Host, &[u8]) -> bool,
+) -> jboolean {
+    guard(JNI_FALSE, || {
+        if env.exception_check().unwrap_or(false) || pkt.is_null() {
+            return JNI_FALSE;
+        }
+        let Some(c) = get(h) else {
+            return JNI_FALSE;
+        };
+        with_byte_array_bytes(env, pkt, |bytes| send(&c, bytes)).unwrap_or(false) as jboolean
     })
 }
 
@@ -789,19 +707,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendRtp<'l>(
     h: jlong,
     pkt: JByteArray<'l>,
 ) -> jboolean {
-    guard(JNI_FALSE, || {
-        if env.exception_check().unwrap_or(false) || pkt.is_null() {
-            return JNI_FALSE;
-        }
-        let Some(c) = get(h) else {
-            return JNI_FALSE;
-        };
-        if with_byte_array_bytes(&env, &pkt, |bytes| c.send_rtp(bytes)).unwrap_or(false) {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
-    })
+    send_packet(&env, h, &pkt, Host::send_rtp)
 }
 
 #[no_mangle]
@@ -811,19 +717,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSendRtcp<'l>
     h: jlong,
     pkt: JByteArray<'l>,
 ) -> jboolean {
-    guard(JNI_FALSE, || {
-        if env.exception_check().unwrap_or(false) || pkt.is_null() {
-            return JNI_FALSE;
-        }
-        let Some(c) = get(h) else {
-            return JNI_FALSE;
-        };
-        if with_byte_array_bytes(&env, &pkt, |bytes| c.send_rtcp(bytes)).unwrap_or(false) {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
-    })
+    send_packet(&env, h, &pkt, Host::send_rtcp)
 }
 
 #[no_mangle]
@@ -843,19 +737,6 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeResolveSsrcM
             .map(|c| c.resolve_ssrc_media_json(ssrc as u32, pt))
             .unwrap_or_else(|| "null".into());
         new_jstring(&mut env, &s)
-    })
-}
-
-#[no_mangle]
-pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCaptureDroppedSamples(
-    _: JNIEnv,
-    _: JClass,
-    h: jlong,
-) -> jlong {
-    guard(0, || {
-        get(h)
-            .map(|c| c.capture_dropped_samples() as jlong)
-            .unwrap_or(0)
     })
 }
 

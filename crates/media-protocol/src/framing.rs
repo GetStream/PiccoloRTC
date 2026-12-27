@@ -1,47 +1,11 @@
-//! Transport framing: QUIC varints/flow IDs, QUIC control stream, RFC 4571.
+//! QUIC varints and QST1 stats frames.
 
 use alloc::vec::Vec;
 
 use crate::{
     WireError, MAX_STATS_FRAME, MAX_STATS_TRACKS, STATS_EXT_AUDIO_HEALTH, STATS_FLAG_FINAL,
-    STATS_FLAG_HAS_EXT, STATS_VERSION, STREAM_MAGIC, STREAM_PREFACE_LEN,
+    STATS_FLAG_HAS_EXT, STATS_VERSION,
 };
-
-/// 16-byte unidirectional QUIC media stream preface (`QAS1 | track_id | source_epoch | speech_epoch`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamPreface {
-    pub track_id: u32,
-    pub source_epoch: u32,
-    pub speech_epoch: u32,
-}
-
-impl StreamPreface {
-    pub fn encode(self) -> [u8; STREAM_PREFACE_LEN] {
-        let mut out = [0u8; STREAM_PREFACE_LEN];
-        out[0..4].copy_from_slice(&STREAM_MAGIC);
-        out[4..8].copy_from_slice(&self.track_id.to_be_bytes());
-        out[8..12].copy_from_slice(&self.source_epoch.to_be_bytes());
-        out[12..16].copy_from_slice(&self.speech_epoch.to_be_bytes());
-        out
-    }
-
-    pub fn parse(bytes: &[u8]) -> Result<Self, WireError> {
-        if bytes.len() < STREAM_PREFACE_LEN {
-            return Err(WireError::Truncated);
-        }
-        if bytes[0..4] != STREAM_MAGIC {
-            return Err(WireError::InvalidPreface);
-        }
-        Ok(Self {
-            track_id: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            source_epoch: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            speech_epoch: u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-        })
-    }
-}
-
-/// Maximum application control JSON (PROTOCOL.md §6).
-pub const MAX_CONTROL_JSON: usize = 16 * 1024;
 
 /// Encode a QUIC variable-length integer (RFC 9000 §16).
 pub fn put_varint(v: u64, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -78,25 +42,6 @@ pub fn varint_len(v: u64) -> usize {
         16384..=1_073_741_823 => 4,
         _ => 8,
     }
-}
-
-/// `varint flow_id | packet`
-pub fn encode_flow_datagram(
-    flow_id: u64,
-    packet: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(), WireError> {
-    put_varint(flow_id, out)?;
-    out.extend_from_slice(packet);
-    Ok(())
-}
-
-pub fn decode_flow_datagram(d: &[u8]) -> Result<(u64, &[u8]), WireError> {
-    let (id, n) = get_varint(d)?;
-    if n == d.len() {
-        return Err(WireError::Truncated);
-    }
-    Ok((id, &d[n..]))
 }
 
 /// Cumulative client playout counters for one remote audio track (`QST1`).
@@ -255,93 +200,6 @@ pub fn decode_stats_report(
     Ok((seq, is_final, tracks, health))
 }
 
-/// QUIC control stream record: `u32 json_length | json`.
-pub fn encode_control(json: &[u8], out: &mut Vec<u8>) -> Result<(), WireError> {
-    if json.is_empty() || json.len() > MAX_CONTROL_JSON {
-        return Err(WireError::TooLong(json.len()));
-    }
-    out.extend_from_slice(&(json.len() as u32).to_be_bytes());
-    out.extend_from_slice(json);
-    Ok(())
-}
-
-/// RFC 4571 frame: `u16 length | packet`. Zero-length null frames are allowed.
-pub fn encode_rfc4571(packet: &[u8], out: &mut Vec<u8>) -> Result<(), WireError> {
-    if packet.len() > u16::MAX as usize {
-        return Err(WireError::TooLong(packet.len()));
-    }
-    out.extend_from_slice(&(packet.len() as u16).to_be_bytes());
-    out.extend_from_slice(packet);
-    Ok(())
-}
-
-/// Incremental stream decoder for length-prefixed frames. Handles partial reads and
-/// multiple frames per read. The length is validated against `max` before buffering.
-pub struct FrameReader {
-    buf: Vec<u8>,
-    prefix: usize,
-    max: usize,
-    allow_empty: bool,
-}
-
-impl FrameReader {
-    /// RFC 4571 reader (u16 prefix). `max` caps accepted packets; null frames are skipped.
-    pub fn rfc4571(max: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(4096),
-            prefix: 2,
-            max: max.min(u16::MAX as usize),
-            allow_empty: true,
-        }
-    }
-
-    /// QUIC control stream reader (u32 prefix, 1..=16 KiB).
-    pub fn control() -> Self {
-        Self {
-            buf: Vec::with_capacity(1024),
-            prefix: 4,
-            max: MAX_CONTROL_JSON,
-            allow_empty: false,
-        }
-    }
-
-    pub fn push(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-    }
-
-    pub fn buffered(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// Next complete non-null frame, or `Ok(None)` if more bytes are needed.
-    /// Errors are fatal for the stream.
-    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, WireError> {
-        loop {
-            if self.buf.len() < self.prefix {
-                return Ok(None);
-            }
-            let len = if self.prefix == 2 {
-                u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize
-            } else {
-                u32::from_be_bytes(self.buf[..4].try_into().unwrap()) as usize
-            };
-            if len > self.max || (len == 0 && !self.allow_empty) {
-                return Err(WireError::TooLong(len));
-            }
-            let total = self.prefix + len;
-            if self.buf.len() < total {
-                return Ok(None);
-            }
-            let frame = self.buf[self.prefix..total].to_vec();
-            self.buf.drain(..total);
-            if len == 0 {
-                continue; // RFC 4571 null packet
-            }
-            return Ok(Some(frame));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,37 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn rfc4571_partial_null_multiple() {
-        let mut w = Vec::new();
-        encode_rfc4571(b"abc", &mut w).unwrap();
-        encode_rfc4571(b"", &mut w).unwrap();
-        encode_rfc4571(&[7; 300], &mut w).unwrap();
-        let mut r = FrameReader::rfc4571(1100);
-        let mut got = Vec::new();
-        for chunk in w.chunks(3) {
-            r.push(chunk);
-            while let Some(f) = r.next_frame().unwrap() {
-                got.push(f);
-            }
-        }
-        assert_eq!(got, vec![b"abc".to_vec(), vec![7; 300]]);
-        let mut r = FrameReader::rfc4571(1100);
-        r.push(&[0x10, 0x00]);
-        assert_eq!(r.next_frame(), Err(WireError::TooLong(4096)));
-    }
-
-    #[test]
-    fn control_limits() {
-        let mut r = FrameReader::control();
-        r.push(&0u32.to_be_bytes());
-        assert!(r.next_frame().is_err());
-        let mut r = FrameReader::control();
-        r.push(&((MAX_CONTROL_JSON + 1) as u32).to_be_bytes());
-        assert!(r.next_frame().is_err());
-        assert!(encode_control(&[b'x'; MAX_CONTROL_JSON + 1], &mut Vec::new()).is_err());
-    }
-
-    #[test]
     fn qst1_golden_and_has_ext() {
         let want = hex::decode("1001010101538828013c0203").unwrap();
         let tr = TrackRxStats {
@@ -415,9 +242,6 @@ mod tests {
         let mut raw = Vec::new();
         encode_stats_report(1, false, &[tr], AudioHealthStats::default(), &mut raw).unwrap();
         assert_eq!(raw, want);
-        let mut dg = Vec::new();
-        encode_flow_datagram(crate::FLOW_STATS, &raw, &mut dg).unwrap();
-        assert_eq!(dg, hex::decode("021001010101538828013c0203").unwrap());
         assert_eq!(
             decode_stats_report(&raw).unwrap(),
             (1, false, vec![tr], AudioHealthStats::default())

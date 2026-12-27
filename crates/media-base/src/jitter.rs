@@ -58,24 +58,6 @@ impl Default for JitterConfig {
     }
 }
 
-impl JitterConfig {
-    /// Jitter profile for reliable QUIC audio streams (`stream-v1`).
-    /// Keeps clean-link startup at 40 ms while allowing adaptive growth up to 260 ms
-    /// so QUIC retransmissions on lossy/high-RTT links are absorbed without running dry.
-    pub fn stream() -> Self {
-        Self {
-            min_delay_ms: 20,
-            max_delay_ms: 260,
-            start_delay_ms: 40,
-            max_packets: 96,
-            max_plc_frames: 2,
-            catchup: true,
-            max_catchup_ms: 1200,
-            max_hold_ms: 800,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub ext_seq: u64,
@@ -861,6 +843,21 @@ mod tests {
         ));
     }
 
+    /// Profile for audio over a reliable stream: rides out retransmission stalls.
+    #[cfg(feature = "tsm")]
+    fn stream_config() -> JitterConfig {
+        JitterConfig {
+            min_delay_ms: 20,
+            max_delay_ms: 260,
+            start_delay_ms: 40,
+            max_packets: 96,
+            max_plc_frames: 2,
+            catchup: true,
+            max_catchup_ms: 1200,
+            max_hold_ms: 800,
+        }
+    }
+
     #[cfg(feature = "tsm")]
     fn catchup() -> JitterBuffer {
         JitterBuffer::new(JitterConfig {
@@ -1066,7 +1063,7 @@ mod tests {
                 .collect();
             arr.sort_by_key(|a| a.1);
 
-            let mut jb = JitterBuffer::new(JitterConfig::stream());
+            let mut jb = JitterBuffer::new(stream_config());
             let mut played = Vec::new();
             let mut peak_excess = 0u32;
             let mut held_during = 0u64;
@@ -1117,7 +1114,7 @@ mod tests {
     #[test]
     fn stream_profile_dtx_expiry_and_resync() {
         // DTX: no hold, no loss.
-        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        let mut jb = JitterBuffer::new(stream_config());
         let mut arr: Vec<_> = (0..10).map(|i| (pkt(i, i), i * 20)).collect();
         let mut d = pkt(10, 10);
         d.dtx = true;
@@ -1133,7 +1130,7 @@ mod tests {
         assert_eq!(jb.stats.frames, 22, "{s}");
 
         // 820 ms stall (> max_hold_ms 800 ms): hold expires to silence and re-anchors.
-        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        let mut jb = JitterBuffer::new(stream_config());
         for i in 0..10u64 {
             jb.push(pkt(i, i), i * 20);
             jb.pop(i * 20);
@@ -1157,7 +1154,7 @@ mod tests {
         assert!(jb.next_ts.is_none(), "hold must expire after 820 ms");
 
         // > max_delay_ms + max_catchup_ms (260 + 1200 = 1460 ms) ahead of playout: resync.
-        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        let mut jb = JitterBuffer::new(stream_config());
         for i in 0..5u64 {
             jb.push(pkt(i, i), i * 20);
             jb.pop(i * 20);
@@ -1175,7 +1172,7 @@ mod tests {
     #[cfg(feature = "tsm")]
     #[test]
     fn mid_call_restart_caps_reprime_wait() {
-        let mut jb = JitterBuffer::new(JitterConfig::stream());
+        let mut jb = JitterBuffer::new(stream_config());
         // Feed >20 frames with ~160 ms jitter so target_ms climbs high (~180 ms).
         let mut now = 0u64;
         for i in 0..30u64 {

@@ -105,67 +105,6 @@ pub fn unwrap_rtx(pkt: &[u8]) -> Option<(RtpHeader, u16, &[u8])> {
     Some((parsed.header, osn, &parsed.payload[2..]))
 }
 
-/// Serialize an RFC 2198 RED packet carrying 1 redundant frame (`prev`) when
-/// `!prev.is_empty() && ts.wrapping_sub(prev_ts) < 16384 && prev.len() <= 1023`,
-/// otherwise a 0-redundant RED packet containing only `curr`.
-///
-/// Returns `None` if `red_pt > 127`, `primary_pt > 127`, `curr` is empty, or `out` is too small.
-#[allow(clippy::too_many_arguments)]
-pub fn pack_red_into(
-    red_pt: u8,
-    primary_pt: u8,
-    marker: bool,
-    seq: u16,
-    ts: u32,
-    ssrc: u32,
-    prev_ts: u32,
-    prev: &[u8],
-    curr: &[u8],
-    out: &mut [u8],
-) -> Option<usize> {
-    if red_pt > 127 || primary_pt > 127 || curr.is_empty() {
-        return None;
-    }
-    let offset = ts.wrapping_sub(prev_ts);
-    let include_prev =
-        !prev.is_empty() && offset < RED_MAX_TS_OFFSET && prev.len() <= RED_MAX_BLOCK_LEN;
-
-    let red_hdr_len = if include_prev { 5 } else { 1 };
-    let red_data_len = if include_prev { prev.len() } else { 0 };
-    let total = RTP_FIXED_HEADER_LEN
-        .checked_add(red_hdr_len)?
-        .checked_add(red_data_len)?
-        .checked_add(curr.len())?;
-    if out.len() < total {
-        return None;
-    }
-
-    out[0] = RTP_VERSION << 6;
-    out[1] = (u8::from(marker) << 7) | red_pt;
-    out[2..4].copy_from_slice(&seq.to_be_bytes());
-    out[4..8].copy_from_slice(&ts.to_be_bytes());
-    out[8..12].copy_from_slice(&ssrc.to_be_bytes());
-
-    let mut pos = RTP_FIXED_HEADER_LEN;
-    if include_prev {
-        let prev_len = prev.len();
-        out[pos] = 0x80 | primary_pt;
-        out[pos + 1] = (offset >> 6) as u8;
-        out[pos + 2] = (((offset & 0x3f) as u8) << 2) | ((prev_len >> 8) as u8 & 0x03);
-        out[pos + 3] = (prev_len & 0xff) as u8;
-        pos += 4;
-    }
-    out[pos] = primary_pt;
-    pos += 1;
-    if include_prev {
-        let end = pos + prev.len();
-        out[pos..end].copy_from_slice(prev);
-        pos = end;
-    }
-    out[pos..total].copy_from_slice(curr);
-    Some(total)
-}
-
 /// Serialize an RFC 2198 RED packet carrying up to `RED_MAX_REDUNDANT_BLOCKS`
 /// consecutive redundant frames ordered oldest-first (`(ts_{n-k}, p_{n-k}), ..., (ts_{n-1}, p_{n-1})`)
 /// followed by primary `curr`.
@@ -603,8 +542,7 @@ mod tests {
         };
         let mut rtx_payload = vec![0x01, 0x2c]; // OSN = 300
         rtx_payload.extend_from_slice(b"opus!");
-        let mut wire = Vec::new();
-        build(&hdr, &rtx_payload, &mut wire).unwrap();
+        let mut wire = build(&hdr, Some((0xBEDE, &[0x11, 0xaa, 0xbb, 0])), &rtx_payload);
         // Add 3 bytes of valid RTP padding.
         wire[0] |= 0x20;
         wire.extend_from_slice(&[0x00, 0x00, 0x03]);
@@ -648,8 +586,18 @@ mod tests {
         let curr = [0x20u8; 32];
 
         // Normal 20 ms offset (960 samples).
-        let n =
-            pack_red_into(63, 111, true, 10, 1920, 0xabcd, 960, &prev, &curr, &mut buf).unwrap();
+        let n = pack_red_multi_into(
+            63,
+            111,
+            true,
+            10,
+            1920,
+            0xabcd,
+            &[(960, &prev)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(n, 12 + 5 + prev.len() + curr.len());
         let blocks = unpack_red(&buf[..n]).unwrap();
         assert_eq!(blocks.header.payload_type, 63);
@@ -677,8 +625,16 @@ mod tests {
         // Max 14-bit offset (16383) with timestamp wraparound.
         let prev_ts = u32::MAX - 100;
         let curr_ts = prev_ts.wrapping_add(16_383);
-        let n = pack_red_into(
-            63, 111, false, 0, curr_ts, 1, prev_ts, &prev, &curr, &mut buf,
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            0,
+            curr_ts,
+            1,
+            &[(prev_ts, &prev)],
+            &curr,
+            &mut buf,
         )
         .unwrap();
         let blocks = unpack_red(&buf[..n]).unwrap();
@@ -686,15 +642,14 @@ mod tests {
 
         // Offset == 16384 exceeds 14 bits -> emits 0-redundant RED.
         let curr_ts_over = prev_ts.wrapping_add(16_384);
-        let n = pack_red_into(
+        let n = pack_red_multi_into(
             63,
             111,
             false,
             1,
             curr_ts_over,
             1,
-            prev_ts,
-            &prev,
+            &[(prev_ts, &prev)],
             &curr,
             &mut buf,
         )
@@ -706,12 +661,34 @@ mod tests {
 
         // prev.len() == 1023 fits; 1024 falls back to 0-redundant.
         let max_prev = vec![0x55u8; 1023];
-        let n = pack_red_into(63, 111, false, 2, 1920, 1, 960, &max_prev, &curr, &mut buf).unwrap();
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            2,
+            1920,
+            1,
+            &[(960, &max_prev)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
         let blocks = unpack_red(&buf[..n]).unwrap();
         assert_eq!(blocks.redundant.unwrap().payload.len(), 1023);
 
         let big_prev = vec![0x55u8; 1024];
-        let n = pack_red_into(63, 111, false, 3, 1920, 1, 960, &big_prev, &curr, &mut buf).unwrap();
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            3,
+            1920,
+            1,
+            &[(960, &big_prev)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
         let blocks = unpack_red(&buf[..n]).unwrap();
         assert!(blocks.redundant.is_none());
         assert_eq!(blocks.primary.payload, &curr);
@@ -739,8 +716,7 @@ mod tests {
         body.extend_from_slice(&[2, 2, 2]);
         body.extend_from_slice(&[3, 3, 3, 3]);
         body.extend_from_slice(&[9, 9, 9, 9, 9]);
-        let mut wire = Vec::new();
-        build(&hdr, &body, &mut wire).unwrap();
+        let wire = build(&hdr, None, &body);
 
         let blocks = unpack_red(&wire).unwrap();
         assert_eq!(blocks.redundant_count, 3);
@@ -785,14 +761,13 @@ mod tests {
         assert_eq!(blocks.primary.payload, &[9, 9, 9, 9, 9]);
 
         // 4 redundant headers rejected.
-        let mut too_many = Vec::new();
         let mut bad_body = Vec::new();
         for _ in 0..4 {
             bad_body.extend_from_slice(&[0x80 | 111, 0, 4, 1]);
         }
         bad_body.push(111);
         bad_body.extend_from_slice(&[1, 2, 3, 4, 5]);
-        build(&hdr, &bad_body, &mut too_many).unwrap();
+        let too_many = build(&hdr, None, &bad_body);
         assert!(unpack_red(&too_many).is_none());
 
         // Truncated redundant block data rejected.
@@ -800,21 +775,28 @@ mod tests {
         // Empty primary payload rejected.
         assert!(unpack_red(&wire[..wire.len() - 5]).is_none());
         // Zero-length redundant block rejected.
-        let mut zero_len = Vec::new();
-        build(
-            &hdr,
-            &[0x80 | 111, 0x0f, 0x00, 0x00, 111, 0x01],
-            &mut zero_len,
-        )
-        .unwrap();
+        let zero_len = build(&hdr, None, &[0x80 | 111, 0x0f, 0x00, 0x00, 111, 0x01]);
         assert!(unpack_red(&zero_len).is_none());
         // Output buffer too small / empty curr.
-        let mut small = [0u8; 16];
-        assert!(pack_red_into(63, 111, false, 1, 960, 1, 0, b"a", b"b", &mut small).is_none());
+        // (a short buffer sheds redundant blocks first, so it must not even fit the primary)
+        let mut small = [0u8; 13];
+        assert!(
+            pack_red_multi_into(63, 111, false, 1, 960, 1, &[(0, b"a")], b"b", &mut small)
+                .is_none()
+        );
         let mut ok_buf = [0u8; 64];
-        assert!(pack_red_into(63, 111, false, 1, 960, 1, 0, b"a", &[], &mut ok_buf).is_none());
-        assert!(pack_red_into(128, 111, false, 1, 960, 1, 0, b"a", b"b", &mut ok_buf).is_none());
-        assert!(pack_red_into(63, 128, false, 1, 960, 1, 0, b"a", b"b", &mut ok_buf).is_none());
+        assert!(
+            pack_red_multi_into(63, 111, false, 1, 960, 1, &[(0, b"a")], &[], &mut ok_buf)
+                .is_none()
+        );
+        assert!(
+            pack_red_multi_into(128, 111, false, 1, 960, 1, &[(0, b"a")], b"b", &mut ok_buf)
+                .is_none()
+        );
+        assert!(
+            pack_red_multi_into(63, 128, false, 1, 960, 1, &[(0, b"a")], b"b", &mut ok_buf)
+                .is_none()
+        );
     }
 
     #[test]

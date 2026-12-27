@@ -8,7 +8,7 @@ Run `./examples/showcase/start.sh` to try the local demo with a 3-node SFU, Web 
 
 ## Why PiccoloRTC
 
-- **Tiny footprint:** ~223 KiB signaling core and ~345 KiB Opus on iOS (~100 KiB and ~188 KiB gzipped); ~64 KiB gzipped TypeScript with zero runtime dependencies.
+- **Tiny footprint:** ~211 KiB signaling core and ~344 KiB Opus on iOS (~95 KiB and ~188 KiB gzipped); ~65 KiB gzipped TypeScript with zero runtime dependencies.
 - **One connection:** Uses QUIC datagrams on iOS 16+, Android, Go, and Rust, falling back to TLS/TCP and WebSocket on iOS 15, browsers, and locked-down networks. Strict TLS 1.3, no 0-RTT.
 - **Hitless SFU moves:** Make-before-break migrations with a 200 ms overlap and packet deduplication. Cross-host moves are blocked by default.
 - **Voice-ready audio:** 48 kHz mono Opus with DTX (off by default in browsers), RED and RTX loss recovery on QUIC, adaptive jitter buffering, built-in echo cancellation, local per-peer mute, and a hook for external noise cancellation like RNNoise or Krisp.

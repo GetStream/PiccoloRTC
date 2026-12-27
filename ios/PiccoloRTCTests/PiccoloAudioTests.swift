@@ -352,7 +352,7 @@ final class AudioEngineTests: XCTestCase {
             return
         }
         defer { qa_opus_encoder_destroy(enc) }
-        XCTAssertEqual(qa_opus_encoder_set_inband_fec(enc, 0), 0)
+        XCTAssertEqual(qa_opus_encoder_set_packet_loss_perc(enc, 0), 0)
         XCTAssertEqual(qa_opus_encoder_set_dtx(enc, 0), 0)
 
         var pcmIn = [Float](repeating: 0, count: AudioEngine.frameSamples)
@@ -458,18 +458,8 @@ final class AudioEngineTests: XCTestCase {
             audio.receivers[20] = rx2
             audio.mixAndQueuePlayoutFrame()
         }
-        let (tracks, health) = audio.qst1Snapshot()
-        XCTAssertEqual(Set(tracks.map(\.trackID)), Set([10, 20]))
-
-        let cTracks = tracks.map { $0.toC() }
-        var cHealth = health.toC()
-        var out = [UInt8](repeating: 0, count: 256)
-        let n = cTracks.withUnsafeBufferPointer { tp in
-            out.withUnsafeMutableBufferPointer { op in
-                qa_signal_encode_qst1(7, false, tp.baseAddress, tp.count, &cHealth, op.baseAddress, op.count)
-            }
-        }
-        XCTAssertGreaterThan(n, 0, "QST1 report with distinct receiverIDs sharing trackID=1 must encode cleanly")
+        let (tracks, _) = audio.qst1Snapshot()
+        XCTAssertEqual(tracks.map(\.trackID).sorted(), [10, 20], "one entry per receiver, or the QST1 report is rejected")
     }
 
     func testDeferredConfigChangeDuringInterruptionAppliesOnEnded() throws {
@@ -510,18 +500,12 @@ final class AudioEngineTests: XCTestCase {
 
         // Build 2-block RED packet (primary = frame 2 at ts=1920, prev = frame 1 at ts=960).
         var redBuf = [UInt8](repeating: 0, count: 1500)
-        let redLen = redBuf.withUnsafeMutableBufferPointer { dst in
-            opusFrames[2].withUnsafeBufferPointer { prim in
-                opusFrames[1].withUnsafeBufferPointer { prev in
-                    qa_signal_pack_red(
-                        111, 3, UInt32(2 * AudioEngine.frameSamples), 0xAABBCCDD,
-                        96, false, prim.baseAddress, prim.count,
-                        96, UInt16(AudioEngine.frameSamples), prev.baseAddress, prev.count,
-                        dst.baseAddress, dst.count
-                    )
-                }
-            }
-        }
+        let redLen = AudioEngine.packREDMulti(
+            redPT: 111, primaryPT: 96, marker: false,
+            seq: 3, ts: UInt32(2 * AudioEngine.frameSamples), ssrc: 0xAABBCCDD,
+            prev: [(ts: UInt32(AudioEngine.frameSamples), payload: opusFrames[1])],
+            curr: opusFrames[2], into: &redBuf
+        )
         XCTAssertGreaterThan(redLen, 12)
         let redOuter = Data(repeating: 0xAA, count: 23) + Data(redBuf.prefix(redLen)) + Data(repeating: 0xBB, count: 5)
         let redSlice = redOuter[23..<(23 + redLen)]
@@ -1332,7 +1316,7 @@ final class AudioEngineTests: XCTestCase {
             // Verify RTCP RR fraction_lost adapts Opus LBRR loss hint even with RTX disabled.
             rxEngine.sendSSRC = primarySSRC
             rxEngine.rtxEnabled = false
-            XCTAssertEqual(rxEngine.currentLossHintPercent, AudioEngine.defaultLossHintPercent)
+            XCTAssertEqual(rxEngine.lossHintPercent, AudioEngine.defaultLossHintPercent)
             var rr = Data([0x81, 201, 0, 7, 0, 0, 0, 99])
             rr.append(contentsOf: [
                 UInt8(primarySSRC >> 24), UInt8((primarySSRC >> 16) & 0xFF),
@@ -1341,7 +1325,7 @@ final class AudioEngineTests: XCTestCase {
             ])
             rr.append(contentsOf: [UInt8](repeating: 0, count: 16))
             rxEngine.handleInboundRTCP(rr)
-            XCTAssertGreaterThan(rxEngine.currentLossHintPercent, AudioEngine.defaultLossHintPercent)
+            XCTAssertGreaterThan(rxEngine.lossHintPercent, AudioEngine.defaultLossHintPercent)
         }
     }
 
