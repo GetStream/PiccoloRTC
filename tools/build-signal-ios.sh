@@ -42,7 +42,9 @@ localize_archive() {
   local exports="$work_dir/exports.txt"
   local combined_o="$work_dir/combined.o"
 
-  nm -gU "$src_a" 2>/dev/null | awk '/_qa_signal_/ {print $3}' | sort -u > "$exports"
+  # Xcode's nm can be older than rustc's LLVM and fails on the bitcode embedded in
+  # compiler_builtins, so read only the Mach-O symbol tables.
+  nm --no-llvm-bc -gU "$src_a" 2>/dev/null | awk '/_qa_signal_/ {print $3}' | sort -u > "$exports"
   if [ ! -s "$exports" ]; then
     echo "error: no _qa_signal_* symbols found in $src_a" >&2
     exit 1
