@@ -74,13 +74,13 @@ func tunnelTestTLS(t *testing.T) (*tls.Config, *tls.Config) {
 	require.NoError(t, err)
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	return &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS13,
-			NextProtos:   []string{ALPN, "http/1.1"},
-		}, &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS13,
-		}
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{ALPN, "http/1.1"},
+	}, &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+	}
 }
 
 type gobwasServerWSConn struct {

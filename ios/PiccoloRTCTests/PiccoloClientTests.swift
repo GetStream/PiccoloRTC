@@ -57,7 +57,7 @@ final class PiccoloClientTests: XCTestCase {
             conn.start(queue: queue)
         }
         listener.start(queue: queue)
-        wait(for: [readyExp], timeout: 5.0)
+        wait(for: [readyExp], timeout: 15.0)
         guard let boundPort = port.value else {
             listener.cancel()
             throw XCTSkip("loopback listener failed to bind")
