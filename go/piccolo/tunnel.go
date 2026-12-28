@@ -175,7 +175,6 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 		return false
 	default:
 	}
-	flow := frame[0]
 	t.mediaMu.Lock()
 	if t.ctx.Err() != nil {
 		t.mediaMu.Unlock()
@@ -185,9 +184,9 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 	if t.mediaCount < tunnelMediaQueueCap {
 		idx = (t.mediaHead + t.mediaCount) % tunnelMediaQueueCap
 		t.mediaCount++
-	} else if flow == quicmedia.FlowRTP {
-		// Evict only the oldest queued RTP frame so RTCP, stats, and ephemeral
-		// control frames survive congestion.
+	} else {
+		// Evict only the oldest queued RTP frame so fresh audio, RTCP, stats, and
+		// ephemeral control frames survive congestion.
 		victim := -1
 		for off := 0; off < t.mediaCount; off++ {
 			pos := (t.mediaHead + off) % tunnelMediaQueueCap
@@ -208,9 +207,6 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 			pos = next
 		}
 		idx = tail
-	} else {
-		t.mediaMu.Unlock()
-		return false
 	}
 	bp := tunnelBufPool.Get().(*[]byte)
 	*bp = append((*bp)[:0], frame...)

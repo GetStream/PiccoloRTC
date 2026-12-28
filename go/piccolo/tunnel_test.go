@@ -760,4 +760,45 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 			require.Equal(t, rr, inner.written[i][1:])
 		}
 	})
+
+	t.Run("non_rtp_evicts_oldest_rtp_when_full", func(t *testing.T) {
+		inner := newBlockingWriteReliableConn()
+		fc, mc := WrapMediaTunnel(context.Background(), inner)
+		defer func() { _ = fc.Close() }()
+
+		blocker := make([]byte, quicmedia.MinRTP+4)
+		blocker[0] = 0x80
+		blocker[1] = quicmedia.DefaultPayloadType
+		require.True(t, mc.SendRTP(blocker))
+		<-inner.writeStarted
+
+		for range tunnelMediaQueueCap {
+			require.True(t, mc.SendRTP(blocker))
+		}
+		rr, err := rtcp.Marshal([]rtcp.Packet{&rtcp.ReceiverReport{SSRC: 0x11223344}})
+		require.NoError(t, err)
+		require.True(t, mc.SendRTCP(rr))
+		require.True(t, mc.SendEphemeral([]byte{0x42}))
+
+		close(inner.releaseWrite)
+		require.Eventually(t, func() bool {
+			inner.mu.Lock()
+			defer inner.mu.Unlock()
+			return len(inner.written) == 1+tunnelMediaQueueCap
+		}, 2*time.Second, 10*time.Millisecond)
+
+		inner.mu.Lock()
+		defer inner.mu.Unlock()
+		var rtcpN, ephN int
+		for i := 1; i < len(inner.written); i++ {
+			switch uint64(inner.written[i][0]) {
+			case quicmedia.FlowRTCP:
+				rtcpN++
+			case quicmedia.FlowEphemeral:
+				ephN++
+			}
+		}
+		require.Equal(t, 1, rtcpN)
+		require.Equal(t, 1, ephN)
+	})
 }

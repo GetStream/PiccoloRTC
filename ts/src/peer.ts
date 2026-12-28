@@ -105,6 +105,7 @@ export class PiccoloPeer {
   private packetizer: RtpAudioPacketizer;
   private publishedTrack: Track | undefined;
   private muted = false;
+  private serverPaused = false;
   private audioPausedAt: number | undefined;
   private redEnabled = true;
   private rtxEnabled = true;
@@ -225,7 +226,7 @@ export class PiccoloPeer {
   }
 
   get isMuted(): boolean {
-    return this.muted;
+    return this.muted || this.serverPaused;
   }
 
   get audioSsrc(): number {
@@ -284,6 +285,7 @@ export class PiccoloPeer {
     this._txPackets = 0;
     this._txBytes = 0;
     this.lastAttachedSessionId = "";
+    this.serverPaused = false;
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
     const info = await this.client.join();
     this.startStatsLoop();
@@ -369,6 +371,8 @@ export class PiccoloPeer {
     this.muted = muted;
     if (muted) {
       this.pauseAudioClock();
+    } else {
+      this.serverPaused = false;
     }
     if (this.publishedTrack) {
       this.publishedTrack = { ...this.publishedTrack, muted };
@@ -378,7 +382,7 @@ export class PiccoloPeer {
 
   /** Packetize and transmit one encoded Opus frame. Returns `false` when muted or not published. */
   sendAudioFrame(opusPayload: Uint8Array, durationSamples = 960, marker = false): boolean {
-    if (this.muted || !this.publishedTrack) return false;
+    if (this.muted || this.serverPaused || !this.publishedTrack) return false;
     let skipped = false;
     if (this.audioPausedAt !== undefined) {
       const frameMs = (durationSamples * 1000) / this.clockRate;
@@ -613,6 +617,7 @@ export class PiccoloPeer {
     this._txPackets = 0;
     this._txBytes = 0;
     this.lastAttachedSessionId = "";
+    this.serverPaused = false;
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
   }
 
@@ -628,7 +633,7 @@ export class PiccoloPeer {
     if (upd.publishOptions) {
       for (const opt of upd.publishOptions) {
         if (opt.trackType === TrackType.Audio || opt.trackId === this.audioTrackId) {
-          this.muted = opt.paused;
+          this.serverPaused = opt.paused;
           if (opt.paused) {
             this.pauseAudioClock();
           }
@@ -637,7 +642,7 @@ export class PiccoloPeer {
     }
     for (const rm of upd.remoteMutes) {
       if (rm.trackId === 0 || rm.trackId === this.audioTrackId) {
-        this.muted = true;
+        this.serverPaused = true;
         this.pauseAudioClock();
       }
       for (const fn of this.muteListeners) fn(rm);

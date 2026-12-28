@@ -7,6 +7,7 @@
 use super::{opt_cstr, ranges_overlap};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::{Cell, UnsafeCell};
 use core::ffi::c_char;
 use core::mem::size_of;
 
@@ -321,9 +322,18 @@ impl AudioCodec for FfiCodec {
     }
 }
 
+struct CallbackGuard<'a>(&'a Cell<bool>);
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub struct QAMedia {
-    engine: MediaEngine<FfiCodec>,
-    stats_scratch: Vec<TrackStats>,
+    engine: UnsafeCell<MediaEngine<FfiCodec>>,
+    stats_scratch: UnsafeCell<Vec<TrackStats>>,
+    in_callback: Cell<bool>,
 }
 
 // SAFETY: p must point to a readable u32 size prefix and, if large enough,
@@ -367,8 +377,9 @@ pub unsafe extern "C" fn qa_signal_media_new(
         ..TxConfig::default()
     };
     Box::into_raw(Box::new(QAMedia {
-        engine: MediaEngine::new(FfiCodec::new(*vt), tx),
-        stats_scratch: Vec::with_capacity(16),
+        engine: UnsafeCell::new(MediaEngine::new(FfiCodec::new(*vt), tx)),
+        stats_scratch: UnsafeCell::new(Vec::with_capacity(16)),
+        in_callback: Cell::new(false),
     }))
 }
 
@@ -385,10 +396,16 @@ pub unsafe extern "C" fn qa_signal_media_configure_tx(
     m: *mut QAMedia,
     cfg: *const QAMediaTxConfig,
 ) -> bool {
-    // SAFETY: The handle is exclusive and cfg supplies a size-prefixed C config.
-    let (Some(m), Some(c)) = (unsafe { m.as_mut() }, unsafe { media_config(cfg) }) else {
+    // SAFETY: Single-owner handle; cfg supplies a size-prefixed C config.
+    let (Some(m), Some(c)) = (unsafe { m.as_ref() }, unsafe { media_config(cfg) }) else {
         return false;
     };
+    if m.in_callback.replace(true) {
+        return false;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
+    // SAFETY: Guard ensures exclusive access to engine for this call.
+    let engine = unsafe { &mut *m.engine.get() };
     if c.payload_type > 127 || c.red_pt > 127 || c.rtx_pt > 127 {
         return false;
     }
@@ -409,98 +426,143 @@ pub unsafe extern "C" fn qa_signal_media_configure_tx(
         preserve_clock: c.preserve_clock,
     };
     if c.publish {
-        m.engine.codec.ensure_encoder(
+        engine.codec.ensure_encoder(
             if tx.bitrate_bps == 0 {
-                m.engine.applied_bitrate_bps
+                engine.applied_bitrate_bps
             } else {
                 tx.bitrate_bps.clamp(12_000, 64_000)
             },
             tx.dtx,
-            m.engine.applied_loss_hint_pct,
+            engine.applied_loss_hint_pct,
         );
-        if m.engine.codec.enc.is_null() {
+        if engine.codec.enc.is_null() {
             return false;
         }
     } else {
-        m.engine.codec.destroy_encoder();
+        engine.codec.destroy_encoder();
     }
-    m.engine.configure_tx(tx);
+    engine.configure_tx(tx);
     true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_set_muted(m: *mut QAMedia, muted: bool) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.set_muted(muted);
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.set_muted(muted);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_set_bitrate(m: *mut QAMedia, bps: u32) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.set_base_bitrate(bps);
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.set_base_bitrate(bps);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_set_dtx(m: *mut QAMedia, enabled: bool) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.set_dtx(enabled);
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.set_dtx(enabled);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_set_loss_hint(m: *mut QAMedia, pct: u8) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.set_loss_hint(pct);
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.set_loss_hint(pct);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_on_path_changed(m: *mut QAMedia) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.on_path_changed();
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.on_path_changed();
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_reset_rebuffer(m: *mut QAMedia) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.reset_rebuffer();
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.reset_rebuffer();
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_drop_session(m: *mut QAMedia, session_key: *const c_char) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
         // SAFETY: the caller supplies a terminated string or NULL.
         let Some(key) = (unsafe { opt_cstr(session_key) }) else {
             return;
         };
-        m.engine.drop_session(key);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.drop_session(key);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_clear_receivers(m: *mut QAMedia) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.clear_receivers();
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.clear_receivers();
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_note_uplink_drops(m: *mut QAMedia, count: u32) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    if let Some(m) = unsafe { m.as_mut() } {
-        m.engine.note_uplink_drops(count);
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { m.as_ref() } {
+        if m.in_callback.replace(true) {
+            return;
+        }
+        let _guard = CallbackGuard(&m.in_callback);
+        // SAFETY: Guard ensures exclusive access to engine for this call.
+        unsafe { &mut *m.engine.get() }.note_uplink_drops(count);
     }
 }
 
@@ -515,17 +577,23 @@ pub unsafe extern "C" fn qa_signal_media_encode_frame(
     emit_ctx: *mut (),
     emit_rtp: QAMediaEmitFn,
 ) -> f32 {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    // SAFETY: Single-owner live handle or NULL.
+    let Some(m) = (unsafe { m.as_ref() }) else {
         return 0.0;
     };
+    if m.in_callback.replace(true) {
+        return 0.0;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
     if pcm.is_null() || !pcm.is_aligned() || pcm_len != FRAME_SAMPLES {
         return 0.0;
     }
     // SAFETY: The caller supplies one readable, aligned PCM frame.
     let slice = unsafe { core::slice::from_raw_parts(pcm, pcm_len) };
     let cap = (max_datagram_bytes > 0).then_some(max_datagram_bytes);
-    m.engine.encode_frame(slice, is_quic, cap, now_ms, |pkt| {
+    // SAFETY: Guard ensures exclusive access to engine for this call.
+    let engine = unsafe { &mut *m.engine.get() };
+    engine.encode_frame(slice, is_quic, cap, now_ms, |pkt| {
         if let Some(f) = emit_rtp {
             // SAFETY: The caller owns the context and the packet lives through the callback.
             unsafe { f(emit_ctx, pkt.as_ptr(), pkt.len()) }
@@ -533,7 +601,7 @@ pub unsafe extern "C" fn qa_signal_media_encode_frame(
             false
         }
     });
-    m.engine.last_tx_rms
+    engine.last_tx_rms
 }
 
 #[no_mangle]
@@ -547,10 +615,14 @@ pub unsafe extern "C" fn qa_signal_media_ingest_rtp(
     emit_ctx: *mut (),
     emit_rtcp: QAMediaEmitFn,
 ) {
-    // SAFETY: The handle is exclusive and meta supplies a size-prefixed C struct.
-    let (Some(m), Some(meta_ref)) = (unsafe { m.as_mut() }, unsafe { media_config(meta) }) else {
+    // SAFETY: Single-owner handle; meta supplies a size-prefixed C struct.
+    let (Some(m), Some(meta_ref)) = (unsafe { m.as_ref() }, unsafe { media_config(meta) }) else {
         return;
     };
+    if m.in_callback.replace(true) {
+        return;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
     if pkt.is_null() || !(1..=u16::MAX as usize).contains(&pkt_len) {
         return;
     }
@@ -577,7 +649,8 @@ pub unsafe extern "C" fn qa_signal_media_ingest_rtp(
     let rtt = (meta_ref.rtt_ms > 0).then_some(meta_ref.rtt_ms);
     let fb =
         (meta_ref.fallback_rtx_primary_ssrc != 0).then_some(meta_ref.fallback_rtx_primary_ssrc);
-    m.engine.ingest_rtp(
+    // SAFETY: Guard ensures exclusive access to engine for this call.
+    unsafe { &mut *m.engine.get() }.ingest_rtp(
         raw,
         rx_meta,
         meta_ref.current_gen,
@@ -608,17 +681,22 @@ pub unsafe extern "C" fn qa_signal_media_ingest_rtcp(
     emit_ctx: *mut (),
     emit_rtp: QAMediaEmitFn,
 ) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    // SAFETY: Single-owner live handle or NULL.
+    let Some(m) = (unsafe { m.as_ref() }) else {
         return;
     };
+    if m.in_callback.replace(true) {
+        return;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
     if pkt.is_null() || !(1..=u16::MAX as usize).contains(&pkt_len) {
         return;
     }
     // SAFETY: The caller lends the checked packet range for this call.
     let raw = unsafe { core::slice::from_raw_parts(pkt, pkt_len) };
     let rtt = (rtt_ms > 0).then_some(rtt_ms);
-    m.engine.ingest_rtcp(raw, is_quic, rtt, now_ms, |rtp| {
+    // SAFETY: Guard ensures exclusive access to engine for this call.
+    unsafe { &mut *m.engine.get() }.ingest_rtcp(raw, is_quic, rtt, now_ms, |rtp| {
         if let Some(f) = emit_rtp {
             // SAFETY: The caller owns the context and the packet lives through the callback.
             unsafe { f(emit_ctx, rtp.as_ptr(), rtp.len()) }
@@ -636,12 +714,17 @@ pub unsafe extern "C" fn qa_signal_media_tick_rtcp(
     emit_ctx: *mut (),
     emit_rtcp: QAMediaEmitFn,
 ) {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    // SAFETY: Single-owner live handle or NULL.
+    let Some(m) = (unsafe { m.as_ref() }) else {
         return;
     };
+    if m.in_callback.replace(true) {
+        return;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
     let rtt = (rtt_ms > 0).then_some(rtt_ms);
-    m.engine.tick_rtcp(now_ms, rtt, |rtcp| {
+    // SAFETY: Guard ensures exclusive access to engine for this call.
+    unsafe { &mut *m.engine.get() }.tick_rtcp(now_ms, rtt, |rtcp| {
         if let Some(f) = emit_rtcp {
             // SAFETY: The caller owns the context and the packet lives through the callback.
             unsafe { f(emit_ctx, rtcp.as_ptr(), rtcp.len()) }
@@ -658,10 +741,14 @@ pub unsafe extern "C" fn qa_signal_media_render_frame(
     out_pcm: *mut f32,
     out_len: usize,
 ) -> f32 {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    // SAFETY: Single-owner live handle or NULL.
+    let Some(m) = (unsafe { m.as_ref() }) else {
         return 0.0;
     };
+    if m.in_callback.replace(true) {
+        return 0.0;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
     if out_pcm.is_null() || !out_pcm.is_aligned() || out_len != FRAME_SAMPLES {
         return 0.0;
     }
@@ -669,7 +756,8 @@ pub unsafe extern "C" fn qa_signal_media_render_frame(
     unsafe { out_pcm.write_bytes(0, FRAME_SAMPLES) };
     // SAFETY: The output is now initialized and exclusive for this call.
     let dst = unsafe { &mut *(out_pcm as *mut [f32; FRAME_SAMPLES]) };
-    m.engine.render_frame(now_ms, dst, |_| false)
+    // SAFETY: Guard ensures exclusive access to engine for this call.
+    unsafe { &mut *m.engine.get() }.render_frame(now_ms, dst, |_| false)
 }
 
 #[no_mangle]
@@ -679,10 +767,14 @@ pub unsafe extern "C" fn qa_signal_media_stats(
     out_cap: usize,
     out_health: *mut QAMediaHealthStats,
 ) -> usize {
-    // SAFETY: The caller grants exclusive access to a live handle or passes NULL.
-    let Some(m) = (unsafe { m.as_mut() }) else {
+    // SAFETY: Single-owner live handle or NULL.
+    let Some(m) = (unsafe { m.as_ref() }) else {
         return 0;
     };
+    if m.in_callback.replace(true) {
+        return 0;
+    }
+    let _guard = CallbackGuard(&m.in_callback);
     if !out_health.is_aligned()
         || (!out_tracks.is_null()
             && out_cap > 0
@@ -698,7 +790,10 @@ pub unsafe extern "C" fn qa_signal_media_stats(
     {
         return 0;
     }
-    let health: HealthStats = m.engine.stats_snapshot(0, &mut m.stats_scratch);
+    // SAFETY: Guard ensures exclusive access to engine and stats_scratch.
+    let engine = unsafe { &mut *m.engine.get() };
+    let scratch = unsafe { &mut *m.stats_scratch.get() };
+    let health: HealthStats = engine.stats_snapshot(0, scratch);
     if !out_health.is_null() {
         // SAFETY: The checked health output is writable and disjoint from the track array.
         unsafe {
@@ -709,10 +804,10 @@ pub unsafe extern "C" fn qa_signal_media_stats(
         }
     }
     if out_tracks.is_null() || out_cap == 0 {
-        return m.stats_scratch.len();
+        return scratch.len();
     }
-    let take = m.stats_scratch.len().min(out_cap);
-    for (i, s) in m.stats_scratch.iter().take(take).enumerate() {
+    let take = scratch.len().min(out_cap);
+    for (i, s) in scratch.iter().take(take).enumerate() {
         // SAFETY: The index is below the checked caller capacity.
         unsafe {
             out_tracks.add(i).write(QAMediaTrackStats {
@@ -727,7 +822,7 @@ pub unsafe extern "C" fn qa_signal_media_stats(
             });
         }
     }
-    m.stats_scratch.len()
+    scratch.len()
 }
 
 #[cfg(test)]

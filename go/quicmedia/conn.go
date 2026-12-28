@@ -277,6 +277,7 @@ type Conn struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	outMu       sync.Mutex
+	statsMu     sync.Mutex
 	slots       [outQueueCap][1 + MaxRTPDatagram]byte
 	lens        [outQueueCap]int
 	flows       [outQueueCap]uint64
@@ -531,6 +532,8 @@ func (c *Conn) SendStats(r StatsReport) error {
 		return nil
 	}
 	// Preserve ordering: flush any queued periodic FlowStats frames before Final.
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
 	var pending [][]byte
 	c.outMu.Lock()
 	if c.outCount > 0 {
@@ -590,8 +593,9 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 	if c.outCount < outQueueCap {
 		idx = (c.outHead + c.outCount) % outQueueCap
 		c.outCount++
-	} else if flow == FlowRTP {
-		// Evict the oldest queued, unsent RTP packet so fresh audio survives congestion.
+	} else {
+		// When full, evict the oldest queued RTP packet so fresh audio and control
+		// frames (RTCP, stats, ephemeral) survive congestion.
 		victim := -1
 		for off := 0; off < c.outCount; off++ {
 			pos := (c.outHead + off) % outQueueCap
@@ -615,9 +619,6 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 			pos = next
 		}
 		idx = tail
-	} else {
-		c.outMu.Unlock()
-		return false
 	}
 	d := AppendFlowDatagram(c.slots[idx][:0], flow, pkt)
 	c.lens[idx] = len(d)
@@ -689,6 +690,12 @@ func (c *Conn) writeLoop() {
 			n := copy(frame[:], c.slots[idx][:c.lens[idx]])
 			c.outMu.Unlock()
 			if flow == FlowRTP && time.Since(enq) > maxQueuedRTPAge {
+				continue
+			}
+			if flow == FlowStats {
+				c.statsMu.Lock()
+				c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
+				c.statsMu.Unlock()
 				continue
 			}
 			c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
