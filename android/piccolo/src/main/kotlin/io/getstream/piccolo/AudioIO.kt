@@ -11,4 +11,7 @@ interface AudioIO {
 
     /** Fills `out[0, n)`; returns the samples that came from the engine (the rest is zero). */
     fun pullRender(out: FloatArray, n: Int = out.size): Int
+
+    /** Enables or disables the engine's software AEC3 fallback with a playout-to-capture delay hint in ms. */
+    fun setSoftwareAec(enabled: Boolean, delayMs: Int = 40) {}
 }

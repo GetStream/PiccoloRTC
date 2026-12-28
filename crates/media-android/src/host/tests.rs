@@ -4799,3 +4799,72 @@ fn playout_lost_does_not_arm_post_plc_merge() {
         "Playout::Lost PLC must rely on libopus overlap-add, not arm merge"
     );
 }
+
+#[test]
+fn software_aec_attenuates_delayed_echo_and_toggles_cleanly() {
+    let mut audio = AudioPipeline::new(
+        OpusCodec::new(32_000).unwrap(),
+        2002,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    assert!(audio.software_aec.is_none());
+    audio.set_software_aec(true, 40);
+    assert!(audio.software_aec.is_some());
+    assert_eq!(audio.software_aec.as_ref().unwrap().stream_delay_ms(), 40);
+
+    let total_frames = 100;
+    let delay_samples = 40 * 48;
+    let mut rng = 0x55AA_1234u32;
+    let mut far = vec![0.0f32; total_frames * FRAME_SAMPLES];
+    let mut lp = 0.0f32;
+    for (i, s) in far.iter_mut().enumerate() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        let raw = ((rng as f32) / (u32::MAX as f32)) * 2.0 - 1.0;
+        lp += 0.2 * (raw - lp);
+        let t = i as f32 / 48_000.0;
+        let env = (0.5 + 0.5 * (std::f32::consts::TAU * 3.0 * t).sin()).powf(1.5);
+        *s = lp * env * 0.5;
+    }
+
+    let mut raw_sq = 0.0f64;
+    let mut out_sq = 0.0f64;
+    let mut cap = [0.0f32; FRAME_SAMPLES];
+    for frame in 0..total_frames {
+        let start = frame * FRAME_SAMPLES;
+        let render = &far[start..start + FRAME_SAMPLES];
+        for (i, c) in cap.iter_mut().enumerate() {
+            let idx = start + i;
+            *c = if idx >= delay_samples {
+                far[idx - delay_samples] * 0.6
+            } else {
+                0.0
+            };
+        }
+        let raw = cap;
+        let aec = audio.software_aec.as_mut().unwrap();
+        aec.analyze_render_20ms(render);
+        aec.process_capture_20ms(&mut cap);
+        if frame >= 60 {
+            raw_sq += raw
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>();
+            out_sq += cap
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>();
+        }
+    }
+    let atten_db = 10.0 * (raw_sq / out_sq.max(1e-12)).log10();
+    assert!(
+        atten_db >= 15.0,
+        "expected >= 15 dB attenuation via AudioPipeline software AEC, got {atten_db:.2} dB"
+    );
+
+    audio.set_software_aec(false, 0);
+    assert!(audio.software_aec.is_none());
+}

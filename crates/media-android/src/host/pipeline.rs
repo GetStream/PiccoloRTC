@@ -167,6 +167,8 @@ pub(super) struct AudioPipeline {
     #[cfg(test)]
     pub(super) active_pub_ssrc: Arc<AtomicU32>,
     pub(super) mix_out: Vec<f32>,
+    pub(super) software_aec: Option<media_aec::EchoCanceller>,
+    pub(super) capture_scratch: [f32; FRAME_SAMPLES],
     pub(super) transport_is_quic: Arc<AtomicBool>,
     pub(super) muted_participants: Arc<Mutex<HashSet<String>>>,
     pub(super) has_muted_participants: Arc<AtomicBool>,
@@ -228,6 +230,8 @@ impl AudioPipeline {
             #[cfg(test)]
             active_pub_ssrc: Arc::new(AtomicU32::new(local_ssrc)),
             mix_out: vec![0.0f32; FRAME_SAMPLES],
+            software_aec: None,
+            capture_scratch: [0.0f32; FRAME_SAMPLES],
             transport_is_quic: Arc::new(AtomicBool::new(false)),
             muted_participants: Arc::new(Mutex::new(HashSet::new())),
             has_muted_participants: Arc::new(AtomicBool::new(false)),
@@ -272,6 +276,17 @@ impl AudioPipeline {
 
     pub(super) fn set_inbound_auth_gen(&mut self, inbound_auth_gen: Arc<AtomicU64>) {
         self.inbound_auth_gen = inbound_auth_gen;
+    }
+
+    pub(super) fn set_software_aec(&mut self, enabled: bool, delay_ms: i32) {
+        if enabled {
+            let aec = self
+                .software_aec
+                .get_or_insert_with(media_aec::EchoCanceller::new);
+            aec.set_stream_delay_ms(delay_ms);
+        } else {
+            self.software_aec = None;
+        }
     }
 
     pub(super) fn set_muted_participants_store(
@@ -555,6 +570,17 @@ impl AudioPipeline {
         }
         let is_quic = self.is_quic_transport();
         let max_dg = client.max_datagram_size();
+        if pcm.len() == FRAME_SAMPLES {
+            if let Some(aec) = self.software_aec.as_mut() {
+                self.capture_scratch.copy_from_slice(pcm);
+                aec.process_capture_20ms(&mut self.capture_scratch);
+                self.engine
+                    .encode_frame(&self.capture_scratch, is_quic, max_dg, now_ms, |pkt| {
+                        client.send_rtp(pkt)
+                    });
+                return;
+            }
+        }
         self.engine
             .encode_frame(pcm, is_quic, max_dg, now_ms, |pkt| client.send_rtp(pkt));
     }
@@ -801,6 +827,9 @@ impl AudioPipeline {
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(sid)
         });
+        if let Some(aec) = self.software_aec.as_mut() {
+            aec.analyze_render_20ms(&self.mix_out);
+        }
         &self.mix_out
     }
 

@@ -108,6 +108,7 @@ For self-signed dev SFUs, pin the CA via `pinnedAnchor`, `caPem`, `tls.Config.Ro
 
 - Pre-1.0 (`0.1.0`), no git tags yet.
 - Audio-only and SFU-only: no video capture, P2P, ICE, STUN, TURN, or SDP.
+- Echo cancellation uses platform VoiceProcessingIO on iOS, browser AEC on Web, and Android hardware `AcousticEchoCanceler` with an automatic pure-Rust SIMD AEC3 fallback (`crates/media-aec`, powered by `sonora`).
 - No SFrame E2EE or bundled browser WebTransport yet. Rust crates are `publish = false`, the Android AAR builds from source, and iOS XCFrameworks ship `arm64` only.
 
 ## License

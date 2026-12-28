@@ -399,6 +399,21 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetMuted(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetSoftwareAec(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+    enabled: jboolean,
+    delay_ms: jint,
+) {
+    guard((), || {
+        if let Some(c) = get(h) {
+            c.set_software_aec(enabled == JNI_TRUE, delay_ms);
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetParticipantMuted<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
