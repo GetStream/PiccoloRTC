@@ -1,6 +1,6 @@
 # PiccoloRTC
 
-Voice SDKs for iOS, Android, Web, Node.js, Go, and Rust, built on QUIC.
+Voice SDKs for iOS, Android, Web, built on QUIC.
 
 SFU voice calls don't need ICE, STUN, TURN, or SDP. PiccoloRTC strips voice down to Opus over one QUIC connection, with automatic TLS/TCP and WebSocket fallback when UDP is blocked.
 
@@ -76,57 +76,6 @@ call.close()
 
 Request `RECORD_AUDIO` at runtime and run a `microphone|mediaPlayback` foreground service during active calls.
 
-### TypeScript
-
-```ts
-import { createBrowserCall } from "@getstream/piccolo/browser";
-
-const call = createBrowserCall({
-  url: "wss://sfu.example.com/signal/v2",
-  callCid: "default:call-1",
-  auth: jwt,
-});
-
-await call.join();
-await call.audio.setMic(true);
-await call.send("chat.message", { text: "hi" });
-await call.leave();
-call.close();
-```
-
-In Node.js, import `createNodePeer` or `NodeConnector` from `@getstream/piccolo/node`. Run `npm run build` inside `ts/` to emit `dist/`.
-
-### Go
-
-```go
-call := piccolo.NewCall(piccolo.CallConfig{
-	URL:       "sfu.example.com:443",
-	CallCID:   "default:call-1",
-	Tokens:    piccolo.StaticToken([]byte(jwt)),
-	Connector: piccolo.DefaultConnector{TLS: &tls.Config{MinVersion: tls.VersionTLS13}},
-	Audio:     piccolo.CallAudioConfig{Publish: true},
-})
-
-if err := call.Join(ctx); err != nil {
-	return err
-}
-defer call.Leave(context.Background())
-
-call.Audio.WriteOpus(opusFrame, 960)
-```
-
-`github.com/GetStream/PiccoloRTC/go/piccolo` includes `go/piccolopb` in the same module. RED, RTX, and DTX are on by default (`DisableRED`, `DisableRTX`, `DisableDTX`).
-
-### Rust
-
-Crates are `publish = false`; depend on them via git:
-
-```toml
-[dependencies]
-media-signal = { git = "https://github.com/GetStream/PiccoloRTC.git" }
-```
-
-Pass `default-features = false` for the `#![no_std]` sans-IO core. See [crates/media-signal](crates/media-signal).
 
 ## Repo layout
 
