@@ -10,11 +10,8 @@ mod delay;
 pub mod jitter;
 pub mod mixer;
 pub mod packetizer;
-pub mod processor;
 #[cfg(feature = "tsm")]
 pub mod tsm;
-
-pub use processor::AudioProcessor;
 
 /// 20 ms at 48 kHz.
 pub const FRAME_SAMPLES: usize = 960;

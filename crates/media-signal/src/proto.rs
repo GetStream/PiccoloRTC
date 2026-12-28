@@ -696,6 +696,27 @@ pub enum CloseCode {
 }
 
 impl CloseCode {
+    /// The `snake_case` name the SDKs report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Leave => "leave",
+            Self::Replaced => "replaced",
+            Self::Kicked => "kicked",
+            Self::CallEnded => "call_ended",
+            Self::Drain => "drain",
+            Self::ResumeExpired => "resume_expired",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::CallFull => "call_full",
+            Self::E2eeRequired => "e2ee_required",
+            Self::StaleGeneration => "stale_generation",
+            Self::Invalid => "invalid",
+            Self::Unavailable => "unavailable",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+
     pub fn to_u32(self) -> u32 {
         match self {
             Self::Unspecified => 0,
@@ -901,19 +922,6 @@ impl SfuRequest {
         for s in subscriptions {
             put_msg!(1, s, dst);
         }
-        finish_frame(dst)
-    }
-
-    /// Encode a single-frame `CustomEvent` `[0x14][u8 name_len][name][data]` (enforcing 4 KiB).
-    pub fn encode_custom_event_frame_into(
-        name: &str,
-        data: &[u8],
-        dst: &mut Vec<u8>,
-    ) -> Result<(), SignalError> {
-        if data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA {
-            return Err(SignalError::Invalid("custom event exceeds single frame"));
-        }
-        encode_custom_event_into(FRAME_CLIENT_EVENT, name, data, dst)?;
         finish_frame(dst)
     }
 
@@ -3168,9 +3176,6 @@ mod tests {
             SfuRequest::decode(&buf).unwrap(),
             Some(SfuRequest::CustomEvent(ev.clone()))
         );
-        let mut borrowed = Vec::new();
-        SfuRequest::encode_custom_event_frame_into(&ev.name, &ev.data, &mut borrowed).unwrap();
-        assert_eq!(borrowed, buf);
 
         SfuEvent::CustomEvent(ev.clone())
             .encode_frame_into(&mut buf)

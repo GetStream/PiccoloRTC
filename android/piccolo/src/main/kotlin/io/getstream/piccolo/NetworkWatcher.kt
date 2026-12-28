@@ -4,54 +4,28 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
-import java.net.InetAddress
 
 /**
- * Reports default-network changes (Wi-Fi to cellular, a VPN coming up, ...) to the
- * client, which then migrates or re-attaches: what the iOS host does with
- * `-networkChanged` from its path monitor. The first network seen is not a change.
- *
- * A change is a new default network, the default network coming back after it was
- * lost, or the default network losing an address or changing interface (a DHCP or
- * IPv6 renumbering keeps the same [Network]): an address the connection may be using
- * went away. Addresses that are only added (IPv6 privacy addresses) are not a change.
+ * Forwards default-network callbacks to the client. The Rust core decides what counts as a
+ * change, and whether to migrate, redial, or wait for the network to come back.
  */
-class NetworkWatcher(context: Context, private val onNetworkChanged: () -> Unit) : AutoCloseable {
-    constructor(context: Context, client: PiccoloClient) : this(context, client::networkChanged)
+class NetworkWatcher internal constructor(
+    context: Context,
+    private val onPath: (online: Boolean, network: String, addresses: String?) -> Unit,
+) : AutoCloseable {
+    constructor(context: Context, client: PiccoloClient) : this(context, client::networkPath)
 
     private val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java)
-    // Callbacks run on one ConnectivityManager thread.
-    @Volatile private var current: Network? = null
-    @Volatile private var seen = false
-    @Volatile private var started = false
-    private var link: Pair<String?, Set<InetAddress>>? = null
+    private var started = false
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            val changed = seen && network != current
-            seen = true
-            if (network != current) link = null
-            current = network
-            if (changed) onNetworkChanged()
-        }
+        override fun onAvailable(network: Network) = onPath(true, network.toString(), null)
 
-        override fun onLost(network: Network) {
-            if (network == current) {
-                current = null
-                link = null
-            }
-        }
+        override fun onLost(network: Network) = onPath(false, network.toString(), null)
 
+        // Always follows onAvailable for the same network.
         override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
-            if (network != current) return
-            val now = lp.interfaceName to lp.linkAddresses
-                .map { it.address }
-                .filterNot { it.isLinkLocalAddress || it.isLoopbackAddress }
-                .toSet()
-            val before = link
-            link = now
-            if (before != null && (before.first != now.first || !now.second.containsAll(before.second))) {
-                onNetworkChanged()
-            }
+            val addresses = lp.linkAddresses.map { it.address.hostAddress }
+            onPath(true, network.toString(), (listOf(lp.interfaceName) + addresses).joinToString(","))
         }
     }
 

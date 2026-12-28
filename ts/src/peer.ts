@@ -1,4 +1,5 @@
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
+import { newSeqWindow, recordSeq, type SeqWindow } from "./seq-window.ts";
 import { encodeStatsReport } from "./qst1.ts";
 import {
   AdaptiveRed,
@@ -99,6 +100,7 @@ export class PiccoloPeer {
   private packetizer: RtpAudioPacketizer;
   private publishedTrack: Track | undefined;
   private muted = false;
+  private audioPausedAt: number | undefined;
   private redEnabled = true;
   private rtxEnabled = true;
   private redPayloadType = RED_PAYLOAD_TYPE;
@@ -113,7 +115,7 @@ export class PiccoloPeer {
   private statsSeq = 0;
   private readonly rxStats = new Map<number, TrackRxStats>();
   private health: AudioHealthStats = { maxGlitchMs: 0, uplinkDrops: 0 };
-  private readonly seqDedup = new Map<string, { maxSeq: number; hi: number; lo: number }>();
+  private readonly seqDedup = new Map<string, SeqWindow>();
   private readonly maxSeqDedupEntries = 256;
   private _duplicatesDropped = 0;
   private _sequenceGaps = 0;
@@ -329,7 +331,17 @@ export class PiccoloPeer {
     return track;
   }
 
+  /**
+   * Note that capture stopped (mute, unpublish, source change). The next frame advances the RTP
+   * clock by the elapsed time; otherwise receivers see it as late and drop it.
+   */
+  pauseAudioClock(): void {
+    this.audioPausedAt ??= performance.now();
+    this.prevOpus.length = 0;
+  }
+
   async unpublishAudio(): Promise<void> {
+    this.pauseAudioClock();
     this.publishedTrack = undefined;
     this.rtxHistory.clear();
     this.adaptiveRed.reset();
@@ -340,7 +352,7 @@ export class PiccoloPeer {
   async setMuted(muted: boolean): Promise<void> {
     this.muted = muted;
     if (muted) {
-      this.prevOpus.length = 0;
+      this.pauseAudioClock();
     }
     if (this.publishedTrack) {
       this.publishedTrack = { ...this.publishedTrack, muted };
@@ -351,10 +363,21 @@ export class PiccoloPeer {
   /** Packetize and transmit one encoded Opus frame. Returns `false` when muted or not published. */
   sendAudioFrame(opusPayload: Uint8Array, durationSamples = 960, marker = false): boolean {
     if (this.muted || !this.publishedTrack) return false;
+    let skipped = false;
+    if (this.audioPausedAt !== undefined) {
+      const frameMs = (durationSamples * 1000) / this.clockRate;
+      const frames = Math.floor((performance.now() - this.audioPausedAt) / frameMs);
+      if (frames > 0) {
+        this.packetizer.skip(frames * durationSamples);
+        skipped = true;
+      }
+      this.audioPausedAt = undefined;
+    }
     const seq = this.packetizer.nextSequence;
     const ts = this.packetizer.nextTimestamp;
-    const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, marker);
-    this.rtxHistory.store(seq, ts, marker, opusPayload);
+    const pktMarker = marker || skipped;
+    const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, pktMarker);
+    this.rtxHistory.store(seq, ts, pktMarker, opusPayload);
 
     const nowMs = Date.now();
     const targetDepth = this.adaptiveRed.depth(nowMs);
@@ -530,22 +553,17 @@ export class PiccoloPeer {
     if (this.client.mediaCapable) {
       finalReport = this.buildStatsReport(true);
     }
-    this.seqDedup.clear();
-    this.rtxHistory.clear();
-    this.adaptiveRed.reset();
-    this.prevOpus.length = 0;
-    this.rxStats.clear();
-    this._rxPackets = 0;
-    this._rxBytes = 0;
-    this._txPackets = 0;
-    this._txBytes = 0;
-    this.lastAttachedSessionId = "";
-    this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
+    this.resetMediaState();
     await this.client.leave(finalReport);
   }
 
   close(): void {
     this.stopStatsLoop();
+    this.resetMediaState();
+    this.client.close();
+  }
+
+  private resetMediaState(): void {
     this.seqDedup.clear();
     this.rtxHistory.clear();
     this.adaptiveRed.reset();
@@ -557,7 +575,6 @@ export class PiccoloPeer {
     this._txBytes = 0;
     this.lastAttachedSessionId = "";
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
-    this.client.close();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -574,7 +591,7 @@ export class PiccoloPeer {
         if (opt.trackType === TrackType.Audio || opt.trackId === this.audioTrackId) {
           this.muted = opt.paused;
           if (opt.paused) {
-            this.prevOpus.length = 0;
+            this.pauseAudioClock();
           }
         }
       }
@@ -582,7 +599,7 @@ export class PiccoloPeer {
     for (const rm of upd.remoteMutes) {
       if (rm.trackId === 0 || rm.trackId === this.audioTrackId) {
         this.muted = true;
-        this.prevOpus.length = 0;
+        this.pauseAudioClock();
       }
       for (const fn of this.muteListeners) fn(rm);
     }
@@ -652,67 +669,24 @@ export class PiccoloPeer {
     for (const fn of this.audioListeners) fn(frame);
   }
 
-  /**
-   * 64-bit sliding bitmap deduplicator keyed by RTP uint16 seq using two 32-bit
-   * ints (zero BigInt allocations, zero GC pressure on hot audio path).
-   */
+  /** Returns `false` for a duplicate or too-old `seq` on stream `key`, and tracks loss. */
   private checkAndRecordSeq(key: string, seq: number): boolean {
-    const s = seq & 0xffff;
     const st = this.seqDedup.get(key);
     if (!st) {
       if (this.seqDedup.size >= this.maxSeqDedupEntries) {
         const oldest = this.seqDedup.keys().next().value;
         if (oldest !== undefined) this.seqDedup.delete(oldest);
       }
-      this.seqDedup.set(key, { maxSeq: s, hi: 0, lo: 1 });
+      this.seqDedup.set(key, newSeqWindow(seq));
       return true;
     }
     if (this.seqDedup.size > 128) {
       this.seqDedup.delete(key);
       this.seqDedup.set(key, st);
     }
-    let diff = (s - st.maxSeq) & 0xffff;
-    if (diff >= 0x8000) diff -= 0x10000;
-    if (diff > 0) {
-      if (diff > 3000) {
-        st.maxSeq = s;
-        st.hi = 0;
-        st.lo = 1;
-        return true;
-      }
-      if (diff > 1) this._sequenceGaps += diff - 1;
-      if (diff >= 64) {
-        st.hi = 0;
-        st.lo = 1;
-      } else if (diff >= 32) {
-        st.hi = (st.lo << (diff - 32)) >>> 0;
-        st.lo = 1;
-      } else {
-        st.hi = ((st.hi << diff) | (st.lo >>> (32 - diff))) >>> 0;
-        st.lo = ((st.lo << diff) | 1) >>> 0;
-      }
-      st.maxSeq = s;
-      return true;
-    }
-    const ago = -diff;
-    if (ago > 3000) {
-      st.maxSeq = s;
-      st.hi = 0;
-      st.lo = 1;
-      return true;
-    }
-    if (ago >= 64) return false;
-    if (ago >= 32) {
-      const bit = (1 << (ago - 32)) >>> 0;
-      if ((st.hi & bit) !== 0) return false;
-      st.hi = (st.hi | bit) >>> 0;
-      if (this._sequenceGaps > 0) this._sequenceGaps--;
-      return true;
-    }
-    const bit = (1 << ago) >>> 0;
-    if ((st.lo & bit) !== 0) return false;
-    st.lo = (st.lo | bit) >>> 0;
-    if (ago > 0 && this._sequenceGaps > 0) this._sequenceGaps--;
+    const missing = recordSeq(st, seq);
+    if (missing === undefined) return false;
+    this._sequenceGaps = Math.max(0, this._sequenceGaps + missing);
     return true;
   }
 

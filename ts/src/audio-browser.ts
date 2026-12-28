@@ -112,7 +112,11 @@ export function createToneSource(notes: readonly number[] = DEFAULT_NOTES): Audi
 }
 
 export interface BrowserAudioAdapterOptions {
-  /** Enable Opus DTX in the WebCodecs encoder (default `true`). */
+  /**
+   * Enable Opus DTX in the WebCodecs encoder (default `false`). Chrome drops DTX frames without
+   * leaving a gap in its chunk timestamps, so the RTP clock falls behind after every pause and
+   * receivers discard the start of the next phrase as late.
+   */
   dtx?: boolean;
 }
 
@@ -160,7 +164,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private bufferMs = 60;
 
   constructor(options?: BrowserAudioAdapterOptions) {
-    this.dtx = options?.dtx ?? true;
+    this.dtx = options?.dtx ?? false;
   }
 
   onLevels(handler: (levels: AudioLevels) => void): () => void {

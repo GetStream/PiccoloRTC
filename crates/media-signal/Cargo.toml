@@ -11,6 +11,7 @@ publish.workspace = true
 default = ["transport"]
 transport = [
   "dep:tokio",
+  "dep:socket2",
   "dep:quinn",
   "dep:rustls",
   "dep:tokio-rustls",
@@ -27,11 +28,19 @@ quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "connection_client"
+path = "tests/connection_client/main.rs"
+required-features = ["transport"]
 
 [[test]]
 name = "client_integration"

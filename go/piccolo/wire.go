@@ -436,17 +436,22 @@ func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 	return b, err
 }
 
+// writeDeadline is writeTimeout from now, or the deadline of ctx if that comes first.
+func writeDeadline(ctx context.Context) time.Time {
+	dl := time.Now().Add(writeTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		return ctxDL
+	}
+	return dl
+}
+
 func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	dl := time.Now().Add(writeTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = c.conn.SetWriteDeadline(dl)
+	_ = c.conn.SetWriteDeadline(writeDeadline(ctx))
 	if err := WriteVarintFrame(c.conn, frame); err != nil {
 		c.writeErr = err
 		return err
@@ -648,12 +653,24 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	dl := time.Now().Add(writeTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = c.conn.SetWriteDeadline(dl)
+	_ = c.conn.SetWriteDeadline(writeDeadline(ctx))
 	if err := wsutil.WriteMessage(c.conn, c.state, ws.OpBinary, frame); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
+}
+
+// Ping sends an empty WebSocket Ping. Peers answer from their network stack, so it
+// works as a liveness probe even when their timers are throttled (hidden browser tabs).
+func (c *gobwasWSConn) Ping() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	if err := wsutil.WriteMessage(c.conn, c.state, ws.OpPing, nil); err != nil {
 		c.writeErr = err
 		return err
 	}

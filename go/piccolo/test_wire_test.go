@@ -78,10 +78,6 @@ func testMarshalRequestInto(dst []byte, req *testSfuRequest) ([]byte, error) {
 	}
 }
 
-func testMarshalRequest(req *testSfuRequest) ([]byte, error) {
-	return testMarshalRequestInto(nil, req)
-}
-
 func (c *ClientConn) testSendReq(ctx context.Context, req *testSfuRequest) error {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
@@ -91,14 +87,6 @@ func (c *ClientConn) testSendReq(ctx context.Context, req *testSfuRequest) error
 	}
 	c.txBuf = b[:0]
 	return c.fc.WriteFrame(ctx, b)
-}
-
-func (c *ClientConn) testReadEvent(ctx context.Context) (*testSfuEvent, error) {
-	b, err := c.ReadRawFrame(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return testUnmarshalEvent(b)
 }
 
 func testUnmarshalRequest(b []byte) (*testSfuRequest, error) {

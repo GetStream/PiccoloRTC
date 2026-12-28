@@ -4,7 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var vm = ShowcaseViewModel()
     @State private var showCluster = false
-    @State private var showLogs = true
+    @State private var showLogs = false
 
     var body: some View {
         NavigationView {
@@ -35,6 +35,9 @@ struct ContentView: View {
         .navigationViewStyle(.stack)
         .onAppear { vm.startPolling() }
         .onDisappear { vm.stopPolling() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            vm.leaveBeforeTermination()
+        }
     }
 
     private var joinView: some View {
@@ -44,7 +47,7 @@ struct ContentView: View {
                 Text(vm.controlReachable ? "SFU Cluster Ready" : "SFU Offline")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
-                Text("\(vm.sessions.count) online")
+                Text("\(vm.onlineCount) online")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             TextField("Display name", text: $vm.displayName)
@@ -74,7 +77,7 @@ struct ContentView: View {
             if let err = vm.errorBanner {
                 Text(err).font(.caption).foregroundStyle(.red)
             }
-            Text("Browser: http://127.0.0.1:14546")
+            Text("On your Mac: http://127.0.0.1:14546")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -147,7 +150,7 @@ struct ContentView: View {
             HStack {
                 Text("Participants").font(.headline)
                 Spacer()
-                Text("\(vm.participants.count) online").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text("\(vm.onlineCount) online").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             ScrollView {
                 VStack(spacing: 8) {
@@ -178,6 +181,7 @@ struct ContentView: View {
                         Text(p.name).font(.subheadline.weight(.medium)).lineLimit(1)
                         if p.isSelf { pill("You", .blue) }
                         if p.isAria { pill("Bot", .purple) }
+                        if !p.isConnected { pill("reconnecting", .yellow) }
                         if p.isMuted { pill("muted", .orange) }
                         if p.isPinned { pill("pin", .indigo) }
                         if p.backstage { pill("back", .purple) }
@@ -187,7 +191,7 @@ struct ContentView: View {
                 }
                 Spacer()
                 Menu {
-                    Button(p.isMuted ? "Unmute" : "Mute") { Task { await vm.moderate(p.sessionId, p.isMuted ? "unmute" : "mute") } }
+                    Button(p.isModeratorMuted ? "Lift Mute" : "Mute") { Task { await vm.moderate(p.sessionId, p.isModeratorMuted ? "unmute" : "mute") } }
                     Button(p.isPinned ? "Unpin" : "Pin") { Task { await vm.moderate(p.sessionId, p.isPinned ? "unpin" : "pin") } }
                     Button(p.backstage ? "Stage" : "Backstage") { Task { await vm.moderate(p.sessionId, p.backstage ? "backstage_off" : "backstage_on") } }
                     Button("Drop Link", role: .destructive) { Task { await vm.dropLink() } }
@@ -197,11 +201,7 @@ struct ContentView: View {
                         Divider()
                         Menu("Migrate to") {
                             ForEach(others) { n in
-                                Button(n.id) {
-                                    let fallback = TransportChoice.supportsQUIC ? "quic" : "tcp"
-                                    let tr = p.transport == "WSS" ? "wss" : (p.transport == "TCP" ? "tcp" : fallback)
-                                    Task { await vm.migrate(sessionId: p.sessionId, to: n.id, transport: tr) }
-                                }
+                                Button(n.id) { Task { await vm.migrate(sessionId: p.sessionId, to: n.id) } }
                             }
                         }
                     }
@@ -288,6 +288,7 @@ struct ContentView: View {
                 Button { Task { await vm.toggleMic() } } label: {
                     Label(!vm.canPublishAudio ? (vm.selfPending ? "Hand Raised" : "Raise Hand") : (vm.isMicMuted ? "Unmute" : "Mute"),
                           systemImage: !vm.canPublishAudio ? (vm.selfPending ? "checkmark.circle.fill" : "hand.raised.fill") : (vm.isMicMuted ? "mic.slash.fill" : "mic.fill"))
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -314,10 +315,11 @@ struct ContentView: View {
                 .accessibilityLabel("Drop Link")
 
                 Button { Task { await vm.leaveCall() } } label: {
-                    Label("Leave", systemImage: "phone.down.fill")
+                    Image(systemName: "phone.down.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
+                .accessibilityLabel("Leave")
             }
             .padding(10)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
@@ -340,9 +342,7 @@ struct ContentView: View {
                     Card {
                         HStack {
                             Text("Nodes").font(.headline); Spacer()
-                            Picker("Via", selection: $vm.migrateVia) {
-                                ForEach(TransportChoice.migrationChoices) { Text($0.label).tag($0) }
-                            }.pickerStyle(.segmented).frame(width: 155)
+                            if let t = vm.activeTransport { pill(t.displayLabel, .cyan) }
                         }
                         ForEach(vm.nodes) { n in
                             let cur = vm.isActive && vm.activeNode == n.id
@@ -394,7 +394,7 @@ struct ContentView: View {
     }
 
     private func levelBar(_ label: String, _ level: Float, _ tint: Color) -> some View {
-        let pct = max(0, min(1, level))
+        let pct = level > 0 ? max(0, min(1, (20 * log10(level) + 60) / 60)) : 0 // -60…0 dBFS
         return HStack(spacing: 5) {
             Text(label).font(.system(size: 9, weight: .bold, design: .monospaced)).foregroundStyle(tint)
             GeometryReader { geo in

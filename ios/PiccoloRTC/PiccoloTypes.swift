@@ -16,14 +16,6 @@ public enum TransportKind: String, Sendable, Equatable {
 
     public var mediaCapable: Bool { true }
 
-    var mode: TransportMode {
-        switch self {
-        case .quic: return .quic
-        case .tcp: return .tcp
-        case .ws: return .ws
-        }
-    }
-
     init?(rawTransport: UInt32) {
         switch rawTransport {
         case 1: self = .quic
@@ -650,12 +642,6 @@ public struct RemoteMute: Sendable, Equatable {
         self.trackID = trackID
         self.reason = reason
     }
-}
-
-struct CallSnapshot: Sendable, Equatable {
-    let epoch: UInt32
-    let version: UInt32
-    let rawJSON: String
 }
 
 public struct TransportCapabilities: Sendable, Equatable {

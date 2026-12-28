@@ -8,7 +8,7 @@ The canonical protobuf schema lives at [go/piccolopb/piccolo.proto](../../go/pic
 
 - `--no-default-features` (`#![no_std]` + `alloc`): `proto.rs` (single-pass proto3 codec), `wire.rs` (LEB128 framing and strict 1-byte flow helpers), `state.rs` (`CallStateStore`), `fsm.rs` (`ClientState`), `policy.rs` (target parser, migrate URL guard, subscription tracker), and `engine.rs` (sans-IO `SignalEngine`).
 - `transport` (default feature): `transport.rs` (`ReliableReader`/`ReliableWriter`, `EphemeralSender`/`EphemeralReceiver`, `QuicMediaConn`, `dial_quic`, `dial_tcp`, `dial_ws`, `DefaultConnector`) and `client.rs` (`Client`, `Listener`, `TokenProvider`).
-- `crates/media-signal-ffi`: `#![no_std]` C ABI v1 (`include/qa_signal.h`) wrapping `SignalEngine` for iOS.
+- `crates/media-signal-ffi`: `#![no_std]` C ABI v2 (`include/qa_signal.h`) wrapping `SignalEngine` for iOS.
 
 `media-signal` has zero dependency on Opus or platform audio stacks. On iOS, `PiccoloRTC` links `QuicAudioSignalCore` (codec-free) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). On Android, `media-android` links `media-codec-opus` with `default-features = false`.
 
@@ -63,7 +63,7 @@ Reliable `CustomEvent`s carry a 1 to 64 byte UTF-8 name and up to 256 KiB of dat
 
 ## Media Plane, Redundancy, and `QST1` Stats
 
-Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;useinbandfec=1`, DTX enabled with repeated 1-byte silence markers suppressed on the wire). Over datagram transports (QUIC), senders use adaptive RFC 2198 RED (`PT 63`): clean links emit plain primary Opus (0 redundant frames), a single NACK, uplink drop, or low RTCP RR `fraction_lost` (`1..12` of 256) steps up to 1 prior frame (`n-1`), a 2-packet NACK, 2 NACKs within 1 s, or medium RR loss (`13..25` of 256, ~5.1%) steps up to 2 prior frames (`n-2`, `n-1`), burst NACKs (`>= 3` lost in one batch or `>= 4` NACKs within 1 s) or higher RR loss (`>= 26` of 256, ~10.2%) step up to 3 prior frames (`n-3`, `n-2`, `n-1`), and each clean 6 s window decays depth by 1. Senders also serve RFC 4588 RTX (`PT 112`) from a separate `rtx_ssrc` backed by a 64-slot TX history ring and Generic NACK responder. RED is skipped automatically on TCP/WSS fallback. Receivers decode `0..=3` redundant RED blocks and unwrap RTX even in listener-only mode.
+Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;useinbandfec=1`, DTX enabled except in browsers, with repeated 1-byte silence markers suppressed on the wire). Over datagram transports (QUIC), senders use adaptive RFC 2198 RED (`PT 63`): clean links emit plain primary Opus (0 redundant frames), a single NACK or low RTCP RR `fraction_lost` (`1..12` of 256) steps up to 1 prior frame (`n-1`), a 2-packet NACK, 2 NACKs within 1 s, or medium RR loss (`13..25` of 256, ~5.1%) steps up to 2 prior frames (`n-2`, `n-1`), and burst NACKs (`>= 3` lost in one batch or `>= 4` NACKs within 1 s) or higher RR loss (`>= 26` of 256, ~10.2%) step up to 3 prior frames (`n-3`, `n-2`, `n-1`). Rust and Go use independent per-tier holds (6 s for tier 1, 4 s for tiers 2 and 3), while iOS and TypeScript currently decay one level per clean 6 s window. Senders also serve RFC 4588 RTX (`PT 112`) from a separate `rtx_ssrc` backed by a 64-slot TX history ring and Generic NACK responder. RED is skipped automatically on TCP/WSS fallback. Receivers decode `0..=3` redundant RED blocks and unwrap RTX even in listener-only mode.
 
 iOS and Android adapt Opus LBRR in-band FEC from RTCP RR `fraction_lost`. `crates/media-base` implements a NetEQ-style adaptive jitter buffer (`DelayEstimator`, reorder optimizer, and an RTT-informed loss floor that decays back to `0` on clean networks) with zero steady-state heap allocations, enforced by the `jitter_alloc` test.
 
@@ -85,7 +85,24 @@ The client runs a 6-state FSM: `Idle` → `Connecting` → `Attached` ↔ `Hando
 
 `CallStateStore` commits multi-chunk snapshots atomically: `chunk_index == 0` resets any partial buffer, with caps of `MAX_PENDING_CHUNKS = 256` and `MAX_TRACKED_PARTICIPANTS = 10_000`. It stores participants in a sorted `Vec` (`O(log N)` lookup, `O(1)` ordered append) to avoid `BTreeMap` code bloat in `#![no_std]`. Omitting `tracks`, `metadata`, or `pins` preserves stored values, while empty wrappers clear them. An epoch change wipes stored state and re-sends declarative `Subscribe`.
 
-Reconnect behavior follows `CloseCode`: `Drain` and `Unavailable` retry with exponential backoff. `CallFull` is terminal on an initial `Join` (with no established session) and retries with backoff after attach. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold `Join`, subject to cross-host policy. Everything else, including unknown codes, is terminal.
+Reconnect behavior follows `CloseCode`: `Drain` and `Unavailable` retry with exponential backoff. `CallFull` is terminal on an initial `Join` (with no established session) and retries with backoff after attach. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold `Join`, subject to cross-host policy: at once when they answer a `Resume`, and `Unauthorized` for a fresh token is terminal unless the original entrypoint is still untried. Everything else, including unknown codes, is terminal.
+
+### Network Signals
+
+Hosts forward what the OS tells them and decide nothing. `media-signal`'s `connectivity` module holds the policy for both the sans-IO engine (iOS) and the async client (Android):
+
+| Signal | iOS | Android |
+|---|---|---|
+| Default network: online or not, its identity, its addresses | `NWPathMonitor` | `NetworkWatcher` (default-network callbacks) |
+| A link can or cannot move data | `NWConnection` viability and waiting state | Not reported by the OS |
+| Something else may have changed | App foregrounded, better path available | `networkChanged()` |
+
+- The first path is a baseline. After that a change is: back online, a different network, or the same network losing an address.
+- On a change, an attached client migrates (make-before-break), an in-flight dial restarts (at most once per 200 ms), and a backoff wait ends at once.
+- While offline the client probes every 15 s, spending no `max_retries` and growing no backoff.
+- An attached link that the OS reports offline or unviable is dropped after 5 s with nothing received. Traffic proves the report wrong and keeps it.
+- A session that ends within 5 s of attaching counts as short. The first one is retried at once, the next ones back off, so a server that accepts and then drops the client is not hammered.
+- TCP and WSS links use TCP keepalive to find a peer that vanished, within about 15 s. QUIC does so by itself.
 
 On graceful `leave`, the client optionally sends `QST1` `FINAL`, sends `Close(LEAVE)`, waits up to 200 ms for peer close, shuts down tasks, and invokes `on_closed` once. Steady-state buffers are bounded: `LinkTx::tx_buf` shrinks above 8 KiB, `VarintFrameReader` shrinks above 16 KiB, and `CallStateStore` resets `pend_chunks` above 16 entries.
 
@@ -108,10 +125,10 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 228,368 B (223.0 KiB) | 102,305 B (99.9 KiB) | 117,996 B (115.2 KiB) | 46, all `_qa_signal_*` | 230,400 B |
-| `PiccoloOpusCore.xcframework` | 353,480 B (345.2 KiB) | 192,947 B (188.4 KiB) | 198,116 B (193.5 KiB) | 11, all `_qa_opus_*` | 460,800 B |
+| `QuicAudioSignalCore.xcframework` | 215,856 B (210.8 KiB) | 96,848 B (94.6 KiB) | 111,520 B (108.9 KiB) | 38, all `_qa_signal_*` | 230,400 B |
+| `PiccoloOpusCore.xcframework` | 352,416 B (344.2 KiB) | 192,688 B (188.2 KiB) | 198,068 B (193.4 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
-TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 293,236 B (286.4 KiB) raw and 65,923 B (64.4 KiB) gzipped before minification.
+TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.
 
 Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 

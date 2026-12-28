@@ -465,7 +465,11 @@ export class PiccoloClient {
     this.finishClosed(CloseCode.Leave);
   }
 
+  /** Synchronous `leave()` without final stats, safe to call while a page is unloading. */
   close(): void {
+    if (this._state !== ClientState.Closed) {
+      this.activeLink?.sendFrame(encodeRequest({ type: "close", code: CloseCode.Leave })).catch(() => {});
+    }
     this.finishClosed(CloseCode.Leave);
   }
 

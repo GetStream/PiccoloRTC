@@ -25,9 +25,9 @@ func main() {
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
-	var extraHosts []string
+	extraHosts := []string{*sfuAAddr, *sfuBAddr, *sfuCAddr}
 	if *tlsHosts != "" {
-		extraHosts = strings.Split(*tlsHosts, ",")
+		extraHosts = append(extraHosts, strings.Split(*tlsHosts, ",")...)
 	}
 	ca, err := newDevCA(extraHosts...)
 	if err != nil {

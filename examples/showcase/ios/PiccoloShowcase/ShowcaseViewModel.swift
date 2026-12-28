@@ -5,12 +5,13 @@ import SwiftUI
 
 @MainActor
 final class ShowcaseViewModel: ObservableObject {
-    @Published var controlURL = "http://127.0.0.1:14545"
+    /// Mac running the showcase; set via the `SHOWCASE_HOST` build setting for physical devices.
+    private static let host = (Bundle.main.object(forInfoDictionaryKey: "ShowcaseHost") as? String)?.nonEmpty ?? "127.0.0.1"
+    @Published var controlURL = "http://\(ShowcaseViewModel.host):14545"
     @Published var displayName = "iOS Showcase"
     @Published var callCid = "default:piccolo-showcase"
     @Published var listenOnly = false
     @Published var transportMode: TransportChoice = .auto
-    @Published var migrateVia: TransportChoice = TransportChoice.supportsQUIC ? .quic : .tcp
     @Published var callState: PiccoloCallState?
     @Published var activeNode = "—"
     @Published var isJoining = false
@@ -107,9 +108,11 @@ final class ShowcaseViewModel: ObservableObject {
                 rttMs: c?.lastQst1?.rttMs,
                 backstage: back,
                 isMuted: muted ?? c?.muted ?? (isSelf && isMicMuted),
+                isModeratorMuted: c?.moderatorMuted ?? false,
                 isPinned: pinned || (c?.pinned ?? false),
                 isSelf: isSelf,
                 isAria: uid == "aria",
+                isConnected: isSelf ? fsmState == .attached || fsmState == .handover : c?.connected ?? true,
                 isSpeaking: (pid > 0 ? liveTelemetry[pid]?.isSpeaking : nil) ?? c?.isSpeaking ?? false,
                 hasPendingPerm: pend.contains(sid)
             )
@@ -140,7 +143,25 @@ final class ShowcaseViewModel: ObservableObject {
                     $0
                 )
             }
-        return rows.sorted { ($0.isPinned ? 0 : 1, $0.isSelf ? 0 : 1, $0.pid) < ($1.isPinned ? 0 : 1, $1.isSelf ? 0 : 1, $1.pid) }
+        // The SFU keeps lost sessions resumable for a while; to everyone else they are gone.
+        return rows.filter { $0.isSelf || $0.isConnected }.sorted { ($0.isPinned ? 0 : 1, $0.isSelf ? 0 : 1, $0.pid) < ($1.isPinned ? 0 : 1, $1.isSelf ? 0 : 1, $1.pid) }
+    }
+
+    var onlineCount: Int { isActive ? participants.filter(\.isConnected).count : sessions.filter { $0.connected ?? true }.count }
+
+    /// Swiping the app away gives us a moment to leave; without it the SFU waits for the link to time out.
+    func leaveBeforeTermination() {
+        guard let call else { return }
+        var done = false
+        Task {
+            await call.leave()
+            done = true
+        }
+        let deadline = Date().addingTimeInterval(1)
+        while !done, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2)) // let the close reach the network
     }
 
     func startPolling() {
@@ -212,7 +233,7 @@ final class ShowcaseViewModel: ObservableObject {
         }
         await refreshStatus()
         let first = nodes.first { $0.id == "sfu-a" } ?? nodes.first
-        let target = (transportMode == .wss ? first?.wssUrl : first?.addr)?.nonEmpty ?? first?.wssUrl ?? "127.0.0.1:14543"
+        let target = (transportMode == .wss ? first?.wssUrl : first?.addr)?.nonEmpty ?? first?.wssUrl ?? "\(Self.host):14543"
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "iOS Showcase"
         var identity: [String: PiccoloJSON] = ["user_id": "ios-user", "name": .string(name)]
         if listenOnly {
@@ -334,6 +355,7 @@ final class ShowcaseViewModel: ObservableObject {
                     self.log("GRANT", "audio=\(g.canPublishAudio)", .green)
                 case let .remoteMuted(m):
                     self.log("MUTE", "track=\(m.trackID) reason=\(m.reason)", .orange)
+                    await c.audio.setMuted(true) // publish it, so lifting the mute doesn't show us as live
                 case let .customEvent(name, data) where data.count > 4096 || !Self.handledEvents.contains(name):
                     if data.count > 4096 {
                         self.largeEvStatus = "rx \(data.count / 1024) KiB"
@@ -484,14 +506,11 @@ final class ShowcaseViewModel: ObservableObject {
     }
 
     func migrate(to node: String) async {
-        if !selfSessionId.isEmpty {
-            let fallback = TransportChoice.supportsQUIC ? "quic" : "tcp"
-            await migrate(sessionId: selfSessionId, to: node, transport: migrateVia == .auto ? fallback : migrateVia.rawValue)
-        }
+        if !selfSessionId.isEmpty { await migrate(sessionId: selfSessionId, to: node) }
     }
 
-    func migrate(sessionId: String, to node: String, transport: String = "quic") async {
-        await post("/migrate", ["session_id": sessionId, "target": node, "transport": transport], "Migrate → \(node)")
+    func migrate(sessionId: String, to node: String) async {
+        await post("/migrate", ["session_id": sessionId, "target": node, "transport": "auto"], "Migrate → \(node)")
     }
 
     func drain(_ node: String) async {

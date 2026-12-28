@@ -21,6 +21,7 @@ use alloc::string::String;
 
 #[cfg(feature = "transport")]
 pub mod client;
+pub mod connectivity;
 pub mod engine;
 pub mod fsm;
 pub mod policy;
@@ -30,6 +31,7 @@ pub mod state;
 pub mod transport;
 pub mod wire;
 
+pub use connectivity::{NetworkMonitor, PathChange};
 pub use engine::{
     EngineCommand, EngineConfig, EngineEvent, InboundDatagram, LinkRole, SignalEngine,
     TransportKind, TransportMode,

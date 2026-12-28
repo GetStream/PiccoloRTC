@@ -222,6 +222,11 @@ export class MediaTunnelLink implements TransportLink {
 
   close(): void {
     if (this.closed) return;
+    // The flush loop may be parked on an in-flight write, so hand queued control
+    // frames (e.g. LEAVE) to the channel now; anything left in the queue is dropped.
+    for (const sig of this.signalQueue.splice(0)) {
+      this.channel.send(sig.frame).then(sig.resolve, sig.reject);
+    }
     this.channel.close();
     this.handleClose();
   }

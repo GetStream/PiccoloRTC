@@ -8,7 +8,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /** Typed Signal v2 connection lifecycle state. */
@@ -540,10 +539,7 @@ class PiccoloCall @JvmOverloads constructor(
     @Volatile var grants: CallGrants? = null
         private set
 
-    internal var lastSubscribedTargetsForTest: List<SubscriptionTarget>? = null
-        private set
-    internal var subscribeCountForTest: Int = 0
-        private set
+    private var lastSubscribedTargets: List<SubscriptionTarget>? = null
 
     private fun deriveQuality(conn: ConnectionState, trans: TransportKind?): ConnectionQuality = when {
         conn == ConnectionState.HANDOVER || conn == ConnectionState.RECONNECTING -> ConnectionQuality.POOR
@@ -710,12 +706,6 @@ class PiccoloCall @JvmOverloads constructor(
         fullStateListeners.forEach { it(snapshot) }
     }
 
-    internal fun awaitSubscriptionsForTest() {
-        if (!subExecutor.isShutdown) {
-            runCatching { subExecutor.submit {}.get(2, TimeUnit.SECONDS) }
-        }
-    }
-
     private fun computeDesiredSubscriptions(): List<SubscriptionTarget> {
         val currentParts = participants
         val selfId = selfParticipantId
@@ -741,7 +731,7 @@ class PiccoloCall @JvmOverloads constructor(
         val (targets, gen) = synchronized(subLock) {
             if (subExecutor.isShutdown) return
             val desired = computeDesiredSubscriptions()
-            val baseline = pendingSubscribedTargets ?: lastSubscribedTargetsForTest
+            val baseline = pendingSubscribedTargets ?: lastSubscribedTargets
             if (desired == baseline) return
             if (desired.isEmpty() && baseline == null) return
             pendingSubscribedTargets = desired
@@ -767,8 +757,7 @@ class PiccoloCall @JvmOverloads constructor(
                     if (subGen.get() != gen) return@synchronized
                     pendingSubscribedTargets = null
                     if (ok) {
-                        lastSubscribedTargetsForTest = targets
-                        subscribeCountForTest++
+                        lastSubscribedTargets = targets
                     }
                 }
             }
@@ -836,7 +825,7 @@ class PiccoloCall @JvmOverloads constructor(
                 synchronized(subLock) {
                     subGen.incrementAndGet()
                     pendingSubscribedTargets = null
-                    lastSubscribedTargetsForTest = null
+                    lastSubscribedTargets = null
                 }
                 subExecutor.shutdownNow()
                 watcher?.stop()

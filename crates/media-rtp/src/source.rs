@@ -1,4 +1,4 @@
-//! Per-source receive statistics (RFC 3550 A.1, A.3, A.8) and timestamp unwrapping.
+//! Per-source receive statistics (RFC 3550 A.1, A.3, A.8).
 
 use crate::rtcp::ReportBlock;
 
@@ -179,28 +179,6 @@ impl SourceStats {
     }
 }
 
-/// Unwraps 32-bit RTP timestamps to 64 bits around the last value.
-#[derive(Debug, Clone, Default)]
-pub struct TimestampUnwrapper {
-    last: Option<u64>,
-}
-
-impl TimestampUnwrapper {
-    pub fn unwrap(&mut self, ts: u32) -> u64 {
-        let v = match self.last {
-            None => ts as u64 + (1u64 << 32), // headroom for backwards steps
-            Some(last) => {
-                let delta = ts.wrapping_sub(last as u32) as i32 as i64;
-                (last as i64 + delta) as u64
-            }
-        };
-        if self.last.is_none_or(|l| v > l) {
-            self.last = Some(v);
-        }
-        v
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,22 +243,10 @@ mod tests {
     #[test]
     fn jitter_transit_delta_wraps_across_i32_boundary() {
         let mut s = SourceStats::new(0);
-        // transit = i32::MAX
         s.update_jitter(0, i32::MAX as u32);
-        // transit = i32::MIN (modular delta = +1, not 4_294_967_295)
         s.update_jitter(0, (i32::MAX as u32).wrapping_add(1));
         assert_eq!(s.jitter(), 0);
-        // Crossing back: transit = i32::MAX - 1599 (delta = 1600)
         s.update_jitter(0, (i32::MAX as u32).wrapping_sub(1599));
         assert_eq!(s.jitter(), 100);
-    }
-
-    #[test]
-    fn timestamp_unwrap() {
-        let mut u = TimestampUnwrapper::default();
-        let a = u.unwrap(u32::MAX - 959);
-        let b = u.unwrap(0);
-        assert_eq!(b - a, 960);
-        assert_eq!(u.unwrap(u32::MAX - 959), a);
     }
 }

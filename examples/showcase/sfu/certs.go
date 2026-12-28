@@ -16,13 +16,14 @@ import (
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
 )
 
-// devCA holds an ephemeral self-signed TLS 1.3 CA and localhost leaf cert.
+// devCA holds an ephemeral self-signed TLS 1.3 CA and a leaf cert for localhost plus any LAN listen IPs.
 type devCA struct {
 	caDER      []byte
 	caPool     *x509.CertPool
 	serverCert tls.Certificate
 }
 
+// newDevCA issues a leaf valid for localhost plus any listen addresses (host:port) or bare IP/DNS SANs.
 func newDevCA(extraHosts ...string) (*devCA, error) {
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -48,14 +49,22 @@ func newDevCA(extraHosts ...string) (*devCA, error) {
 	}
 	ips := []net.IP{net.IPv4(127, 0, 0, 1)}
 	dnsNames := []string{"localhost"}
-	for _, h := range extraHosts {
-		h = strings.TrimSpace(h)
+	for _, raw := range extraHosts {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = strings.TrimSpace(host)
+		}
 		if h == "" {
 			continue
 		}
 		if ip := net.ParseIP(h); ip != nil {
-			ips = append(ips, ip)
-		} else {
+			if !ip.IsUnspecified() && !slices.ContainsFunc(ips, ip.Equal) {
+				ips = append(ips, ip)
+			}
+		} else if !slices.Contains(dnsNames, h) {
 			dnsNames = append(dnsNames, h)
 		}
 	}

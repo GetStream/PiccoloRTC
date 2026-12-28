@@ -54,15 +54,13 @@ public final class AudioEngine: @unchecked Sendable {
     // Preallocated single-producer / single-consumer float ring buffer backed by
     // C11 _Atomic acquire/release indices in PiccoloTransportBridge (zero locks, zero allocs).
     final class FloatRing: @unchecked Sendable {
-        let capacity: Int
-        private let raw: OpaquePointer
+        let raw: OpaquePointer
 
         init(capacity: Int) {
             guard let ptr = PiccoloFloatRingCreate(capacity) else {
                 preconditionFailure("PiccoloFloatRingCreate failed for capacity \(capacity)")
             }
             self.raw = ptr
-            self.capacity = capacity
         }
 
         deinit {
@@ -81,10 +79,6 @@ public final class AudioEngine: @unchecked Sendable {
         @inline(__always)
         func read(into dst: UnsafeMutablePointer<Float>, count: Int) -> Int {
             PiccoloFloatRingRead(raw, dst, count)
-        }
-
-        func available() -> Int {
-            PiccoloFloatRingAvailable(raw)
         }
 
         func takeOverflowCount() -> UInt32 {
@@ -169,6 +163,13 @@ public final class AudioEngine: @unchecked Sendable {
         var currentGlitchMs: UInt32 = 0
         var inSilence = false
 
+        // Frames missed while nothing was buffered. A DTX or muted sender looks exactly like
+        // loss until its next packet arrives, so these are held back and settled by `insert`.
+        private(set) var unsettledMisses: UInt32 = 0
+        private var unsettledStartTS: UInt32 = 0
+        private var unsettledAfterSeq: Int64 = 0
+        var settledGlitchMs: UInt32 = 0
+
         // Honest QST1 counters
         var playedMs: UInt32 = 0
         var concealedMs: UInt32 = 0
@@ -227,14 +228,8 @@ public final class AudioEngine: @unchecked Sendable {
         }
 
         @inline(__always)
-        private func releaseSlot(_ slot: Int) {
+        func releaseSlot(_ slot: Int) {
             usedSlotMask &= ~(1 << slot)
-        }
-
-        func removeJitterEntry(forKey ts: UInt32) {
-            if let removed = jitter.removeValue(forKey: ts) {
-                releaseSlot(removed.slot)
-            }
         }
 
         @inline(__always)
@@ -264,22 +259,34 @@ public final class AudioEngine: @unchecked Sendable {
             singlePacketWaitTicks = 0
             currentGlitchMs = 0
             inSilence = false
+            unsettledMisses = 0
+            unsettledStartTS = 0
+            unsettledAfterSeq = 0
+            settledGlitchMs = 0
             if let d = decoder {
                 _ = qa_opus_decoder_reset(d)
             }
         }
 
-        func insert(extSeq: Int64, ts: UInt32, payload: [UInt8], isRecovered: Bool, nowMs: UInt64) {
-            payload.withUnsafeBufferPointer { buf in
-                insert(
-                    extSeq: extSeq,
-                    ts: ts,
-                    payload: buf.baseAddress,
-                    length: buf.count,
-                    isRecovered: isRecovered,
-                    nowMs: nowMs
-                )
-            }
+        /// Settles held-back misses against the packet that ended the gap: slots explained by
+        /// missing sequence numbers, or that this packet should have filled, were real underruns.
+        /// The rest is silence the sender chose not to transmit.
+        private func settleMisses(extSeq: Int64, ts: UInt32) {
+            guard unsettledMisses > 0, extSeq > unsettledAfterSeq else { return }
+            let held = Int64(unsettledMisses)
+            let elapsed = Int64(Int32(bitPattern: ts &- unsettledStartTS)) / Int64(AudioEngine.frameSamples)
+            let before = min(max(elapsed, 0), held)
+            let lost = min(before, extSeq - unsettledAfterSeq - 1)
+            countMisses(UInt32(lost + held - before))
+        }
+
+        private func countMisses(_ frames: UInt32) {
+            unsettledMisses = 0
+            underruns &+= frames
+            packetsLost &+= frames
+            playedMs &+= frames &* 20
+            concealedMs &+= frames &* 20
+            settledGlitchMs = max(settledGlitchMs, frames &* 20)
         }
 
         func insert(
@@ -292,10 +299,12 @@ public final class AudioEngine: @unchecked Sendable {
         ) {
             guard length >= 0, length <= AudioEngine.maxOpusFrameBytes else { return }
             lastActiveMs = nowMs
+            settleMisses(extSeq: extSeq, ts: ts)
             if let playTS = nextPlayTS {
                 let tsDelta = Int32(bitPattern: ts &- playTS)
                 if tsDelta < -Self.resyncThresholdSamples || tsDelta > Self.resyncThresholdSamples {
                     // Sender clock reset, restart, or large DTX jump: resync cleanly instead of silencing forever.
+                    countMisses(unsettledMisses)
                     jitter.removeAll(keepingCapacity: true)
                     usedSlotMask = 0
                     missingSeqs.removeAll(keepingCapacity: true)
@@ -433,12 +442,21 @@ public final class AudioEngine: @unchecked Sendable {
                 return true
             }
 
-            // Unrecovered missing frame: honest loss, concealment, underrun, and glitch accounting.
-            underruns &+= 1
-            packetsLost &+= 1
-            playedMs &+= 20
-            concealedMs &+= 20
-            currentGlitchMs &+= 20
+            // Unrecovered missing frame. With a later packet buffered this is known loss; otherwise
+            // wait for the next packet to tell loss from DTX/mute (see `settleMisses`).
+            if jitter.isEmpty, let lastSeq = lastPlayedExtSeq {
+                if unsettledMisses == 0 {
+                    unsettledStartTS = playTS
+                    unsettledAfterSeq = lastSeq
+                }
+                unsettledMisses &+= 1
+            } else {
+                underruns &+= 1
+                packetsLost &+= 1
+                playedMs &+= 20
+                concealedMs &+= 20
+                currentGlitchMs &+= 20
+            }
             consecutiveMisses += 1
             let didPLC: Bool
             if consecutiveMisses <= Self.maxPLCFrames {
@@ -574,10 +592,9 @@ public final class AudioEngine: @unchecked Sendable {
     private var bitrateBps: Int32 = defaultBitrateBps
     private var dtxEnabled = true
     private var echoCancellation = true
-    private var lossHintPercent: Int32 = defaultLossHintPercent
+    private(set) var lossHintPercent: Int32 = defaultLossHintPercent
     private var resampler: AVAudioConverter?
     private var inputHWFormat: AVAudioFormat?
-    private var hwMonoFormat: AVAudioFormat?
     private var resampleInBuf: AVAudioPCMBuffer?
     private var resampleOutBuf: AVAudioPCMBuffer?
     private let resampleInput = ResampleInput()
@@ -1103,14 +1120,12 @@ public final class AudioEngine: @unchecked Sendable {
                 throw PiccoloError.audioStartFailed("failed to create AVAudioConverter resampler")
             }
             conv.sampleRateConverterQuality = AVAudioQuality.medium.rawValue
-            self.hwMonoFormat = hwMono
             self.resampler = conv
             self.resampleInBuf = inBuf
             self.resampleOutBuf = outBuf
             self.resampleInput.buffer = inBuf
             self.resampleInput.fed = false
         } else {
-            self.hwMonoFormat = nil
             self.resampler = nil
             self.resampleInBuf = nil
             self.resampleOutBuf = nil
@@ -1219,7 +1234,6 @@ public final class AudioEngine: @unchecked Sendable {
 
         resampler = nil
         inputHWFormat = nil
-        hwMonoFormat = nil
         resampleInBuf = nil
         resampleOutBuf = nil
         resampleInput.buffer = nil
@@ -1700,52 +1714,6 @@ public final class AudioEngine: @unchecked Sendable {
         return total
     }
 
-    static func packREDMulti(
-        redPT: UInt8,
-        primaryPT: UInt8,
-        marker: Bool,
-        seq: UInt16,
-        ts: UInt32,
-        ssrc: UInt32,
-        prev: [(ts: UInt32, payload: [UInt8])],
-        curr: [UInt8],
-        into out: inout [UInt8],
-        maxBytes: Int? = nil
-    ) -> Int {
-        guard !curr.isEmpty else { return 0 }
-        var spans: [REDSpan] = []
-        spans.reserveCapacity(prev.count)
-        func withPinned(_ idx: Int, body: () -> Int) -> Int {
-            if idx == prev.count {
-                return body()
-            }
-            return prev[idx].payload.withUnsafeBufferPointer { buf in
-                spans.append((ts: prev[idx].ts, ptr: buf.baseAddress, len: buf.count))
-                return withPinned(idx + 1, body: body)
-            }
-        }
-        return curr.withUnsafeBufferPointer { currBuf in
-            guard let currBase = currBuf.baseAddress else { return 0 }
-            return withPinned(0) {
-                spans.withUnsafeBufferPointer { spanBuf in
-                    packREDMultiSpans(
-                        redPT: redPT,
-                        primaryPT: primaryPT,
-                        marker: marker,
-                        seq: seq,
-                        ts: ts,
-                        ssrc: ssrc,
-                        prev: spanBuf,
-                        currPtr: currBase,
-                        currLen: currBuf.count,
-                        into: &out,
-                        maxBytes: maxBytes
-                    )
-                }
-            }
-        }
-    }
-
     static func parseREDSpans(bytes: UnsafeBufferPointer<UInt8>, pOff: Int, pLen: Int) -> ParsedRED? {
         guard pLen > 0, pOff + pLen <= bytes.count else { return nil }
         let end = pOff + pLen
@@ -1801,77 +1769,43 @@ public final class AudioEngine: @unchecked Sendable {
         return parsed
     }
 
-    static func unpackREDBlocks(_ data: Data) -> (redundant: [(back: Int64, tsOffset: UInt16, payload: [UInt8])], primary: [UInt8])? {
-        guard data.count > 12, data.count <= maxREDDatagramBytes else { return nil }
-        return data.withUnsafeBytes { raw -> (redundant: [(back: Int64, tsOffset: UInt16, payload: [UInt8])], primary: [UInt8])? in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            guard let base = bytes.baseAddress else { return nil }
-            var pt: UInt8 = 0
-            var marker = false
-            var seq: UInt16 = 0
-            var ts: UInt32 = 0
-            var ssrc: UInt32 = 0
-            var pOff = 0
-            var pLen = 0
-            guard qa_signal_parse_rtp(base, bytes.count, &pt, &marker, &seq, &ts, &ssrc, &pOff, &pLen),
-                  let parsed = parseREDSpans(bytes: bytes, pOff: pOff, pLen: pLen) else {
-                return nil
-            }
-            var redundant: [(back: Int64, tsOffset: UInt16, payload: [UInt8])] = []
-            redundant.reserveCapacity(parsed.redundantCount)
-            for i in 0..<parsed.redundantCount {
-                let blk = parsed.redundant(at: i)
-                redundant.append((
-                    back: blk.back,
-                    tsOffset: blk.tsOffset,
-                    payload: Array(UnsafeBufferPointer(start: base.advanced(by: blk.offset), count: blk.length))
-                ))
-            }
-            let primary = Array(UnsafeBufferPointer(
-                start: base.advanced(by: parsed.primaryOffset),
-                count: parsed.primaryLength
-            ))
-            return (redundant: redundant, primary: primary)
-        }
-    }
-
     static func monotonicNowMs() -> UInt64 {
         UInt64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
     }
 
     // MARK: - Adaptive RED Depth Controller
 
-    /// Zero-allocation adaptive RFC 2198 RED depth controller (0, 1, or 2 prior frames).
+    /// Zero-allocation adaptive RFC 2198 RED depth controller (0..3 prior frames).
     struct AdaptiveRed {
-    static let maxDepth: UInt8 = 3
-    static let burstWindowMs: UInt64 = 1_000
-    static let holdMs: UInt64 = 6_000
-    static let medLossFrac: UInt8 = 13
-    static let highLossFrac: UInt8 = 26
+        static let maxDepth: UInt8 = 3
+        static let burstWindowMs: UInt64 = 1_000
+        static let holdMs: UInt64 = 6_000
+        static let medLossFrac: UInt8 = 13
+        static let highLossFrac: UInt8 = 26
 
-    private var currentDepth: UInt8 = 0
-    private var hasLoss: Bool = false
-    private var nacksInWindow: UInt8 = 0
-    private var windowStartMs: UInt64 = 0
-    private var lastLossMs: UInt64 = 0
-    private var lastStepDownMs: UInt64 = 0
+        private var currentDepth: UInt8 = 0
+        private var hasLoss: Bool = false
+        private var nacksInWindow: UInt8 = 0
+        private var windowStartMs: UInt64 = 0
+        private var lastLossMs: UInt64 = 0
+        private var lastStepDownMs: UInt64 = 0
 
-    mutating func onNack(lostCount: Int, nowMs: UInt64) {
-        guard lostCount > 0 else { return }
-        if nacksInWindow == 0 || (nowMs >= windowStartMs ? nowMs - windowStartMs : 0) > Self.burstWindowMs {
-            windowStartMs = nowMs
-            nacksInWindow = 1
-        } else {
-            nacksInWindow = nacksInWindow &+ (nacksInWindow < 255 ? 1 : 0)
+        mutating func onNack(lostCount: Int, nowMs: UInt64) {
+            guard lostCount > 0 else { return }
+            if nacksInWindow == 0 || (nowMs >= windowStartMs ? nowMs - windowStartMs : 0) > Self.burstWindowMs {
+                windowStartMs = nowMs
+                nacksInWindow = 1
+            } else {
+                nacksInWindow = nacksInWindow &+ (nacksInWindow < 255 ? 1 : 0)
+            }
+            let target: UInt8 = (lostCount >= 3 || nacksInWindow >= 4) ? Self.maxDepth : ((lostCount >= 2 || nacksInWindow >= 2) ? 2 : 1)
+            if target > currentDepth {
+                currentDepth = min(target, Self.maxDepth)
+            }
+            hasLoss = true
+            lastLossMs = nowMs
+            lastStepDownMs = nowMs
         }
-        let target: UInt8 = (lostCount >= 3 || nacksInWindow >= 4) ? Self.maxDepth : ((lostCount >= 2 || nacksInWindow >= 2) ? 2 : 1)
-        if target > currentDepth {
-            currentDepth = min(target, Self.maxDepth)
-        }
-        hasLoss = true
-        lastLossMs = nowMs
-        lastStepDownMs = nowMs
-    }
 
         mutating func onReceiverReport(fractionLost: UInt8, nowMs: UInt64) {
             guard fractionLost > 0 else { return }
@@ -1907,8 +1841,6 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     // MARK: - RTCP RR Loss Adaptation, Generic NACK & RFC 4588 RTX
-
-    var currentLossHintPercent: Int32 { lossHintPercent }
 
     func handleInboundRTCP(_ data: Data, nowMs: UInt64 = AudioEngine.monotonicNowMs()) {
         guard sendSSRC != 0 else { return }
@@ -2380,9 +2312,8 @@ public final class AudioEngine: @unchecked Sendable {
                     mixAccum[i] += rx.pcmScratch[i]
                 }
             }
-            if rx.currentGlitchMs > maxGlitchMs {
-                maxGlitchMs = rx.currentGlitchMs
-            }
+            maxGlitchMs = max(maxGlitchMs, rx.currentGlitchMs, rx.settledGlitchMs)
+            rx.settledGlitchMs = 0
         }
         if active > 1 {
             // Soft limiter clamp to [-1, 1] without harsh wrapping.

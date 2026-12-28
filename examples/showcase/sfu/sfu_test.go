@@ -7,8 +7,11 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -243,6 +246,11 @@ func joinTestPeer(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTr
 
 func joinTestPeerWithRoles(t *testing.T, env *showcaseEnv, userID, name, nodeID, preferTransport string, roles []string) *testPeer {
 	t.Helper()
+	return joinTestPeerAt(t, env, userID, name, env.hub.Node(nodeID).Addr(), preferTransport, roles)
+}
+
+func joinTestPeerAt(t *testing.T, env *showcaseEnv, userID, name, addr, preferTransport string, roles []string) *testPeer {
+	t.Helper()
 	identity := map[string]any{
 		"user_id": userID,
 		"name":    name,
@@ -255,7 +263,7 @@ func joinTestPeerWithRoles(t *testing.T, env *showcaseEnv, userID, name, nodeID,
 	conn.SetPreferred(preferTransport)
 	peer := &testPeer{connector: conn}
 	cli := piccolo.NewClient(piccolo.ClientConfig{
-		URL:             env.hub.Node(nodeID).Addr(),
+		URL:             addr,
 		CallCID:         "default:test-showcase",
 		Codecs:          []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS},
 		IncludeMetadata: true,
@@ -903,6 +911,203 @@ func TestDropEndpointCutsTransportAndClientResumesSession(t *testing.T) {
 	waitUntil(t, 3*time.Second, "RTP continues flowing after /drop resume", func() bool {
 		return peer.rtpCount.Load() >= before+3
 	})
+}
+
+func TestModeratorMuteRespectsParticipantChoice(t *testing.T) {
+	env := startShowcaseEnv(t)
+	peer := joinTestPeer(t, env, "mod-u", "Mod User", "sfu-a", "quic")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	publish := func(muted bool) {
+		t.Helper()
+		if err := peer.client.Publish(ctx, []*piccolopb.Track{{
+			TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Muted: muted,
+			Encodings: []*piccolopb.Encoding{{Codec: piccolopb.CodecId_CODEC_ID_OPUS, PayloadType: quicmedia.DefaultPayloadType, ClockRate: audioSampleRate, Channels: audioChannels}},
+			Layers:    []*piccolopb.Layer{{Ssrc: 0x51520077}},
+		}}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+	}
+	expect := func(desc string, muted, byModerator bool) {
+		t.Helper()
+		waitUntil(t, 3*time.Second, desc, func() bool {
+			s, ok := findSession(env.getStatus(t), peer.sessionID())
+			return ok && len(s.PublishedTracks) == 1 && s.Muted == muted && s.PublishedTracks[0].Muted == muted && s.ModeratorMuted == byModerator
+		})
+	}
+	moderate := func(action string) {
+		env.postJSON(t, "/moderate", map[string]any{"session_id": peer.sessionID(), "action": action})
+	}
+
+	publish(false)
+	expect("live", false, false)
+	publish(true)
+	expect("self-muted is visible to others", true, false)
+	moderate("mute")
+	expect("moderator-muted", true, true)
+	moderate("unmute")
+	expect("lifting keeps the participant's own mute", true, false)
+	moderate("mute")
+	expect("moderator-muted again", true, true)
+	publish(false)
+	expect("participant unmutes themselves", false, false)
+}
+
+func TestDisconnectedSessionIsNotConnectedAndIsReaped(t *testing.T) {
+	env := startShowcaseEnv(t)
+	peer := joinTestPeer(t, env, "gone-u", "Gone User", "sfu-a", "wss")
+	sid := peer.sessionID()
+	if s, ok := findSession(env.getStatus(t), sid); !ok || !s.Connected {
+		t.Fatalf("attached session should be connected: ok=%v %+v", ok, s)
+	}
+
+	env.hub.mu.Lock()
+	sess := env.hub.sessions[sid]
+	sess.conn, sess.detachedAt = nil, time.Now()
+	env.hub.mu.Unlock()
+	if s, ok := findSession(env.getStatus(t), sid); !ok || s.Connected {
+		t.Fatalf("detached session should be resumable but not connected: ok=%v %+v", ok, s)
+	}
+
+	env.hub.mu.Lock()
+	sess.detachedAt = time.Now().Add(-(resumeTTLSeconds + 1) * time.Second)
+	env.hub.mu.Unlock()
+	waitUntil(t, 3*time.Second, "expired session reaped", func() bool {
+		_, ok := findSession(env.getStatus(t), sid)
+		return !ok
+	})
+}
+
+// freezableProxy relays TCP and UDP to a node until frozen, then swallows everything
+// without closing a socket: what a phone that dies or leaves Wi-Fi looks like.
+type freezableProxy struct {
+	addr   string
+	frozen atomic.Bool
+}
+
+func startFreezableProxy(t *testing.T, target string) *freezableProxy {
+	t.Helper()
+	tcpLn, udpLn, addr, err := listenDualStackPort("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	upstream, err := net.Dial("udp", target)
+	if err != nil {
+		t.Fatalf("proxy dial udp: %v", err)
+	}
+	p := &freezableProxy{addr: addr}
+	t.Cleanup(func() { _, _, _ = tcpLn.Close(), udpLn.Close(), upstream.Close() })
+
+	var client atomic.Pointer[net.UDPAddr]
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := udpLn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			client.Store(from)
+			if !p.frozen.Load() {
+				_, _ = upstream.Write(buf[:n])
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, err := upstream.Read(buf)
+			if err != nil {
+				return
+			}
+			if to := client.Load(); to != nil && !p.frozen.Load() {
+				_, _ = udpLn.WriteToUDP(buf[:n], to)
+			}
+		}
+	}()
+
+	relay := func(dst, src net.Conn) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := src.Read(buf)
+			if p.frozen.Load() {
+				if err != nil {
+					return
+				}
+				continue
+			}
+			if err != nil {
+				_ = dst.Close()
+				return
+			}
+			_, _ = dst.Write(buf[:n])
+		}
+	}
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = c.Close()
+				continue
+			}
+			t.Cleanup(func() { _, _ = c.Close(), up.Close() })
+			go relay(up, c)
+			go relay(c, up)
+		}
+	}()
+	return p
+}
+
+func TestVanishedPeerIsDisconnectedWithinSeconds(t *testing.T) {
+	for _, transport := range []string{"quic", "tcp", "wss"} {
+		t.Run(transport, func(t *testing.T) {
+			t.Parallel()
+			env := startShowcaseEnv(t)
+			proxy := startFreezableProxy(t, env.hub.Node("sfu-a").Addr())
+			peer := joinTestPeerAt(t, env, "vanish-u", "Vanishing User", proxy.addr, transport, nil)
+			sid := peer.sessionID()
+			if transport == "tcp" { // report stats every second, as SDK calls do
+				stop := make(chan struct{})
+				defer close(stop)
+				go func() {
+					for seq := uint64(1); ; seq++ {
+						_ = peer.client.SendStats(quicmedia.StatsReport{Seq: seq})
+						select {
+						case <-stop:
+							return
+						case <-time.After(time.Second):
+						}
+					}
+				}()
+			}
+
+			// A healthy but idle peer must outlive the timeout.
+			time.Sleep(peerTimeout + 2*time.Second)
+			s, ok := findSession(env.getStatus(t), sid)
+			if !ok || !s.Connected || s.Generation != 1 || s.Transport != transport {
+				t.Fatalf("idle peer should still be on its first link: ok=%v %+v", ok, s)
+			}
+
+			proxy.frozen.Store(true)
+			start := time.Now()
+			waitUntil(t, peerTimeout+3*time.Second, "vanished peer marked disconnected", func() bool {
+				s, ok := findSession(env.getStatus(t), sid)
+				return !ok || !s.Connected
+			})
+			t.Logf("%s noticed after %v", transport, time.Since(start).Round(100*time.Millisecond))
+		})
+	}
+}
+
+func TestResumeTokenOutlivesLongCalls(t *testing.T) {
+	env := startShowcaseEnv(t)
+	exp, err := strconv.ParseInt(strings.Split(string(env.hub.issueResumeToken("s")), "|")[1], 10, 64)
+	if err != nil || time.Until(time.Unix(exp, 0)) < time.Hour {
+		t.Fatalf("resume token must stay valid for the whole call, exp=%v err=%v", time.Unix(exp, 0), err)
+	}
 }
 
 func TestShowcaseSFUMediaREDMeteringRTXAndNACKRouting(t *testing.T) {

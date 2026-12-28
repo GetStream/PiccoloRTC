@@ -191,6 +191,10 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertLessThanOrEqual(rx.concealedMs, rx.playedMs)
         }
         XCTAssertNil(rx.nextPlayTS, "300 ms starvation must reset nextPlayTS for rebuffering")
+        XCTAssertEqual(rx.concealedMs, concealedBeforeValid + 20, "Starvation may still turn out to be DTX or mute")
+
+        // The next packet's sequence number shows all 15 frames were sent and lost.
+        rx.insert(extSeq: 20, ts: 20 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 420)
         XCTAssertEqual(rx.playedMs, 100 + 15 * 20)
         XCTAssertEqual(rx.concealedMs, concealedBeforeValid + 20 + 15 * 20)
     }
@@ -211,8 +215,69 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertTrue(pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) })
         XCTAssertTrue(pcm.allSatisfy { $0.isFinite && abs($0) <= 2.0 })
         XCTAssertGreaterThan(rms(pcm), 0.02, "Native Opus PLC must synthesize non-zero audio after tone")
+        // Frame 7 arriving after the sequence gap confirms frame 6 was lost.
+        rx.insert(extSeq: 7, ts: 7 * frameTS, payload: opusFrames[7], isRecovered: false, nowMs: 140)
         XCTAssertEqual(rx.concealedMs, 20)
         XCTAssertEqual(rx.playedMs, 140)
+    }
+
+    /// Plays frames 0 and 1, then runs dry for `misses` ticks.
+    private func makeStarvedReceiver(misses: Int, frames: [[UInt8]]) throws -> AudioEngine.ReceiverState {
+        let rx = try makeReceiver()
+        let frameTS = UInt32(AudioEngine.frameSamples)
+        var pcm = [Float](repeating: 0, count: AudioEngine.frameSamples)
+        for i in 0..<2 {
+            rx.insert(extSeq: Int64(i), ts: UInt32(i) * frameTS, payload: frames[i], isRecovered: false, nowMs: UInt64(i * 20))
+        }
+        for _ in 0..<(2 + misses) {
+            _ = pcm.withUnsafeMutableBufferPointer { rx.popNextFrame(into: $0.baseAddress!) }
+        }
+        return rx
+    }
+
+    func testUntransmittedSilenceIsNotCountedAsUnderruns() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 4, dtx: false)
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        // Chrome sends nothing during DTX: seq stays contiguous while ts jumps. 12 ticks stays on
+        // the timeline; 40 ticks also crosses the 300 ms rebuffer.
+        for gap in [12, 40] {
+            let rx = try makeStarvedReceiver(misses: gap, frames: opusFrames)
+            // A RED copy of an already-played frame says nothing about the gap.
+            rx.insert(extSeq: 1, ts: frameTS, payload: opusFrames[1], isRecovered: true, nowMs: 900)
+            XCTAssertGreaterThan(rx.unsettledMisses, 0)
+            rx.insert(extSeq: 2, ts: UInt32(2 + gap) * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 900)
+            XCTAssertEqual(rx.unsettledMisses, 0)
+            XCTAssertEqual(rx.underruns, 0, "gap \(gap)")
+            XCTAssertEqual(rx.packetsLost, 0, "gap \(gap)")
+            XCTAssertEqual(rx.concealedMs, 0, "gap \(gap)")
+            XCTAssertEqual(rx.playedMs, 40, "gap \(gap)")
+            XCTAssertEqual(rx.settledGlitchMs, 0, "gap \(gap)")
+        }
+    }
+
+    func testStarvationIsCountedOnceNextPacketRevealsLossOrLateness() throws {
+        let opusFrames = try encodeSineOpusFrames(count: 4, dtx: false)
+        let frameTS = UInt32(AudioEngine.frameSamples)
+
+        // Frames 2...5 were sent and lost.
+        let lost = try makeStarvedReceiver(misses: 4, frames: opusFrames)
+        lost.insert(extSeq: 6, ts: 6 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 120)
+        XCTAssertEqual(lost.underruns, 4)
+        XCTAssertEqual(lost.packetsLost, 4)
+        XCTAssertEqual(lost.concealedMs, 80)
+        XCTAssertEqual(lost.settledGlitchMs, 80)
+
+        // Frame 2 shows up after its slot and the two behind it already played out.
+        let late = try makeStarvedReceiver(misses: 3, frames: opusFrames)
+        late.insert(extSeq: 2, ts: 2 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 120)
+        XCTAssertEqual(late.underruns, 3)
+
+        // Six empty slots, but only one sequence number is missing: one loss, the rest silence.
+        let mixed = try makeStarvedReceiver(misses: 6, frames: opusFrames)
+        mixed.insert(extSeq: 3, ts: 8 * frameTS, payload: opusFrames[2], isRecovered: false, nowMs: 160)
+        XCTAssertEqual(mixed.underruns, 1)
+        XCTAssertEqual(mixed.packetsLost, 1)
     }
 
     func testOpusInBandLBRRFECRecoversSingleFrameLoss() throws {
@@ -287,7 +352,7 @@ final class AudioEngineTests: XCTestCase {
             return
         }
         defer { qa_opus_encoder_destroy(enc) }
-        XCTAssertEqual(qa_opus_encoder_set_inband_fec(enc, 0), 0)
+        XCTAssertEqual(qa_opus_encoder_set_packet_loss_perc(enc, 0), 0)
         XCTAssertEqual(qa_opus_encoder_set_dtx(enc, 0), 0)
 
         var pcmIn = [Float](repeating: 0, count: AudioEngine.frameSamples)
@@ -393,18 +458,8 @@ final class AudioEngineTests: XCTestCase {
             audio.receivers[20] = rx2
             audio.mixAndQueuePlayoutFrame()
         }
-        let (tracks, health) = audio.qst1Snapshot()
-        XCTAssertEqual(Set(tracks.map(\.trackID)), Set([10, 20]))
-
-        let cTracks = tracks.map { $0.toC() }
-        var cHealth = health.toC()
-        var out = [UInt8](repeating: 0, count: 256)
-        let n = cTracks.withUnsafeBufferPointer { tp in
-            out.withUnsafeMutableBufferPointer { op in
-                qa_signal_encode_qst1(7, false, tp.baseAddress, tp.count, &cHealth, op.baseAddress, op.count)
-            }
-        }
-        XCTAssertGreaterThan(n, 0, "QST1 report with distinct receiverIDs sharing trackID=1 must encode cleanly")
+        let (tracks, _) = audio.qst1Snapshot()
+        XCTAssertEqual(tracks.map(\.trackID).sorted(), [10, 20], "one entry per receiver, or the QST1 report is rejected")
     }
 
     func testDeferredConfigChangeDuringInterruptionAppliesOnEnded() throws {
@@ -445,18 +500,12 @@ final class AudioEngineTests: XCTestCase {
 
         // Build 2-block RED packet (primary = frame 2 at ts=1920, prev = frame 1 at ts=960).
         var redBuf = [UInt8](repeating: 0, count: 1500)
-        let redLen = redBuf.withUnsafeMutableBufferPointer { dst in
-            opusFrames[2].withUnsafeBufferPointer { prim in
-                opusFrames[1].withUnsafeBufferPointer { prev in
-                    qa_signal_pack_red(
-                        111, 3, UInt32(2 * AudioEngine.frameSamples), 0xAABBCCDD,
-                        96, false, prim.baseAddress, prim.count,
-                        96, UInt16(AudioEngine.frameSamples), prev.baseAddress, prev.count,
-                        dst.baseAddress, dst.count
-                    )
-                }
-            }
-        }
+        let redLen = AudioEngine.packREDMulti(
+            redPT: 111, primaryPT: 96, marker: false,
+            seq: 3, ts: UInt32(2 * AudioEngine.frameSamples), ssrc: 0xAABBCCDD,
+            prev: [(ts: UInt32(AudioEngine.frameSamples), payload: opusFrames[1])],
+            curr: opusFrames[2], into: &redBuf
+        )
         XCTAssertGreaterThan(redLen, 12)
         let redOuter = Data(repeating: 0xAA, count: 23) + Data(redBuf.prefix(redLen)) + Data(repeating: 0xBB, count: 5)
         let redSlice = redOuter[23..<(23 + redLen)]
@@ -1074,7 +1123,7 @@ final class AudioEngineTests: XCTestCase {
             isQUICBox.set(false)
             audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
             audio.encodeFrame()
-            // Escalate adaptive RED on QUIC so the second frame emits PT 63.
+            // Escalate adaptive RED on non-QUIC so the third frame still skips PT 63.
             audio.adaptiveRed.onNack(lostCount: 1, nowMs: AudioEngine.monotonicNowMs())
             audio.encodeScratch = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
             audio.encodeFrame()
@@ -1313,7 +1362,7 @@ final class AudioEngineTests: XCTestCase {
             // Verify RTCP RR fraction_lost adapts Opus LBRR loss hint even with RTX disabled.
             rxEngine.sendSSRC = primarySSRC
             rxEngine.rtxEnabled = false
-            XCTAssertEqual(rxEngine.currentLossHintPercent, AudioEngine.defaultLossHintPercent)
+            XCTAssertEqual(rxEngine.lossHintPercent, AudioEngine.defaultLossHintPercent)
             var rr = Data([0x81, 201, 0, 7, 0, 0, 0, 99])
             rr.append(contentsOf: [
                 UInt8(primarySSRC >> 24), UInt8((primarySSRC >> 16) & 0xFF),
@@ -1322,7 +1371,7 @@ final class AudioEngineTests: XCTestCase {
             ])
             rr.append(contentsOf: [UInt8](repeating: 0, count: 16))
             rxEngine.handleInboundRTCP(rr)
-            XCTAssertGreaterThan(rxEngine.currentLossHintPercent, AudioEngine.defaultLossHintPercent)
+            XCTAssertGreaterThan(rxEngine.lossHintPercent, AudioEngine.defaultLossHintPercent)
         }
     }
 

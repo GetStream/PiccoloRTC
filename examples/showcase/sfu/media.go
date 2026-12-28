@@ -388,7 +388,7 @@ func (s *sessionMediaSink) OnStats(snap quicmedia.StatsSnapshot) {
 	}
 	s.hub.mu.Lock()
 	if !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID {
-		s.sess.lastQST1 = qst
+		s.sess.lastQST1, s.sess.lastStatsAt = qst, time.Now()
 	}
 	s.hub.mu.Unlock()
 }
@@ -482,23 +482,17 @@ type telePart struct {
 func (h *Hub) emitTelemetryTick() {
 	now := time.Now()
 	var expiredDrains []*activeConn
-	var renewTokens []struct {
-		conn  *activeConn
-		token []byte
-	}
 	h.mu.Lock()
 	for _, s := range h.sessions {
 		if s.conn == nil && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > resumeTTLSeconds*time.Second {
 			if d := h.removeSessionLocked(s); d != nil {
 				expiredDrains = append(expiredDrains, d)
 			}
-		} else if !s.closed && s.conn != nil && (s.resumeIssuedAt.IsZero() || now.Sub(s.resumeIssuedAt) >= (resumeTTLSeconds-60)*time.Second) {
-			s.resumeToken = h.issueResumeToken(s.sessionID)
-			s.resumeIssuedAt = now
-			renewTokens = append(renewTokens, struct {
-				conn  *activeConn
-				token []byte
-			}{conn: s.conn, token: slices.Clone(s.resumeToken)})
+			continue
+		}
+		// QUIC and WebSocket links are probed; raw TCP has no ping, so go by the client's 1 s stats reports.
+		if s.conn != nil && s.conn.transport == "tcp" && !s.lastStatsAt.IsZero() && now.Sub(s.lastStatsAt) > peerTimeout {
+			go s.conn.closeNow()
 		}
 	}
 	if len(h.sessions) == 0 {
@@ -566,12 +560,6 @@ func (h *Hub) emitTelemetryTick() {
 		for _, d := range expiredDrains {
 			go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
 		}
-		for _, rt := range renewTokens {
-			rt.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
-				ResumeToken:      rt.token,
-				ResumeTtlSeconds: resumeTTLSeconds,
-			})
-		}
 		return
 	}
 	seq := h.telemetrySeq + 1
@@ -581,12 +569,6 @@ func (h *Hub) emitTelemetryTick() {
 	h.mu.Unlock()
 	for _, d := range expiredDrains {
 		go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-	}
-	for _, rt := range renewTokens {
-		rt.conn.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{
-			ResumeToken:      rt.token,
-			ResumeTtlSeconds: resumeTTLSeconds,
-		})
 	}
 	b, err := json.Marshal(map[string]any{"seq": seq, "dominant_speaker_id": domID, "participants": parts})
 	if err != nil || len(b) > piccolo.MaxUnreliableCustomEventData {

@@ -11,11 +11,13 @@ interface SessionStatus {
   participant_id: number;
   user_id: string;
   name: string;
+  connected: boolean;
   node: string;
   transport: string;
   generation: number;
   backstage: boolean;
   muted: boolean;
+  moderator_muted: boolean;
   pinned: boolean;
   can_publish_audio: boolean;
   audio_level: number;
@@ -39,6 +41,11 @@ interface StatusResp {
     migrations_completed: number;
     uplink_dups_deduped: number;
   };
+}
+interface Tile {
+  key: string;
+  root: HTMLElement;
+  refs: Record<string, HTMLElement>;
 }
 type LogCat = "lifecycle" | "state" | "events" | "errors";
 
@@ -162,7 +169,6 @@ let speakerPref = true;
 let micPending = false;
 let logTotal = 0;
 let activeFilter = "all";
-let unloaded = false;
 let disconnectStartedAt = 0;
 let pingSeq = 0;
 let lastPongAt = 0;
@@ -192,6 +198,8 @@ const jitterBySsrc = new Map<
 >();
 const prevPeerCounters = new Map<string, { rxBytes: number; txBytes: number; rxKbps: number; txKbps: number }>();
 const openMenus = new Set<string>();
+// Tiles are reused between renders: replacing a button between mousedown and mouseup swallows the click.
+const tiles = new Map<string, Tile>();
 const liveTelemetry = new Map<
   number,
   { is_speaking: boolean; audio_level: number; conn_quality: number }
@@ -553,216 +561,233 @@ function closeAllMenus(except?: string): void {
 }
 
 function renderCluster(st: StatusResp, s?: PiccoloCallState): void {
+  // The SFU keeps lost sessions resumable for a while; to everyone else they are gone.
+  const present = st.sessions.filter((p) => p.connected || p.session_id === s?.sessionId);
   const sid = s?.sessionId ?? "";
   const on = isActive(s?.connection) && Boolean(sid);
   const selfNode = st.sessions.find((p) => p.session_id === sid)?.node ?? "";
   const tx = s?.audio.levels.tx ?? 0;
   const selfLive = Boolean(s && (s.audio.micEnabled || s.audio.sourceEnabled));
   const pendingSids = new Set(st.pending_permissions.map((p) => p.session_id));
-  const liveSids = new Set(st.sessions.map((p) => p.session_id));
+  const liveSids = new Set(present.map((p) => p.session_id));
   for (const id of [...openMenus]) {
     if (!liveSids.has(id)) openMenus.delete(id);
   }
   for (const id of [...prevPeerCounters.keys()]) {
     if (!liveSids.has(id)) prevPeerCounters.delete(id);
   }
+  for (const id of [...tiles.keys()]) {
+    if (id.startsWith("s:") && !liveSids.has(id.slice(2))) tiles.delete(id);
+  }
 
-  participantCount.textContent = `${st.sessions.length} online`;
+  participantCount.textContent = `${st.sessions.filter((p) => p.connected).length} online`;
   if (st.continuity) {
     clusterStats.textContent = `${st.continuity.prewarms_completed} prewarm · ${st.continuity.migrations_completed} mig · ${st.continuity.uplink_dups_deduped} dedup`;
   }
 
-  if (st.sessions.length === 0) {
-    participantsList.replaceChildren(el("div", { cls: "empty", text: "No active participants" }));
+  if (present.length === 0) {
+    setChildren(participantsList, [el("div", { cls: "empty", text: "No active participants" })]);
   } else {
-    participantsList.replaceChildren(
-      ...st.sessions.map((p) => {
+    setChildren(
+      participantsList,
+      present.map((p) => {
         const isSelf = Boolean(sid && p.session_id === sid);
-        const isAria = p.user_id === "aria";
+        const pending = pendingSids.has(p.session_id);
+        const others = st.nodes.filter((n) => n.id !== p.node).map((n) => n.id);
+        const key = JSON.stringify([
+          isSelf, pending, others, p.name, p.connected, p.muted, p.moderator_muted, p.pinned, p.backstage, p.transport,
+        ]);
+        const { root, refs } = cachedTile(`s:${p.session_id}`, key, () => participantTile(p, isSelf, pending, others));
+
         const t = liveTelemetry.get(p.participant_id) ?? p;
         const q = Math.max(0, Math.min(3, t.conn_quality));
-        const qBars = el(
-          "span",
-          { cls: "q-bars", dataset: { q: String(q) }, title: QUALITY_NAMES[q] },
-          el("span"),
-          el("span"),
-          el("span"),
-          el("span"),
-        );
+        refs.quality!.dataset.q = String(q);
+        refs.quality!.title = QUALITY_NAMES[q]!;
         const subParts = [`${p.node} · ${p.transport.toUpperCase()} · g${p.generation}`];
         if (isSelf && latestRttMs !== undefined) subParts.push(`${latestRttMs.toFixed(1)} ms`);
         else if (p.last_qst1) subParts.push(`${p.last_qst1.rtt_ms.toFixed(1)} ms`);
+        refs.meta!.textContent = subParts.join(" · ");
         const rates = prevPeerCounters.get(p.session_id);
-        const rateLine = isSelf
+        refs.rates!.textContent = isSelf
           ? `rx ${rxKbps.toFixed(1)}k · tx ${txKbps.toFixed(1)}k · jit ${rxJitterMs.toFixed(1)}ms`
           : `rx ${(rates?.rxKbps ?? 0).toFixed(1)}k · tx ${(rates?.txKbps ?? 0).toFixed(1)}k · jit ${p.uplink_jitter_ms.toFixed(1)}ms`;
-
-        const badges: (Node | string)[] = [el("span", { text: p.name })];
-        const badge = (cls: string, text: string) => badges.push(el("span", { cls: `pill ${cls}`, text }));
-        if (isSelf) badge("accent", "You");
-        if (isAria) badge("aria", "Bot");
-        if (p.muted) badge("warn", "Muted");
-        if (p.pinned) badge("accent", "Pinned");
-        if (p.backstage) badge("aria", "Backstage");
-        if (pendingSids.has(p.session_id)) badge("warn", "Hand Raised");
-
-        const item = (label: string, fn: () => void, cls = "menu-item") =>
-          el("button", {
-            cls,
-            text: label,
-            onClick: () => {
-              closeAllMenus();
-              fn();
-            },
-          });
-        const mod = (action: string, verb: string) =>
-          item(verb, () => void postApi("/moderate", { session_id: p.session_id, action }, `${action} ${p.name}`));
-        const panel: Node[] = [
-          mod(p.muted ? "unmute" : "mute", p.muted ? "Unmute" : "Mute"),
-          mod(p.pinned ? "unpin" : "pin", p.pinned ? "Unpin" : "Pin"),
-          mod(p.backstage ? "backstage_off" : "backstage_on", p.backstage ? "Move to Stage" : "Move Backstage"),
-          item(
-            "Drop Link",
-            () => void postApi("/drop", { session_id: p.session_id }, `drop ${p.name}`),
-            "menu-item danger",
-          ),
-        ];
-        const others = st.nodes.filter((n) => n.id !== p.node);
-        if (others.length) {
-          panel.push(el("div", { cls: "menu-sep" }), el("div", { cls: "menu-label", text: "Migrate to" }));
-          for (const n of others) {
-            panel.push(
-              item(n.id, () =>
-                void postApi(
-                  "/migrate",
-                  {
-                    session_id: p.session_id,
-                    target: n.id,
-                    transport: isSelf ? "wss" : p.transport || "quic",
-                  },
-                  `migrate ${p.name} → ${n.id}`,
-                ),
-              ),
-            );
-          }
-        }
-        if (!isSelf) {
-          panel.push(
-            el("div", { cls: "menu-sep" }),
-            item(
-              "Kick",
-              () => void postApi("/moderate", { session_id: p.session_id, action: "kick" }, `kick ${p.name}`),
-              "menu-item danger",
-            ),
-          );
-        }
-
-        const menu = el(
-          "details",
-          { cls: "p-menu", open: openMenus.has(p.session_id), dataset: { sid: p.session_id } },
-          el("summary", { title: "Participant actions", text: "⋯" }),
-          el("div", { cls: "p-menu-panel" }, ...panel),
-        );
-        menu.addEventListener("toggle", () => {
-          if (menu.open) {
-            openMenus.add(p.session_id);
-            closeAllMenus(p.session_id);
-          } else {
-            openMenus.delete(p.session_id);
-          }
-        });
-
-        const levelFill = el("div");
         const pct = isSelf && selfLive ? tx : Math.min(100, Math.round((t.audio_level / 31) * 100));
-        levelFill.style.width = `${pct}%`;
-
-        const tileKids: Node[] = [
-          el(
-            "div",
-            { cls: "tile-top" },
-            el("div", {
-              cls: `avatar${isSelf ? " self" : isAria ? " aria" : ""}`,
-              text: (p.name.trim()[0] ?? "?").toUpperCase(),
-            }),
-            el(
-              "div",
-              { cls: "tile-info" },
-              el("div", { cls: "tile-name" }, ...badges),
-              el("div", { cls: "tile-meta mono tabular" }, qBars, el("span", { text: subParts.join(" · ") })),
-              el("div", { cls: "tile-rates mono tabular", text: rateLine }),
-            ),
-            menu,
-          ),
-          el("div", { cls: "tile-bar" }, levelFill),
-        ];
-        if (pendingSids.has(p.session_id)) {
-          tileKids.push(
-            el(
-              "div",
-              { cls: "tile-hand" },
-              el("span", { text: "Mic requested" }),
-              el(
-                "div",
-                { cls: "row" },
-                el("button", {
-                  cls: "small ok",
-                  text: "Approve",
-                  onClick: () =>
-                    void postApi("/permission", { session_id: p.session_id, action: "approve" }, `approve ${p.name}`),
-                }),
-                el("button", {
-                  cls: "small danger",
-                  text: "Deny",
-                  onClick: () =>
-                    void postApi("/permission", { session_id: p.session_id, action: "deny" }, `deny ${p.name}`),
-                }),
-              ),
-            ),
-          );
-        }
-        const speaking = t.is_speaking || (isSelf && tx > 10);
-        return el("div", { cls: `tile${speaking ? " speaking" : ""}` }, ...tileKids);
+        refs.level!.style.width = `${pct}%`;
+        root.classList.toggle("speaking", t.is_speaking || (isSelf && tx > 10));
+        return root;
       }),
     );
   }
 
-  nodesList.replaceChildren(
-    ...st.nodes.map((n) => {
+  setChildren(
+    nodesList,
+    st.nodes.map((n) => {
       const cur = on && selfNode === n.id;
-      return el(
-        "div",
-        { cls: `node-card${cur ? " active" : ""}` },
-        el(
-          "div",
-          { cls: "node-top" },
-          el("span", { cls: "node-name mono", text: n.id }),
-          el("span", {
-            cls: `pill ${cur ? "ok" : "subtle"} tabular`,
-            text: cur ? `Active · ${n.session_count}` : `${n.session_count} sess`,
-          }),
-        ),
-        el(
-          "div",
-          { cls: "node-actions" },
-          el("button", {
-            cls: "small",
-            text: cur ? "Current" : "Migrate",
-            disabled: !on || cur,
-            onClick: () => {
-              if (sid) {
-                void postApi("/migrate", { session_id: sid, target: n.id, transport: "wss" }, `migrate → ${n.id}`);
-              }
-            },
-          }),
-          el("button", {
-            cls: "small",
-            text: "Drain",
-            disabled: n.session_count === 0,
-            onClick: () => void postApi("/drain", { node: n.id, transport: "auto" }, `drain ${n.id}`),
-          }),
+      const key = JSON.stringify([on, cur, n.session_count, sid]);
+      return cachedTile(`n:${n.id}`, key, () => ({ root: nodeCard(n, on, cur, sid), refs: {} })).root;
+    }),
+  );
+}
+
+/** Like `replaceChildren`, but leaves the DOM alone when nothing moved. */
+function setChildren(parent: HTMLElement, kids: HTMLElement[]): void {
+  if (kids.length !== parent.children.length || kids.some((k, i) => parent.children[i] !== k)) {
+    parent.replaceChildren(...kids);
+  }
+}
+
+function cachedTile(id: string, key: string, build: () => Omit<Tile, "key">): Tile {
+  let tile = tiles.get(id);
+  if (tile?.key !== key) {
+    tile = { key, ...build() };
+    tiles.set(id, tile);
+  }
+  return tile;
+}
+
+function participantTile(p: SessionStatus, isSelf: boolean, pending: boolean, others: string[]): Omit<Tile, "key"> {
+  const isAria = p.user_id === "aria";
+  const quality = el("span", { cls: "q-bars" }, el("span"), el("span"), el("span"), el("span"));
+  const meta = el("span");
+  const rates = el("div", { cls: "tile-rates mono tabular" });
+  const level = el("div");
+
+  const badges: (Node | string)[] = [el("span", { text: p.name })];
+  const badge = (cls: string, text: string) => badges.push(el("span", { cls: `pill ${cls}`, text }));
+  if (isSelf) badge("accent", "You");
+  if (isAria) badge("aria", "Bot");
+  if (!p.connected) badge("warn", "Reconnecting");
+  if (p.muted) badge("warn", "Muted");
+  if (p.pinned) badge("accent", "Pinned");
+  if (p.backstage) badge("aria", "Backstage");
+  if (pending) badge("warn", "Hand Raised");
+
+  const item = (label: string, fn: () => void, cls = "menu-item") =>
+    el("button", {
+      cls,
+      text: label,
+      onClick: () => {
+        closeAllMenus();
+        fn();
+      },
+    });
+  const mod = (action: string, verb: string, cls?: string) =>
+    item(verb, () => void postApi("/moderate", { session_id: p.session_id, action }, `${action} ${p.name}`), cls);
+  const panel: Node[] = [
+    mod(p.moderator_muted ? "unmute" : "mute", p.moderator_muted ? "Lift Mute" : "Mute"),
+    mod(p.pinned ? "unpin" : "pin", p.pinned ? "Unpin" : "Pin"),
+    mod(p.backstage ? "backstage_off" : "backstage_on", p.backstage ? "Move to Stage" : "Move Backstage"),
+    item(
+      "Drop Link",
+      () => void postApi("/drop", { session_id: p.session_id }, `drop ${p.name}`),
+      "menu-item danger",
+    ),
+  ];
+  if (others.length) {
+    panel.push(el("div", { cls: "menu-sep" }), el("div", { cls: "menu-label", text: "Migrate to" }));
+    for (const target of others) {
+      panel.push(
+        item(target, () =>
+          void postApi(
+            "/migrate",
+            { session_id: p.session_id, target, transport: isSelf ? "wss" : p.transport || "quic" },
+            `migrate ${p.name} → ${target}`,
+          ),
         ),
       );
-    }),
+    }
+  }
+  if (!isSelf) panel.push(el("div", { cls: "menu-sep" }), mod("kick", "Kick", "menu-item danger"));
+
+  const menu = el(
+    "details",
+    { cls: "p-menu", open: openMenus.has(p.session_id), dataset: { sid: p.session_id } },
+    el("summary", { title: "Participant actions", text: "⋯" }),
+    el("div", { cls: "p-menu-panel" }, ...panel),
+  );
+  menu.addEventListener("toggle", () => {
+    if (menu.open) {
+      openMenus.add(p.session_id);
+      closeAllMenus(p.session_id);
+    } else {
+      openMenus.delete(p.session_id);
+    }
+  });
+
+  const root = el(
+    "div",
+    { cls: "tile" },
+    el(
+      "div",
+      { cls: "tile-top" },
+      el("div", {
+        cls: `avatar${isSelf ? " self" : isAria ? " aria" : ""}`,
+        text: (p.name.trim()[0] ?? "?").toUpperCase(),
+      }),
+      el(
+        "div",
+        { cls: "tile-info" },
+        el("div", { cls: "tile-name" }, ...badges),
+        el("div", { cls: "tile-meta mono tabular" }, quality, meta),
+        rates,
+      ),
+      menu,
+    ),
+    el("div", { cls: "tile-bar" }, level),
+  );
+  if (pending) {
+    const decide = (action: string, text: string, cls: string) =>
+      el("button", {
+        cls: `small ${cls}`,
+        text,
+        onClick: () =>
+          void postApi("/permission", { session_id: p.session_id, action }, `${action} ${p.name}`),
+      });
+    root.append(
+      el(
+        "div",
+        { cls: "tile-hand" },
+        el("span", { text: "Mic requested" }),
+        el("div", { cls: "row" }, decide("approve", "Approve", "ok"), decide("deny", "Deny", "danger")),
+      ),
+    );
+  }
+  return { root, refs: { quality, meta, rates, level } };
+}
+
+function nodeCard(n: NodeStatus, on: boolean, cur: boolean, sid: string): HTMLElement {
+  return el(
+    "div",
+    { cls: `node-card${cur ? " active" : ""}` },
+    el(
+      "div",
+      { cls: "node-top" },
+      el("span", { cls: "node-name mono", text: n.id }),
+      el("span", {
+        cls: `pill ${cur ? "ok" : "subtle"} tabular`,
+        text: cur ? `Active · ${n.session_count}` : `${n.session_count} sess`,
+      }),
+    ),
+    el(
+      "div",
+      { cls: "node-actions" },
+      el("button", {
+        cls: "small",
+        text: cur ? "Current" : "Migrate",
+        disabled: !on || cur,
+        onClick: () => {
+          if (sid) {
+            void postApi("/migrate", { session_id: sid, target: n.id, transport: "wss" }, `migrate → ${n.id}`);
+          }
+        },
+      }),
+      el("button", {
+        cls: "small",
+        text: "Drain",
+        disabled: n.session_count === 0,
+        onClick: () => void postApi("/drain", { node: n.id, transport: "auto" }, `drain ${n.id}`),
+      }),
+    ),
   );
 }
 
@@ -820,7 +845,6 @@ async function joinCall(): Promise<void> {
     const prev = resetLocal("connecting");
     prev?.close();
   }
-  unloaded = false;
   joining = true;
   liveTelemetry.clear();
   continuityPill.textContent = "0 pkt · 0 gaps · 0 dup · 0 underrun";
@@ -848,7 +872,7 @@ async function joinCall(): Promise<void> {
       name: nameInput.value.trim() || `Web #${tabId}`,
       ...(listenOnly ? { roles: ["listener"] } : {}),
     },
-    audio: { outputMuted: !speakerPref, dtx: true },
+    audio: { outputMuted: !speakerPref },
   });
   call = cur;
 
@@ -1213,17 +1237,7 @@ $("clear-log-btn").addEventListener("click", () => {
 window.addEventListener("online", () => log("lifecycle", "network", "browser online"));
 window.addEventListener("offline", () => log("lifecycle", "network", "browser offline"));
 
-const cleanup = () => {
-  if (unloaded) return;
-  unloaded = true;
-  const old = resetLocal("idle");
-  if (old) {
-    void old.leave().catch(() => {});
-    old.close();
-  }
-};
-window.addEventListener("pagehide", cleanup);
-window.addEventListener("beforeunload", cleanup);
+window.addEventListener("pagehide", () => resetLocal("idle")?.close());
 setInterval(() => void refreshStatus(), 1_500);
 syncUI();
 void refreshStatus();

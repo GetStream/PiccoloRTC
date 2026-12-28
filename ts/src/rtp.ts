@@ -182,6 +182,11 @@ export class RtpAudioPacketizer {
     return pkt;
   }
 
+  /** Advance the media clock over audio that was never sent, leaving the sequence contiguous. */
+  skip(durationSamples: number): void {
+    this.ts = (this.ts + (durationSamples >>> 0)) >>> 0;
+  }
+
   get nextSequence(): number {
     return this.seq;
   }
@@ -630,7 +635,7 @@ export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number)
 }
 
 /**
- * Adaptive RFC 2198 RED depth controller (0, 1, or 2 redundant prior frames).
+ * Adaptive RFC 2198 RED depth controller (0..3 redundant prior frames).
  * Starts at 0 on clean links, steps up immediately on NACK, RTCP RR fraction_lost,
  * or uplink drops, and decays one level per clean hold interval.
  */
