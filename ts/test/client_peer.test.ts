@@ -1305,4 +1305,62 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.equal(peer.recommendedBitrateBps, 20_000);
     await peer.leave();
   });
+
+  it("keeps local mute when server publishOptions reports paused false", async () => {
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const link = new MockLink(TransportKind.Quic);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "sess-mute",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 2,
+                epoch: 1,
+                startedAtUnix: 10,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const peer = new PiccoloPeer({ url: "sfu.test:443", callCid: "c", connector, tokens: () => "t", statsIntervalMs: 0 });
+    await peer.join();
+    try {
+      await peer.publishAudio();
+      await peer.setMuted(true);
+      assert.equal(peer.isMuted, true);
+
+      links[0]!.pushServerEvent({
+        type: "session_update",
+        sessionUpdate: {
+          publishOptions: [{ trackId: peer.publishedTrack?.trackId ?? 1, trackType: TrackType.Audio, paused: false, layers: [], audioBitrates: [] }],
+          remoteMutes: [],
+        },
+      });
+      assert.equal(peer.isMuted, true);
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x33])), false);
+
+      // Server pause still gates sending even when locally unmuted.
+      await peer.setMuted(false);
+      links[0]!.pushServerEvent({
+        type: "session_update",
+        sessionUpdate: {
+          publishOptions: [{ trackId: peer.publishedTrack?.trackId ?? 1, trackType: TrackType.Audio, paused: true, layers: [], audioBitrates: [] }],
+          remoteMutes: [],
+        },
+      });
+      assert.equal(peer.isMuted, true);
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x44])), false);
+    } finally {
+      await peer.leave();
+    }
+  });
 });

@@ -241,12 +241,20 @@ impl QASignal {
         self.event_queue.push_back(formatted);
     }
 
+    fn push_cmd(&mut self, cmd: FfiCmd) {
+        if self.cmd_queue.len() >= MAX_PENDING_EVENTS {
+            self.cmd_queue.pop_front();
+        }
+        self.cmd_queue.push_back(cmd);
+    }
+
     fn sync_queues(&mut self) {
         let Some(eng) = self.eng.as_mut() else {
             return;
         };
+        let mut drained = Vec::new();
         for cmd in eng.drain_commands_iter() {
-            self.cmd_queue.push_back(FfiCmd::Engine(cmd));
+            drained.push(cmd);
         }
         let mut pending_events = Vec::new();
         let mut pending_custom = Vec::new();
@@ -283,8 +291,11 @@ impl QASignal {
                 }
             }
         }
+        for cmd in drained {
+            self.push_cmd(FfiCmd::Engine(cmd));
+        }
         for raw in pending_custom {
-            self.cmd_queue.push_back(FfiCmd::CustomEvent(raw));
+            self.push_cmd(FfiCmd::CustomEvent(raw));
         }
         for formatted in pending_events {
             self.push_event(formatted);
@@ -369,7 +380,7 @@ pub extern "C" fn qa_signal_abi_version() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASignal {
-    if cfg.is_null() {
+    if cfg.is_null() || !cfg.is_aligned() {
         return core::ptr::null_mut();
     }
     let c = unsafe { &*cfg };
@@ -1582,6 +1593,17 @@ mod tests {
             uplink_drops: 0,
         };
         assert!(unsafe { qa_signal_send_stats(h, 1, false, &track, 1, &health) });
+
+        // cmd_queue stays bounded at MAX_PENDING_EVENTS.
+        for _ in 0..(MAX_PENDING_EVENTS + 50) {
+            unsafe { &mut *h }.push_cmd(FfiCmd::CustomEvent(Vec::new()));
+        }
+        assert_eq!(unsafe { &*h }.cmd_queue.len(), MAX_PENDING_EVENTS);
+
+        // Misaligned config pointer is rejected safely.
+        let raw = [0u8; core::mem::size_of::<QASignalConfig>() + 8];
+        let misaligned = unsafe { raw.as_ptr().add(1) } as *const QASignalConfig;
+        assert!(unsafe { qa_signal_new(misaligned) }.is_null());
 
         unsafe { qa_signal_free(h) };
     }

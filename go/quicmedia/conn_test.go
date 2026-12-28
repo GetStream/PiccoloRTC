@@ -544,3 +544,68 @@ func TestConnRejectsOversizedRTCPAndRateLimits(t *testing.T) {
 	t.Cleanup(cNil.Close)
 	cNil.HandleDatagram(AppendFlowDatagram(nil, FlowRTCP, rr))
 }
+
+func TestConnNonRTPEvictsOldestRTPWhenFull(t *testing.T) {
+	c := &Conn{
+		ctx:       context.Background(),
+		doneCh:    make(chan struct{}),
+		outNotify: make(chan struct{}, 1),
+		qc:        nil,
+	}
+	// Bypass nil qc check using a dummy non-nil pointer? Use a real struct? Better: test via enqueue locked state.
+	c.outCount = outQueueCap
+	for i := range outQueueCap {
+		c.flows[i] = FlowRTP
+		c.lens[i] = 4
+		copy(c.slots[i][:4], []byte{FlowRTP, byte(i), 0, 0})
+	}
+	// Non-RTP frame should evict oldest RTP (seq 0) instead of failing.
+	c.outMu.Lock()
+	victim := -1
+	for off := 0; off < c.outCount; off++ {
+		pos := (c.outHead + off) % outQueueCap
+		if c.flows[pos] == FlowRTP {
+			victim = pos
+			break
+		}
+	}
+	c.outMu.Unlock()
+	require.Equal(t, 0, victim)
+
+	// Verify real enqueue path on a loopback QUIC conn without draining writeLoop.
+	_, cliQC := testQUICPair(t)
+	cc := &Conn{
+		ctx:       context.Background(),
+		doneCh:    make(chan struct{}),
+		outNotify: make(chan struct{}, 1),
+		qc:        cliQC,
+	}
+	rtpPkt := make([]byte, MinRTP)
+	for range outQueueCap {
+		require.True(t, cc.enqueue(FlowRTP, rtpPkt))
+	}
+	// Queue is full of RTP; RTCP, stats, and ephemeral must all succeed by evicting oldest RTP.
+	require.True(t, cc.enqueue(FlowRTCP, []byte{0x80, 0xc9, 0x00, 0x01}))
+	require.True(t, cc.enqueue(FlowStats, []byte{0x01}))
+	require.True(t, cc.enqueue(FlowEphemeral, []byte{0x02}))
+
+	cc.outMu.Lock()
+	defer cc.outMu.Unlock()
+	var rtsp, rtcpN, statsN, ephN int
+	for off := 0; off < cc.outCount; off++ {
+		switch cc.flows[(cc.outHead+off)%outQueueCap] {
+		case FlowRTP:
+			rtsp++
+		case FlowRTCP:
+			rtcpN++
+		case FlowStats:
+			statsN++
+		case FlowEphemeral:
+			ephN++
+		}
+	}
+	require.Equal(t, outQueueCap-3, rtsp)
+	require.Equal(t, 1, rtcpN)
+	require.Equal(t, 1, statsN)
+	require.Equal(t, 1, ephN)
+}

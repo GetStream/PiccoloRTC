@@ -1751,6 +1751,7 @@ impl SignalEngine {
     }
 
     fn install_attached(&mut self, role: LinkRole, link_id: u32, att: Attached, now_ms: u64) {
+        self.pending_token = None;
         let (mut link, old_primary) = match role {
             LinkRole::Candidate => (self.candidate.take().unwrap(), self.primary.take()),
             LinkRole::Primary => (self.primary.take().unwrap(), None),

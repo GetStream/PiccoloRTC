@@ -449,6 +449,7 @@ typedef struct {
     uint32_t uplink_drops;
 } QAMediaHealthStats;
 
+/* Media engine calls are not re-entrant: do not call qa_signal_media_* from emit callbacks. */
 QAMedia *qa_signal_media_new(const QAMediaCodecVTable *vtable, uint32_t base_bitrate_bps);
 void qa_signal_media_free(QAMedia *m);
 bool qa_signal_media_configure_tx(QAMedia *m, const QAMediaTxConfig *cfg);
