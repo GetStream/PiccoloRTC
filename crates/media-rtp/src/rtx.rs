@@ -412,8 +412,15 @@ impl Default for RtxHistory {
 
 impl RtxHistory {
     pub fn new() -> Self {
+        Self::with_payload_capacity(0)
+    }
+
+    pub fn with_payload_capacity(bytes: usize) -> Self {
         Self {
-            slots: core::array::from_fn(|_| RtxSlot::default()),
+            slots: core::array::from_fn(|_| RtxSlot {
+                payload: Vec::with_capacity(bytes),
+                ..Default::default()
+            }),
         }
     }
 

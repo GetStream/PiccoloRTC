@@ -1,7 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use media_base::jitter::{JitterBuffer, JitterConfig, Packet};
+use media_base::engine::{RxFrameKind, RxTrack};
+use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::FRAME_TS;
 
 struct CountingAlloc;
@@ -79,4 +80,38 @@ fn steady_state_push_and_pop_do_not_allocate() {
         let _ = jb.pop(now + 20);
     });
     assert_eq!(allocs, 0, "steady-state push/pop allocated {allocs} times");
+
+    let lookahead = pkt(45, 45);
+    let allocs = measure_allocs(|| {
+        jb.push(lookahead, now + 100);
+        for i in 2..12 {
+            if let Playout::Lost {
+                next: Some((p, _)), ..
+            } = jb.pop(now + i * 20)
+            {
+                assert_eq!(p.ext_seq, 45);
+                return;
+            }
+        }
+        panic!("missing loss with repair data");
+    });
+    assert_eq!(allocs, 0, "FEC lookahead allocated");
+
+    let mut track = RxTrack::new(1, 2, 3, 1, 0);
+    let allocs = measure_allocs(|| {
+        for seq in 0..100u16 {
+            for kind in [RxFrameKind::Primary, RxFrameKind::Retransmit] {
+                track.push_frame(
+                    seq,
+                    u32::from(seq) * 960,
+                    &[0x68; 80],
+                    960,
+                    u64::from(seq) * 20,
+                    kind,
+                );
+            }
+        }
+        let _ = track.jitter.pop(2_000);
+    });
+    assert_eq!(allocs, 0, "burst and duplicate handling allocated");
 }

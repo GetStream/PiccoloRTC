@@ -91,6 +91,51 @@ pub fn parse_feedback(buf: &[u8]) -> Result<Vec<RtcpPacket>, RtpError> {
 
 fn parse_packets(buf: &[u8], feedback: bool) -> Result<Vec<RtcpPacket>, RtpError> {
     let mut out = Vec::new();
+    walk_packets(buf, feedback, |pt, count, body| {
+        parse_one(pt, count, body, Some(&mut out))
+    })?;
+    Ok(out)
+}
+
+/// A validated SR or RR with borrowed report blocks.
+pub struct Report<'a> {
+    pub ssrc: u32,
+    pub last_sr: Option<u32>,
+    blocks: &'a [u8],
+}
+
+impl Report<'_> {
+    pub fn blocks(&self) -> impl Iterator<Item = ReportBlock> + '_ {
+        self.blocks.chunks_exact(24).map(read_block)
+    }
+}
+
+/// Validate the entire compound before delivering feedback, without copying payloads.
+pub fn for_each_report(buf: &[u8], mut visit: impl FnMut(Report<'_>)) -> Result<(), RtpError> {
+    walk_packets(buf, true, |pt, count, body| {
+        parse_one(pt, count, body, None)
+    })?;
+    walk_packets(buf, true, |pt, count, body| {
+        let start = match pt {
+            PT_SR => 24,
+            PT_RR => 4,
+            _ => return Ok(()),
+        };
+        visit(Report {
+            ssrc: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+            last_sr: (pt == PT_SR)
+                .then(|| u32::from_be_bytes([body[6], body[7], body[8], body[9]])),
+            blocks: &body[start..start + 24 * count as usize],
+        });
+        Ok(())
+    })
+}
+
+fn walk_packets(
+    buf: &[u8],
+    feedback: bool,
+    mut visit: impl FnMut(u8, u8, &[u8]) -> Result<(), RtpError>,
+) -> Result<(), RtpError> {
     let mut off = 0;
     while off < buf.len() {
         if buf.len() - off < 4 {
@@ -117,28 +162,37 @@ fn parse_packets(buf: &[u8], feedback: bool) -> Result<Vec<RtcpPacket>, RtpError
             }
             body = &body[..body.len() - p];
         }
-        if out.is_empty() && pt != PT_SR && pt != PT_RR && !(feedback && pt == PT_RTPFB) {
+        if off == 0 && pt != PT_SR && pt != PT_RR && !(feedback && pt == PT_RTPFB) {
             return Err(RtpError::Rtcp("compound must start with SR or RR"));
         }
         if pt == PT_RTPFB && count == 1 && (body.len() < 12 || body.len() % 4 != 0) {
             return Err(RtpError::Rtcp("nack length"));
         }
-        out.push(parse_one(pt, count, body)?);
+        visit(pt, count, body)?;
         off += len;
     }
-    if out.is_empty() {
+    if off == 0 {
         return Err(RtpError::Truncated);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn parse_one(pt: u8, count: u8, body: &[u8]) -> Result<RtcpPacket, RtpError> {
+// Pass no destination to validate the payload without materializing it.
+fn parse_one(
+    pt: u8,
+    count: u8,
+    body: &[u8],
+    out: Option<&mut Vec<RtcpPacket>>,
+) -> Result<(), RtpError> {
     let w = |i: usize| u32::from_be_bytes(body[i..i + 4].try_into().unwrap());
     let n = count as usize;
-    Ok(match pt {
+    let packet = match pt {
         PT_SR => {
             if body.len() < 24 + 24 * n {
                 return Err(RtpError::Rtcp("sr length"));
+            }
+            if out.is_none() {
+                return Ok(());
             }
             RtcpPacket::SenderReport {
                 ssrc: w(0),
@@ -153,13 +207,16 @@ fn parse_one(pt: u8, count: u8, body: &[u8]) -> Result<RtcpPacket, RtpError> {
             if body.len() < 4 + 24 * n {
                 return Err(RtpError::Rtcp("rr length"));
             }
+            if out.is_none() {
+                return Ok(());
+            }
             RtcpPacket::ReceiverReport {
                 ssrc: w(0),
                 reports: (0..n).map(|i| read_block(&body[4 + 24 * i..])).collect(),
             }
         }
         PT_SDES => {
-            let mut chunks = Vec::with_capacity(n);
+            let mut chunks = Vec::new();
             let mut i = 0;
             for _ in 0..n {
                 if i + 4 > body.len() {
@@ -182,13 +239,17 @@ fn parse_one(pt: u8, count: u8, body: &[u8]) -> Result<RtcpPacket, RtpError> {
                     let v = body
                         .get(i + 2..i + 2 + l)
                         .ok_or(RtpError::Rtcp("sdes item"))?;
-                    items.push((t, v.to_vec()));
+                    if out.is_some() {
+                        items.push((t, v.to_vec()));
+                    }
                     i += 2 + l;
                 }
                 if i > body.len() {
                     return Err(RtpError::Rtcp("sdes padding"));
                 }
-                chunks.push((ssrc, items));
+                if out.is_some() {
+                    chunks.push((ssrc, items));
+                }
             }
             RtcpPacket::Sdes { chunks }
         }
@@ -196,20 +257,26 @@ fn parse_one(pt: u8, count: u8, body: &[u8]) -> Result<RtcpPacket, RtpError> {
             if body.len() < 4 * n {
                 return Err(RtpError::Rtcp("bye length"));
             }
-            let sources = (0..n).map(|i| w(4 * i)).collect();
             let reason = match body.get(4 * n) {
                 Some(&l) => Some(
                     body.get(4 * n + 1..4 * n + 1 + l as usize)
-                        .ok_or(RtpError::Rtcp("bye reason"))?
-                        .to_vec(),
+                        .ok_or(RtpError::Rtcp("bye reason"))?,
                 ),
                 None => None,
             };
+            if out.is_none() {
+                return Ok(());
+            }
+            let sources = (0..n).map(|i| w(4 * i)).collect();
+            let reason = reason.map(<[u8]>::to_vec);
             RtcpPacket::Bye { sources, reason }
         }
         PT_APP => {
             if body.len() < 8 {
                 return Err(RtpError::Rtcp("app length"));
+            }
+            if out.is_none() {
+                return Ok(());
             }
             RtcpPacket::App {
                 subtype: count,
@@ -218,13 +285,18 @@ fn parse_one(pt: u8, count: u8, body: &[u8]) -> Result<RtcpPacket, RtpError> {
                 data: body[8..].to_vec(),
             }
         }
+        192..=223 if out.is_none() => return Ok(()),
         192..=223 => RtcpPacket::Other {
             packet_type: pt,
             count,
             body: body.to_vec(),
         },
         _ => return Err(RtpError::Rtcp("not an RTCP packet type")),
-    })
+    };
+    if let Some(out) = out {
+        out.push(packet);
+    }
+    Ok(())
 }
 
 /// Convert a monotonic millisecond timestamp into an RFC 3550 64-bit NTP timestamp

@@ -15,13 +15,13 @@ use alloc::vec::Vec;
 
 use media_rtp::bwe::{BitrateController, DEFAULT_OPUS_BPS, MAX_OPUS_BPS, MIN_OPUS_BPS};
 use media_rtp::rtcp::{
-    for_each_nack, ntp_from_monotonic_ms, rtt_ms_from_rr, write_nack_compound,
-    write_receiver_report, write_sender_report, ReportBlock, RtcpPacket,
+    for_each_nack, for_each_report, ntp_from_monotonic_ms, rtt_ms_from_rr, write_nack_compound,
+    write_receiver_report, write_sender_report, ReportBlock,
 };
 use media_rtp::rtp::RtpPacket;
 use media_rtp::rtx::{
     pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, AdaptiveRed, NackTracker,
-    RtxHistory, NACK_MAX_BATCH,
+    RtxHistory, NACK_MAX_BATCH, RTX_HISTORY_CAP,
 };
 use media_rtp::source::SourceStats;
 
@@ -194,7 +194,8 @@ pub fn opus_packet_samples(pkt: &[u8]) -> Option<usize> {
 /// Validate that an Opus payload carries a supported 2.5 ms-multiple duration <= 120 ms.
 pub fn valid_opus_samples(payload: &[u8]) -> Option<usize> {
     let samples = opus_packet_samples(payload)?;
-    (samples > 0 && samples <= MAX_OPUS_PACKET_SAMPLES && samples % 120 == 0).then_some(samples)
+    (samples % 120 == 0 && (samples != FRAME_SAMPLES || payload.len() <= MAX_OPUS_FRAME_BYTES))
+        .then_some(samples)
 }
 
 /// Write a standard 12-byte RFC 3550 RTP header followed by `payload` into `out`.
@@ -523,7 +524,6 @@ pub enum RxFrameKind {
 /// Per-source receive state (jitter buffer, NACK tracker, RTCP stats, QST1 counters).
 pub struct RxTrack {
     pub jitter: JitterBuffer,
-    spare_payloads: Vec<Vec<u8>>,
     pub var_jitter: Option<VarJitter>,
     pub first_20ms_arrival_ms: Option<u64>,
     pub next_20ms_ts: Option<u64>,
@@ -559,6 +559,17 @@ pub struct RxTrack {
 }
 
 impl RxTrack {
+    fn new_jitter() -> JitterBuffer {
+        let cfg = JitterConfig::default();
+        let capacity = cfg.max_packets;
+        let mut jitter = JitterBuffer::new(cfg);
+        // Keep one spare for the incoming packet before a full queue evicts its oldest.
+        jitter.spare_payloads = (0..=capacity)
+            .map(|_| Vec::with_capacity(MAX_OPUS_FRAME_BYTES))
+            .collect();
+        jitter
+    }
+
     pub fn new(
         receiver_id: u32,
         participant_id: u32,
@@ -567,8 +578,7 @@ impl RxTrack {
         now_ms: u64,
     ) -> Self {
         Self {
-            jitter: JitterBuffer::new(JitterConfig::default()),
-            spare_payloads: Vec::with_capacity(JitterConfig::default().max_packets),
+            jitter: Self::new_jitter(),
             var_jitter: None,
             first_20ms_arrival_ms: None,
             next_20ms_ts: None,
@@ -634,6 +644,17 @@ impl RxTrack {
         self.var_jitter.as_mut().unwrap()
     }
 
+    fn reserve_repair_time(&mut self, ms: u32, now_ms: u64) {
+        if ms >= self.active_floor_ms {
+            self.last_nack_ms = now_ms;
+            if ms > self.active_floor_ms {
+                self.active_floor_ms = ms;
+                self.last_floor_decay_ms = now_ms;
+                self.jitter.set_floor_ms(ms);
+            }
+        }
+    }
+
     pub fn note_played(&mut self) {
         self.played_ms = self.played_ms.saturating_add(FRAME_MS as u32);
         self.glitch_run_ms = 0;
@@ -680,8 +701,12 @@ impl RxTrack {
     }
 
     pub fn reset_rebuffer(&mut self) {
-        self.jitter.reset();
-        self.var_jitter = None;
+        if self.var_jitter.take().is_some() {
+            // Promotion transferred the buffered payloads to the variable queue.
+            self.jitter = Self::new_jitter();
+        } else {
+            self.jitter.reset();
+        }
         self.first_20ms_arrival_ms = None;
         self.next_20ms_ts = None;
         self.last_20ms_seq = None;
@@ -730,10 +755,9 @@ impl RxTrack {
             {
                 return (false, ext_ts);
             }
-            let mut bytes = self
-                .spare_payloads
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(MAX_OPUS_FRAME_BYTES));
+            let Some(mut bytes) = self.jitter.spare_payloads.pop() else {
+                return (false, ext_ts);
+            };
             bytes.clear();
             bytes.extend_from_slice(payload);
             let pkt = Packet {
@@ -757,12 +781,6 @@ impl RxTrack {
         };
         (kept, ext_ts)
     }
-}
-
-struct TxRedFrame {
-    seq: u16,
-    ts: u32,
-    payload: Vec<u8>,
 }
 
 /// Shared sans-IO audio media engine used by Rust, Android, and iOS.
@@ -797,8 +815,8 @@ pub struct MediaEngine<C: AudioCodec> {
     last_sent: (u32, u64),
     pub last_rr_ms: u64,
     last_e2e_rtt_ms: Option<u64>,
+    last_report_loss: Option<(u32, i32)>,
     in_dtx_silence: bool,
-    prev_tx: [TxRedFrame; 3],
     prev_tx_len: usize,
     pub loss_hint_pct: u8,
     pub applied_loss_hint_pct: u8,
@@ -839,7 +857,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             rtx_pt: if rtx_valid { tx.rtx_pt } else { 0 },
             rtx_ssrc: if rtx_valid { tx.rtx_ssrc } else { 0 },
             rtx_seq: tx.initial_rtx_seq,
-            rtx_history: RtxHistory::new(),
+            rtx_history: RtxHistory::with_payload_capacity(MAX_OPUS_FRAME_BYTES),
             adaptive_red: AdaptiveRed::new(),
             bwe: BitrateController::new(base_bps),
             applied_bitrate_bps: base_bps,
@@ -849,12 +867,8 @@ impl<C: AudioCodec> MediaEngine<C> {
             last_sent: (0, 0),
             last_rr_ms: 0,
             last_e2e_rtt_ms: None,
+            last_report_loss: None,
             in_dtx_silence: false,
-            prev_tx: core::array::from_fn(|_| TxRedFrame {
-                seq: 0,
-                ts: 0,
-                payload: Vec::with_capacity(MAX_OPUS_FRAME_BYTES),
-            }),
             prev_tx_len: 0,
             loss_hint_pct: BASE_LOSS_HINT_PCT,
             applied_loss_hint_pct: BASE_LOSS_HINT_PCT,
@@ -894,6 +908,7 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.tx_packets = 0;
         self.tx_octets = 0;
         self.last_e2e_rtt_ms = None;
+        self.last_report_loss = None;
         self.last_sr_ms = 0;
     }
 
@@ -956,6 +971,7 @@ impl<C: AudioCodec> MediaEngine<C> {
 
     pub fn on_path_changed(&mut self) {
         self.last_e2e_rtt_ms = None;
+        self.last_report_loss = None;
         self.bwe.on_path_changed();
         for tr in self.rx_tracks.values_mut() {
             tr.jitter.on_path_changed();
@@ -964,11 +980,8 @@ impl<C: AudioCodec> MediaEngine<C> {
     }
 
     pub fn reset_rebuffer(&mut self) {
-        let ids: Vec<u32> = self.rx_tracks.keys().copied().collect();
-        for id in ids {
-            if let Some(tr) = self.rx_tracks.get_mut(&id) {
-                tr.reset_rebuffer();
-            }
+        for (&id, tr) in &mut self.rx_tracks {
+            tr.reset_rebuffer();
             self.codec.reset_decoder(id);
         }
     }
@@ -1001,8 +1014,7 @@ impl<C: AudioCodec> MediaEngine<C> {
     }
 
     pub fn clear_receivers(&mut self) {
-        let ids: Vec<u32> = self.rx_tracks.keys().copied().collect();
-        for id in ids {
+        for &id in self.rx_tracks.keys() {
             self.codec.close_decoder(id);
         }
         self.rx_tracks.clear();
@@ -1011,6 +1023,28 @@ impl<C: AudioCodec> MediaEngine<C> {
 
     pub fn note_uplink_drops(&mut self, count: u32) {
         self.uplink_drops = self.uplink_drops.saturating_add(count);
+    }
+
+    fn rate_decision(&mut self, is_quic: bool, now_ms: u64) -> media_rtp::bwe::RateDecision {
+        let depth = if self.red && self.red_pt != 0 && is_quic {
+            self.adaptive_red.depth(now_ms)
+        } else {
+            0
+        };
+        self.bwe.evaluate(depth, now_ms)
+    }
+
+    fn apply_loss_hint(&mut self, red_depth: u8) {
+        // RED already carries the previous frame at full quality.
+        let hint = if red_depth == 0 {
+            self.loss_hint_pct
+        } else {
+            0
+        };
+        if hint != self.applied_loss_hint_pct {
+            self.applied_loss_hint_pct = hint;
+            self.codec.set_loss_hint(hint);
+        }
     }
 
     /// Encode one 20 ms mono 48 kHz PCM frame, adapting Opus bitrate, LBRR, and RED depth.
@@ -1034,32 +1068,13 @@ impl<C: AudioCodec> MediaEngine<C> {
         }
         self.last_tx_rms = compute_rms(pcm);
 
-        let requested_depth = self.adaptive_red.depth(now_ms);
-        let red_enabled_quic = self.red && self.red_pt != 0 && is_quic;
-        let decision = if red_enabled_quic {
-            self.bwe.evaluate(requested_depth, now_ms)
-        } else {
-            self.bwe.evaluate(0, now_ms)
-        };
-        let target_depth = if red_enabled_quic {
-            decision.red_depth as usize
-        } else {
-            0
-        };
+        let decision = self.rate_decision(is_quic, now_ms);
+        let target_depth = decision.red_depth as usize;
         if decision.opus_bitrate_bps.abs_diff(self.applied_bitrate_bps) >= 2_000 {
             self.codec.set_bitrate(decision.opus_bitrate_bps as i32);
             self.applied_bitrate_bps = decision.opus_bitrate_bps;
         }
-        // Suppress Opus LBRR while QUIC RED already carries full-quality previous audio.
-        let effective_loss_hint = if red_enabled_quic && target_depth >= 1 {
-            0
-        } else {
-            self.loss_hint_pct
-        };
-        if effective_loss_hint != self.applied_loss_hint_pct {
-            self.applied_loss_hint_pct = effective_loss_hint;
-            self.codec.set_loss_hint(effective_loss_hint);
-        }
+        self.apply_loss_hint(decision.red_depth);
 
         let Some(n) = self.codec.encode(pcm, &mut self.enc_buf) else {
             self.clear_red_history();
@@ -1127,27 +1142,19 @@ impl<C: AudioCodec> MediaEngine<C> {
 
         let mut wire_pkt: &[u8] = &self.rtp_buf[..pkt_len];
         let mut sent_red = false;
-        if red_enabled_quic && target_depth > 0 {
-            let max_back = target_depth.min(self.prev_tx_len).min(3);
-            let mut prev_refs: [(u32, &[u8]); 3] = [(0, &[]), (0, &[]), (0, &[])];
-            let mut prev_count = 0usize;
-            let mut expected_seq = hdr.sequence.wrapping_sub(1);
-            let mut slots = [0usize; 3];
-            for step in 0..max_back {
-                let slot = self.prev_tx_len - 1 - step;
-                if self.prev_tx[slot].seq == expected_seq {
-                    slots[prev_count] = slot;
-                    prev_count += 1;
-                    expected_seq = expected_seq.wrapping_sub(1);
-                } else {
+        if target_depth > 0 {
+            // RTX already owns the contiguous primary payloads. Stop at
+            // the most recent silence or mute boundary even across wrap.
+            let mut prev = [(0, &[][..]); 3];
+            let mut count = 0;
+            for back in 1..=target_depth.min(self.prev_tx_len) {
+                let Some(f) = self.rtx_history.get(hdr.sequence.wrapping_sub(back as u16)) else {
                     break;
-                }
+                };
+                count += 1;
+                prev[3 - count] = (f.timestamp, f.payload);
             }
-            for (i, &slot) in slots[..prev_count].iter().rev().enumerate() {
-                let f = &self.prev_tx[slot];
-                prev_refs[i] = (f.ts, f.payload.as_slice());
-            }
-            if prev_count > 0 {
+            if count > 0 {
                 let cap = max_datagram_bytes.map_or(self.red_buf.len(), |m| {
                     m.saturating_sub(1).min(self.red_buf.len())
                 });
@@ -1158,7 +1165,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                     hdr.sequence,
                     hdr.timestamp,
                     hdr.ssrc,
-                    &prev_refs[..prev_count],
+                    &prev[3 - count..],
                     primary,
                     &mut self.red_buf[..cap],
                 ) {
@@ -1184,30 +1191,11 @@ impl<C: AudioCodec> MediaEngine<C> {
             if sent_red {
                 self.tx_red_sent = self.tx_red_sent.saturating_add(1);
             }
-            self.packetizer.commit(false);
         } else {
             self.uplink_drops = self.uplink_drops.saturating_add(1);
-            self.packetizer.commit(false);
         }
-
-        let is_contiguous = self.prev_tx_len > 0
-            && self.prev_tx[self.prev_tx_len - 1].seq == hdr.sequence.wrapping_sub(1);
-        if !is_contiguous {
-            self.prev_tx_len = 0;
-        }
-        let dst_idx = if self.prev_tx_len < 3 {
-            let idx = self.prev_tx_len;
-            self.prev_tx_len += 1;
-            idx
-        } else {
-            self.prev_tx.rotate_left(1);
-            2
-        };
-        let slot = &mut self.prev_tx[dst_idx];
-        slot.seq = hdr.sequence;
-        slot.ts = hdr.timestamp;
-        slot.payload.clear();
-        slot.payload.extend_from_slice(primary);
+        self.packetizer.commit(false);
+        self.prev_tx_len = (self.prev_tx_len + 1).min(3);
     }
 
     // The local transport hop and the full media path have different base delays.
@@ -1232,11 +1220,10 @@ impl<C: AudioCodec> MediaEngine<C> {
         now_ms: u64,
         mut emit_rtp: impl FnMut(&[u8]) -> bool,
     ) {
-        let Ok(parsed) = media_rtp::rtcp::parse_feedback(pkt) else {
-            return;
-        };
-        for rtcp_pkt in &parsed {
-            if let RtcpPacket::SenderReport { ssrc, ntp, .. } = *rtcp_pkt {
+        let local_ssrc = self.packetizer.ssrc;
+        let result = for_each_report(pkt, |report| {
+            let ssrc = report.ssrc;
+            if let Some(last_sr) = report.last_sr {
                 let key = self.ssrc_alias.get(&ssrc).copied().unwrap_or(ssrc);
                 if let Some(ss) = self
                     .rx_tracks
@@ -1244,26 +1231,23 @@ impl<C: AudioCodec> MediaEngine<C> {
                     .filter(|tr| tr.primary_ssrc == ssrc)
                     .and_then(|tr| tr.source_stats.as_mut())
                 {
-                    ss.last_sr_middle = (ntp >> 16) as u32;
+                    ss.last_sr_middle = last_sr;
                     ss.last_sr_arrival_ms = Some(now_ms);
                 }
             }
-        }
-        if !self.publish_audio {
-            return;
-        }
-        let local_ssrc = self.packetizer.ssrc;
-
-        for rtcp_pkt in parsed {
-            let reports = match rtcp_pkt {
-                RtcpPacket::ReceiverReport { reports, .. }
-                | RtcpPacket::SenderReport { reports, .. } => reports,
-                _ => continue,
-            };
-            for rb in reports {
+            if !self.publish_audio {
+                return;
+            }
+            for rb in report.blocks() {
                 if rb.ssrc == local_ssrc {
-                    self.adaptive_red
-                        .on_receiver_report(rb.fraction_lost, now_ms);
+                    // A gap larger than the repair history is an outage. Keep
+                    // the reported loss, still feed RTT to congestion control,
+                    // and adapt RED on the next live interval.
+                    let previous = self.last_report_loss.replace((ssrc, rb.cumulative_lost));
+                    let outage_gap = previous.is_some_and(|(reporter, lost)| {
+                        ssrc == reporter
+                            && rb.cumulative_lost.saturating_sub(lost) >= RTX_HISTORY_CAP as i32
+                    });
                     let e2e_rtt = rtt_ms_from_rr(now_ms, rb.last_sr, rb.delay_since_last_sr);
                     let rtt_sample = if let Some(rtt) = e2e_rtt.filter(|&r| r > 0) {
                         if self.last_e2e_rtt_ms.replace(now_ms).is_none() {
@@ -1273,6 +1257,14 @@ impl<C: AudioCodec> MediaEngine<C> {
                     } else {
                         self.transport_rtt(rtt_ms, now_ms)
                     };
+                    if outage_gap {
+                        if let Some(rtt) = rtt_sample {
+                            self.bwe.on_rtt(rtt, now_ms);
+                        }
+                        continue;
+                    }
+                    self.adaptive_red
+                        .on_receiver_report(rb.fraction_lost, now_ms);
                     self.bwe.on_feedback(rb.fraction_lost, rtt_sample, now_ms);
                     let pct = ((rb.fraction_lost as u32 * 100 + 128) / 256) as u8;
                     let smoothed = if pct >= self.loss_hint_pct {
@@ -1282,24 +1274,14 @@ impl<C: AudioCodec> MediaEngine<C> {
                     }
                     .clamp(BASE_LOSS_HINT_PCT as u32, MAX_LOSS_HINT_PCT as u32)
                         as u8;
-                    if smoothed != self.loss_hint_pct {
-                        self.loss_hint_pct = smoothed;
-                        let red_active = self.red
-                            && self.red_pt != 0
-                            && is_quic
-                            && self
-                                .bwe
-                                .evaluate(self.adaptive_red.depth(now_ms), now_ms)
-                                .red_depth
-                                >= 1;
-                        let eff = if red_active { 0 } else { smoothed };
-                        if eff != self.applied_loss_hint_pct {
-                            self.applied_loss_hint_pct = eff;
-                            self.codec.set_loss_hint(eff);
-                        }
-                    }
+                    self.loss_hint_pct = smoothed;
+                    let decision = self.rate_decision(is_quic, now_ms);
+                    self.apply_loss_hint(decision.red_depth);
                 }
             }
+        });
+        if result.is_err() || !self.publish_audio {
+            return;
         }
 
         let mut count = 0usize;
@@ -1474,15 +1456,10 @@ impl<C: AudioCodec> MediaEngine<C> {
         rtcp_buf.clear();
         write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], rtcp_buf);
         if emit_rtcp(rtcp_buf) && has_fresh {
-            tr.last_nack_ms = now_ms;
-            if let Some(rtt) = rtt_opt {
-                let target = rtt.saturating_add(15).clamp(40, 70);
-                if target > tr.active_floor_ms {
-                    tr.active_floor_ms = target;
-                    tr.last_floor_decay_ms = now_ms;
-                    tr.jitter.set_floor_ms(target);
-                }
-            }
+            tr.reserve_repair_time(
+                rtt_opt.unwrap_or(0).saturating_add(40).clamp(60, 120),
+                now_ms,
+            );
         }
     }
 
@@ -1563,27 +1540,24 @@ impl<C: AudioCodec> MediaEngine<C> {
             return;
         }
 
-        let Ok(parsed) = RtpPacket::parse(raw) else {
-            return;
-        };
-        let pkt_ssrc = parsed.header.ssrc;
-        let pkt_seq = parsed.header.sequence;
-        let pkt_ts = parsed.header.timestamp;
-
-        let (primary_payload, red_opt) = if meta.is_red {
+        let parsed;
+        let red;
+        let (header, primary_payload, red_opt) = if meta.is_red {
             let Some(blocks) = unpack_red(raw) else {
                 return;
             };
-            let mut arr = [(0u16, 0u16, &[][..]); 3];
-            let mut count = 0usize;
-            for (back, blk) in blocks.redundant_blocks() {
-                arr[count] = (back, blk.ts_offset, blk.payload);
-                count += 1;
-            }
-            (blocks.primary.payload, Some((arr, count)))
+            red = blocks;
+            (&red.header, red.primary.payload, Some(&red))
         } else {
-            (parsed.payload, None)
+            let Ok(pkt) = RtpPacket::parse(raw) else {
+                return;
+            };
+            parsed = pkt;
+            (&parsed.header, parsed.payload, None)
         };
+        let pkt_ssrc = header.ssrc;
+        let pkt_seq = header.sequence;
+        let pkt_ts = header.timestamp;
         let Some(packet_samples) = valid_opus_samples(primary_payload) else {
             return;
         };
@@ -1668,6 +1642,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             return;
         };
         tr.last_used_ms = now_ms;
+        tr.jitter.set_ordered(!is_quic);
         let arrival_rtp_ts = arrival_ms.wrapping_mul(SAMPLE_RATE as u64 / 1000) as u32;
         if let Some(ss) = tr.source_stats.as_mut() {
             ss.update_seq(pkt_seq);
@@ -1681,11 +1656,18 @@ impl<C: AudioCodec> MediaEngine<C> {
         if is_quic {
             tr.nack.record(pkt_seq, now_ms);
         }
-        if let Some((red_arr, red_count)) = red_opt {
-            for &(back, ts_offset, red_payload) in &red_arr[..red_count] {
+        if let Some(blocks) = red_opt {
+            let red_count = blocks.redundant_count;
+            if is_quic && red_count > 0 {
+                // A burst beyond the RED window also needs a repair round trip.
+                let window = (red_count as u32 + 1) * FRAME_MS as u32;
+                tr.reserve_repair_time(window + rtt_ms.unwrap_or(40).clamp(20, 80), now_ms);
+            }
+            for (back, block) in blocks.redundant_blocks() {
+                let red_payload = block.payload;
                 if let Some(red_samples) = valid_opus_samples(red_payload) {
                     let red_seq = pkt_seq.wrapping_sub(back);
-                    let red_ts = pkt_ts.wrapping_sub(ts_offset as u32);
+                    let red_ts = pkt_ts.wrapping_sub(block.ts_offset as u32);
                     tr.nack.mark_received(red_seq);
                     let (recovered, _) = tr.push_frame(
                         red_seq,
@@ -1853,9 +1835,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                             }
                             concealed_this_tick = true;
                         }
-                        if tr.spare_payloads.len() < tr.spare_payloads.capacity() {
-                            tr.spare_payloads.push(p.payload);
-                        }
+                        tr.jitter.recycle(p.payload);
                     }
                     Playout::Lost { timestamp, next } => {
                         tr.next_20ms_ts = Some(timestamp + FRAME_TS);
@@ -1878,6 +1858,8 @@ impl<C: AudioCodec> MediaEngine<C> {
                         }
                     }
                     Playout::Stretch | Playout::Hold => {
+                        // Only a hold ran out of speech at the render deadline.
+                        lost_this_tick |= matches!(playout, Playout::Hold);
                         self.dec_buf.fill(0.0);
                         if self.codec.decode(id, None, &mut self.dec_buf) {
                             let start = self.dec_buf.len() - MERGE_OVERLAP;
@@ -2168,6 +2150,186 @@ mod tests {
         let mut out = [0.0f32; FRAME_SAMPLES];
         let rms = engine.render_frame(60, &mut out, |_| false);
         assert!(rms > 0.1, "expected audible mixed frame, got {rms}");
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn ordered_stream_plays_delayed_speech_after_a_stall() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut out = [0.0; FRAME_SAMPLES];
+        let mut pkt = [0; 16];
+        for seq in 0..8u16 {
+            let now = if seq < 3 { seq as u64 * FRAME_MS } else { 180 };
+            encode_rtp_into(
+                111,
+                false,
+                seq,
+                seq as u32 * 960,
+                42,
+                &[0x68, 1, 2, 3],
+                &mut pkt,
+            )
+            .unwrap();
+            engine.ingest_rtp(
+                &pkt,
+                RxMeta {
+                    receiver_id: 1,
+                    participant_id: 2,
+                    track_id: 1,
+                    generation: 1,
+                    is_rtx: false,
+                    is_red: false,
+                    session_key: "",
+                },
+                1,
+                false,
+                None,
+                now,
+                now,
+                None,
+                |_| true,
+            );
+            if seq == 2 {
+                for t in (40..180).step_by(20) {
+                    engine.render_frame(t, &mut out, |_| false);
+                }
+            }
+        }
+        for t in (180..280).step_by(20) {
+            assert!(engine.render_frame(t, &mut out, |_| false) > 0.1);
+        }
+        assert_eq!(engine.rx_tracks[&42].jitter.stats.frames, 8);
+        assert_eq!(engine.rx_tracks[&42].underruns, 4);
+        assert_eq!(engine.rx_tracks[&42].packets_lost, 4);
+    }
+
+    #[test]
+    fn outage_loss_does_not_trigger_red_on_recovery() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                ssrc: 42,
+                ..Default::default()
+            },
+        );
+        let mut rr = Vec::new();
+        for (now, cumulative_lost, fraction_lost) in
+            [(500, 0, 0), (2500, 0, 0), (3000, 100, 205), (3500, 102, 20)]
+        {
+            rr.clear();
+            write_receiver_report(
+                3,
+                &[ReportBlock {
+                    ssrc: 42,
+                    cumulative_lost,
+                    fraction_lost,
+                    ..Default::default()
+                }],
+                &mut rr,
+            );
+            engine.ingest_rtcp(&rr, true, Some(40), now, |_| true);
+            assert_eq!(
+                engine.adaptive_red.depth(now),
+                if now == 3500 { 2 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn outage_loss_still_updates_rtt_and_bwe_on_congestion() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                ssrc: 42,
+                ..Default::default()
+            },
+        );
+        let mut rr = Vec::new();
+        let make_rr = |buf: &mut Vec<u8>, cumulative_lost: i32, fraction_lost: u8| {
+            buf.clear();
+            write_receiver_report(
+                3,
+                &[ReportBlock {
+                    ssrc: 42,
+                    cumulative_lost,
+                    fraction_lost,
+                    ..Default::default()
+                }],
+                buf,
+            );
+        };
+        make_rr(&mut rr, 0, 0);
+        engine.ingest_rtcp(&rr, true, Some(30), 500, |_| true);
+        let initial_budget = engine.bwe.wire_budget_bps();
+        for (now, lost, frac, rtt) in [
+            (1_000, 100, 205, 180),
+            (1_500, 180, 205, 220),
+            (2_000, 260, 205, 240),
+        ] {
+            make_rr(&mut rr, lost, frac);
+            engine.ingest_rtcp(&rr, true, Some(rtt), now, |_| true);
+            assert_eq!(engine.adaptive_red.depth(now), 0);
+        }
+        assert!(engine.bwe.wire_budget_bps() < initial_budget);
+    }
+
+    #[test]
+    fn repair_floor_decays_from_peak_red_depth_to_lower_active_depth() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut out = [0.0; FRAME_SAMPLES];
+        let mut red = [0u8; 64];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: true,
+            session_key: "",
+        };
+        let frame = [0x68u8, 1, 2, 3];
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            10,
+            9_600,
+            42,
+            &[
+                (6_720, &frame[..]),
+                (7_680, &frame[..]),
+                (8_640, &frame[..]),
+            ],
+            &frame,
+            &mut red,
+        )
+        .unwrap();
+        engine.ingest_rtp(&red[..n], meta, 1, true, Some(80), 0, 0, None, |_| true);
+        assert_eq!(engine.rx_tracks[&42].active_floor_ms, 160);
+
+        // Ongoing depth-1 RED needs only 80 ms, so the peak 160 ms floor must decay to 80 ms.
+        for step in 1..=6u64 {
+            let now = step * 1_000;
+            let seq = 10 + step as u16;
+            let ts = 9_600 + step as u32 * 960;
+            let m = pack_red_multi_into(
+                63,
+                111,
+                false,
+                seq,
+                ts,
+                42,
+                &[(ts - 960, &frame[..])],
+                &frame,
+                &mut red,
+            )
+            .unwrap();
+            engine.ingest_rtp(&red[..m], meta, 1, true, Some(40), now, now, None, |_| true);
+            engine.render_frame(now, &mut out, |_| false);
+        }
+        assert_eq!(engine.rx_tracks[&42].active_floor_ms, 80);
     }
 
     #[test]
