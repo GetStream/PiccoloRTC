@@ -134,12 +134,20 @@ func TestConnMultiplexesAllFlowsAndRateLimitsStats(t *testing.T) {
 
 	// Flow 2: QST1 burst allows 4, drops 5th within 1s, ignores stale seq,
 	// allows Final to bypass the empty bucket at most once per connection.
+	// QUIC datagrams may reorder on loopback, so wait for the burst of 4
+	// before sending Final reports to prevent Final from advancing lastSeq ahead
+	// of an in-flight non-final report.
 	for seq := uint64(1); seq <= 5; seq++ {
 		require.NoError(t, cliConn.SendStats(StatsReport{Seq: seq}))
 	}
 	stale, err := AppendStatsReport(nil, StatsReport{Seq: 1})
 	require.NoError(t, err)
 	require.NoError(t, cliQC.SendDatagram(AppendFlowDatagram(nil, FlowStats, stale)))
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.stats) == 4
+	}, 2*time.Second, 10*time.Millisecond)
 	require.NoError(t, cliConn.SendStats(StatsReport{Seq: 6, Final: true}))
 	require.NoError(t, cliConn.SendStats(StatsReport{Seq: 7, Final: true}))
 
@@ -156,11 +164,16 @@ func TestConnMultiplexesAllFlowsAndRateLimitsStats(t *testing.T) {
 		return len(sink.stats) == 5
 	}, 2*time.Second, 10*time.Millisecond)
 	sink.mu.Lock()
-	seqs := make([]uint64, len(sink.stats))
-	for i, s := range sink.stats {
-		seqs[i] = s.Report.Seq
+	seen := make(map[uint64]bool, 4)
+	for i := 0; i < 4; i++ {
+		seq := sink.stats[i].Report.Seq
+		require.GreaterOrEqual(t, seq, uint64(1))
+		require.LessOrEqual(t, seq, uint64(5))
+		require.False(t, seen[seq], "duplicate stats seq %d", seq)
+		seen[seq] = true
+		require.False(t, sink.stats[i].Report.Final)
 	}
-	require.Equal(t, []uint64{1, 2, 3, 4, 6}, seqs)
+	require.Equal(t, uint64(6), sink.stats[4].Report.Seq)
 	require.True(t, sink.stats[4].Report.Final)
 	require.Equal(t, uint32(7), sink.stats[4].AttachmentGen)
 	sink.mu.Unlock()
