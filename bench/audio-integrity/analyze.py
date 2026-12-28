@@ -250,7 +250,7 @@ def analyze_suite(
             # so adaptive jitter/TSM adjustments mid-utterance stay aligned to the reference.
             win_samples = int(0.75 * SR)
             min_tail = int(0.35 * SR)
-            gap_pad = int(0.01 * SR)
+            gap_pad = int(0.02 * SR)
             span_pad = int(0.15 * SR)
             cur_lag = global_lag
             ref_parts: list[np.ndarray] = []
@@ -269,22 +269,20 @@ def analyze_suite(
                 prev_deg_end: int | None = None
                 prev_lag = cur_lag
                 for s_start, s_end in sub_spans:
-                    # Trim to the recorded overlap before best_ncc_lag so spans running past EOF
-                    # still align cleanly instead of skipping correlation.
                     est = s_start + cur_lag
                     if est < 0:
                         s_start += -est
                         est = 0
-                    max_len = x.size - est
-                    if s_end - s_start > max_len:
-                        s_end = s_start + max_len
                     if s_end - s_start < int(0.25 * SR):
                         continue
                     r_seg = ref_src[s_start:s_end]
+                    # Reserve span_pad of forward/backward slack near EOF so a forward lag
+                    # step in the final sub-window can still correlate cleanly.
+                    ncc_len = min(r_seg.size, max(0, x.size - est - span_pad))
                     w_lo = max(0, est - span_pad)
-                    w_hi = min(x.size, est + r_seg.size + span_pad)
-                    if w_hi - w_lo >= r_seg.size:
-                        off, ncc = best_ncc_lag(r_seg, x[w_lo:w_hi])
+                    w_hi = min(x.size, est + ncc_len + span_pad)
+                    if ncc_len >= int(0.25 * SR) and w_hi - w_lo >= ncc_len:
+                        off, ncc = best_ncc_lag(r_seg[:ncc_len], x[w_lo:w_hi])
                         if ncc >= 0.25:
                             d_start = w_lo + off
                             cur_lag = d_start - s_start
@@ -299,17 +297,17 @@ def analyze_suite(
                     avail = min(r_seg.size, x.size - d_start)
                     if avail < int(0.25 * SR):
                         continue
-                    # Bridge any forward gap when cur_lag increases mid-sentence so clicks
-                    # right at a lag step are never skipped.
+                    # Bridge any forward gap when cur_lag increases mid-sentence, capping at
+                    # d_start so no sample at/after d_start is paired with stale prev_lag.
                     if prev_deg_end is not None and d_start > prev_deg_end:
                         g_lo = max(0, prev_deg_end - gap_pad)
-                        g_hi = min(x.size, d_start + gap_pad)
+                        g_hi = min(x.size, d_start)
                         r_lo = g_lo - prev_lag
                         if r_lo < 0:
                             g_lo += -r_lo
                             r_lo = 0
                         g_len = min(g_hi - g_lo, ref_src.size - r_lo)
-                        if g_len >= int(0.025 * SR):
+                        if g_len >= int(0.02 * SR):
                             ref_parts.append(ref_src[r_lo : r_lo + g_len])
                             deg_parts.append(x[g_lo : g_lo + g_len])
                             deg_starts.append(g_lo)

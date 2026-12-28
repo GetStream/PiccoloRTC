@@ -15,7 +15,13 @@ if _BENCH_ROOT not in sys.path:
     sys.path.insert(0, _BENCH_ROOT)
 
 from analyze import SR, _measure_handover, analyze_suite, evaluate_gates
-from audio_dsp import compute_aec_metrics, compute_double_talk_metrics, detect_clicks_lpc, envelope_xcorr_10ms
+from audio_dsp import (
+    compute_aec_metrics,
+    compute_double_talk_metrics,
+    detect_clicks_lpc,
+    detect_sentence_spans,
+    envelope_xcorr_10ms,
+)
 
 
 def write_wav(path: Path, samples: np.ndarray) -> None:
@@ -179,22 +185,43 @@ class AnalyzeTest(unittest.TestCase):
             d = Path(td)
             n = 6 * SR
             t = np.arange(n + SR // 2, dtype=np.float64) / SR
-            # 200 Hz carrier (240 samples/cycle) with a smooth envelope trough at t=2.0 s,
-            # extending past recorded WAV EOF.
-            speech = 0.22 * (0.5 - 0.5 * np.cos(2.0 * np.pi * 0.5 * t)) * np.sin(2.0 * np.pi * 200.0 * t)
+            # Single continuous active utterance (floor >= 0.04 > 0.01 active threshold)
+            # running past recorded WAV EOF, with broadband harmonic content and crisp
+            # reference pulses in both halves so rigid global-lag alignment fails.
+            env = 0.05 + 0.17 * (0.5 - 0.5 * np.cos(2.0 * np.pi * 0.5 * t))
+            speech = env * (
+                0.70 * np.sin(2.0 * np.pi * 220.0 * t)
+                + 0.20 * np.sin(2.0 * np.pi * 440.0 * t)
+                + 0.10 * np.sin(2.0 * np.pi * 660.0 * t)
+            )
+            # Add sharp reference transients near envelope peaks in both halves.
+            for pulse_s in (0.8, 1.0, 3.0, 3.2, 5.2):
+                idx = int(pulse_s * SR)
+                speech[idx] += 0.18
+                speech[idx + 1] -= 0.10
+            spans = detect_sentence_spans(speech, 0, speech.size, SR)
+            self.assertEqual(len(spans), 1)
+            self.assertGreater(spans[0][1], n)
             write_wav(d / "clean.wav", speech)
 
-            # First 2 s at 60 ms lag, remainder shifted smoothly by +20 ms (4 exact cycles).
+            # Shift mid-utterance at t=2.0 s by a non-cycle-aligned +18.2 ms (873 samples)
+            # using a WSOLA overlap-add crossfade: starts at speech[split_ref] and exits at
+            # speech[split_ref - shift + fade], matching both half1 and half2 continuously.
             base_lag = int(0.06 * SR)
-            shift = int(0.02 * SR)
+            shift = 873
             split_ref = 2 * SR
+            fade = 480
             wss = np.zeros(n, dtype=np.float64)
             wss[base_lag : base_lag + split_ref] = speech[:split_ref]
             p2_start = base_lag + split_ref
             take = n - (p2_start + shift)
             wss[p2_start + shift : p2_start + shift + take] = speech[split_ref : split_ref + take]
-            # Verify the synthetic shift itself introduces zero unreferenced clicks.
-            self.assertEqual(detect_clicks_lpc(wss, sr=SR)["lpc_clicks"], 0)
+            ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade))
+            wss[p2_start : p2_start + fade] = (
+                (1.0 - ramp) * speech[split_ref : split_ref + fade]
+                + ramp * speech[split_ref - shift : split_ref - shift + fade]
+            )
+            wss[p2_start + fade : p2_start + shift] = speech[split_ref - shift + fade : split_ref]
             write_wav(d / "transport_wss.wav", wss)
 
             summary = {
@@ -216,11 +243,11 @@ class AnalyzeTest(unittest.TestCase):
             self.assertEqual(rep_ok["files"]["transport_wss"]["lpc_clicks"], 0)
             self.assertTrue(gates_ok["transport_wss:clean_waveform"])
 
-            # A real 120-sample rewind glitch (half-cycle phase flip at 200 Hz) at the
-            # wave crest in the shifted second half must still fail.
+            # A real 109-sample rewind glitch (half-cycle phase flip at 220 Hz) in the
+            # shifted second half must still fail.
             wss_bad = wss.copy()
-            glitch_at = 5 * SR + 60
-            wss_bad[glitch_at : glitch_at + 120] = wss[glitch_at - 120 : glitch_at]
+            glitch_at = 5 * SR + 55
+            wss_bad[glitch_at : glitch_at + 109] = wss[glitch_at - 109 : glitch_at]
             write_wav(d / "transport_wss.wav", wss_bad)
             rep_bad = analyze_suite(d, d / "summary.json", d / "clean.wav")
             gates_bad = {g["name"]: g["passed"] for g in evaluate_gates(rep_bad)}
