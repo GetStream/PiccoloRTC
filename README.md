@@ -1,6 +1,8 @@
 # PiccoloRTC
 
-Voice SDKs for iOS, Android, Web, built on QUIC.
+<img width="1200" height="400" alt="image" src="https://github.com/user-attachments/assets/c518315d-5ac3-4b05-975a-7bdaf2bf7827" />
+
+**Voice SDKs for iOS, Android, Web, built on QUIC.**
 
 SFU voice calls don't need ICE, STUN, TURN, or SDP. PiccoloRTC strips voice down to Opus over one QUIC connection, with automatic TLS/TCP and WebSocket fallback when UDP is blocked.
 
@@ -8,12 +10,9 @@ Run `./examples/showcase/start.sh` to try the local demo with a 3-node SFU, Web 
 
 ## Why PiccoloRTC
 
-- **Tiny footprint:** ~311 KiB signaling and media core (~141 KiB gzipped) and ~345 KiB Opus on iOS (~188 KiB gzipped); ~65 KiB gzipped TypeScript with zero runtime dependencies.
-- **One connection:** Uses QUIC datagrams on iOS 16+, Android, Go, and Rust, falling back to TLS/TCP and WebSocket on iOS 15, browsers, and locked-down networks. Strict TLS 1.3, no 0-RTT.
-- **Hitless SFU moves:** Make-before-break migrations with a 200 ms overlap and packet deduplication. Cross-host moves are blocked by default.
-- **Voice-ready audio:** 48 kHz mono Opus with DTX (off by default in browsers), RED and RTX loss recovery on QUIC, adaptive bitrate coupled to RED depth, jitter buffering that holds delayed speech through short TCP stalls, built-in echo cancellation, local per-peer mute, and a hook for external noise cancellation like RNNoise or Krisp.
-
-See [docs/design/signal-v2.md](docs/design/signal-v2.md) for wire framing, state machine rules, telemetry, and exact binary metrics.
+- **Tiny footprint:** entire SDK fits in ~300 KiB on iOS with zero runtime dependencies.
+- **One connection:** Uses QUIC datagrams on iOS 16+, Android. Falling back to TLS/TCP and WebSocket on iOS 15 and locked-down networks. Post quantum TLS 1.3 with X25519MLKEM768.
+- **Voice-ready audio:** 48 kHz mono Opus with DTX, RED and RTX loss recovery on QUIC, adaptive bitrate coupled to RED depth, jitter buffering that holds delayed speech through short TCP stalls, built-in echo cancellation, local per-peer mute, and a hook for external noise cancellation like RNNoise or Krisp.
 
 ## Quick Start
 
@@ -38,9 +37,6 @@ let call = try PiccoloCall(config: .init(
 ))
 
 try await call.join()
-await call.audio.setMuted(false)
-try await call.send("chat.message", json: ["text": "hi"])
-await call.leave()
 ```
 
 Enable `UIBackgroundModes: audio` for background calls. For custom audio pipelines, use `PiccoloClient` directly.
@@ -69,9 +65,6 @@ val call = PiccoloCall(
 )
 
 call.join()
-call.audio.setMuted(false)
-call.send("chat.message", mapOf("text" to "hi"))
-call.close()
 ```
 
 Request `RECORD_AUDIO` at runtime and run a `microphone|mediaPlayback` foreground service during active calls.
