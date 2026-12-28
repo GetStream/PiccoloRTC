@@ -777,24 +777,7 @@ impl Host {
 
     /// Pull 48 kHz mono float playout PCM. Fills `out` (zeroing any unfilled tail).
     pub fn pull_render(&self, out: &mut [f32]) -> usize {
-        let (n, low) = match self.render.lock() {
-            Ok(mut c) => {
-                let n = out.len().min(c.slots());
-                if let Ok(r) = c.read_chunk(n) {
-                    let (a, b) = r.as_slices();
-                    out[..a.len()].copy_from_slice(a);
-                    out[a.len()..n].copy_from_slice(b);
-                    r.commit_all();
-                }
-                (n, c.slots() <= RENDER_AHEAD)
-            }
-            Err(_) => (0, false),
-        };
-        if low {
-            self.render_notify.notify_one();
-        }
-        out[n..].fill(0.0);
-        n
+        pull_render_from_ring(&self.render, &self.render_notify, out)
     }
 
     /// Send one raw RTP packet on Flow 0 (QUIC datagram or TCP/WSS tunnel).
@@ -961,6 +944,31 @@ fn drain_capture(
     if sent_this_tick > 0 {
         *last_capture_ms = Some(t);
     }
+}
+
+fn pull_render_from_ring(
+    render: &Mutex<rtrb::Consumer<f32>>,
+    render_notify: &Notify,
+    out: &mut [f32],
+) -> usize {
+    let (n, low) = match render.lock() {
+        Ok(mut c) => {
+            let n = out.len().min(c.slots());
+            if let Ok(r) = c.read_chunk(n) {
+                let (a, b) = r.as_slices();
+                out[..a.len()].copy_from_slice(a);
+                out[a.len()..n].copy_from_slice(b);
+                r.commit_all();
+            }
+            (n, c.slots() <= RENDER_AHEAD)
+        }
+        Err(_) => (0, false),
+    };
+    if low {
+        render_notify.notify_one();
+    }
+    out[n..].fill(0.0);
+    n
 }
 
 fn refill_render(audio: &mut AudioPipeline, render: &mut rtrb::Producer<f32>, t: u64) {

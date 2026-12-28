@@ -2131,7 +2131,7 @@ mod tests {
         tunnel.close();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tunnel_media_queue_prioritizes_control_and_drops_stale_rtp() {
         struct HangingReader;
         impl ReliableReader for HangingReader {
@@ -2146,6 +2146,7 @@ mod tests {
             gate: Arc<tokio::sync::Notify>,
             started: Arc<tokio::sync::Notify>,
             written: Arc<Mutex<Vec<Vec<u8>>>>,
+            written_notify: Arc<tokio::sync::Notify>,
         }
         impl ReliableWriter for GateWriter {
             fn write_frame<'a>(
@@ -2156,12 +2157,14 @@ mod tests {
                 let gate = Arc::clone(&self.gate);
                 let started = Arc::clone(&self.started);
                 let written = Arc::clone(&self.written);
+                let written_notify = Arc::clone(&self.written_notify);
                 Box::pin(async move {
                     if data[0] == 0x10 {
                         started.notify_one();
                         gate.notified().await;
                     }
                     written.lock().unwrap().push(data);
+                    written_notify.notify_waiters();
                     Ok(())
                 })
             }
@@ -2175,6 +2178,7 @@ mod tests {
             let gate = Arc::new(tokio::sync::Notify::new());
             let started = Arc::new(tokio::sync::Notify::new());
             let written = Arc::new(Mutex::new(Vec::new()));
+            let written_notify = Arc::new(tokio::sync::Notify::new());
             let (mut link, tunnel) = TunnelMediaConn::wrap(ReliableLink {
                 transport: "tcp",
                 reader: Box::new(HangingReader),
@@ -2182,6 +2186,7 @@ mod tests {
                     gate: Arc::clone(&gate),
                     started: Arc::clone(&started),
                     written: Arc::clone(&written),
+                    written_notify: Arc::clone(&written_notify),
                 }),
             });
             let sig_task = tokio::spawn(async move {
@@ -2200,29 +2205,26 @@ mod tests {
             gate.notify_one();
             sig_task.await.unwrap();
 
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            loop {
-                let done = {
-                    let snap = written.lock().unwrap();
-                    if snap.len() >= 7 {
-                        assert_eq!(snap[0][0], 0x10);
-                        assert_eq!(snap[1][0], FLOW_RTCP as u8);
-                        assert_eq!(snap[2][0], FLOW_STATS as u8);
-                        assert_eq!(snap[3][0], FLOW_RTP as u8);
-                        true
-                    } else {
-                        false
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let notified = written_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    {
+                        let snap = written.lock().unwrap();
+                        if snap.len() >= 7 {
+                            assert_eq!(snap[0][0], 0x10);
+                            assert_eq!(snap[1][0], FLOW_RTCP as u8);
+                            assert_eq!(snap[2][0], FLOW_STATS as u8);
+                            assert_eq!(snap[3][0], FLOW_RTP as u8);
+                            break;
+                        }
                     }
-                };
-                if done {
-                    break;
+                    notified.await;
                 }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "frames did not drain"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .expect("frames did not drain");
             tunnel.close();
         }
 
@@ -2230,6 +2232,7 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         let started = Arc::new(tokio::sync::Notify::new());
         let written = Arc::new(Mutex::new(Vec::new()));
+        let written_notify = Arc::new(tokio::sync::Notify::new());
         let (mut link, tunnel) = TunnelMediaConn::wrap(ReliableLink {
             transport: "tcp",
             reader: Box::new(HangingReader),
@@ -2237,6 +2240,7 @@ mod tests {
                 gate: Arc::clone(&gate),
                 started: Arc::clone(&started),
                 written: Arc::clone(&written),
+                written_notify: Arc::clone(&written_notify),
             }),
         });
         let sig_task = tokio::spawn(async move {
@@ -2254,37 +2258,34 @@ mod tests {
             .send_stats(1, false, &[], AudioHealthStats::default())
             .is_ok());
 
-        tokio::time::sleep(TUNNEL_MAX_RTP_AGE + Duration::from_millis(30)).await;
+        tokio::time::advance(TUNNEL_MAX_RTP_AGE + Duration::from_millis(30)).await;
         gate.notify_one();
         sig_task.await.unwrap();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        loop {
-            let done = {
-                let snap = written.lock().unwrap();
-                let got_rtcp = snap.iter().any(|f| f[0] == FLOW_RTCP as u8);
-                let got_stats = snap.iter().any(|f| f[0] == FLOW_STATS as u8);
-                if got_rtcp && got_stats {
-                    let rtp_count = snap.iter().filter(|f| f[0] == FLOW_RTP as u8).count();
-                    assert_eq!(rtp_count, 0, "stale RTP frames must be dropped");
-                    true
-                } else {
-                    false
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let notified = written_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let snap = written.lock().unwrap();
+                    let got_rtcp = snap.iter().any(|f| f[0] == FLOW_RTCP as u8);
+                    let got_stats = snap.iter().any(|f| f[0] == FLOW_STATS as u8);
+                    if got_rtcp && got_stats {
+                        let rtp_count = snap.iter().filter(|f| f[0] == FLOW_RTP as u8).count();
+                        assert_eq!(rtp_count, 0, "stale RTP frames must be dropped");
+                        break;
+                    }
                 }
-            };
-            if done {
-                break;
+                notified.await;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "control frames were evicted or delayed"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        })
+        .await
+        .expect("control frames were evicted or delayed");
         tunnel.close();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn tunnel_ephemeral_flood_never_evicts_or_preempts_rtcp_stats_or_rtp() {
         struct HangingReader;
         impl ReliableReader for HangingReader {
@@ -2299,6 +2300,7 @@ mod tests {
             gate: Arc<tokio::sync::Notify>,
             started: Arc<tokio::sync::Notify>,
             written: Arc<Mutex<Vec<Vec<u8>>>>,
+            written_notify: Arc<tokio::sync::Notify>,
         }
         impl ReliableWriter for GateWriter {
             fn write_frame<'a>(
@@ -2309,12 +2311,14 @@ mod tests {
                 let gate = Arc::clone(&self.gate);
                 let started = Arc::clone(&self.started);
                 let written = Arc::clone(&self.written);
+                let written_notify = Arc::clone(&self.written_notify);
                 Box::pin(async move {
                     if data[0] == 0x10 {
                         started.notify_one();
                         gate.notified().await;
                     }
                     written.lock().unwrap().push(data);
+                    written_notify.notify_waiters();
                     Ok(())
                 })
             }
@@ -2326,6 +2330,7 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         let started = Arc::new(tokio::sync::Notify::new());
         let written = Arc::new(Mutex::new(Vec::new()));
+        let written_notify = Arc::new(tokio::sync::Notify::new());
         let (mut link, tunnel) = TunnelMediaConn::wrap(ReliableLink {
             transport: "tcp",
             reader: Box::new(HangingReader),
@@ -2333,6 +2338,7 @@ mod tests {
                 gate: Arc::clone(&gate),
                 started: Arc::clone(&started),
                 written: Arc::clone(&written),
+                written_notify: Arc::clone(&written_notify),
             }),
         });
         let sig_task = tokio::spawn(async move {
@@ -2360,30 +2366,27 @@ mod tests {
         gate.notify_one();
         sig_task.await.unwrap();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-        loop {
-            let done = {
-                let snap = written.lock().unwrap();
-                if snap.len() >= 5 {
-                    assert_eq!(snap[0][0], 0x10);
-                    assert_eq!(snap[1][0], FLOW_RTCP as u8);
-                    assert_eq!(snap[2][0], FLOW_STATS as u8);
-                    assert_eq!(snap[3][0], FLOW_RTP as u8);
-                    assert_eq!(snap[4][0], FLOW_EPHEMERAL as u8);
-                    true
-                } else {
-                    false
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let notified = written_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let snap = written.lock().unwrap();
+                    if snap.len() >= 5 {
+                        assert_eq!(snap[0][0], 0x10);
+                        assert_eq!(snap[1][0], FLOW_RTCP as u8);
+                        assert_eq!(snap[2][0], FLOW_STATS as u8);
+                        assert_eq!(snap[3][0], FLOW_RTP as u8);
+                        assert_eq!(snap[4][0], FLOW_EPHEMERAL as u8);
+                        break;
+                    }
                 }
-            };
-            if done {
-                break;
+                notified.await;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "frames did not drain in priority order"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await
+        .expect("frames did not drain in priority order");
         tunnel.close();
     }
 }

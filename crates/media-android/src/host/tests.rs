@@ -4973,28 +4973,36 @@ fn pull_render_10ms_cadence_refills_without_short_reads() {
         Arc::new(AtomicU64::new(0)),
     );
     let notify = Arc::new(Notify::new());
-    let render = Arc::new(Mutex::new(cons));
+    let render = Mutex::new(cons);
     refill_render(&mut audio, &mut prod, 0);
     assert_eq!(RING - prod.slots(), FRAME_SAMPLES);
 
     let mut out = [0.0f32; FRAME_SAMPLES / 2];
     let mut wake_count = 0usize;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     for i in 0..10u64 {
-        let (n, low) = {
-            let mut c = render.lock().unwrap();
-            let n = out.len().min(c.slots());
-            if let Ok(r) = c.read_chunk(n) {
-                let (a, b) = r.as_slices();
-                out[..a.len()].copy_from_slice(a);
-                out[a.len()..n].copy_from_slice(b);
-                r.commit_all();
-            }
-            (n, c.slots() <= RENDER_AHEAD)
-        };
+        let n = pull_render_from_ring(&render, &notify, &mut out);
         assert_eq!(n, out.len(), "short read at 10 ms callback {i}");
-        if low {
+        let woke = {
+            let fut = std::pin::pin!(notify.notified());
+            std::future::Future::poll(fut, &mut cx).is_ready()
+        };
+        if i == 0 {
+            assert!(
+                woke,
+                "pull_render must notify when ring drops to RENDER_AHEAD ({RENDER_AHEAD})"
+            );
+            refill_render(&mut audio, &mut prod, 10);
+            assert_eq!(
+                RING - prod.slots(),
+                FRAME_SAMPLES + RENDER_AHEAD,
+                "refill_render must top up when buffered == RENDER_AHEAD"
+            );
             wake_count += 1;
-            notify.notify_one();
+            continue;
+        }
+        if woke {
+            wake_count += 1;
             refill_render(&mut audio, &mut prod, (i + 1) * 10);
         }
     }
