@@ -68,6 +68,7 @@ pub struct BitrateController {
     base_bitrate_bps: u32,
     max_wire_bps: u32,
     wire_budget_bps: u32,
+    smoothed_rtt_ms: u32,
     min_rtt_ms: Option<u32>,
     min_rtt_at_ms: u64,
     last_q_delay_ms: u32,
@@ -96,6 +97,7 @@ impl BitrateController {
             base_bitrate_bps: base,
             max_wire_bps: max_wire,
             wire_budget_bps: max_wire,
+            smoothed_rtt_ms: 0,
             min_rtt_ms: None,
             min_rtt_at_ms: 0,
             last_q_delay_ms: 0,
@@ -135,11 +137,23 @@ impl BitrateController {
         self.last_q_delay_ms = 0;
     }
 
-    /// Observe a smoothed RTT sample (ms) at monotonic time `now_ms`.
+    /// Observe an RTT sample (ms) at monotonic time `now_ms`.
     pub fn on_rtt(&mut self, rtt_ms: u32, now_ms: u64) {
-        if rtt_ms == 0 {
-            return;
+        self.observe_rtt(rtt_ms, 0, now_ms);
+    }
+
+    fn observe_rtt(&mut self, sample_ms: u32, fraction_lost: u8, now_ms: u64) -> bool {
+        if sample_ms == 0 {
+            return false;
         }
+        // Filter both the sample and its baseline. An early packet can
+        // otherwise make normal RTT variation look like a standing queue.
+        let rtt_ms = if self.min_rtt_ms.is_some() {
+            ((2 * self.smoothed_rtt_ms as u64 + sample_ms as u64 + 1) / 3) as u32
+        } else {
+            sample_ms
+        };
+        self.smoothed_rtt_ms = rtt_ms;
         let min_rtt = match self.min_rtt_ms {
             None => {
                 self.min_rtt_at_ms = now_ms;
@@ -154,39 +168,52 @@ impl BitrateController {
             Some(prev) => prev,
         };
         self.min_rtt_ms = Some(min_rtt);
-        self.last_q_delay_ms = rtt_ms.saturating_sub(min_rtt);
+        // A single delayed SR or RR is common on a jittery link. Require
+        // sustained queuing and apply at most one cut per feedback interval.
+        self.last_q_delay_ms = rtt_ms.min(sample_ms).saturating_sub(min_rtt);
         if self.last_q_delay_ms >= QUEUE_HIGH_MS
             && (self.last_backoff_ms == 0
                 || now_ms.saturating_sub(self.last_backoff_ms) >= BACKOFF_COOLDOWN_MS)
         {
-            self.wire_budget_bps = (self.wire_budget_bps.saturating_mul(3) / 4).max(MIN_WIRE_BPS);
+            // A deep or persistent queue must cut the primary rate even
+            // when the sender is not using its RED headroom.
+            let budget =
+                if self.last_q_delay_ms >= 2 * QUEUE_HIGH_MS || now_ms < self.congested_until_ms {
+                    self.wire_budget_bps
+                        .min(self.base_bitrate_bps + OVERHEAD_BPS)
+                } else {
+                    self.wire_budget_bps
+                };
+            let budget = if fraction_lost >= 13 {
+                budget * 2 / 3
+            } else {
+                budget * 3 / 4
+            };
+            self.wire_budget_bps = budget.max(MIN_WIRE_BPS);
             self.last_backoff_ms = now_ms;
             self.congested_until_ms = self
                 .congested_until_ms
                 .max(now_ms.saturating_add(CONGESTION_HOLD_MS));
+            return true;
         }
+        false
     }
 
     /// Incorporate RTCP Receiver Report `fraction_lost` (0..=255) and optional RTT (ms).
     pub fn on_feedback(&mut self, fraction_lost: u8, rtt_ms: Option<u32>, now_ms: u64) {
-        if let Some(rtt) = rtt_ms {
-            if rtt > 0 {
-                self.on_rtt(rtt, now_ms);
-            }
-        }
-        if self.last_q_delay_ms >= 40 && fraction_lost >= 13 {
-            let scaled = if fraction_lost >= 38 {
-                self.wire_budget_bps.saturating_mul(2) / 3
-            } else {
-                self.wire_budget_bps.saturating_mul(3) / 4
-            };
-            self.wire_budget_bps = scaled.max(MIN_WIRE_BPS);
-            self.last_backoff_ms = now_ms;
-            self.congested_until_ms = self.congested_until_ms.max(now_ms.saturating_add(4_000));
-        } else if fraction_lost >= 64 {
+        let backed_off = rtt_ms
+            .filter(|&r| r > 0)
+            .is_some_and(|rtt| self.observe_rtt(rtt, fraction_lost, now_ms));
+        if !backed_off
+            && fraction_lost >= 64
+            && (self.last_backoff_ms == 0
+                || now_ms.saturating_sub(self.last_backoff_ms) >= BACKOFF_COOLDOWN_MS)
+        {
             self.wire_budget_bps = (self.wire_budget_bps.saturating_mul(7) / 8).max(MIN_WIRE_BPS);
+            self.last_backoff_ms = now_ms;
             self.congested_until_ms = self.congested_until_ms.max(now_ms.saturating_add(2_500));
-        } else if fraction_lost <= 5
+        }
+        if fraction_lost <= 5
             && self.last_q_delay_ms < QUEUE_LOW_MS
             && now_ms >= self.congested_until_ms
             && (self.last_probe_ms == 0
@@ -285,6 +312,24 @@ mod tests {
     }
 
     #[test]
+    fn isolated_rtt_spikes_do_not_strip_burst_protection() {
+        let mut c = BitrateController::default();
+        for i in 1..=12 {
+            let rtt = if i % 2 == 0 { 90 } else { 35 };
+            c.on_feedback(38, Some(rtt), i * 500);
+        }
+        assert_eq!(
+            c.evaluate(3, 6_000),
+            RateDecision {
+                opus_bitrate_bps: 16_000,
+                red_depth: 3
+            }
+        );
+        c.on_feedback(0, Some(400), 6_500);
+        assert!(c.evaluate(0, 6_500).opus_bitrate_bps < DEFAULT_OPUS_BPS);
+    }
+
+    #[test]
     fn bottleneck_caps_red_and_reduces_opus_bitrate() {
         let mut c = BitrateController::new(32_000);
         c.on_feedback(0, Some(40), 1_000);
@@ -325,6 +370,11 @@ mod tests {
     fn path_change_prevents_false_congestion_on_rtt_shift() {
         let mut c = BitrateController::new(32_000);
         c.on_feedback(0, Some(20), 1_000);
+        let mut unchanged = c;
+        for i in 2..=5 {
+            unchanged.on_feedback(0, Some(100), i * 1_000);
+        }
+        assert!(unchanged.evaluate(0, 5_000).opus_bitrate_bps < 32_000);
         c.on_path_changed();
         // Cellular baseline RTT is 70 ms higher than Wi-Fi, with no congestion.
         c.on_feedback(0, Some(90), 2_000);
@@ -340,5 +390,14 @@ mod tests {
         assert!(c.wire_budget_bps() < 128_000);
         c.set_base_bitrate(8_000);
         assert_eq!(c.evaluate(0, 1_000).opus_bitrate_bps, MIN_OPUS_BPS);
+    }
+
+    #[test]
+    fn severe_loss_with_low_rtt_still_backs_off() {
+        let mut c = BitrateController::new(32_000);
+        c.on_feedback(0, Some(40), 1_000);
+        let start = c.wire_budget_bps();
+        c.on_feedback(80, Some(40), 1_500);
+        assert!(c.wire_budget_bps() < start);
     }
 }
