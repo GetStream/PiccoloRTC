@@ -683,6 +683,163 @@ static void test_opus_c_abi(void) {
     qa_opus_encoder_destroy(enc);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Unified QAMedia C ABI tests backed by real libopus vtable + 0xAA poison   */
+/* ------------------------------------------------------------------------- */
+
+static void *vt_enc_create(int32_t sr, int32_t ch, int32_t bps) {
+    return (void *)qa_opus_encoder_create(sr, ch, bps);
+}
+static void vt_enc_destroy(void *p) { qa_opus_encoder_destroy((QAOpusEncoder *)p); }
+static int32_t vt_enc_bitrate(void *p, int32_t v) { return qa_opus_encoder_set_bitrate((QAOpusEncoder *)p, v); }
+static int32_t vt_enc_dtx(void *p, int32_t v) { return qa_opus_encoder_set_dtx((QAOpusEncoder *)p, v); }
+static int32_t vt_enc_loss(void *p, int32_t v) { return qa_opus_encoder_set_packet_loss_perc((QAOpusEncoder *)p, v); }
+static int32_t vt_enc_float(void *p, const float *pcm, int32_t n, uint8_t *out, int32_t cap) {
+    return qa_opus_encode_float((QAOpusEncoder *)p, pcm, n, out, cap);
+}
+static void *vt_dec_create(int32_t sr, int32_t ch) { return (void *)qa_opus_decoder_create(sr, ch); }
+static void vt_dec_destroy(void *p) { qa_opus_decoder_destroy((QAOpusDecoder *)p); }
+static int32_t vt_dec_float(void *p, const uint8_t *pkt, int32_t plen, float *out, int32_t n, int32_t fec) {
+    return qa_opus_decode_float((QAOpusDecoder *)p, pkt, plen, out, n, fec);
+}
+static int32_t vt_dec_reset(void *p) { return qa_opus_decoder_reset((QAOpusDecoder *)p); }
+
+typedef struct {
+    uint8_t pkts[8][1500];
+    size_t lens[8];
+    size_t count;
+} EmitCapture;
+
+static bool capture_emit(void *ctx, const uint8_t *data, size_t len) {
+    EmitCapture *cap = (EmitCapture *)ctx;
+    CHECK(len > 0 && len <= 1500);
+    if (cap->count < 8) {
+        memcpy(cap->pkts[cap->count], data, len);
+        cap->lens[cap->count] = len;
+        cap->count++;
+    }
+    return true;
+}
+
+static void test_media_c_abi(void) {
+    qa_signal_media_free(NULL);
+    CHECK(qa_signal_media_new(NULL, 32000) == NULL);
+
+    QAMediaCodecVTable vt = {
+        .struct_size = (uint32_t)sizeof(QAMediaCodecVTable),
+        .encoder_create = vt_enc_create,
+        .encoder_destroy = vt_enc_destroy,
+        .encoder_set_bitrate = vt_enc_bitrate,
+        .encoder_set_dtx = vt_enc_dtx,
+        .encoder_set_packet_loss_perc = vt_enc_loss,
+        .encode_float = vt_enc_float,
+        .decoder_create = vt_dec_create,
+        .decoder_destroy = vt_dec_destroy,
+        .decode_float = vt_dec_float,
+        .decoder_reset = vt_dec_reset,
+    };
+    QAMediaCodecVTable bad_vt = vt;
+    bad_vt.struct_size = 4;
+    CHECK(qa_signal_media_new(&bad_vt, 32000) == NULL);
+
+    QAMedia *m = qa_signal_media_new(&vt, 32000);
+    CHECK(m != NULL);
+    CHECK(!qa_signal_media_configure_tx(m, NULL));
+
+    QAMediaTxConfig tx = {
+        .struct_size = (uint32_t)sizeof(QAMediaTxConfig),
+        .ssrc = 0x1001u,
+        .rtx_ssrc = 0x1002u,
+        .payload_type = 111,
+        .rtx_pt = 112,
+        .red_pt = 63,
+        .red = true,
+        .rtx = true,
+        .publish = true,
+        .dtx = false,
+        .preserve_clock = false,
+        .bitrate_bps = 32000,
+        .initial_seq = 1,
+        .initial_rtx_seq = 10,
+        .initial_ts = 960,
+    };
+    CHECK(qa_signal_media_configure_tx(m, &tx));
+
+    float pcm[960];
+    for (int i = 0; i < 960; i++) {
+        pcm[i] = 0.5f * (float)sin(2.0 * 3.14159265358979323846 * 440.0 * (double)i / 48000.0);
+    }
+    EmitCapture tx_cap = {0};
+    float tx_rms = qa_signal_media_encode_frame(m, pcm, 960, true, 1200, 1000, &tx_cap, capture_emit);
+    CHECK(tx_rms > 0.2f);
+    CHECK(tx_cap.count == 1);
+    CHECK((tx_cap.pkts[0][1] & 0x7fu) == 111);
+
+    /* Compound RR + Generic NACK requesting seq 1 on ssrc 0x1001 -> RTX on 0x1002 (PT 112). */
+    uint8_t nack[24] = {
+        0x80, 201, 0, 1, 0, 0, 0x99, 0x99,
+        0x81, 205, 0, 3, 0, 0, 0x99, 0x99,
+        0x00, 0x00, 0x10, 0x01,
+        0x00, 0x01, 0x00, 0x00,
+    };
+    EmitCapture rtx_cap = {0};
+    qa_signal_media_ingest_rtcp(m, nack, sizeof(nack), true, 40, 1020, &rtx_cap, capture_emit);
+    CHECK(rtx_cap.count == 1);
+    CHECK((rtx_cap.pkts[0][1] & 0x7fu) == 112);
+
+    /* Feed 3 frames from remote ssrc 0x5555 and render one 20 ms frame. */
+    QAMediaRxMeta meta = {
+        .struct_size = (uint32_t)sizeof(QAMediaRxMeta),
+        .receiver_id = 42,
+        .participant_id = 2,
+        .track_id = 1,
+        .generation = 1,
+        .current_gen = 1,
+        .is_rtx = false,
+        .is_red = false,
+        .is_quic = false,
+        .rtt_ms = 0,
+        .fallback_rtx_primary_ssrc = 0,
+        .session_key = "peer-san",
+    };
+    uint8_t rx_pkt[1500];
+    memcpy(rx_pkt, tx_cap.pkts[0], tx_cap.lens[0]);
+    rx_pkt[8] = 0x00; rx_pkt[9] = 0x00; rx_pkt[10] = 0x55; rx_pkt[11] = 0x55;
+    for (uint16_t i = 0; i < 3; i++) {
+        rx_pkt[2] = (uint8_t)(i >> 8);
+        rx_pkt[3] = (uint8_t)(i & 0xffu);
+        uint32_t ts = (uint32_t)i * 960u;
+        rx_pkt[4] = (uint8_t)(ts >> 24);
+        rx_pkt[5] = (uint8_t)(ts >> 16);
+        rx_pkt[6] = (uint8_t)(ts >> 8);
+        rx_pkt[7] = (uint8_t)(ts & 0xffu);
+        qa_signal_media_ingest_rtp(m, rx_pkt, tx_cap.lens[0], &meta, (uint64_t)i * 20u, (uint64_t)i * 20u, NULL, NULL);
+    }
+    float out_pcm[960];
+    POISON(out_pcm);
+    float rx_rms = qa_signal_media_render_frame(m, 60, out_pcm, 960);
+    CHECK(rx_rms > 0.05f);
+
+    /* Poisoned stats out-params must be completely overwritten. */
+    QAMediaTrackStats stats[4];
+    QAMediaHealthStats health;
+    POISON(stats);
+    POISON(health);
+    size_t n_stats = qa_signal_media_stats(m, stats, 4, &health);
+    CHECK(n_stats == 1);
+    CHECK(qa_signal_media_stats(m, stats, SIZE_MAX, &health) == 0);
+    CHECK(qa_signal_media_stats(m, stats, 4, (QAMediaHealthStats *)(void *)stats) == 0);
+    CHECK(stats[0].track_id == 42);
+    CHECK(stats[0].played_ms == 20);
+    CHECK(health.uplink_drops == 0);
+
+    qa_signal_media_on_path_changed(m);
+    qa_signal_media_reset_rebuffer(m);
+    qa_signal_media_drop_session(m, "peer-san");
+    qa_signal_media_clear_receivers(m);
+    qa_signal_media_free(m);
+}
+
 int main(void) {
 #ifdef __APPLE__
     @autoreleasepool {
@@ -690,11 +847,13 @@ int main(void) {
         test_signal_c_abi_and_regressions();
         test_network_signals();
         test_opus_c_abi();
+        test_media_c_abi();
     }
 #else
     test_signal_c_abi_and_regressions();
     test_network_signals();
     test_opus_c_abi();
+    test_media_c_abi();
 #endif
     printf("signal_ffi_san_test: PASS\n");
     return 0;

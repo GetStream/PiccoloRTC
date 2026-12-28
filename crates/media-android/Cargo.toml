@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 media-signal = { workspace = true }
-media-base = { workspace = true }
+media-base = { workspace = true, features = ["tsm"] }
 media-protocol = { workspace = true }
 media-rtp = { workspace = true }
 # Plain libopus (no neural models): direct path, so default features stay off.

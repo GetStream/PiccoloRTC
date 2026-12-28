@@ -2,9 +2,12 @@ import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
 import { newSeqWindow, recordSeq, type SeqWindow } from "./seq-window.ts";
 import { encodeStatsReport } from "./qst1.ts";
 import {
+  AdaptiveRed,
+  BitrateController,
   packRedMultiPacket,
   packRtxPacket,
   parseNacks,
+  parseReceiverReportLoss,
   parseRtpPacket,
   RED_PAYLOAD_TYPE,
   RTX_PAYLOAD_TYPE,
@@ -50,6 +53,10 @@ export interface PiccoloPeerConfig extends PiccoloClientConfig {
   audioClockRate?: number;
   /** Channel count for published audio (default `1`). */
   audioChannels?: number;
+  /** Initial Opus target bitrate in bps (default `32000`). */
+  audioBitrateBps?: number;
+  /** Called whenever RED coupling or congestion control adjusts the recommended Opus bitrate. */
+  onTargetBitrate?: (bps: number) => void;
 }
 
 export interface PublishAudioOptions {
@@ -106,8 +113,11 @@ export class PiccoloPeer {
   private rtxSsrc = 0;
   private rtxSeq = 0;
   private readonly rtxHistory = new RtxHistory();
-  private prev2Opus: { seq: number; ts: number; payload: Uint8Array } | undefined;
-  private prev1Opus: { seq: number; ts: number; payload: Uint8Array } | undefined;
+  private readonly adaptiveRed = new AdaptiveRed();
+  private readonly bitrateController: BitrateController;
+  private readonly onTargetBitrate: ((bps: number) => void) | undefined;
+  private appliedBitrateBps: number;
+  private readonly prevOpus: Array<{ seq: number; ts: number; payload: Uint8Array }> = [];
   private _grants: CallGrants | undefined;
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   private statsSeq = 0;
@@ -133,6 +143,11 @@ export class PiccoloPeer {
     this.clockRate = config.audioClockRate ?? DEFAULT_OPUS_CLOCK_RATE;
     this.channels = config.audioChannels ?? DEFAULT_OPUS_CHANNELS;
     this.statsIntervalMs = config.statsIntervalMs ?? 1_000;
+    this.bitrateController = new BitrateController(
+      config.audioBitrateBps ?? BitrateController.DEFAULT_OPUS_BPS,
+    );
+    this.onTargetBitrate = config.onTargetBitrate;
+    this.appliedBitrateBps = this.bitrateController.evaluate(0, 0).opusBitrateBps;
     this.packetizer = new RtpAudioPacketizer({
       ssrc: config.audioSsrc ?? randomNonZeroU32(),
       payloadType: this.defaultPayloadType,
@@ -280,9 +295,10 @@ export class PiccoloPeer {
     const pt = options?.payloadType ?? this.defaultPayloadType;
     if (ssrc !== this.packetizer.ssrc || pt !== this.packetizer.payloadType) {
       this.packetizer = new RtpAudioPacketizer({ ssrc, payloadType: pt });
+      this.adaptiveRed.reset();
+      this.bitrateController.reset();
       this.rtxHistory.clear();
-      this.prev2Opus = undefined;
-      this.prev1Opus = undefined;
+      this.prevOpus.length = 0;
     }
     const red = options?.red ?? true;
     const rtx = options?.rtx ?? true;
@@ -336,14 +352,16 @@ export class PiccoloPeer {
    */
   pauseAudioClock(): void {
     this.audioPausedAt ??= performance.now();
+    this.prevOpus.length = 0;
   }
 
   async unpublishAudio(): Promise<void> {
     this.pauseAudioClock();
     this.publishedTrack = undefined;
     this.rtxHistory.clear();
-    this.prev2Opus = undefined;
-    this.prev1Opus = undefined;
+    this.adaptiveRed.reset();
+    this.bitrateController.reset();
+    this.prevOpus.length = 0;
     await this.client.publish([]);
   }
 
@@ -351,8 +369,6 @@ export class PiccoloPeer {
     this.muted = muted;
     if (muted) {
       this.pauseAudioClock();
-      this.prev2Opus = undefined;
-      this.prev1Opus = undefined;
     }
     if (this.publishedTrack) {
       this.publishedTrack = { ...this.publishedTrack, muted };
@@ -363,31 +379,54 @@ export class PiccoloPeer {
   /** Packetize and transmit one encoded Opus frame. Returns `false` when muted or not published. */
   sendAudioFrame(opusPayload: Uint8Array, durationSamples = 960, marker = false): boolean {
     if (this.muted || !this.publishedTrack) return false;
+    let skipped = false;
     if (this.audioPausedAt !== undefined) {
       const frameMs = (durationSamples * 1000) / this.clockRate;
       const frames = Math.floor((performance.now() - this.audioPausedAt) / frameMs);
-      this.packetizer.skip(frames * durationSamples);
+      if (frames > 0) {
+        this.packetizer.skip(frames * durationSamples);
+        skipped = true;
+      }
       this.audioPausedAt = undefined;
     }
     const seq = this.packetizer.nextSequence;
     const ts = this.packetizer.nextTimestamp;
-    const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, marker);
-    this.rtxHistory.store(seq, ts, marker, opusPayload);
+    const pktMarker = marker || skipped;
+    const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, pktMarker);
+    this.rtxHistory.store(seq, ts, pktMarker, opusPayload);
 
+    const nowMs = Date.now();
+    const redEnabledQuic = this.redEnabled && this.client.usesDatagrams;
+    const requestedDepth = redEnabledQuic ? this.adaptiveRed.depth(nowMs) : 0;
+    const decision = this.bitrateController.evaluate(requestedDepth, nowMs);
+    if (Math.abs(decision.opusBitrateBps - this.appliedBitrateBps) >= 2_000) {
+      this.appliedBitrateBps = decision.opusBitrateBps;
+      this.onTargetBitrate?.(decision.opusBitrateBps);
+    }
+    const targetDepth = redEnabledQuic ? decision.redDepth : 0;
     let outPkt = primaryPkt;
-    if (this.redEnabled && this.client.usesDatagrams && this.prev1Opus) {
-      if (seq === ((this.prev1Opus.seq + 1) & 0xffff)) {
-        const prev: Array<{ ts: number; payload: Uint8Array }> = [];
-        if (this.prev2Opus && this.prev1Opus.seq === ((this.prev2Opus.seq + 1) & 0xffff)) {
-          prev.push({ ts: this.prev2Opus.ts, payload: this.prev2Opus.payload });
+    let sentRed = false;
+    if (redEnabledQuic && targetDepth > 0 && this.prevOpus.length > 0) {
+      const maxBack = Math.min(targetDepth, this.prevOpus.length, 3);
+      const prev: Array<{ ts: number; payload: Uint8Array }> = [];
+      let expectedSeq = (seq - 1) & 0xffff;
+      for (let step = 0; step < maxBack; step++) {
+        const entry = this.prevOpus[this.prevOpus.length - 1 - step]!;
+        if (entry.seq === expectedSeq) {
+          prev.push({ ts: entry.ts, payload: entry.payload });
+          expectedSeq = (expectedSeq - 1) & 0xffff;
+        } else {
+          break;
         }
-        prev.push({ ts: this.prev1Opus.ts, payload: this.prev1Opus.payload });
+      }
+      if (prev.length > 0) {
+        prev.reverse();
         const liveMax = this.client.maxDatagramSize;
         const maxBytes = liveMax > 1 ? liveMax - 1 : undefined;
         const redPkt = packRedMultiPacket({
           redPt: this.redPayloadType || RED_PAYLOAD_TYPE,
           primaryPt: this.packetizer.payloadType,
-          marker,
+          marker: pktMarker,
           seq,
           ts,
           ssrc: this.packetizer.ssrc,
@@ -397,26 +436,33 @@ export class PiccoloPeer {
         });
         if (redPkt) {
           outPkt = redPkt;
+          sentRed = true;
         }
       }
     }
     if (opusPayload.length > 0) {
-      if (this.prev1Opus && seq === ((this.prev1Opus.seq + 1) & 0xffff)) {
-        this.prev2Opus = this.prev1Opus;
-      } else {
-        this.prev2Opus = undefined;
+      const last = this.prevOpus[this.prevOpus.length - 1];
+      if (!last || last.seq !== ((seq - 1) & 0xffff)) {
+        this.prevOpus.length = 0;
       }
-      this.prev1Opus = { seq, ts, payload: opusPayload.slice() };
+      this.prevOpus.push({ seq, ts, payload: opusPayload.slice() });
+      if (this.prevOpus.length > 3) {
+        this.prevOpus.shift();
+      }
     } else {
-      this.prev2Opus = undefined;
-      this.prev1Opus = undefined;
+      this.prevOpus.length = 0;
     }
 
-    const ok = this.client.sendRTP(outPkt);
+    let ok = this.client.sendRTP(outPkt);
+    if (!ok && sentRed) {
+      outPkt = primaryPkt;
+      ok = this.client.sendRTP(primaryPkt);
+    }
     if (ok) {
       this._txPackets++;
       this._txBytes += outPkt.byteLength;
     } else {
+      // Local send refusal is not evidence of network loss: count drop without escalating RED.
       this.health.uplinkDrops++;
     }
     return ok;
@@ -514,7 +560,16 @@ export class PiccoloPeer {
     return this.client.sendUnreliableEvent(name, data);
   }
 
+  /** Recommended Opus encoder bitrate (bps) after RED coupling and congestion control. */
+  get recommendedBitrateBps(): number {
+    return this.bitrateController.evaluate(
+      this.redEnabled && this.client.usesDatagrams ? this.adaptiveRed.depth(Date.now()) : 0,
+      Date.now(),
+    ).opusBitrateBps;
+  }
+
   networkChanged(): Promise<void> {
+    this.bitrateController.onPathChanged();
     return this.client.networkChanged();
   }
 
@@ -549,8 +604,9 @@ export class PiccoloPeer {
   private resetMediaState(): void {
     this.seqDedup.clear();
     this.rtxHistory.clear();
-    this.prev2Opus = undefined;
-    this.prev1Opus = undefined;
+    this.adaptiveRed.reset();
+    this.bitrateController.reset();
+    this.prevOpus.length = 0;
     this.rxStats.clear();
     this._rxPackets = 0;
     this._rxBytes = 0;
@@ -575,8 +631,6 @@ export class PiccoloPeer {
           this.muted = opt.paused;
           if (opt.paused) {
             this.pauseAudioClock();
-            this.prev2Opus = undefined;
-            this.prev1Opus = undefined;
           }
         }
       }
@@ -585,18 +639,32 @@ export class PiccoloPeer {
       if (rm.trackId === 0 || rm.trackId === this.audioTrackId) {
         this.muted = true;
         this.pauseAudioClock();
-        this.prev2Opus = undefined;
-        this.prev1Opus = undefined;
       }
       for (const fn of this.muteListeners) fn(rm);
     }
   }
 
   private handleInboundRtcp(raw: Uint8Array): void {
-    if (!this.rtxEnabled || !this.publishedTrack || this.rtxSsrc === 0) return;
-    const nacks = parseNacks(raw);
-    if (nacks.length === 0) return;
+    if (!this.publishedTrack) return;
+    const nowMs = Date.now();
     const primarySsrc = this.packetizer.ssrc >>> 0;
+    for (const frac of parseReceiverReportLoss(raw, primarySsrc)) {
+      this.adaptiveRed.onReceiverReport(frac, nowMs);
+      this.bitrateController.onFeedback(frac, undefined, nowMs);
+    }
+    const nacks = parseNacks(raw);
+    let lostForSelf = 0;
+    let uniqueLost = 0;
+    for (const n of nacks) {
+      if ((n.mediaSsrc >>> 0) === primarySsrc) {
+        lostForSelf++;
+        if (this.rtxHistory.markNacked(n.seq)) uniqueLost++;
+      }
+    }
+    if (uniqueLost > 0) {
+      this.adaptiveRed.onNack(uniqueLost, nowMs);
+    }
+    if (!this.rtxEnabled || this.rtxSsrc === 0 || lostForSelf === 0) return;
     const rtxPt = this.rtxPayloadType || RTX_PAYLOAD_TYPE;
     for (const n of nacks) {
       if ((n.mediaSsrc >>> 0) !== primarySsrc) continue;

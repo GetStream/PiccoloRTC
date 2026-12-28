@@ -21,8 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
-	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/thesyncim/gopus"
 	"google.golang.org/protobuf/proto"
 )
@@ -58,6 +58,9 @@ type Hub struct {
 	nextSessionSeq     uint64
 	nextConnID         uint64
 	telemetrySeq       uint32
+	lastTelemetryDom   uint32
+	lastTelemetryParts []telePart
+	lastTelemetryAt    time.Time
 	pins               []uint32
 	qualityOverride    string
 	sessions           map[string]*Session
@@ -149,8 +152,10 @@ type Session struct {
 	lastStatsAt     time.Time
 	closed          bool
 
-	dedupMu     sync.Mutex
-	uplinkDedup map[uint32]*quicmedia.RTPSeqDedup
+	dedupMu      sync.Mutex
+	uplinkDedup  map[uint32]*quicmedia.RTPSeqDedup
+	rtxDedup     map[uint32]*quicmedia.RTPSeqDedup
+	nackCoalesce map[nackKey]time.Time
 
 	meterMu     sync.Mutex
 	opusDec     *gopus.Decoder
@@ -527,11 +532,15 @@ func (h *Hub) handleCustomEvent(sender *Session, ev piccolo.CustomEvent, reliabl
 }
 
 func (h *Hub) handleLeave(sess *Session, ac *activeConn) {
+	var drain *activeConn
 	h.mu.Lock()
 	if !sess.closed && sess.conn == ac {
-		h.removeSessionLocked(sess)
+		drain = h.removeSessionLocked(sess)
 	}
 	h.mu.Unlock()
+	if drain != nil && drain != ac {
+		go drain.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
+	}
 }
 
 func (h *Hub) detachConn(sess *Session, ac *activeConn) {
@@ -557,11 +566,12 @@ func (h *Hub) isCurrentConn(sess *Session, ac *activeConn) bool {
 	return !sess.closed && sess.conn == ac
 }
 
-func (h *Hub) removeSessionLocked(sess *Session) {
+func (h *Hub) removeSessionLocked(sess *Session) *activeConn {
 	if sess.drainingTimer != nil {
 		sess.drainingTimer.Stop()
 		sess.drainingTimer = nil
 	}
+	drain := sess.drainingConn
 	sess.drainingConn, sess.closed, sess.conn = nil, true, nil
 	delete(h.sessions, sess.sessionID)
 	delete(h.pendingPermissions, sess.sessionID)
@@ -580,6 +590,7 @@ func (h *Hub) removeSessionLocked(sess *Session) {
 	h.version++
 	h.broadcastDeltaLocked(h.version, nil, []uint32{sess.participantID}, pinsChanged, sess.sessionID)
 	h.reconcileOtherInboundLocked(sess.sessionID)
+	return drain
 }
 
 func (h *Hub) filterTracksLocked(sess *Session, tracks []*piccolopb.Track) (accepted []*piccolopb.Track, remoteMutes []*piccolopb.RemoteMute) {
@@ -962,8 +973,11 @@ func (h *Hub) ModerateSession(sessionID, action string) error {
 		return nil
 	case "kick":
 		conn := sess.conn
-		h.removeSessionLocked(sess)
+		drain := h.removeSessionLocked(sess)
 		h.mu.Unlock()
+		if drain != nil && drain != conn {
+			go drain.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_KICKED)
+		}
 		if conn != nil {
 			conn.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_KICKED)
 		}

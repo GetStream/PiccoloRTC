@@ -2256,7 +2256,7 @@ mod tests {
     }
 
     #[test]
-    fn r4_validation_atomic_snapshot_remove_patch_cursor_and_identities() {
+    fn validation_atomic_snapshot_remove_patch_cursor_and_identities() {
         use crate::proto::Layer;
 
         let mut store = CallStateStore::new();
@@ -2451,7 +2451,7 @@ mod tests {
     }
 
     #[test]
-    fn r4_large_10k_snapshot_validates_non_quadratically() {
+    fn large_10k_snapshot_validates_non_quadratically() {
         let mut store = CallStateStore::new();
         let parts: Vec<Participant> = (1..=10_000u32)
             .map(|id| Participant {

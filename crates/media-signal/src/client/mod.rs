@@ -23,7 +23,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::connectivity::{
-    FlapGuard, NetworkMonitor, PathChange, LINK_GRACE_MS, REDIAL_DEBOUNCE_MS,
+    jitter_backoff_ms, FlapGuard, NetworkMonitor, PathChange, LINK_GRACE_MS, REDIAL_DEBOUNCE_MS,
 };
 use crate::fsm::{valid_client_transition, ClientState};
 pub use crate::policy::AttachedInfo;
@@ -118,6 +118,9 @@ pub struct ClientConfig {
     /// Bounded overlap keeping the previous media-capable link alive during
     /// same-session Resume handover. Default `200ms`, clamped `<= 500ms`; zero disables.
     pub handover_overlap: Duration,
+    /// Optional seed for equal-jitter reconnect backoff (`[0.75 * base, base]`).
+    /// `None` uses a random per-loop seed; `Some(0)` disables jitter deterministically.
+    pub jitter_seed: Option<u64>,
 }
 
 impl ClientConfig {
@@ -143,6 +146,7 @@ impl ClientConfig {
             max_backoff: Duration::from_secs(5),
             max_retries: 0,
             handover_overlap: Duration::from_millis(200),
+            jitter_seed: None,
         }
     }
 }
@@ -2488,6 +2492,12 @@ impl Client {
         };
         let join_deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
         let mut backoff = self.inner.cfg.reconnect_backoff;
+        let mut jitter_seed = self.inner.cfg.jitter_seed.unwrap_or_else(|| {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write(self.inner.cfg.call_cid.as_bytes());
+            h.finish() | 1
+        });
         let max_retries = self.inner.cfg.max_retries;
         let mut attempt = 0usize;
         let mut net = self.inner.net_tx.subscribe();
@@ -2540,7 +2550,11 @@ impl Client {
                         self.inner.finish_close(code);
                         return Err(e);
                     }
-                    let sleep_for = backoff.min(join_deadline.saturating_duration_since(now));
+                    let jittered = Duration::from_millis(jitter_backoff_ms(
+                        backoff.as_millis() as u64,
+                        &mut jitter_seed,
+                    ));
+                    let sleep_for = jittered.min(join_deadline.saturating_duration_since(now));
                     let seen = net.borrow_and_update().changes;
                     tokio::select! {
                         _ = tokio::time::sleep(sleep_for) => {}

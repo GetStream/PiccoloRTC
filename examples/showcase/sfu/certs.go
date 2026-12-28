@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
@@ -22,19 +23,8 @@ type devCA struct {
 	serverCert tls.Certificate
 }
 
-// newDevCA issues a leaf valid for localhost and the IP hosts of listenAddrs.
-func newDevCA(listenAddrs ...string) (*devCA, error) {
-	ips := []net.IP{net.IPv4(127, 0, 0, 1)}
-	for _, addr := range listenAddrs {
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil {
-			continue
-		}
-		ip := net.ParseIP(host)
-		if ip != nil && !ip.IsUnspecified() && !slices.ContainsFunc(ips, ip.Equal) {
-			ips = append(ips, ip)
-		}
-	}
+// newDevCA issues a leaf valid for localhost plus any listen addresses (host:port) or bare IP/DNS SANs.
+func newDevCA(extraHosts ...string) (*devCA, error) {
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -57,11 +47,32 @@ func newDevCA(listenAddrs ...string) (*devCA, error) {
 	if err != nil {
 		return nil, err
 	}
+	ips := []net.IP{net.IPv4(127, 0, 0, 1)}
+	dnsNames := []string{"localhost"}
+	for _, raw := range extraHosts {
+		h := strings.TrimSpace(raw)
+		if h == "" {
+			continue
+		}
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			h = strings.TrimSpace(host)
+		}
+		if h == "" {
+			continue
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			if !ip.IsUnspecified() && !slices.ContainsFunc(ips, ip.Equal) {
+				ips = append(ips, ip)
+			}
+		} else if !slices.Contains(dnsNames, h) {
+			dnsNames = append(dnsNames, h)
+		}
+	}
 	leafTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses: ips, DNSNames: []string{"localhost"},
+		IPAddresses: ips, DNSNames: dnsNames,
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {
@@ -80,9 +91,11 @@ func (c *devCA) CADER() []byte { return slices.Clone(c.caDER) }
 func (c *devCA) QUICTLSConfig() *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: []string{piccolo.ALPN}}
 }
+
 func (c *devCA) TCPTLSConfig() *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: []string{piccolo.ALPN, "http/1.1"}}
 }
+
 func (c *devCA) ClientTLSConfig(serverName string) *tls.Config {
 	return &tls.Config{RootCAs: c.caPool, MinVersion: tls.VersionTLS13, ServerName: serverName}
 }

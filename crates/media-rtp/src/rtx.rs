@@ -24,6 +24,122 @@ pub const NACK_WINDOW_CAP: usize = 64;
 /// Maximum missing sequence numbers emitted in a single NACK call.
 pub const NACK_MAX_BATCH: usize = 16;
 
+/// Adaptive RFC 2198 RED depth controller (`0..=3` redundant prior frames).
+///
+/// Starts at `0` (plain primary Opus on clean links), escalates immediately on
+/// NACK or RTCP Receiver Report `fraction_lost`, and holds each depth tier
+/// independently so a single isolated loss never pins burst depth indefinitely.
+/// `#![no_std]`, zero allocations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdaptiveRed {
+    /// Independent expiry timestamps (`now_ms`) for tiers 1, 2, and 3.
+    tier_until_ms: [u64; Self::MAX_DEPTH as usize],
+    nacks_in_window: u8,
+    window_start_ms: u64,
+}
+
+impl AdaptiveRed {
+    pub const MAX_DEPTH: u8 = 3;
+    pub const BURST_WINDOW_MS: u64 = 1_000;
+    /// Hold window for depth 1.
+    pub const HOLD_MS: u64 = 6_000;
+    /// Shorter hold window for burst depths 2 and 3 so redundancy drops promptly after bursts.
+    pub const BURST_HOLD_MS: u64 = 4_000;
+    /// RFC 3550 `fraction_lost` threshold (`13/256 ≈ 5.1%`) that escalates directly to depth 2.
+    pub const MED_LOSS_FRAC: u8 = 13;
+    /// RFC 3550 `fraction_lost` threshold (`26/256 ≈ 10.2%`) that escalates directly to depth 3.
+    pub const HIGH_LOSS_FRAC: u8 = 26;
+
+    pub const fn new() -> Self {
+        Self {
+            tier_until_ms: [0; Self::MAX_DEPTH as usize],
+            nacks_in_window: 0,
+            window_start_ms: 0,
+        }
+    }
+
+    fn raise_to(&mut self, target: u8, now_ms: u64) {
+        let clamped = target.min(Self::MAX_DEPTH);
+        for d in 1..=clamped {
+            let hold = if d == 1 {
+                Self::HOLD_MS
+            } else {
+                Self::BURST_HOLD_MS
+            };
+            let until = now_ms.saturating_add(hold);
+            let slot = &mut self.tier_until_ms[(d - 1) as usize];
+            if until > *slot {
+                *slot = until;
+            }
+        }
+    }
+
+    fn expire(&mut self, now_ms: u64) {
+        for slot in &mut self.tier_until_ms {
+            if *slot != 0 && now_ms >= *slot {
+                *slot = 0;
+            }
+        }
+    }
+
+    pub fn on_nack(&mut self, lost_count: usize, now_ms: u64) {
+        if lost_count == 0 {
+            return;
+        }
+        self.expire(now_ms);
+        if self.nacks_in_window == 0
+            || now_ms.saturating_sub(self.window_start_ms) > Self::BURST_WINDOW_MS
+        {
+            self.window_start_ms = now_ms;
+            self.nacks_in_window = 1;
+        } else {
+            self.nacks_in_window = self.nacks_in_window.saturating_add(1);
+        }
+        let target = if lost_count >= 3 || self.nacks_in_window >= 4 {
+            Self::MAX_DEPTH
+        } else if lost_count >= 2 || self.nacks_in_window >= 2 {
+            2
+        } else {
+            1
+        };
+        self.raise_to(target, now_ms);
+    }
+
+    pub fn on_receiver_report(&mut self, fraction_lost: u8, now_ms: u64) {
+        if fraction_lost == 0 {
+            return;
+        }
+        self.expire(now_ms);
+        let target = if fraction_lost >= Self::HIGH_LOSS_FRAC {
+            Self::MAX_DEPTH
+        } else if fraction_lost >= Self::MED_LOSS_FRAC {
+            2
+        } else {
+            1
+        };
+        self.raise_to(target, now_ms);
+    }
+
+    pub fn on_uplink_drop(&mut self, now_ms: u64) {
+        self.on_nack(1, now_ms);
+    }
+
+    pub fn depth(&mut self, now_ms: u64) -> u8 {
+        self.expire(now_ms);
+        let mut d = 0u8;
+        for (i, &until) in self.tier_until_ms.iter().enumerate() {
+            if until > now_ms {
+                d = (i + 1) as u8;
+            }
+        }
+        d
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// One parsed RFC 2198 block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedBlock<'a> {
@@ -131,10 +247,10 @@ pub fn pack_red_multi_into(
     let mut start = prev.len().saturating_sub(RED_MAX_REDUNDANT_BLOCKS);
     // Drop any frame (and everything older than it) that violates RFC 2198 bounds so
     // the remaining tail stays strictly consecutive immediately before `seq`.
-    for (i, &(pts, payload)) in prev[start..].iter().enumerate() {
+    for (i, &(pts, payload)) in prev.iter().enumerate().skip(start) {
         let offset = ts.wrapping_sub(pts);
         if payload.is_empty() || payload.len() > RED_MAX_BLOCK_LEN || offset >= RED_MAX_TS_OFFSET {
-            start = start + i + 1;
+            start = i + 1;
         }
     }
     let mut chosen = &prev[start..];
@@ -273,6 +389,7 @@ pub struct RtxFrame<'a> {
 #[derive(Debug, Clone, Default)]
 struct RtxSlot {
     valid: bool,
+    nacked: bool,
     seq: u16,
     timestamp: u32,
     marker: bool,
@@ -304,11 +421,24 @@ impl RtxHistory {
     pub fn push(&mut self, seq: u16, timestamp: u32, marker: bool, payload: &[u8]) {
         let slot = &mut self.slots[(seq as usize) % RTX_HISTORY_CAP];
         slot.valid = true;
+        slot.nacked = false;
         slot.seq = seq;
         slot.timestamp = timestamp;
         slot.marker = marker;
         slot.payload.clear();
         slot.payload.extend_from_slice(payload);
+    }
+
+    /// Mark a retained sequence as NACKed, returning `true` only on the first NACK
+    /// for this sequence so repeated or multi-subscriber NACKs do not inflate RED.
+    pub fn mark_nacked(&mut self, seq: u16) -> bool {
+        let slot = &mut self.slots[(seq as usize) % RTX_HISTORY_CAP];
+        if slot.valid && slot.seq == seq && !slot.nacked {
+            slot.nacked = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Look up a previously sent primary frame by sequence number.
@@ -330,6 +460,7 @@ impl RtxHistory {
     pub fn clear(&mut self) {
         for slot in &mut self.slots {
             slot.valid = false;
+            slot.nacked = false;
             slot.payload.clear();
         }
     }
@@ -339,6 +470,7 @@ impl RtxHistory {
 struct MissingEntry {
     active: bool,
     seq: u16,
+    first_seen_ms: u64,
     last_sent_ms: Option<u64>,
     retries: u8,
 }
@@ -353,6 +485,7 @@ pub struct NackTracker {
     highest_seq: u16,
     min_interval_ms: u64,
     retry_interval_ms: u64,
+    reorder_wait_ms: u64,
     max_retries: u8,
     last_emit_ms: Option<u64>,
     missing: [MissingEntry; NACK_WINDOW_CAP],
@@ -371,10 +504,24 @@ impl NackTracker {
             highest_seq: 0,
             min_interval_ms,
             retry_interval_ms,
+            reorder_wait_ms: 0,
             max_retries,
             last_emit_ms: None,
             missing: [MissingEntry::default(); NACK_WINDOW_CAP],
         }
+    }
+
+    /// Delay the initial NACK for single-packet gaps (`age < 2`) up to `ms` so
+    /// minor packet reordering settles without triggering spurious retransmissions.
+    /// Multi-packet bursts (`age >= 2`) still fire immediately.
+    pub fn with_reorder_wait_ms(mut self, ms: u64) -> Self {
+        self.reorder_wait_ms = ms;
+        self
+    }
+
+    /// Update per-sequence retry spacing (e.g. paced to smoothed RTT).
+    pub fn set_retry_interval_ms(&mut self, ms: u64) {
+        self.retry_interval_ms = ms.max(self.min_interval_ms);
     }
 
     /// Reset all tracked sequence state.
@@ -391,7 +538,7 @@ impl NackTracker {
     ///
     /// Gaps up to [`NACK_WINDOW_CAP`] are queued as missing; larger jumps re-anchor.
     /// Late arrivals clear their corresponding missing entry.
-    pub fn record(&mut self, seq: u16, _now_ms: u64) {
+    pub fn record(&mut self, seq: u16, now_ms: u64) {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
@@ -406,7 +553,7 @@ impl NackTracker {
             } else {
                 for d in 1..diff {
                     let gap_seq = self.highest_seq.wrapping_add(d as u16);
-                    self.insert_missing(gap_seq);
+                    self.insert_missing(gap_seq, now_ms);
                 }
             }
             self.highest_seq = seq;
@@ -426,22 +573,44 @@ impl NackTracker {
         }
     }
 
+    /// Remove active missing entries for which `keep(seq)` returns `false` before
+    /// emitting NACKs or consuming retry counts / rate-limit intervals.
+    pub fn prune_expired(&mut self, mut keep: impl FnMut(u16) -> bool) {
+        for entry in &mut self.missing {
+            if entry.active && !keep(entry.seq) {
+                entry.active = false;
+            }
+        }
+    }
+
     /// Collect up to [`NACK_MAX_BATCH`] missing sequence numbers eligible for NACKing,
     /// ordered oldest-first for compact PID+BLP wire packing.
     ///
-    /// Enforces both per-SSRC `min_interval_ms` and per-sequence `retry_interval_ms` /
-    /// `max_retries`. Returns the count written into `out`.
+    /// Enforces per-SSRC `min_interval_ms`, single-packet `reorder_wait_ms`, and
+    /// per-sequence `retry_interval_ms` / `max_retries`. Returns the count written into `out`.
     pub fn collect_nacks(&mut self, now_ms: u64, out: &mut [u16; NACK_MAX_BATCH]) -> usize {
+        let (n, _) = self.collect_nacks_with_fresh(now_ms, out);
+        n
+    }
+
+    /// Same as [`Self::collect_nacks`], also returning whether at least one emitted
+    /// sequence is a first-attempt NACK (`retries == 0` prior to emission).
+    pub fn collect_nacks_with_fresh(
+        &mut self,
+        now_ms: u64,
+        out: &mut [u16; NACK_MAX_BATCH],
+    ) -> (usize, bool) {
         if self.max_retries == 0 {
-            return 0;
+            return (0, false);
         }
         if self
             .last_emit_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < self.min_interval_ms)
         {
-            return 0;
+            return (0, false);
         }
 
+        let active_missing = self.missing.iter().filter(|e| e.active).count();
         let mut candidates = [(0usize, 0u16, 0u16); NACK_WINDOW_CAP];
         let mut n_cand = 0usize;
         for (idx, entry) in self.missing.iter().enumerate() {
@@ -458,19 +627,30 @@ impl NackTracker {
                 continue;
             }
             let age = self.highest_seq.wrapping_sub(entry.seq);
+            if entry.retries == 0
+                && active_missing < 2
+                && age < 2
+                && now_ms.saturating_sub(entry.first_seen_ms) < self.reorder_wait_ms
+            {
+                continue;
+            }
             candidates[n_cand] = (idx, age, entry.seq);
             n_cand += 1;
         }
         if n_cand == 0 {
-            return 0;
+            return (0, false);
         }
         // Sort oldest-first (largest distance behind highest_seq first = ascending seq order).
         candidates[..n_cand].sort_unstable_by_key(|b| core::cmp::Reverse(b.1));
 
         let take = n_cand.min(NACK_MAX_BATCH);
+        let mut has_fresh = false;
         for (i, &(idx, _, seq)) in candidates[..take].iter().enumerate() {
             out[i] = seq;
             let entry = &mut self.missing[idx];
+            if entry.retries == 0 {
+                has_fresh = true;
+            }
             entry.last_sent_ms = Some(now_ms);
             entry.retries = entry.retries.saturating_add(1);
             if entry.retries >= self.max_retries {
@@ -478,10 +658,10 @@ impl NackTracker {
             }
         }
         self.last_emit_ms = Some(now_ms);
-        take
+        (take, has_fresh)
     }
 
-    fn insert_missing(&mut self, seq: u16) {
+    fn insert_missing(&mut self, seq: u16, now_ms: u64) {
         if self.missing.iter().any(|e| e.active && e.seq == seq) {
             return;
         }
@@ -489,6 +669,7 @@ impl NackTracker {
         self.missing[slot] = MissingEntry {
             active: true,
             seq,
+            first_seen_ms: now_ms,
             last_sent_ms: None,
             retries: 0,
         };
@@ -901,6 +1082,58 @@ mod tests {
         let blocks = unpack_red(&tight[..n]).unwrap();
         assert_eq!(blocks.redundant_count, 1);
         assert_eq!(blocks.redundant.unwrap().payload, &p1);
+
+        // Two or three invalid entries (empty/oversized/stale) must never panic.
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            12,
+            2880,
+            0xabcd,
+            &[(960, &huge), (1920, &huge)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.redundant_count, 0);
+        assert_eq!(blocks.primary.payload, &curr);
+
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            12,
+            2880,
+            0xabcd,
+            &[(0, &[]), (960, &huge), (1920, &huge)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(unpack_red(&buf[..n]).unwrap().redundant_count, 0);
+
+        // Two invalid followed by one valid keeps the newest valid entry (across wraparound).
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            12,
+            400,
+            0xabcd,
+            &[
+                (400u32.wrapping_sub(20_000), &p2),
+                (400u32.wrapping_sub(960), &huge),
+                (400u32.wrapping_sub(960), &p1),
+            ],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        let blocks = unpack_red(&buf[..n]).unwrap();
+        assert_eq!(blocks.redundant_count, 1);
+        assert_eq!(blocks.redundant.unwrap().payload, &p1);
     }
 
     #[test]
@@ -964,5 +1197,110 @@ mod tests {
         assert_eq!(n, 13);
         assert_eq!(out[0], 117);
         assert_eq!(out[12], 129);
+    }
+
+    #[test]
+    fn rtx_history_mark_nacked_counts_each_sequence_once() {
+        let mut hist = RtxHistory::new();
+        hist.push(10, 9600, false, b"pkt");
+        assert!(hist.mark_nacked(10));
+        assert!(!hist.mark_nacked(10));
+        assert!(!hist.mark_nacked(11));
+        // Overwriting the slot resets the nacked bit.
+        hist.push(74, 71040, false, b"new");
+        assert!(hist.mark_nacked(74));
+        assert!(!hist.mark_nacked(10));
+        hist.clear();
+        assert!(!hist.mark_nacked(74));
+    }
+
+    #[test]
+    fn adaptive_red_escalates_on_loss_and_decays_cleanly() {
+        let mut ar = AdaptiveRed::new();
+        assert_eq!(ar.depth(0), 0);
+
+        // Clean RR leaves depth at 0.
+        ar.on_receiver_report(0, 100);
+        assert_eq!(ar.depth(100), 0);
+
+        // Single NACK steps to 1; clean hold keeps 1 until 6 s, then returns to 0.
+        ar.on_nack(1, 1_000);
+        assert_eq!(ar.depth(1_000), 1);
+        assert_eq!(ar.depth(6_999), 1);
+        assert_eq!(ar.depth(7_000), 0);
+
+        // Two single NACKs within 1 s escalate to 2; burst tiers expire independently (4 s vs 6 s).
+        ar.on_nack(1, 10_000);
+        assert_eq!(ar.depth(10_000), 1);
+        ar.on_nack(1, 10_400);
+        assert_eq!(ar.depth(10_400), 2);
+        assert_eq!(ar.depth(14_399), 2);
+        assert_eq!(ar.depth(14_400), 1);
+        assert_eq!(ar.depth(16_399), 1);
+        assert_eq!(ar.depth(16_400), 0);
+
+        // Burst NACK (3) -> 3; a later single NACK only refreshes tier 1 and must NOT pin tier 3.
+        ar.on_nack(3, 30_000);
+        assert_eq!(ar.depth(30_000), 3);
+        ar.on_nack(1, 33_000);
+        assert_eq!(ar.depth(33_999), 3);
+        assert_eq!(ar.depth(34_000), 1);
+        assert_eq!(ar.depth(38_999), 1);
+        assert_eq!(ar.depth(39_000), 0);
+
+        // Clock going backwards never underflows or drops depth early.
+        ar.on_nack(3, 40_000);
+        assert_eq!(ar.depth(39_000), 3);
+        assert_eq!(ar.depth(44_000), 1);
+        assert_eq!(ar.depth(46_000), 0);
+
+        // Jump far ahead collapses directly to 0.
+        ar.on_nack(3, 50_000);
+        assert_eq!(ar.depth(80_000), 0);
+
+        // Receiver Report fraction_lost: 1..=12 -> 1, 13..=25 -> 2, >= 26 -> 3.
+        ar.on_receiver_report(12, 90_000);
+        assert_eq!(ar.depth(90_000), 1);
+        ar.on_receiver_report(25, 90_500);
+        assert_eq!(ar.depth(90_500), 2);
+        ar.on_receiver_report(26, 91_000);
+        assert_eq!(ar.depth(91_000), 3);
+        ar.reset();
+        assert_eq!(ar.depth(91_000), 0);
+
+        // Uplink drop escalates like a single NACK.
+        ar.on_uplink_drop(95_000);
+        assert_eq!(ar.depth(95_000), 1);
+
+        // An earlier RR must not leave window_start_ms = 0 for the first NACK.
+        ar.reset();
+        ar.on_receiver_report(5, 5_000);
+        ar.on_nack(1, 5_100);
+        ar.on_nack(1, 5_300);
+        ar.on_nack(1, 5_500);
+        assert_eq!(ar.depth(5_500), 2);
+        ar.on_nack(1, 5_700);
+        assert_eq!(ar.depth(5_700), 3);
+    }
+
+    #[test]
+    fn nack_reorder_wait_suppresses_single_packet_jitter_but_fires_bursts_immediately() {
+        let mut tracker = NackTracker::default().with_reorder_wait_ms(15);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        tracker.record(10, 100);
+        // Single-packet gap at t=120 (age == 1) is held off until t=135.
+        tracker.record(12, 120);
+        assert_eq!(tracker.collect_nacks(120, &mut out), 0);
+        assert_eq!(tracker.collect_nacks(134, &mut out), 0);
+        let n = tracker.collect_nacks(135, &mut out);
+        assert_eq!(&out[..n], &[11]);
+
+        // Multi-packet gap (age >= 2) emits immediately with 0 ms wait.
+        let mut burst = NackTracker::default().with_reorder_wait_ms(15);
+        burst.record(20, 100);
+        burst.record(23, 120);
+        let n = burst.collect_nacks(120, &mut out);
+        assert_eq!(&out[..n], &[21, 22]);
     }
 }

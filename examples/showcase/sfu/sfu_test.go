@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
-	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )
@@ -1331,5 +1331,95 @@ func TestShowcaseSFUMediaREDMeteringRTXAndNACKRouting(t *testing.T) {
 		if nack.MediaSSRC != pubPrimarySSRC || nack.SenderSSRC != want.sender || len(nack.Nacks) != 1 || nack.Nacks[0].PacketID != want.pid {
 			t.Fatalf("frame %d unexpected NACK: %+v", i, nack)
 		}
+	}
+
+	// 3c. ReceiverReport forwarding rewrites report block SSRC (sub1InSSRC -> pubPrimarySSRC).
+	sub1Sink.OnRTCP([]rtcp.Packet{
+		&rtcp.ReceiverReport{
+			SSRC:    0xcccc0001,
+			Reports: []rtcp.ReceptionReport{{SSRC: sub1InSSRC, FractionLost: 25}},
+		},
+	})
+	pubMu.Lock()
+	gotAll := append([][]byte(nil), (*pubFrames)...)
+	pubMu.Unlock()
+	if len(gotAll) != 3 {
+		t.Fatalf("expected 3 forwarded RTCP frames (2 NACK + 1 RR), got %d", len(gotAll))
+	}
+	rrPkts, err := quicmedia.ParseCompound(gotAll[2][1:])
+	if err != nil {
+		t.Fatalf("RR ParseCompound: %v", err)
+	}
+	rr, ok := rrPkts[0].(*rtcp.ReceiverReport)
+	if !ok || len(rr.Reports) != 1 || rr.Reports[0].SSRC != pubPrimarySSRC || rr.Reports[0].FractionLost != 25 {
+		t.Fatalf("unexpected forwarded RR: %+v", rrPkts)
+	}
+
+	// 3d. SenderReport forwarding rewrites publisher SSRC to each subscriber's inbound SSRC.
+	sub1Mu.Lock()
+	beforeSub1 := len(*sub1Frames)
+	sub1Mu.Unlock()
+	sub2Mu.Lock()
+	beforeSub2 := len(*sub2Frames)
+	sub2Mu.Unlock()
+	pubSink.OnRTCP([]rtcp.Packet{
+		&rtcp.SenderReport{
+			SSRC:        pubPrimarySSRC,
+			NTPTime:     0x123456789abcdef0,
+			RTPTime:     96000,
+			PacketCount: 100,
+			OctetCount:  6400,
+		},
+	})
+	for _, tc := range []struct {
+		name     string
+		frames   *[][]byte
+		mu       *sync.Mutex
+		before   int
+		wantSSRC uint32
+	}{
+		{"sub1", sub1Frames, sub1Mu, beforeSub1, sub1InSSRC},
+		{"sub2", sub2Frames, sub2Mu, beforeSub2, sub2InSSRC},
+	} {
+		tc.mu.Lock()
+		got := append([][]byte(nil), (*tc.frames)[tc.before:]...)
+		tc.mu.Unlock()
+		if len(got) != 1 || got[0][0] != quicmedia.FlowRTCP {
+			t.Fatalf("%s expected 1 forwarded SR RTCP frame, got %d", tc.name, len(got))
+		}
+		srPkts, err := quicmedia.ParseCompound(got[0][1:])
+		if err != nil || len(srPkts) != 1 {
+			t.Fatalf("%s SR ParseCompound: pkts=%d err=%v", tc.name, len(srPkts), err)
+		}
+		sr, ok := srPkts[0].(*rtcp.SenderReport)
+		if !ok || sr.SSRC != tc.wantSSRC || sr.NTPTime != 0x123456789abcdef0 || sr.RTPTime != 96000 || sr.PacketCount != 100 || sr.OctetCount != 6400 {
+			t.Fatalf("%s unexpected forwarded SR: %+v", tc.name, srPkts[0])
+		}
+	}
+}
+
+func TestNewDevCAExtraHosts(t *testing.T) {
+	ca, err := newDevCA("10.0.0.2", "sfu.local", " ")
+	if err != nil {
+		t.Fatalf("newDevCA: %v", err)
+	}
+	leaf := ca.serverCert.Leaf
+	if leaf == nil {
+		t.Fatal("expected parsed leaf cert")
+	}
+	foundIP := false
+	for _, ip := range leaf.IPAddresses {
+		if ip.String() == "10.0.0.2" {
+			foundIP = true
+		}
+	}
+	foundDNS := false
+	for _, name := range leaf.DNSNames {
+		if name == "sfu.local" {
+			foundDNS = true
+		}
+	}
+	if !foundIP || !foundDNS {
+		t.Fatalf("expected extra SANs 10.0.0.2 and sfu.local, got ips=%v dns=%v", leaf.IPAddresses, leaf.DNSNames)
 	}
 }

@@ -14,7 +14,7 @@ use super::{
     NetSignal, ATTACH_ATTEMPT_TIMEOUT, DEFAULT_MIGRATE_DEADLINE, GRACEFUL_DRAIN,
     MAX_MIGRATE_DEADLINE, MIGRATE_RETRY_BASE, MIGRATE_RETRY_MAX,
 };
-use crate::connectivity::OFFLINE_PROBE_MS;
+use crate::connectivity::{jitter_backoff_ms, OFFLINE_PROBE_MS};
 use crate::fsm::{is_valid_migrate_url, ClientState};
 use crate::policy::same_host;
 use crate::proto::{Attached, CallState, CloseCode, Migrate};
@@ -616,6 +616,13 @@ impl ClientInner {
             need_fresh = true;
         }
         let mut backoff = self.cfg.reconnect_backoff;
+        let mut jitter_seed = self.cfg.jitter_seed.unwrap_or_else(|| {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(self.now_ms());
+            h.write(self.cfg.call_cid.as_bytes());
+            h.finish() | 1
+        });
         let mut net = self.net_tx.subscribe();
         let mut fresh_tok: Option<Vec<u8>> = None;
         let mut redial = false;
@@ -639,7 +646,10 @@ impl ClientInner {
                     // Says nothing about the server: spend no retry, grow no backoff.
                     attempt -= 1;
                 } else {
-                    pause = backoff;
+                    pause = Duration::from_millis(jitter_backoff_ms(
+                        backoff.as_millis() as u64,
+                        &mut jitter_seed,
+                    ));
                     backoff = backoff.saturating_mul(2).min(self.cfg.max_backoff);
                 }
             }

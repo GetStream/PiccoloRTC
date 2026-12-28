@@ -1,0 +1,666 @@
+//! Poll-only event queue, token broker, signal listener, and bounded inbound RTP/RTCP queues.
+use super::*;
+
+// -----------------------------------------------------------------------------
+// Poll-only event queue (bounded reliable FIFO)
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EventPriority {
+    /// May be dropped on overflow (sets `resync_required`).
+    Delta,
+    /// Always preserved across queue pressure (lifecycle, errors, token requests, attached).
+    Critical,
+}
+
+pub(super) struct EventQueueInner {
+    pub(super) reliable: VecDeque<(EventPriority, String)>,
+    pub(super) resync_notice_needed: bool,
+    pub(super) closed: bool,
+}
+
+pub(super) struct EventQueue {
+    pub(super) inner: Mutex<EventQueueInner>,
+    pub(super) cv: Condvar,
+}
+
+impl EventQueue {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(EventQueueInner {
+                reliable: VecDeque::new(),
+                resync_notice_needed: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(super) fn push_reliable(&self, priority: EventPriority, json_event: String) {
+        if let Ok(mut g) = self.inner.lock() {
+            if priority == EventPriority::Delta && g.reliable.len() >= MAX_RELIABLE_EVENTS {
+                g.resync_notice_needed = true;
+                return;
+            }
+            if g.reliable.len() >= MAX_RELIABLE_EVENTS {
+                // Evict the oldest droppable delta to make room for a critical event.
+                if let Some(pos) = g
+                    .reliable
+                    .iter()
+                    .position(|(p, _)| *p == EventPriority::Delta)
+                {
+                    g.reliable.remove(pos);
+                    g.resync_notice_needed = true;
+                }
+            }
+            g.reliable.push_back((priority, json_event));
+            self.cv.notify_one();
+        }
+    }
+
+    pub(super) fn close(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            self.cv.notify_all();
+        }
+    }
+
+    pub(super) fn poll(&self, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.inner.lock().ok()?;
+        loop {
+            if let Some((_, ev)) = g.reliable.pop_front() {
+                return Some(ev);
+            }
+            if g.resync_notice_needed && !g.closed {
+                g.resync_notice_needed = false;
+                return Some(
+                    json!({
+                        "type": "error",
+                        "code": "event_overflow",
+                        "message": "event queue overflowed; fetch snapshot to resync state",
+                    })
+                    .to_string(),
+                );
+            }
+            if g.closed {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (next, _) = self.cv.wait_timeout(g, deadline - now).ok()?;
+            g = next;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Request-ID token broker (bridges supply_token(req_id, jwt) into TokenProvider)
+// -----------------------------------------------------------------------------
+
+pub(super) struct TokenBrokerInner {
+    pub(super) next_req_id: u64,
+    pub(super) prefetched: Option<String>,
+    pub(super) waiters: HashMap<u64, oneshot::Sender<String>>,
+    pub(super) closed: bool,
+}
+
+pub(super) struct TokenBroker {
+    pub(super) inner: Mutex<TokenBrokerInner>,
+    pub(super) events: Arc<EventQueue>,
+}
+
+pub(super) struct WaiterGuard {
+    pub(super) broker: Arc<TokenBroker>,
+    pub(super) req_id: u64,
+    pub(super) armed: bool,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self.broker.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.waiters.remove(&self.req_id);
+        }
+    }
+}
+
+impl TokenBroker {
+    pub(super) fn new(initial_token: Option<String>, events: Arc<EventQueue>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(TokenBrokerInner {
+                next_req_id: 1,
+                prefetched: initial_token.filter(|t| !t.is_empty()),
+                waiters: HashMap::new(),
+                closed: false,
+            }),
+            events,
+        })
+    }
+
+    /// Supply a JWT for `request_id`.
+    /// - `request_id == 0`: pre-seed the next token request (only before join).
+    /// - `request_id > 0`: fulfills only the matching pending waiter; stale or unknown IDs are ignored.
+    pub(super) fn supply(&self, request_id: u64, jwt: String) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return;
+        }
+        if request_id == 0 {
+            if !jwt.is_empty() {
+                g.prefetched = Some(jwt);
+            }
+            return;
+        }
+        if let Some(tx) = g.waiters.remove(&request_id) {
+            let _ = tx.send(jwt);
+        }
+    }
+
+    pub(super) fn close(&self) {
+        let waiters = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            g.prefetched = None;
+            std::mem::take(&mut g.waiters)
+        };
+        drop(waiters);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+            .len()
+    }
+}
+
+pub(super) struct TokenProviderBroker(pub(super) Arc<TokenBroker>);
+
+impl TokenProvider for TokenProviderBroker {
+    fn token(&self) -> BoxFuture<'_, Result<Vec<u8>, SignalError>> {
+        let broker = Arc::clone(&self.0);
+        Box::pin(async move {
+            let (req_id, rx) = {
+                let mut g = broker.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tok) = g.prefetched.take() {
+                    return Ok(tok.into_bytes());
+                }
+                if g.closed {
+                    return Err(SignalError::ClientClosed);
+                }
+                let req_id = g.next_req_id;
+                g.next_req_id = g.next_req_id.saturating_add(1).max(1);
+                let (tx, rx) = oneshot::channel();
+                g.waiters.insert(req_id, tx);
+                (req_id, rx)
+            };
+            let mut guard = WaiterGuard {
+                broker: Arc::clone(&broker),
+                req_id,
+                armed: true,
+            };
+            broker.events.push_reliable(
+                EventPriority::Critical,
+                json!({ "type": "token_required", "request_id": req_id }).to_string(),
+            );
+            let res = rx.await;
+            guard.armed = false;
+            let jwt = res.map_err(|_| SignalError::ClientClosed)?;
+            if jwt.is_empty() {
+                return Err(SignalError::Unauthorized);
+            }
+            Ok(jwt.into_bytes())
+        })
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Signal v2 Listener -> JSON event queue + lifecycle/media signals
+// -----------------------------------------------------------------------------
+
+pub(super) struct HostListener {
+    pub(super) events: Arc<EventQueue>,
+    pub(super) ctl: mpsc::UnboundedSender<Ctl>,
+    pub(super) media_blocked: Arc<AtomicBool>,
+    pub(super) transport_is_quic: Arc<AtomicBool>,
+    pub(super) inbound_dirty: Arc<AtomicBool>,
+    pub(super) inbound_auth_gen: Arc<AtomicU64>,
+    pub(super) has_snapshot: Arc<AtomicBool>,
+    pub(super) last_epoch: AtomicU32,
+    pub(super) last_generation: AtomicU32,
+    pub(super) last_session: Mutex<String>,
+    pub(super) closed_once: AtomicBool,
+}
+
+impl Listener for HostListener {
+    fn on_attached(&self, info: AttachedInfo) {
+        self.transport_is_quic
+            .store(info.transport == "quic", Ordering::Release);
+        let prev_epoch = self.last_epoch.swap(info.epoch, Ordering::AcqRel);
+        self.last_generation
+            .store(info.generation, Ordering::Release);
+        let session_changed = {
+            let mut s = self.last_session.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = !s.is_empty() && !info.session_id.is_empty() && *s != info.session_id;
+            *s = info.session_id.clone();
+            changed
+        };
+        if (prev_epoch != 0 && prev_epoch != info.epoch) || session_changed {
+            self.has_snapshot.store(false, Ordering::Release);
+        }
+        if info
+            .session_update
+            .as_ref()
+            .is_some_and(|u| u.inbound_tracks.is_some())
+        {
+            self.inbound_auth_gen
+                .store(info.generation as u64 + 1, Ordering::Release);
+        }
+        self.inbound_dirty.store(true, Ordering::Release);
+
+        let ev = json!({
+            "type": "attached",
+            "session_id": info.session_id,
+            "self_participant_id": info.self_participant_id,
+            "epoch": info.epoch,
+            "started_at_unix": info.started_at_unix,
+            "e2ee_enabled": info.e2ee_enabled,
+            "generation": info.generation,
+            "url": info.url,
+            "transport": info.transport,
+            "media_capable": info.media_capable,
+        });
+        self.events
+            .push_reliable(EventPriority::Critical, ev.to_string());
+
+        if info.e2ee_enabled {
+            self.media_blocked.store(true, Ordering::Release);
+            self.events.push_reliable(
+                EventPriority::Critical,
+                json!({
+                    "type": "error",
+                    "code": "e2ee_unsupported",
+                    "message": "SFU requires E2EE which is not supported by this Android audio host",
+                })
+                .to_string(),
+            );
+            let _ = self.ctl.send(Ctl::TerminalE2ee);
+        } else if !info.media_capable {
+            self.events.push_reliable(
+                EventPriority::Critical,
+                json!({
+                    "type": "error",
+                    "code": "media_unavailable",
+                    "message": format!("connected over {} without media transport", info.transport),
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    fn on_state_delta(&self, delta: StateDelta) {
+        if delta.is_snapshot {
+            self.has_snapshot.store(true, Ordering::Release);
+        }
+        self.inbound_dirty.store(true, Ordering::Release);
+        let ev = json!({
+            "type": "state_delta",
+            "epoch": delta.epoch,
+            "version": delta.version,
+            "is_snapshot": delta.is_snapshot,
+            "truncated": delta.truncated,
+            "total": delta.total,
+            "anonymous": delta.anonymous,
+            "pins_changed": delta.pins_changed,
+            "pins": delta.pins,
+            "upserted": delta.upserted.iter().map(|p| participant_to_json(p)).collect::<Vec<_>>(),
+            "removed": delta.removed,
+        });
+        let prio = if delta.is_snapshot {
+            EventPriority::Critical
+        } else {
+            EventPriority::Delta
+        };
+        self.events.push_reliable(prio, ev.to_string());
+    }
+
+    fn on_session_update(&self, dir: SessionUpdate) {
+        if dir.inbound_tracks.is_some() {
+            let gen = self.last_generation.load(Ordering::Acquire);
+            self.inbound_auth_gen
+                .store(gen as u64 + 1, Ordering::Release);
+            self.inbound_dirty.store(true, Ordering::Release);
+        }
+        let mut ev = session_update_to_json(&dir);
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("type".into(), Value::String("session_update".into()));
+        }
+        self.events
+            .push_reliable(EventPriority::Critical, ev.to_string());
+    }
+
+    fn on_custom_event(&self, ev: CustomEvent) {
+        let msg = json!({
+            "type": "custom_event",
+            "name": ev.name,
+            "data_b64": base64_encode(&ev.data),
+        });
+        self.events
+            .push_reliable(EventPriority::Delta, msg.to_string());
+    }
+
+    fn on_connection_state_changed(&self, from: ClientState, to: ClientState) {
+        let ev = json!({
+            "type": "state_changed",
+            "from": from.as_str(),
+            "to": to.as_str(),
+        });
+        self.events
+            .push_reliable(EventPriority::Critical, ev.to_string());
+    }
+
+    fn on_closed(&self, code: CloseCode) {
+        self.transport_is_quic.store(false, Ordering::Release);
+        self.has_snapshot.store(false, Ordering::Release);
+        if !self.closed_once.swap(true, Ordering::AcqRel) {
+            let ev = json!({
+                "type": "closed",
+                "code": code.as_str(),
+            });
+            self.events
+                .push_reliable(EventPriority::Critical, ev.to_string());
+        }
+        let _ = self.ctl.send(Ctl::RemoteClosed);
+    }
+
+    fn wants_state_snapshots(&self) -> bool {
+        false
+    }
+
+    fn wants_state_deltas(&self) -> bool {
+        true
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Generation-fenced, ingress-timestamped, drop-oldest inbound RTP queue
+// -----------------------------------------------------------------------------
+
+pub(super) const MAX_INLINE_RTP: usize = 1500;
+
+pub(super) struct InboundRtp {
+    pub(super) generation: u32,
+    pub(super) arrival: Instant,
+    pub(super) pt: u8,
+    pub(super) ssrc: u32,
+    pub(super) raw: [u8; MAX_INLINE_RTP],
+    pub(super) raw_len: u16,
+}
+
+impl InboundRtp {
+    pub(super) fn raw(&self) -> &[u8] {
+        &self.raw[..self.raw_len as usize]
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_parts(
+        generation: u32,
+        arrival: Instant,
+        pt: u8,
+        seq: u16,
+        ts: u32,
+        ssrc: u32,
+        payload: Vec<u8>,
+    ) -> Self {
+        let wire = encode_rtp(pt, false, seq, ts, ssrc, &payload);
+        assert!(wire.len() <= MAX_INLINE_RTP, "test RTP exceeds MTU");
+        let mut raw = [0u8; MAX_INLINE_RTP];
+        raw[..wire.len()].copy_from_slice(&wire);
+        Self {
+            generation,
+            arrival,
+            pt,
+            ssrc,
+            raw,
+            raw_len: wire.len() as u16,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_wire(generation: u32, arrival: Instant, wire: Vec<u8>) -> Self {
+        assert!(wire.len() <= MAX_INLINE_RTP, "test RTP exceeds MTU");
+        let (pt, _seq, _ts, ssrc, _payload_offset, _payload_len) =
+            decode_rtp_span(&wire).expect("valid test RTP packet");
+        let mut raw = [0u8; MAX_INLINE_RTP];
+        raw[..wire.len()].copy_from_slice(&wire);
+        Self {
+            generation,
+            arrival,
+            pt,
+            ssrc,
+            raw,
+            raw_len: wire.len() as u16,
+        }
+    }
+}
+
+pub(super) struct InboundRtcpQueue {
+    pub(super) buf: Mutex<VecDeque<(u32, Vec<u8>)>>,
+    pub(super) closed: AtomicBool,
+}
+
+impl InboundRtcpQueue {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(VecDeque::with_capacity(INBOUND_RTCP_CAP)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn push(&self, generation: u32, pkt: Vec<u8>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut q) = self.buf.lock() {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if q.len() >= INBOUND_RTCP_CAP {
+                q.pop_front();
+            }
+            q.push_back((generation, pkt));
+        }
+    }
+
+    pub(super) fn pop(&self) -> Option<(u32, Vec<u8>)> {
+        self.buf.lock().ok()?.pop_front()
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut q) = self.buf.lock() {
+            q.clear();
+        }
+    }
+}
+
+pub(super) struct InboundRtpQueue {
+    pub(super) buf: Mutex<VecDeque<InboundRtp>>,
+    pub(super) notify: Notify,
+    pub(super) active_gen: AtomicU32,
+    pub(super) min_gen: AtomicU32,
+    pub(super) drops: AtomicU64,
+    pub(super) closed: AtomicBool,
+    pub(super) inbound_dirty: Arc<AtomicBool>,
+}
+
+impl InboundRtpQueue {
+    pub(super) fn new(inbound_dirty: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(VecDeque::with_capacity(INBOUND_RTP_CAP)),
+            notify: Notify::new(),
+            active_gen: AtomicU32::new(0),
+            min_gen: AtomicU32::new(0),
+            drops: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            inbound_dirty,
+        })
+    }
+
+    pub(super) fn on_generation(&self, generation: u32) {
+        if generation == 0 {
+            return;
+        }
+        let prev = self.active_gen.fetch_max(generation, Ordering::AcqRel);
+        if generation >= prev {
+            self.min_gen.fetch_max(generation, Ordering::AcqRel);
+            if let Ok(mut q) = self.buf.lock() {
+                let before = q.len();
+                q.retain(|p| p.generation == 0 || p.generation >= generation);
+                let dropped = before.saturating_sub(q.len()) as u64;
+                if dropped > 0 {
+                    self.drops.fetch_add(dropped, Ordering::Relaxed);
+                }
+            }
+            self.inbound_dirty.store(true, Ordering::Release);
+            self.notify.notify_one();
+        }
+    }
+
+    pub(super) fn on_handover_generation(&self, prev_gen: u32, new_gen: u32) {
+        if new_gen == 0 {
+            return;
+        }
+        self.active_gen.fetch_max(new_gen, Ordering::AcqRel);
+        let floor = if prev_gen > 0 && prev_gen < new_gen {
+            prev_gen
+        } else {
+            new_gen
+        };
+        self.min_gen.fetch_max(floor, Ordering::AcqRel);
+        if let Ok(mut q) = self.buf.lock() {
+            q.retain(|p| p.generation == 0 || p.generation >= floor);
+        }
+        self.inbound_dirty.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    pub(super) fn push(&self, pkt: InboundRtp) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut q) = self.buf.lock() {
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let floor = self.min_gen.load(Ordering::Acquire);
+            if pkt.generation != 0 && floor != 0 && pkt.generation < floor {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if q.len() >= INBOUND_RTP_CAP {
+                q.pop_front();
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            q.push_back(pkt);
+        }
+        self.notify.notify_one();
+    }
+
+    pub(super) fn pop(&self) -> Option<InboundRtp> {
+        self.buf.lock().ok()?.pop_front()
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut q) = self.buf.lock() {
+            q.clear();
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn active_generation(&self) -> u32 {
+        self.active_gen.load(Ordering::Acquire)
+    }
+
+    pub(super) fn min_generation(&self) -> u32 {
+        self.min_gen.load(Ordering::Acquire)
+    }
+
+    pub(super) fn tighten_min_generation(&self, gen: u32) {
+        if gen == 0 {
+            return;
+        }
+        let prev = self.min_gen.fetch_max(gen, Ordering::AcqRel);
+        if gen > prev {
+            if let Ok(mut q) = self.buf.lock() {
+                q.retain(|p| p.generation == 0 || p.generation >= gen);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.buf.lock().map(|q| q.len()).unwrap_or(0)
+    }
+}
+
+pub(super) struct HostMediaSink {
+    pub(super) queue: Arc<InboundRtpQueue>,
+    pub(super) rtcp_queue: Arc<InboundRtcpQueue>,
+}
+
+impl MediaSink for HostMediaSink {
+    fn on_rtp(&self, pkt: &[u8]) {
+        self.on_rtp_with_gen(0, pkt);
+    }
+
+    fn on_rtp_with_gen(&self, generation: u32, pkt: &[u8]) {
+        if pkt.len() > MAX_INLINE_RTP {
+            return;
+        }
+        if let Some((pt, _seq, _ts, ssrc, _payload_offset, payload_len)) = decode_rtp_span(pkt) {
+            if payload_len > 0 {
+                let mut raw = [0u8; MAX_INLINE_RTP];
+                raw[..pkt.len()].copy_from_slice(pkt);
+                self.queue.push(InboundRtp {
+                    generation,
+                    arrival: Instant::now(),
+                    pt,
+                    ssrc,
+                    raw,
+                    raw_len: pkt.len() as u16,
+                });
+            }
+        }
+    }
+
+    fn on_rtcp(&self, pkt: &[u8]) {
+        self.on_rtcp_with_gen(0, pkt);
+    }
+
+    fn on_rtcp_with_gen(&self, generation: u32, pkt: &[u8]) {
+        if pkt.len() >= 4 {
+            self.rtcp_queue.push(generation, pkt.to_vec());
+            self.queue.notify.notify_one();
+        }
+    }
+
+    fn on_generation_changed(&self, generation: u32) {
+        let prev = self.queue.active_generation();
+        if prev > 0 && generation > prev {
+            self.queue.on_handover_generation(prev, generation);
+        } else {
+            self.queue.on_generation(generation);
+        }
+    }
+}

@@ -516,8 +516,7 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 	require.True(t, call.Audio.WriteOpus([]byte{0x01, 0x02}, 960))
 	require.True(t, call.Audio.WriteOpus([]byte{0x03, 0x04}, 960))
 	call.mu.Lock()
-	require.True(t, call.txHasPrev1)
-	require.True(t, call.txHasPrev2)
+	require.Equal(t, 2, call.txPrevLen)
 	call.mu.Unlock()
 	sendEv(t, srvFC, &testSfuEvent{
 		SessionUpdate: &piccolopb.SessionUpdate{
@@ -526,8 +525,7 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 	})
 	require.Eventually(t, func() bool { return call.Audio.Muted() }, 2*time.Second, 5*time.Millisecond)
 	call.mu.Lock()
-	require.False(t, call.txHasPrev1)
-	require.False(t, call.txHasPrev2)
+	require.Equal(t, 0, call.txPrevLen)
 	call.mu.Unlock()
 
 	// Unmute then revoke CanPublishAudio grant -> WriteOpus stops uplink immediately.
@@ -541,8 +539,7 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 	require.Eventually(t, func() bool { return !call.Audio.CanPublish() }, 2*time.Second, 5*time.Millisecond)
 	require.False(t, call.Audio.WriteOpus([]byte{0x06}, 960))
 	call.mu.Lock()
-	require.False(t, call.txHasPrev1)
-	require.False(t, call.txHasPrev2)
+	require.Equal(t, 0, call.txPrevLen)
 	call.mu.Unlock()
 }
 

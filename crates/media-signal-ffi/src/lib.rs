@@ -12,6 +12,9 @@ extern crate alloc;
 
 mod json;
 mod media;
+mod media_core;
+
+pub use media_core::*;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -446,10 +449,17 @@ pub unsafe extern "C" fn qa_signal_join(
         return -2;
     }
     let usid = unsafe { opt_cstr(unified_session_id) }.unwrap_or("");
+    let fnv = |bytes: &[u8]| -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+        })
+    };
     let mut cfg = h.cfg_template.clone();
     cfg.url = String::from(url);
     cfg.call_cid = String::from(cid);
     cfg.unified_session_id = String::from(usid);
+    cfg.jitter_seed =
+        (fnv(url.as_bytes()) ^ fnv(cid.as_bytes()) ^ fnv(tok) ^ now_ms.rotate_left(17)).max(1);
     let mut eng = match SignalEngine::new(cfg) {
         Ok(e) => e,
         Err(_) => return -1,

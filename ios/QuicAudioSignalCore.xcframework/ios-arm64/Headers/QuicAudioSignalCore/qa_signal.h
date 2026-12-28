@@ -368,6 +368,137 @@ bool qa_signal_parse_rtp(const uint8_t *pkt,
                          size_t *payload_len);
 bool qa_signal_validate_rtcp(const uint8_t *pkt, size_t len);
 
+/* Shared audio engine. Serialize calls per handle. Callbacks run synchronously
+ * and must neither reenter nor free the handle. Packet pointers are borrowed
+ * only until the callback returns. Keep codec functions live until free. */
+typedef struct QAMedia QAMedia;
+
+typedef bool (*QAMediaEmitFn)(void *ctx, const uint8_t *data, size_t len);
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t _pad;
+    void *(*encoder_create)(int32_t sample_rate, int32_t channels, int32_t bitrate_bps);
+    void (*encoder_destroy)(void *enc);
+    int32_t (*encoder_set_bitrate)(void *enc, int32_t bitrate_bps);
+    int32_t (*encoder_set_dtx)(void *enc, int32_t enabled);
+    int32_t (*encoder_set_packet_loss_perc)(void *enc, int32_t pct);
+    int32_t (*encode_float)(void *enc,
+                            const float *pcm,
+                            int32_t frame_size,
+                            uint8_t *out,
+                            int32_t max_out_bytes);
+    void *(*decoder_create)(int32_t sample_rate, int32_t channels);
+    void (*decoder_destroy)(void *dec);
+    int32_t (*decode_float)(void *dec,
+                            const uint8_t *packet,
+                            int32_t packet_len,
+                            float *out_pcm,
+                            int32_t frame_size,
+                            int32_t decode_fec);
+    int32_t (*decoder_reset)(void *dec);
+} QAMediaCodecVTable;
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t ssrc;
+    uint32_t rtx_ssrc;
+    uint8_t payload_type;
+    uint8_t rtx_pt;
+    uint8_t red_pt;
+    bool red;
+    bool rtx;
+    bool publish;
+    bool dtx;
+    bool preserve_clock;
+    uint32_t bitrate_bps;
+    uint16_t initial_seq;
+    uint16_t initial_rtx_seq;
+    uint32_t initial_ts;
+} QAMediaTxConfig;
+
+typedef struct {
+    uint32_t struct_size;
+    uint32_t receiver_id;
+    uint32_t participant_id;
+    uint32_t track_id;
+    uint32_t generation;
+    uint32_t current_gen;
+    bool is_rtx;
+    bool is_red;
+    bool is_quic;
+    uint8_t _pad;
+    uint32_t rtt_ms;
+    uint32_t fallback_rtx_primary_ssrc;
+    const char *session_key;
+} QAMediaRxMeta;
+
+typedef struct {
+    uint32_t track_id;
+    uint32_t source_epoch;
+    uint32_t played_ms;
+    uint32_t concealed_ms;
+    uint32_t underruns;
+    uint32_t buffer_ms;
+    uint32_t packets_lost;
+    uint32_t packets_recovered;
+} QAMediaTrackStats;
+
+typedef struct {
+    uint32_t max_glitch_ms;
+    uint32_t uplink_drops;
+} QAMediaHealthStats;
+
+QAMedia *qa_signal_media_new(const QAMediaCodecVTable *vtable, uint32_t base_bitrate_bps);
+void qa_signal_media_free(QAMedia *m);
+bool qa_signal_media_configure_tx(QAMedia *m, const QAMediaTxConfig *cfg);
+void qa_signal_media_set_muted(QAMedia *m, bool muted);
+void qa_signal_media_set_bitrate(QAMedia *m, uint32_t bps);
+void qa_signal_media_set_dtx(QAMedia *m, bool enabled);
+void qa_signal_media_set_loss_hint(QAMedia *m, uint8_t pct);
+void qa_signal_media_on_path_changed(QAMedia *m);
+void qa_signal_media_reset_rebuffer(QAMedia *m);
+void qa_signal_media_drop_session(QAMedia *m, const char *session_key);
+void qa_signal_media_clear_receivers(QAMedia *m);
+void qa_signal_media_note_uplink_drops(QAMedia *m, uint32_t count);
+float qa_signal_media_encode_frame(QAMedia *m,
+                                   const float *pcm,
+                                   size_t pcm_len,
+                                   bool is_quic,
+                                   size_t max_datagram_bytes,
+                                   uint64_t now_ms,
+                                   void *emit_ctx,
+                                   QAMediaEmitFn emit_rtp);
+void qa_signal_media_ingest_rtp(QAMedia *m,
+                                const uint8_t *pkt,
+                                size_t pkt_len,
+                                const QAMediaRxMeta *meta,
+                                uint64_t arrival_ms,
+                                uint64_t now_ms,
+                                void *emit_ctx,
+                                QAMediaEmitFn emit_rtcp);
+void qa_signal_media_ingest_rtcp(QAMedia *m,
+                                 const uint8_t *pkt,
+                                 size_t pkt_len,
+                                 bool is_quic,
+                                 uint32_t rtt_ms,
+                                 uint64_t now_ms,
+                                 void *emit_ctx,
+                                 QAMediaEmitFn emit_rtp);
+void qa_signal_media_tick_rtcp(QAMedia *m,
+                               uint64_t now_ms,
+                               uint32_t rtt_ms,
+                               void *emit_ctx,
+                               QAMediaEmitFn emit_rtcp);
+float qa_signal_media_render_frame(QAMedia *m,
+                                   uint64_t now_ms,
+                                   float *out_pcm,
+                                   size_t out_len);
+size_t qa_signal_media_stats(QAMedia *m,
+                             QAMediaTrackStats *out_tracks,
+                             size_t out_cap,
+                             QAMediaHealthStats *out_health);
+
 #ifdef __cplusplus
 }
 #endif

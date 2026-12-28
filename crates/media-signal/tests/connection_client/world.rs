@@ -67,6 +67,7 @@ impl World {
         let mut cfg = ClientConfig::new(URL, "default:call-1", Arc::new(Net(Arc::clone(self))));
         cfg.tokens = Some(Arc::new(Net(Arc::clone(self))));
         cfg.listener = Some(Arc::new(Net(Arc::clone(self))));
+        cfg.jitter_seed = Some(0);
         edit(&mut cfg);
         Client::new(cfg)
     }

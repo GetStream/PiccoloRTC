@@ -620,7 +620,7 @@ pub struct TunnelMediaConn {
     sink: Arc<Mutex<SinkSlot>>,
     stats_gate: Mutex<StatsGate>,
     media_tx: mpsc::Sender<Bytes>,
-    media_stopped: AtomicBool,
+    media_stopped: Arc<AtomicBool>,
     writer_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -636,9 +636,10 @@ impl TunnelMediaConn {
         }));
         let (sig_tx, mut sig_rx) = mpsc::channel::<TunnelSigCmd>(TUNNEL_SIG_QUEUE_CAP);
         let (media_tx, mut media_rx) = mpsc::channel::<Bytes>(TUNNEL_MEDIA_QUEUE_CAP);
+        let media_stopped = Arc::new(AtomicBool::new(false));
+        let writer_media_stopped = Arc::clone(&media_stopped);
         let mut writer = link.writer;
         let writer_task = tokio::spawn(async move {
-            let mut poisoned = false;
             let mut media_open = true;
             loop {
                 let cmd = tokio::select! {
@@ -647,7 +648,7 @@ impl TunnelMediaConn {
                         Some(cmd) => Ok(cmd),
                         None => break,
                     },
-                    m = media_rx.recv(), if !poisoned && media_open => match m {
+                    m = media_rx.recv(), if media_open => match m {
                         Some(frame) => Err(frame),
                         None => {
                             media_open = false;
@@ -657,28 +658,31 @@ impl TunnelMediaConn {
                 };
                 match cmd {
                     Ok(TunnelSigCmd::Frame { bytes, ack }) => {
-                        let res = if poisoned {
-                            Err(SignalError::Transport("tunnel writer closed".into()))
-                        } else {
-                            writer.write_frame(&bytes).await
-                        };
-                        if res.is_err() {
-                            poisoned = true;
-                        }
+                        let res = writer.write_frame(&bytes).await;
+                        let failed = res.is_err();
                         let _ = ack.send(res);
+                        if failed {
+                            writer_media_stopped.store(true, Ordering::Release);
+                            writer.close().await;
+                            break;
+                        }
                     }
                     Ok(TunnelSigCmd::Close { ack }) => {
+                        writer_media_stopped.store(true, Ordering::Release);
                         writer.close().await;
                         let _ = ack.send(());
                         break;
                     }
                     Err(frame) => {
                         if writer.write_frame(&frame).await.is_err() {
-                            poisoned = true;
+                            writer_media_stopped.store(true, Ordering::Release);
+                            writer.close().await;
+                            break;
                         }
                     }
                 }
             }
+            writer_media_stopped.store(true, Ordering::Release);
             while let Ok(cmd) = sig_rx.try_recv() {
                 match cmd {
                     TunnelSigCmd::Frame { ack, .. } => {
@@ -695,7 +699,7 @@ impl TunnelMediaConn {
             sink,
             stats_gate: Mutex::new(StatsGate::new()),
             media_tx,
-            media_stopped: AtomicBool::new(false),
+            media_stopped,
             writer_task: Mutex::new(Some(writer_task)),
         });
         let wrapped = ReliableLink {
@@ -984,22 +988,70 @@ impl Connector for DefaultConnector {
                 return Ok((link, None));
             }
 
+            // Happy-Eyeballs staggered QUIC -> TCP race: give QUIC a 280 ms head-start
+            // (slightly under the ~300 ms base initial PTO with initial_rtt = 100 ms)
+            // so healthy and lossy cellular UDP handshakes win over TCP while blackholes
+            // fall back quickly.
+            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(280);
             let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
+            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
+            let mut tcp_tried = false;
             if !quic_budget.is_zero() {
-                if let Ok(Ok((link, media))) = tokio::time::timeout(
+                let quic_fut = tokio::time::timeout(
                     quic_budget,
                     dial_quic(&parsed.host_port, &parsed.host, &self.roots),
-                )
-                .await
-                {
-                    return Ok((link, Some(media)));
+                );
+                tokio::pin!(quic_fut);
+                let stagger = QUIC_TCP_STAGGER.min(quic_budget);
+                let quic_early = tokio::select! {
+                    res = &mut quic_fut => Some(res),
+                    _ = tokio::time::sleep(stagger) => None,
+                };
+                match quic_early {
+                    Some(Ok(Ok((link, media)))) => return Ok((link, Some(media))),
+                    Some(_) => {
+                        // QUIC failed/timed out within stagger window -> dial TCP immediately.
+                    }
+                    None if !tcp_budget.is_zero() => {
+                        // QUIC still pending after stagger window -> race TCP concurrently.
+                        tcp_tried = true;
+                        let tcp_deadline = deadline.min(tokio::time::Instant::now() + tcp_budget);
+                        let tcp_fut = tokio::time::timeout_at(
+                            tcp_deadline,
+                            dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
+                        );
+                        tokio::pin!(tcp_fut);
+                        tokio::select! {
+                            q_res = &mut quic_fut => {
+                                if let Ok(Ok((link, media))) = q_res {
+                                    return Ok((link, Some(media)));
+                                }
+                                if let Ok(Ok(link)) = tcp_fut.await {
+                                    return Ok((link, None));
+                                }
+                            }
+                            t_res = &mut tcp_fut => {
+                                if let Ok(Ok(link)) = t_res {
+                                    return Ok((link, None));
+                                }
+                                if let Ok(Ok((link, media))) = quic_fut.await {
+                                    return Ok((link, Some(media)));
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Ok(Ok((link, media))) = quic_fut.await {
+                            return Ok((link, Some(media)));
+                        }
+                    }
                 }
             }
 
-            let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
-            if !tcp_budget.is_zero() {
-                if let Ok(Ok(link)) = tokio::time::timeout(
-                    tcp_budget,
+            if !tcp_tried && !tcp_budget.is_zero() {
+                let tcp_deadline = deadline.min(tokio::time::Instant::now() + tcp_budget);
+                if let Ok(Ok(link)) = tokio::time::timeout_at(
+                    tcp_deadline,
                     dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
                 )
                 .await
@@ -1156,6 +1208,7 @@ pub async fn dial_quic(
         .map_err(|e| SignalError::Tls(e.to_string()))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut tc = quinn::TransportConfig::default();
+    tc.initial_rtt(Duration::from_millis(100));
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
     tc.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     tc.datagram_receive_buffer_size(Some(256 * 1024));

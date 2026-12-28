@@ -3181,11 +3181,11 @@ async fn round3_cross_host_unauth_blocks_fresh_jwt_and_client_closed_connector_r
 }
 
 // =============================================================================
-// Round 4 Astra High Regression Tests
+// Handover, Migration & Subscription Edge-Case Tests
 // =============================================================================
 
 #[tokio::test]
-async fn r4_cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() {
+async fn cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() {
     // P1 #1: Cross-host Migrate to unapproved sfu-b without policy is blocked before
     // dialing; when source dies and entrypoint fails transiently, retries stay on entrypoint.
     let conn = Arc::new(ScriptedConnector::new());
@@ -3254,7 +3254,7 @@ async fn r4_cross_host_unauth_retry_never_forwards_fresh_jwt_to_rejected_host() 
 }
 
 #[tokio::test]
-async fn r4_network_changed_uses_configured_entrypoint_trust_anchor() {
+async fn network_changed_uses_configured_entrypoint_trust_anchor() {
     // P1 #2: Without migrate_policy, cross-host Migrate entry -> sfu-b is blocked before
     // dialing so network_changed() only ever dials the configured entrypoint.
     let conn = Arc::new(ScriptedConnector::new());
@@ -3318,7 +3318,7 @@ async fn r4_network_changed_uses_configured_entrypoint_trust_anchor() {
 }
 
 #[tokio::test]
-async fn r4_superseded_migration_late_connect_does_not_bump_generation() {
+async fn superseded_migration_late_connect_does_not_bump_generation() {
     // P1 #3: Stalled connector for migration B completes AFTER migration C sent Attach;
     // B must NOT increment st.gen and wedge C in Handover.
     struct GatedBConnector {
@@ -3442,7 +3442,7 @@ async fn r4_superseded_migration_late_connect_does_not_bump_generation() {
 }
 
 #[tokio::test]
-async fn r4_source_eof_in_handover_callback_and_reentrant_network_changed_fifo() {
+async fn source_eof_in_handover_callback_and_reentrant_network_changed_fifo() {
     // P1 #5, P1 #6, P2 #15, P2 #19:
     // (a) Reentrant network_changed() inside initial State(Connecting, Attached) callback:
     //     join() returns Ok(()), client stays Attached on link 2, and State(Attached, Handover)
@@ -3621,7 +3621,7 @@ async fn r4_source_eof_in_handover_callback_and_reentrant_network_changed_fifo()
 }
 
 #[tokio::test]
-async fn r4_join_cancel_during_reconcile_recovers_link() {
+async fn join_cancel_during_reconcile_recovers_link() {
     // P1 #7: Cancelling join() while reconcile_desired flushes Publish must arm
     // WriteCancelGuard and trigger recovery instead of staying Attached with broken writer.
     struct StalledPublishWriter {
@@ -3736,7 +3736,7 @@ async fn r4_join_cancel_during_reconcile_recovers_link() {
 }
 
 #[tokio::test]
-async fn r4_subscribe_gap_preservation_and_pre_snapshot_backfill() {
+async fn subscribe_gap_preservation_and_pre_snapshot_backfill() {
     // P1 #8 & P2 #14:
     // 1) subscribe() BEFORE epoch-1 snapshot backfills session_id once snapshot arrives.
     // 2) Reconnect into epoch-2 (before epoch-2 snapshot), call subscribe([pid=10]) again:
@@ -3854,7 +3854,7 @@ async fn r4_subscribe_gap_preservation_and_pre_snapshot_backfill() {
 }
 
 #[tokio::test]
-async fn r4_staged_epoch_mismatch_target_token_publish_parity_and_deadline() {
+async fn staged_epoch_mismatch_target_token_publish_parity_and_deadline() {
     // P1 #12, P2 #13, P2 #17, P2 #19 combined check.
     use media_signal::proto::{Encoding, Layer};
 

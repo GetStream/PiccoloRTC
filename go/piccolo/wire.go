@@ -809,11 +809,12 @@ func dialQUICHappyEyeballs(
 	targets []net.UDPAddr,
 	tlsCfg *tls.Config,
 	qCfg *quic.Config,
-) (*quic.Conn, *quic.Transport, net.PacketConn, error) {
+) (*quic.Conn, *quic.Stream, *quic.Transport, net.PacketConn, error) {
 	type dialResult struct {
-		conn *quic.Conn
-		tr   *quic.Transport
-		pc   net.PacketConn
+		conn   *quic.Conn
+		stream *quic.Stream
+		tr     *quic.Transport
+		pc     net.PacketConn
 	}
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	defer dialCancel()
@@ -843,13 +844,28 @@ func dialQUICHappyEyeballs(
 				errCh <- err
 				return
 			}
+			if !conn.ConnectionState().SupportsDatagrams.Remote {
+				_ = conn.CloseWithError(1, "datagrams not supported")
+				_ = tr.Close()
+				_ = pc.Close()
+				errCh <- fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
+				return
+			}
+			stream, err := conn.OpenStreamSync(dialCtx)
+			if err != nil {
+				_ = conn.CloseWithError(1, "open stream failed")
+				_ = tr.Close()
+				_ = pc.Close()
+				errCh <- err
+				return
+			}
 			if !won.CompareAndSwap(false, true) {
 				_ = conn.CloseWithError(0, "lost race")
 				_ = tr.Close()
 				_ = pc.Close()
 				return
 			}
-			winCh <- dialResult{conn: conn, tr: tr, pc: pc}
+			winCh <- dialResult{conn: conn, stream: stream, tr: tr, pc: pc}
 		}()
 	}
 
@@ -893,7 +909,7 @@ func dialQUICHappyEyeballs(
 	for inFlight > 0 || nextIdx < len(targets) {
 		select {
 		case res := <-winCh:
-			return res.conn, res.tr, res.pc, nil
+			return res.conn, res.stream, res.tr, res.pc, nil
 		case err := <-errCh:
 			inFlight--
 			if firstErr == nil {
@@ -908,19 +924,19 @@ func dialQUICHappyEyeballs(
 			}
 		case <-ctx.Done():
 			if won.CompareAndSwap(false, true) {
-				return nil, nil, nil, ctx.Err()
+				return nil, nil, nil, nil, ctx.Err()
 			}
 			res := <-winCh
 			_ = res.conn.CloseWithError(0, "canceled")
 			_ = res.tr.Close()
 			_ = res.pc.Close()
-			return nil, nil, nil, ctx.Err()
+			return nil, nil, nil, nil, ctx.Err()
 		}
 	}
 	if firstErr != nil {
-		return nil, nil, nil, firstErr
+		return nil, nil, nil, nil, firstErr
 	}
-	return nil, nil, nil, ErrUnavailable
+	return nil, nil, nil, nil, ErrUnavailable
 }
 
 // DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
@@ -933,6 +949,7 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 		KeepAlivePeriod:       5 * time.Second,
 	}
 	var conn *quic.Conn
+	var stream *quic.Stream
 	var tr *quic.Transport
 	var pc net.PacketConn
 	host, portStr, splitErr := net.SplitHostPort(addr)
@@ -954,7 +971,7 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 			tc.ServerName = host
 		}
 		var err error
-		conn, tr, pc, err = dialQUICHappyEyeballs(ctx, targets, tc, qCfg)
+		conn, stream, tr, pc, err = dialQUICHappyEyeballs(ctx, targets, tc, qCfg)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -975,14 +992,17 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 		}
 		return err
 	}
-	if !conn.ConnectionState().SupportsDatagrams.Remote {
-		_ = closeResources(1, "datagrams not supported")
-		return nil, nil, fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
-	}
-	stream, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		_ = closeResources(1, "open stream failed")
-		return nil, nil, err
+	if stream == nil {
+		if !conn.ConnectionState().SupportsDatagrams.Remote {
+			_ = closeResources(1, "datagrams not supported")
+			return nil, nil, fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
+		}
+		var err error
+		stream, err = conn.OpenStreamSync(ctx)
+		if err != nil {
+			_ = closeResources(1, "open stream failed")
+			return nil, nil, err
+		}
 	}
 	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
 	fc := NewQUICStreamConn(stream, dgram, func() error {

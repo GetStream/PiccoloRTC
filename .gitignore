@@ -27,3 +27,8 @@ android/local.properties
 # TypeScript build output & deps
 ts/dist/
 ts/node_modules/
+
+# Benchmark outputs & local deps
+bench/webrtc-compare/out/
+bench/webrtc-compare/webrtc-peer/node_modules/
+bench/webrtc-compare/__pycache__/

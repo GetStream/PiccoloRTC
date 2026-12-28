@@ -8,9 +8,10 @@ The canonical protobuf schema lives at [go/piccolopb/piccolo.proto](../../go/pic
 
 - `--no-default-features` (`#![no_std]` + `alloc`): `proto.rs` (single-pass proto3 codec), `wire.rs` (LEB128 framing and strict 1-byte flow helpers), `state.rs` (`CallStateStore`), `fsm.rs` (`ClientState`), `policy.rs` (target parser, migrate URL guard, subscription tracker), and `engine.rs` (sans-IO `SignalEngine`).
 - `transport` (default feature): `transport.rs` (`ReliableReader`/`ReliableWriter`, `EphemeralSender`/`EphemeralReceiver`, `QuicMediaConn`, `dial_quic`, `dial_tcp`, `dial_ws`, `DefaultConnector`) and `client.rs` (`Client`, `Listener`, `TokenProvider`).
-- `crates/media-signal-ffi`: `#![no_std]` C ABI v2 (`include/qa_signal.h`) wrapping `SignalEngine` for iOS.
+- `crates/media-base/src/engine.rs`: shared `#![no_std]` + `alloc` sans-IO `MediaEngine` (RTP packetization, RFC 2198 RED, RFC 4588 RTX, RTCP SR/RR/NACK feedback and end-to-end RTT, RED-coupled `BitrateController`, NetEQ jitter buffering, mixing, RMS metering, and `QST1` counters) used across Rust, Android, and iOS.
+- `crates/media-signal-ffi`: `#![no_std]` C ABI v2 (`include/qa_signal.h`) wrapping `SignalEngine` and `MediaEngine` (`QAMedia` / `qa_signal_media_*`) for iOS.
 
-`media-signal` has zero dependency on Opus or platform audio stacks. On iOS, `PiccoloRTC` links `QuicAudioSignalCore` (codec-free) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). On Android, `media-android` links `media-codec-opus` with `default-features = false`.
+`media-signal` has zero dependency on Opus or platform audio stacks. On iOS, `PiccoloRTC` links `QuicAudioSignalCore` (codec-free, wrapping `SignalEngine` and `MediaEngine` over a caller-supplied codec vtable) alongside `PiccoloOpusCore` (plain `libopus 1.6.1`, float + NEON, `-Oz`, zero neural weights). `PiccoloAudio.swift` is thin Apple hardware glue (`AVAudioSession`, `AVAudioEngine`, `AVAudioConverter`, and SPSC float rings). On Android, `media-android` drives the same `MediaEngine` with `media-codec-opus` (`default-features = false`).
 
 ## Universal 1-Byte Wire Frame Registry
 
@@ -63,9 +64,9 @@ Reliable `CustomEvent`s carry a 1 to 64 byte UTF-8 name and up to 256 KiB of dat
 
 ## Media Plane, Redundancy, and `QST1` Stats
 
-Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;useinbandfec=1`, DTX enabled except in browsers). Over datagram transports (QUIC), senders pack up to 2 redundant prior frames (`n-2`, `n-1`) using RFC 2198 RED (`PT 63`) and serve RFC 4588 RTX (`PT 112`) from a separate `rtx_ssrc` backed by a 64-slot TX history ring and Generic NACK responder. RED is skipped automatically on TCP/WSS fallback. Receivers decode `0..=3` redundant RED blocks and unwrap RTX even in listener-only mode.
+Default audio uses Opus `PT 111` (48 kHz mono, 32 kbps VOIP, `fmtp: minptime=10;useinbandfec=1`, DTX enabled except in browsers, with repeated 1-byte silence markers suppressed on the wire). Over datagram transports (QUIC), senders use adaptive RFC 2198 RED (`PT 63`): clean links emit plain primary Opus (0 redundant frames), a single NACK or low RTCP RR `fraction_lost` (`1..12` of 256) steps up to 1 prior frame (`n-1`), a 2-packet NACK, 2 NACKs within 1 s, or medium RR loss (`13..25` of 256, ~5.1%) steps up to 2 prior frames (`n-2`, `n-1`), and burst NACKs (`>= 3` lost in one batch or `>= 4` NACKs within 1 s) or higher RR loss (`>= 26` of 256, ~10.2%) step up to 3 prior frames (`n-3`, `n-2`, `n-1`). Rust and Go use independent per-tier holds (6 s for tier 1, 4 s for tiers 2 and 3), while iOS and TypeScript currently decay one level per clean 6 s window. Senders also serve RFC 4588 RTX (`PT 112`) from a separate `rtx_ssrc` backed by a 64-slot TX history ring and Generic NACK responder. RED is skipped automatically on TCP/WSS fallback. Receivers decode `0..=3` redundant RED blocks and unwrap RTX even in listener-only mode.
 
-iOS and Android adapt Opus LBRR in-band FEC from RTCP RR `fraction_lost`. `crates/media-base` implements a NetEQ-style adaptive jitter buffer (`DelayEstimator`, reorder optimizer, and an RTT-informed loss floor that decays back to `0` on clean networks) with zero steady-state heap allocations, enforced by the `jitter_alloc` test.
+iOS and Android adapt Opus LBRR in-band FEC from RTCP RR `fraction_lost`. `BitrateController` (`crates/media-rtp/src/bwe.rs`, mirrored in `ts/src/rtp.ts`) couples target Opus bitrate (`12..64 kbps`, default `32 kbps`) to RFC 2198 RED depth (scaling to `3/4`, `5/8`, and `1/2` at depths `1`, `2`, and `3`) and backs off wire budget and RED depth on queuing delay (`>= 50 ms` above rolling `min_rtt`) or congestion loss. `MediaEngine` computes end-to-end RTT from RTCP SR/RR (`rtt_ms_from_rr`). `crates/media-base` implements a NetEQ-style adaptive jitter buffer (`DelayEstimator`, reorder optimizer, `max_plc_frames = 5`, tighter `TimeScale::Compress` deadband requiring post-pop cushion `> goal_ms + 25` and 1/8 IIR `filtered_ms > goal_ms + 20`, and an RTT-informed loss floor that decays back to `0` on clean networks) with zero steady-state heap allocations, enforced by the `jitter_alloc` test.
 
 `QST1` (`0x02` `FrameStats`) is a compact binary playout report carrying `seq`, flags (`FINAL = 0x01`, `HAS_EXT = 0x02`), and up to 16 per-track records (`track_id`, `source_epoch`, `played_ms`, `concealed_ms`, `underruns`, `buffer_ms`, `packets_lost`, `packets_recovered`). An optional `EXT_AUDIO_HEALTH` TLV appends `max_glitch_ms` and `uplink_drops`. Wire size is capped at 600 B uniformly across Rust, Go, and TypeScript.
 
@@ -85,7 +86,7 @@ The client runs a 6-state FSM: `Idle` → `Connecting` → `Attached` ↔ `Hando
 
 `CallStateStore` commits multi-chunk snapshots atomically: `chunk_index == 0` resets any partial buffer, with caps of `MAX_PENDING_CHUNKS = 256` and `MAX_TRACKED_PARTICIPANTS = 10_000`. It stores participants in a sorted `Vec` (`O(log N)` lookup, `O(1)` ordered append) to avoid `BTreeMap` code bloat in `#![no_std]`. Omitting `tracks`, `metadata`, or `pins` preserves stored values, while empty wrappers clear them. An epoch change wipes stored state and re-sends declarative `Subscribe`.
 
-Reconnect behavior follows `CloseCode`: `Drain` and `Unavailable` retry with exponential backoff. `CallFull` is terminal on an initial `Join` (with no established session) and retries with backoff after attach. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold `Join`, subject to cross-host policy: at once when they answer a `Resume`, and `Unauthorized` for a fresh token is terminal unless the original entrypoint is still untried. Everything else, including unknown codes, is terminal.
+Reconnect behavior follows `CloseCode`: `Drain` and `Unavailable` retry with equal-jitter exponential backoff (`[0.75 * base, base]` via `jitter_backoff_ms` in Rust, `jitterBackoff` in Go, and `jitterBackoffMs` in TypeScript). `CallFull` is terminal on an initial `Join` (with no established session) and retries with the same jittered backoff after attach. `ResumeExpired` and `Unauthorized` fetch a fresh token and cold `Join`, subject to cross-host policy: at once when they answer a `Resume`, and `Unauthorized` for a fresh token is terminal unless the original entrypoint is still untried. Everything else, including unknown codes, is terminal.
 
 ### Network Signals
 
@@ -125,8 +126,8 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 215,856 B (210.8 KiB) | 96,848 B (94.6 KiB) | 111,520 B (108.9 KiB) | 38, all `_qa_signal_*` | 230,400 B |
-| `PiccoloOpusCore.xcframework` | 352,416 B (344.2 KiB) | 192,688 B (188.2 KiB) | 198,068 B (193.4 KiB) | 10, all `_qa_opus_*` | 460,800 B |
+| `QuicAudioSignalCore.xcframework` | 320,128 B (312.6 KiB) | 145,554 B (142.1 KiB) | 172,664 B (168.6 KiB) | 56, all `_qa_signal_*` | 335,872 B |
+| `PiccoloOpusCore.xcframework` | 353,184 B (344.9 KiB) | 192,885 B (188.4 KiB) | 198,064 B (193.4 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.
 

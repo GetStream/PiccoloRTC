@@ -31,6 +31,7 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func enqueueInboundRTP(_ pkt: InboundRTPPacket)
     func handleInboundRTCP(_ data: Data)
     func dropReceiver(sessionID: String)
+    func onPathChanged()
     func qst1Snapshot() -> ([RxStats], AudioHealth)
     func flushStatsSnapshot()
 }
@@ -55,6 +56,7 @@ public extension PiccoloAudioAdapter {
     ) {}
     func handleInboundRTCP(_ data: Data) {}
     func dropReceiver(sessionID: String) {}
+    func onPathChanged() {}
     func flushStatsSnapshot() {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
@@ -89,6 +91,7 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func setRoute(_ route: AudioRoute) { engine.setRoute(route) }
     public func setEchoCancellation(_ enabled: Bool) { engine.setEchoCancellation(enabled) }
     public func setProcessor(_ processor: AudioEngine.AudioProcessor?) { engine.setProcessor(processor) }
+    public func onPathChanged() { engine.onPathChanged() }
     public func configureRedundancy(
         red: Bool,
         rtx: Bool,
@@ -969,6 +972,7 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     public func networkChanged() {
+        audio.adapter.onPathChanged()
         client.networkChanged()
     }
 

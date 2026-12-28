@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
@@ -214,21 +216,82 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 
-	qCtx, qCancel := context.WithTimeout(ctx, attemptTimeout)
-	cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
-	qCancel()
-	if err == nil {
-		return cc.ReliableConn(), qcMediaConn(qc), nil
+	// Happy-Eyeballs staggered QUIC/TCP race: give QUIC a 280 ms head-start so healthy
+	// and lossy cellular UDP handshakes win over TCP, while blackholed UDP falls back fast.
+	const quicTCPStagger = 280 * time.Millisecond
+	type dialResult struct {
+		isQUIC bool
+		fc     ReliableConn
+		mc     *quicmedia.Conn
+		err    error
 	}
-	if ctx.Err() != nil {
-		return nil, nil, ctx.Err()
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+	qCtx, qCancel := context.WithTimeout(raceCtx, attemptTimeout)
+	defer qCancel()
+
+	resCh := make(chan dialResult, 2)
+	var won atomic.Bool
+	closeLoser := func(fc ReliableConn, mc *quicmedia.Conn) {
+		if mc != nil {
+			mc.Close()
+		}
+		if fc != nil {
+			_ = fc.Close()
+		}
+	}
+	go func() {
+		cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
+		if err != nil {
+			resCh <- dialResult{isQUIC: true, err: err}
+			return
+		}
+		fc, mc := cc.ReliableConn(), qcMediaConn(qc)
+		if !won.CompareAndSwap(false, true) {
+			closeLoser(fc, mc)
+			return
+		}
+		resCh <- dialResult{isQUIC: true, fc: fc, mc: mc}
+	}()
+
+	tcpStarted := false
+	pending := 1
+	startTCP := func() {
+		if tcpStarted {
+			return
+		}
+		tcpStarted = true
+		pending++
+		tCtx, tCancel := context.WithTimeout(raceCtx, attemptTimeout)
+		go func() {
+			defer tCancel()
+			fc, mc, err := dialTCP(tCtx)
+			if err == nil && !won.CompareAndSwap(false, true) {
+				closeLoser(fc, mc)
+				return
+			}
+			resCh <- dialResult{isQUIC: false, fc: fc, mc: mc, err: err}
+		}()
 	}
 
-	tCtx, tCancel := context.WithTimeout(ctx, attemptTimeout)
-	fc, mc, err := dialTCP(tCtx)
-	tCancel()
-	if err == nil {
-		return fc, mc, nil
+	stagger := time.NewTimer(quicTCPStagger)
+	defer stagger.Stop()
+	for pending > 0 {
+		select {
+		case r := <-resCh:
+			pending--
+			if r.err == nil {
+				raceCancel()
+				return r.fc, r.mc, nil
+			}
+			if r.isQUIC && ctx.Err() == nil {
+				startTCP()
+			}
+		case <-stagger.C:
+			if ctx.Err() == nil {
+				startTCP()
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
@@ -407,6 +470,14 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, super
 	go c.runMigrate(mCtx, mCancel, oldLnk, hid, target, tok, allowUnauthFresh, ownerAttempt)
 }
 
+func jitterBackoff(d time.Duration) time.Duration {
+	if d < 4 {
+		return d
+	}
+	span := int64(d/4) + 1
+	return d - time.Duration(rand.Int64N(span))
+}
+
 func (c *Client) runMigrate(
 	mCtx context.Context,
 	mCancel context.CancelFunc,
@@ -428,7 +499,7 @@ func (c *Client) runMigrate(
 
 	for attempt := 0; mCtx.Err() == nil; attempt++ {
 		if attempt > 0 {
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(jitterBackoff(backoff))
 			select {
 			case <-mCtx.Done():
 				timer.Stop()
@@ -744,15 +815,10 @@ func (c *Client) attachWithRetry(
 		}
 	}
 
-	// Drain any stale wake signal from an earlier StateAttached/StateIdle call.
-	select {
-	case <-c.reconnectWake:
-	default:
-	}
 	var lastErr error
 	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
 		if !skipBackoff && (attempt > 0 || !immediateFirst) {
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(jitterBackoff(backoff))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -952,6 +1018,12 @@ func (c *Client) reconnect(failedLnk *clientLink, initialCode piccolopb.CloseCod
 	c.migCancel = nil
 	c.handoverTarget = ""
 	c.sourceDead = false
+	// Drain any stale wake signal before exposing StateReconnecting so a wake
+	// fired from a state-change callback is never lost.
+	select {
+	case <-c.reconnectWake:
+	default:
+	}
 	c.transitionLocked(StateReconnecting)
 	c.attempt++
 	ownerAttempt := c.attempt

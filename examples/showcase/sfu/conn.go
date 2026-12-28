@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
-	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/proto"
 )
@@ -126,6 +126,14 @@ func (c *activeConn) sendReliableCustomEvent(name string, data []byte) bool {
 }
 
 func (c *activeConn) sendCloseAndShutdown(code piccolopb.CloseCode) {
+	c.closeInternal(code, true)
+}
+
+func (c *activeConn) sendCloseFromReader(code piccolopb.CloseCode) {
+	c.closeInternal(code, false)
+}
+
+func (c *activeConn) closeInternal(code piccolopb.CloseCode, waitRead bool) {
 	c.closeOnce.Do(func() {
 		if c.mc != nil {
 			c.mc.SetSink(nil, 0)
@@ -137,14 +145,14 @@ func (c *activeConn) sendCloseAndShutdown(code piccolopb.CloseCode) {
 		}
 		sent := c.closeWriteQueue(final)
 		waitCh(c.doneCh, 250*time.Millisecond)
-		if sent {
+		if sent && waitRead {
 			waitCh(c.readDone, 250*time.Millisecond)
 		}
 		_ = c.fc.Close()
 	})
 }
 
-func (c *activeConn) closeNow() { c.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED) }
+func (c *activeConn) closeNow() { c.closeInternal(piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED, false) }
 
 func isClosed(ch <-chan struct{}) bool {
 	select {
@@ -184,12 +192,12 @@ func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *qu
 	}
 	att := &piccolopb.Attach{}
 	if len(raw) == 0 || raw[0] != piccolo.FrameAttach || proto.Unmarshal(raw[1:], att) != nil {
-		ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID)
+		ac.sendCloseFromReader(piccolopb.CloseCode_CLOSE_CODE_INVALID)
 		return
 	}
 	sess, closeCode := h.handleAttach(n, ac, att)
 	if closeCode != piccolopb.CloseCode_CLOSE_CODE_UNSPECIFIED {
-		ac.sendCloseAndShutdown(closeCode)
+		ac.sendCloseFromReader(closeCode)
 		return
 	}
 	defer h.detachConn(sess, ac)
@@ -204,7 +212,7 @@ func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *qu
 
 	asm := piccolo.NewWireFragmentAssembler(piccolo.MaxUniStreamMessageBytes, piccolo.FrameClientEvent)
 	defer asm.Reset()
-	invalid := func() { ac.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_INVALID) }
+	invalid := func() { ac.sendCloseFromReader(piccolopb.CloseCode_CLOSE_CODE_INVALID) }
 
 	for {
 		b, err := fc.ReadFrame(ctx, rxBuf[:0])

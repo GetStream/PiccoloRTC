@@ -529,7 +529,9 @@ dependencies = [
 name = "media-signal-ffi"
 version = "0.1.0"
 dependencies = [
+ "media-base",
  "media-protocol",
+ "media-rtp",
  "media-signal",
 ]
 

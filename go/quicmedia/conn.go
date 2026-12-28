@@ -17,6 +17,7 @@ const (
 	ephemQueueCap       = 32
 	statsRefillInterval = time.Second
 	statsBurst          = 4
+	maxQueuedRTPAge     = 250 * time.Millisecond
 	rtcpRatePerSec      = 50
 	rtcpBurst           = 100
 	rtcpRefillStep      = time.Second / rtcpRatePerSec
@@ -275,10 +276,14 @@ type Conn struct {
 	tunnelSend  func(frame []byte) bool
 	ctx         context.Context
 	cancel      context.CancelFunc
+	outMu       sync.Mutex
 	slots       [outQueueCap][1 + MaxRTPDatagram]byte
 	lens        [outQueueCap]int
-	free        chan uint8
-	out         chan uint8
+	flows       [outQueueCap]uint64
+	enqueuedAt  [outQueueCap]time.Time
+	outHead     int
+	outCount    int
+	outNotify   chan struct{}
 	doneCh      chan struct{}
 	once        sync.Once
 	wg          sync.WaitGroup
@@ -318,17 +323,12 @@ func NewTunnelConn(ctx context.Context, send func(frame []byte) bool) *Conn {
 // loops without closing qc.
 func NewConn(qc *quic.Conn) *Conn {
 	ctx, cancel := context.WithCancel(qc.Context())
-	free := make(chan uint8, outQueueCap)
-	for i := range uint8(outQueueCap) {
-		free <- i
-	}
 	now := time.Now()
 	c := &Conn{
 		qc:          qc,
 		ctx:         ctx,
 		cancel:      cancel,
-		free:        free,
-		out:         make(chan uint8, outQueueCap),
+		outNotify:   make(chan struct{}, 1),
 		doneCh:      make(chan struct{}),
 		stats:       newStatsGate(now),
 		rtcp:        newRTCPGate(now),
@@ -483,10 +483,10 @@ func (c *Conn) SendDatagram(frame []byte) error {
 // when the outbound media queue is full.
 var ErrQueueFull = errors.New("quicmedia: send queue full")
 
-// SendStats encodes r as a QST1 frame and sends it directly on FlowStats (flow 2)
-// so periodic and FINAL reports stay strictly ordered and are never dropped by
-// an RTP burst in the outbound media queue. In tunnel mode it routes through the
-// bounded non-blocking tunnel callback.
+// SendStats encodes r as a QST1 frame. Periodic reports (!r.Final) use the
+// bounded non-blocking media queue so Leave can never block behind a saturated
+// quic-go datagram queue; final reports use a direct send for strict delivery.
+// In tunnel mode it always routes through the bounded non-blocking tunnel callback.
 func (c *Conn) SendStats(r StatsReport) error {
 	select {
 	case <-c.doneCh:
@@ -517,6 +517,47 @@ func (c *Conn) SendStats(r StatsReport) error {
 	if c.qc == nil {
 		return context.Canceled
 	}
+	if !r.Final {
+		if !c.enqueue(FlowStats, frame[1:]) {
+			select {
+			case <-c.doneCh:
+				return context.Canceled
+			case <-c.ctx.Done():
+				return c.ctx.Err()
+			default:
+				return ErrQueueFull
+			}
+		}
+		return nil
+	}
+	// Preserve ordering: flush any queued periodic FlowStats frames before Final.
+	var pending [][]byte
+	c.outMu.Lock()
+	if c.outCount > 0 {
+		writeIdx := 0
+		for off := 0; off < c.outCount; off++ {
+			pos := (c.outHead + off) % outQueueCap
+			if c.flows[pos] == FlowStats {
+				cp := make([]byte, c.lens[pos])
+				copy(cp, c.slots[pos][:c.lens[pos]])
+				pending = append(pending, cp)
+				continue
+			}
+			dst := (c.outHead + writeIdx) % outQueueCap
+			if dst != pos {
+				c.lens[dst] = c.lens[pos]
+				c.flows[dst] = c.flows[pos]
+				c.enqueuedAt[dst] = c.enqueuedAt[pos]
+				copy(c.slots[dst][:c.lens[pos]], c.slots[pos][:c.lens[pos]])
+			}
+			writeIdx++
+		}
+		c.outCount = writeIdx
+	}
+	c.outMu.Unlock()
+	for _, pf := range pending {
+		c.recordDatagramErr(c.qc.SendDatagram(pf))
+	}
 	err = c.qc.SendDatagram(frame)
 	c.recordDatagramErr(err)
 	return err
@@ -544,15 +585,50 @@ func (c *Conn) enqueue(flow uint64, pkt []byte) bool {
 	if c.qc == nil {
 		return false
 	}
-	select {
-	case idx := <-c.free:
-		d := AppendFlowDatagram(c.slots[idx][:0], flow, pkt)
-		c.lens[idx] = len(d)
-		c.out <- idx
-		return true
-	default:
+	c.outMu.Lock()
+	var idx int
+	if c.outCount < outQueueCap {
+		idx = (c.outHead + c.outCount) % outQueueCap
+		c.outCount++
+	} else if flow == FlowRTP {
+		// Evict the oldest queued, unsent RTP packet so fresh audio survives congestion.
+		victim := -1
+		for off := 0; off < c.outCount; off++ {
+			pos := (c.outHead + off) % outQueueCap
+			if c.flows[pos] == FlowRTP {
+				victim = pos
+				break
+			}
+		}
+		if victim < 0 {
+			c.outMu.Unlock()
+			return false
+		}
+		// Compact slots after victim to preserve FIFO order.
+		tail := (c.outHead + c.outCount - 1) % outQueueCap
+		for pos := victim; pos != tail; {
+			next := (pos + 1) % outQueueCap
+			c.lens[pos] = c.lens[next]
+			c.flows[pos] = c.flows[next]
+			c.enqueuedAt[pos] = c.enqueuedAt[next]
+			copy(c.slots[pos][:c.lens[next]], c.slots[next][:c.lens[next]])
+			pos = next
+		}
+		idx = tail
+	} else {
+		c.outMu.Unlock()
 		return false
 	}
+	d := AppendFlowDatagram(c.slots[idx][:0], flow, pkt)
+	c.lens[idx] = len(d)
+	c.flows[idx] = flow
+	c.enqueuedAt[idx] = time.Now()
+	c.outMu.Unlock()
+	select {
+	case c.outNotify <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 // Stop detaches the sink and cancels inbound/outbound/ephemeral loops without
@@ -583,15 +659,39 @@ func (c *Conn) Close() {
 
 func (c *Conn) writeLoop() {
 	defer c.wg.Done()
+	var frame [1 + MaxRTPDatagram]byte
 	for {
 		select {
 		case <-c.doneCh:
 			return
 		case <-c.ctx.Done():
 			return
-		case idx := <-c.out:
-			c.recordDatagramErr(c.qc.SendDatagram(c.slots[idx][:c.lens[idx]]))
-			c.free <- idx
+		case <-c.outNotify:
+		}
+		for {
+			select {
+			case <-c.doneCh:
+				return
+			case <-c.ctx.Done():
+				return
+			default:
+			}
+			c.outMu.Lock()
+			if c.outCount == 0 {
+				c.outMu.Unlock()
+				break
+			}
+			idx := c.outHead
+			c.outHead = (c.outHead + 1) % outQueueCap
+			c.outCount--
+			flow := c.flows[idx]
+			enq := c.enqueuedAt[idx]
+			n := copy(frame[:], c.slots[idx][:c.lens[idx]])
+			c.outMu.Unlock()
+			if flow == FlowRTP && time.Since(enq) > maxQueuedRTPAge {
+				continue
+			}
+			c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
 		}
 	}
 }

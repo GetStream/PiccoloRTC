@@ -506,12 +506,12 @@ final class PiccoloCallTests: XCTestCase {
         engine.workQueue.sync {
             engine.handleInboundRTP(pkt)
         }
-        let beforeCount = engine.workQueue.sync { engine.receivers.count }
-        XCTAssertEqual(beforeCount, 1)
+        engine.flushStatsSnapshot()
+        XCTAssertEqual(engine.qst1Snapshot().0.count, 1)
 
         engine.dropReceiver(sessionID: "sess-drop")
-        let afterCount = engine.workQueue.sync { engine.receivers.count }
-        XCTAssertEqual(afterCount, 0)
+        engine.flushStatsSnapshot()
+        XCTAssertEqual(engine.qst1Snapshot().0.count, 0)
 
         engine.workQueue.sync {
             for _ in 0..<20 {
@@ -618,12 +618,13 @@ final class PiccoloCallTests: XCTestCase {
 
         let engine = AudioEngine()
         defer { engine.stop() }
-        let enc = try XCTUnwrap(AudioEngine.makeOpusEncoder())
         let probe = ProcessorProbe()
         let qKey = DispatchSpecificKey<Bool>()
         engine.workQueue.setSpecific(key: qKey, value: true)
         engine.workQueue.sync {
-            engine.encoder = enc
+            engine.sendSSRC = 0x1234
+            engine.captureEnabled = true
+            engine.syncTxConfig(preserveClock: false)
             engine.onRTP = { _ in probe.recordRTP() }
             engine.encodeScratch = [Float](repeating: 0.5, count: AudioEngine.frameSamples)
         }

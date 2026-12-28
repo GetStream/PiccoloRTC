@@ -9,6 +9,7 @@ members = [
   "crates/media-signal-ffi",
   "crates/media-android",
 ]
+exclude = ["bench/webrtc-compare/piccolo-peer"]
 
 [workspace.package]
 version = "0.1.0"

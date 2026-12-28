@@ -1,0 +1,8 @@
+.git
+target
+ios
+android
+ts
+bench/webrtc-compare/out
+bench/webrtc-compare/piccolo-peer/target
+**/node_modules

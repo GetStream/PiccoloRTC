@@ -45,6 +45,11 @@ import {
   WireFragmentAssembler,
 } from "./wire.ts";
 
+function jitterBackoffMs(ms: number): number {
+  if (ms < 4) return ms;
+  return ms - Math.floor(Math.random() * (Math.floor(ms / 4) + 1));
+}
+
 export interface PiccoloClientConfig {
   url: string;
   callCid: string;
@@ -321,7 +326,7 @@ export class PiccoloClient {
             type: "error",
             error: err instanceof Error ? err : new PiccoloError("transport", String(err)),
           });
-          await sleep(Math.min(backoff, rem), this.lifeAbort.signal);
+          await sleep(Math.min(jitterBackoffMs(backoff), rem), this.lifeAbort.signal);
           if (this.isClosed() || this.lifeAbort.signal.aborted) throw err;
           backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
         }
@@ -1140,7 +1145,7 @@ export class PiccoloClient {
             this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
             const rem = deadline - Date.now();
             if (rem <= 0) break;
-            await sleep(Math.min(backoff, rem), signal);
+            await sleep(Math.min(jitterBackoffMs(backoff), rem), signal);
             backoff = Math.min(MIGRATE_RETRY_MAX_MS, backoff * 2);
           }
         }
@@ -1182,12 +1187,11 @@ export class PiccoloClient {
       for (let attempt = 0; this.cfg.maxRetries === 0 || attempt < this.cfg.maxRetries; attempt++) {
         if (this.isClosed() || this.lifeAbort.signal.aborted) return;
         if (attempt > 0) {
-          const jitter = Math.floor(Math.random() * Math.max(1, backoff / 4));
           const wake = new AbortController();
           this.reconnectWake = wake;
           const combined = this.combineSignals(this.lifeAbort.signal, wake.signal);
           try {
-            await sleep(backoff + jitter, combined.signal);
+            await sleep(jitterBackoffMs(backoff), combined.signal);
           } finally {
             combined.dispose();
             if (this.reconnectWake === wake) this.reconnectWake = undefined;

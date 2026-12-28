@@ -157,6 +157,12 @@ impl DelayEstimator {
         self.cached_ms = 0;
     }
 
+    /// Reset only the rolling minimum transit baseline across an intentional
+    /// silence/DTX boundary, preserving the learned arrival and reorder histograms.
+    pub(crate) fn on_talkspurt_start(&mut self) {
+        self.transit.reset();
+    }
+
     /// Observe a non-duplicate, non-retransmitted packet with unwrapped RTP timestamp `ts`
     /// and local monotonic arrival time `arrival_ms`.
     pub(crate) fn observe(&mut self, ts: u64, arrival_ms: u64) {
