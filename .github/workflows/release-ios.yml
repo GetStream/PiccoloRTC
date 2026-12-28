@@ -25,6 +25,12 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
+      - name: Check out the distribution package
+        uses: actions/checkout@v7
+        with:
+          repository: GetStream/piccolo-rtc-swift
+          ref: main
+          path: target/dist
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
@@ -32,6 +38,20 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Build PiccoloRTCCore.xcframework
         run: ./tools/build-core-ios.sh
+      # The release asset is not public yet, so compile against the local XCFramework.
+      - name: Compile the distribution package
+        run: |
+          set -euo pipefail
+          cd target/dist
+          rm -rf Sources
+          mkdir Sources
+          cp -R ../../ios/PiccoloRTC ../../ios/PiccoloTransportBridge Sources/
+          cp -R ../core-ios/PiccoloRTCCore.xcframework .
+          perl -0pi -e 's/url: "[^"]+",\s*checksum: "[^"]+"/path: "PiccoloRTCCore.xcframework"/' Package.swift
+          for platform in "iOS" "iOS Simulator"; do
+            xcodebuild build -scheme PiccoloRTC -destination "generic/platform=$platform" \
+              -derivedDataPath .build/xcode ARCHS=arm64
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: PiccoloRTCCore
@@ -41,9 +61,12 @@ jobs:
   publish:
     if: github.event_name == 'push'
     needs: build
-    runs-on: macos-15
+    # The organization's IP allow list blocks API writes from standard GitHub runners.
+    runs-on: { group: github-public-amd64 }
     permissions:
       contents: write
+    env:
+      VERSION: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
       - name: Check out the distribution package
@@ -57,54 +80,31 @@ jobs:
         with:
           name: PiccoloRTCCore
           path: target/core-ios
-      - name: Select Xcode 26
-        run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Update the distribution package
-        env:
-          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          checksum=$(swift package compute-checksum target/core-ios/PiccoloRTCCore.xcframework.zip)
+          checksum=$(shasum -a 256 target/core-ios/PiccoloRTCCore.xcframework.zip | cut -d ' ' -f 1)
+          export checksum
           cd target/dist
           rm -rf Sources
           mkdir Sources
           cp -R ../../ios/PiccoloRTC ../../ios/PiccoloTransportBridge Sources/
-          sed -i '' -E \
-            -e "s#releases/download/[^/]+/#releases/download/$VERSION/#" \
-            -e "s#checksum: \"[0-9a-f]+\"#checksum: \"$checksum\"#" Package.swift
+          perl -pi -e 's#releases/download/[^/]+/#releases/download/$ENV{VERSION}/#; s#checksum: "[0-9a-f]+"#checksum: "$ENV{checksum}"#' Package.swift
           grep -qF "/releases/download/$VERSION/PiccoloRTCCore.xcframework.zip" Package.swift
           grep -qF "checksum: \"$checksum\"" Package.swift
-
-      # The release asset is not public yet, so compile against the local XCFramework.
-      - name: Compile the distribution package
-        run: |
-          set -euo pipefail
-          mkdir target/dist-check
-          cp -R target/dist/Package.swift target/dist/Sources target/dist-check/
-          ditto -x -k target/core-ios/PiccoloRTCCore.xcframework.zip target/dist-check
-          cd target/dist-check
-          perl -0pi -e 's/url: "[^"]+",\s*checksum: "[^"]+"/path: "PiccoloRTCCore.xcframework"/' Package.swift
-          for platform in "iOS" "iOS Simulator"; do
-            xcodebuild build -scheme PiccoloRTC -destination "generic/platform=$platform" \
-              -derivedDataPath .build/xcode ARCHS=arm64
-          done
-
       # The distribution repo downloads the asset from this release, so upload it first.
       - name: Attach the XCFramework to the release
         env:
-          VERSION: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           flags=()
           case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
           gh release view "$VERSION" >/dev/null 2>&1 ||
-            gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes ${flags[@]+"${flags[@]}"}
+            gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes "${flags[@]}"
           gh release upload "$VERSION" target/core-ios/PiccoloRTCCore.xcframework.zip --clobber
       - name: Push the distribution package
         working-directory: target/dist
-        env:
-          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
