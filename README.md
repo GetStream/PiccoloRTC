@@ -20,7 +20,14 @@ Connect to any SFU speaking Piccolo with a join token (JWT).
 
 ### iOS (SwiftPM)
 
-Targets iOS 15+. QUIC runs on iOS 16+; iOS 15 falls back immediately to TLS/TCP and WebSocket. Track `main`:
+Targets iOS 15+. QUIC runs on iOS 16+; iOS 15 falls back immediately to TLS/TCP and WebSocket. Tagged releases, starting with `1.0.0`, ship from [piccolo-rtc-swift](https://github.com/GetStream/piccolo-rtc-swift), a small package with the Swift sources and a prebuilt XCFramework:
+
+```swift
+.package(url: "https://github.com/GetStream/piccolo-rtc-swift.git", from: "1.0.0")
+// .product(name: "PiccoloRTC", package: "piccolo-rtc-swift")
+```
+
+For unreleased changes, track `main` of this repository instead:
 
 ```swift
 .package(url: "https://github.com/GetStream/PiccoloRTC.git", branch: "main")
@@ -103,6 +110,10 @@ xcodebuild test -scheme PiccoloRTC -destination "platform=iOS Simulator,name=iPh
 On Apple silicon simulators, pass `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` because the XCFrameworks are `arm64`-only. Rebuild them with `./tools/build-signal-ios.sh` and `./tools/build-opus-ios.sh`.
 
 For self-signed dev SFUs, pin the CA via `pinnedAnchor`, `caPem`, `tls.Config.RootCAs`, or `rustls::RootCertStore`.
+
+## Release the iOS package
+
+Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. [release-ios.yml](.github/workflows/release-ios.yml) builds the XCFramework and publishes the same version to [piccolo-rtc-swift](https://github.com/GetStream/piccolo-rtc-swift). It needs a `PICCOLO_RTC_SWIFT_TOKEN` secret: a fine-grained token with read and write access to Contents on that repository.
 
 ## Status
 
