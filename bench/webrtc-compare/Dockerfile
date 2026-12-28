@@ -8,6 +8,11 @@ RUN cargo build --release --manifest-path bench/webrtc-compare/piccolo-peer/Carg
 
 FROM golang:1.27-bookworm AS go-builder
 WORKDIR /src
+COPY go/go.mod go/go.sum ./go/
+COPY examples/showcase/sfu/go.mod examples/showcase/sfu/go.sum ./examples/showcase/sfu/
+RUN echo "precedence ::ffff:0:0/96 100" >> /etc/gai.conf \
+    && cd examples/showcase/sfu \
+    && GODEBUG=netdns=cgo go mod download
 COPY go ./go
 COPY examples/showcase/sfu ./examples/showcase/sfu
 RUN cd examples/showcase/sfu && go build -o /out/showcase-sfu .

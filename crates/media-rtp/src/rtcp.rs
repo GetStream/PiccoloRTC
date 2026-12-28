@@ -81,6 +81,15 @@ fn read_block(b: &[u8]) -> ReportBlock {
 /// version 2 everywhere, first packet SR or RR, padding only on the last packet,
 /// lengths sum exactly to the buffer.
 pub fn parse_compound(buf: &[u8]) -> Result<Vec<RtcpPacket>, RtpError> {
+    parse_packets(buf, false)
+}
+
+/// Accept reduced-size RTP feedback as well as regular compound reports.
+pub fn parse_feedback(buf: &[u8]) -> Result<Vec<RtcpPacket>, RtpError> {
+    parse_packets(buf, true)
+}
+
+fn parse_packets(buf: &[u8], feedback: bool) -> Result<Vec<RtcpPacket>, RtpError> {
     let mut out = Vec::new();
     let mut off = 0;
     while off < buf.len() {
@@ -108,8 +117,11 @@ pub fn parse_compound(buf: &[u8]) -> Result<Vec<RtcpPacket>, RtpError> {
             }
             body = &body[..body.len() - p];
         }
-        if out.is_empty() && pt != PT_SR && pt != PT_RR {
+        if out.is_empty() && pt != PT_SR && pt != PT_RR && !(feedback && pt == PT_RTPFB) {
             return Err(RtpError::Rtcp("compound must start with SR or RR"));
+        }
+        if pt == PT_RTPFB && count == 1 && (body.len() < 12 || body.len() % 4 != 0) {
+            return Err(RtpError::Rtcp("nack length"));
         }
         out.push(parse_one(pt, count, body)?);
         off += len;
@@ -215,6 +227,50 @@ fn parse_one(pt: u8, count: u8, body: &[u8]) -> Result<RtcpPacket, RtpError> {
     })
 }
 
+/// Convert a monotonic millisecond timestamp into an RFC 3550 64-bit NTP timestamp
+/// whose middle 32 bits advance in exact 1/65536 s units.
+pub fn ntp_from_monotonic_ms(now_ms: u64) -> u64 {
+    let secs = (now_ms / 1_000) as u32;
+    let frac_ms = now_ms % 1_000;
+    let frac = ((frac_ms << 32) / 1_000) as u32;
+    ((secs as u64) << 32) | (frac as u64)
+}
+
+/// Compute end-to-end RTT in ms from an RTCP Report Block's `last_sr` and
+/// `delay_since_last_sr` fields using the same monotonic origin as [`ntp_from_monotonic_ms`].
+/// Returns `None` when `last_sr == 0`, the sample wraps negative, or RTT exceeds 10 s.
+pub fn rtt_ms_from_rr(now_ms: u64, last_sr: u32, dlsr: u32) -> Option<u32> {
+    if last_sr == 0 {
+        return None;
+    }
+    let now_compact = ((ntp_from_monotonic_ms(now_ms) >> 16) & 0xffff_ffff) as u32;
+    let rtt_q16 = now_compact.wrapping_sub(last_sr).wrapping_sub(dlsr);
+    if rtt_q16 >= 0x8000_0000 {
+        return None;
+    }
+    let rtt_ms = ((rtt_q16 as u64 * 1_000) >> 16) as u32;
+    (rtt_ms <= 10_000).then_some(rtt_ms)
+}
+
+/// Append an RFC 3550 Sender Report (`PT_SR`, 28 bytes with zero report blocks).
+pub fn write_sender_report(
+    ssrc: u32,
+    ntp: u64,
+    rtp_timestamp: u32,
+    packet_count: u32,
+    octet_count: u32,
+    out: &mut Vec<u8>,
+) {
+    out.push(0x80);
+    out.push(PT_SR);
+    out.extend_from_slice(&6u16.to_be_bytes());
+    out.extend_from_slice(&ssrc.to_be_bytes());
+    out.extend_from_slice(&ntp.to_be_bytes());
+    out.extend_from_slice(&rtp_timestamp.to_be_bytes());
+    out.extend_from_slice(&packet_count.to_be_bytes());
+    out.extend_from_slice(&octet_count.to_be_bytes());
+}
+
 /// Append an RFC 3550 Receiver Report (`PT_RR`) with up to 31 report blocks.
 pub fn write_receiver_report(ssrc: u32, reports: &[ReportBlock], out: &mut Vec<u8>) {
     let blocks = &reports[..reports.len().min(31)];
@@ -314,6 +370,36 @@ mod tests {
         let mut out = vec![0x80, PT_RR, 0, 1];
         out.extend_from_slice(&ssrc.to_be_bytes());
         out
+    }
+
+    #[test]
+    fn write_sender_report_and_rtt_roundtrip() {
+        let send_ms = 12_345u64;
+        let ntp = ntp_from_monotonic_ms(send_ms);
+        let mut wire = Vec::new();
+        write_sender_report(0x1122_3344, ntp, 48_000, 100, 6_400, &mut wire);
+        assert_eq!(wire.len(), 28);
+        assert_eq!(
+            parse_compound(&wire).unwrap(),
+            [RtcpPacket::SenderReport {
+                ssrc: 0x1122_3344,
+                ntp,
+                rtp_timestamp: 48_000,
+                packet_count: 100,
+                octet_count: 6_400,
+                reports: vec![],
+            }]
+        );
+
+        let last_sr = ((ntp >> 16) & 0xffff_ffff) as u32;
+        let dlsr = ((25u64 << 16) / 1_000) as u32; // 25 ms at receiver
+        let rtt = rtt_ms_from_rr(send_ms + 85, last_sr, dlsr).unwrap();
+        assert!((58..=62).contains(&rtt), "expected ~60 ms RTT, got {rtt}");
+        assert_eq!(rtt_ms_from_rr(send_ms + 85, 0, dlsr), None);
+        // Wrapped negative / stale future timestamp rejected.
+        assert_eq!(rtt_ms_from_rr(send_ms + 10, last_sr, dlsr), None);
+        // Unreasonably huge RTT (>10 s) rejected.
+        assert_eq!(rtt_ms_from_rr(send_ms + 12_000, last_sr, 0), None);
     }
 
     #[test]

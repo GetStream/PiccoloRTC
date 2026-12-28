@@ -73,6 +73,7 @@ export interface AudioAdapter {
   readonly supported: boolean;
   unlock(outputMuted?: boolean): void;
   setOutputMuted(muted: boolean): void;
+  setTargetBitrate?(bps: number): void;
   listInputDevices?(): Promise<AudioDevice[]>;
   listOutputDevices?(): Promise<AudioDevice[]>;
   setInputDevice?(deviceId: string | null): Promise<void>;
@@ -1070,7 +1071,12 @@ export class PiccoloCall {
     this.peer = new PiccoloPeer({
       ...peerCfg,
       tokens: normalizeAuth(auth),
+      onTargetBitrate: (bps) => {
+        audio?.adapter?.setTargetBitrate?.(bps);
+        peerCfg.onTargetBitrate?.(bps);
+      },
     });
+    audio?.adapter?.setTargetBitrate?.(this.peer.recommendedBitrateBps);
     this.audio = new PiccoloAudioController(
       this.peer,
       audio ?? {},

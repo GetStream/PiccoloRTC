@@ -655,7 +655,7 @@ func TestRound4ResumeExpiredAfterSourceLossStillColdJoins(t *testing.T) {
 	require.NoError(t, cli.Join(context.Background()))
 
 	sendMockEv(t, sA, &testSfuEvent{
-		Migrate: &piccolopb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: 120},
+		Migrate: &piccolopb.Migrate{Url: "wss://sfu-b.example/signal/v2", ResumeToken: []byte("rb"), DeadlineMs: uint32(initialMigrateBackoff / 2 / time.Millisecond)},
 	})
 	_ = readMockReq(t, sB1)
 	_ = cA.Close()

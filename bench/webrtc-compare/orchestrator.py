@@ -80,6 +80,17 @@ SCENARIOS: dict[str, Scenario] = {
         netem_args="delay 20ms 5ms distribution normal",
         udp_blocked=True,
     ),
+    "congested_64k": Scenario(
+        name="congested_64k",
+        description="20 ms one-way (40 ms RTT), 5 ms jitter, 64 kbps egress bottleneck (limit 30)",
+        netem_args="delay 20ms 5ms distribution normal rate 64kbit limit 30",
+    ),
+    "udp_blocked_loss": Scenario(
+        name="udp_blocked_loss",
+        description="All UDP blocked on eth0, 20 ms one-way, 5 ms jitter, Gilbert-Elliott ~5.1% burst loss",
+        netem_args="delay 20ms 5ms distribution normal loss gemodel 2.1% 28% 70% 0.2%",
+        udp_blocked=True,
+    ),
 }
 
 

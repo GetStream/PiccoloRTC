@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"strings"
@@ -469,6 +470,14 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, super
 	go c.runMigrate(mCtx, mCancel, oldLnk, hid, target, tok, allowUnauthFresh, ownerAttempt)
 }
 
+func jitterBackoff(d time.Duration) time.Duration {
+	if d < 4 {
+		return d
+	}
+	span := int64(d/4) + 1
+	return d - time.Duration(rand.Int64N(span))
+}
+
 func (c *Client) runMigrate(
 	mCtx context.Context,
 	mCancel context.CancelFunc,
@@ -490,7 +499,7 @@ func (c *Client) runMigrate(
 
 	for attempt := 0; mCtx.Err() == nil; attempt++ {
 		if attempt > 0 {
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(jitterBackoff(backoff))
 			select {
 			case <-mCtx.Done():
 				timer.Stop()
@@ -809,7 +818,7 @@ func (c *Client) attachWithRetry(
 	var lastErr error
 	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
 		if !skipBackoff && (attempt > 0 || !immediateFirst) {
-			timer := time.NewTimer(backoff)
+			timer := time.NewTimer(jitterBackoff(backoff))
 			select {
 			case <-ctx.Done():
 				timer.Stop()

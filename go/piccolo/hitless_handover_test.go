@@ -533,3 +533,20 @@ func TestStaticTokenCloneAndTransportModeValidation(t *testing.T) {
 		require.Error(t, cErr, "mode %d should fail on closed port", mode)
 	}
 }
+
+func TestJitterBackoffBounds(t *testing.T) {
+	base := 200 * time.Millisecond
+	lo := (base * 3) / 4
+	seenDifferent := false
+	first := jitterBackoff(base)
+	for i := 0; i < 64; i++ {
+		d := jitterBackoff(base)
+		require.GreaterOrEqual(t, d, lo)
+		require.LessOrEqual(t, d, base)
+		if d != first {
+			seenDifferent = true
+		}
+	}
+	require.True(t, seenDifferent, "jitterBackoff should vary across calls")
+	require.Equal(t, time.Duration(0), jitterBackoff(0))
+}

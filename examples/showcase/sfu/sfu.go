@@ -21,8 +21,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
-	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/thesyncim/gopus"
 	"google.golang.org/protobuf/proto"
 )

@@ -128,6 +128,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
   readonly supported = typeof AudioDecoder !== "undefined" && typeof AudioEncoder !== "undefined";
 
   private readonly dtx: boolean;
+  private targetBitrate = 32_000;
+  private encoderSampleRate = SAMPLE_RATE;
   private ctx: AudioContext | undefined;
   private gain: GainNode | undefined;
   private moduleReady: Promise<boolean> | undefined;
@@ -602,11 +604,24 @@ export class BrowserAudioAdapter implements AudioAdapter {
       },
       error: (e) => onError(e.message),
     });
+    this.encoderSampleRate = sampleRate;
+    this.configureEncoder(enc);
+    return enc;
+  }
+
+  setTargetBitrate(bps: number): void {
+    if (bps === this.targetBitrate) return;
+    this.targetBitrate = bps;
+    const enc = this.micEncoder ?? this.sourceEncoder;
+    if (enc?.state === "configured") this.configureEncoder(enc);
+  }
+
+  private configureEncoder(enc: AudioEncoder): void {
     const baseConfig: AudioEncoderConfig = {
       codec: "opus",
-      sampleRate,
+      sampleRate: this.encoderSampleRate,
       numberOfChannels: 1,
-      bitrate: 32_000,
+      bitrate: this.targetBitrate,
     };
     try {
       enc.configure({
@@ -621,7 +636,6 @@ export class BrowserAudioAdapter implements AudioAdapter {
     } catch {
       enc.configure(baseConfig);
     }
-    return enc;
   }
 
   private encodePcm(enc: AudioEncoder, pcm: Float32Array, sampleRate: number, tsUs: number): void {

@@ -1,0 +1,2227 @@
+//! Shared `#![no_std]` + `alloc` sans-IO audio media engine for Rust, Android, and iOS.
+//!
+//! Owns RTP packetization, RFC 2198 RED (`0..=3` adaptive depth), RFC 4588 RTX
+//! history/wrapping/unwrapping, RTCP SR/RR/NACK feedback and RTT calculation,
+//! RED-coupled [`BitrateController`], per-source [`JitterBuffer`] (with WSOLA TSM
+//! when feature `tsm` is enabled) and [`VarJitter`] (10/40/60 ms Opus), hitless
+//! handover receiver aliasing, multi-speaker [`Mixer`], RMS metering, and QST1
+//! stats counters. Platforms supply only an [`AudioCodec`] adapter and I/O closures.
+
+use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use media_rtp::bwe::{BitrateController, DEFAULT_OPUS_BPS, MAX_OPUS_BPS, MIN_OPUS_BPS};
+use media_rtp::rtcp::{
+    for_each_nack, ntp_from_monotonic_ms, rtt_ms_from_rr, write_nack_compound,
+    write_receiver_report, write_sender_report, ReportBlock, RtcpPacket,
+};
+use media_rtp::rtp::RtpPacket;
+use media_rtp::rtx::{
+    pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, AdaptiveRed, NackTracker,
+    RtxHistory, NACK_MAX_BATCH,
+};
+use media_rtp::source::SourceStats;
+
+use crate::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
+use crate::mixer::Mixer;
+use crate::packetizer::Packetizer;
+use crate::{FRAME_SAMPLES, FRAME_TS, SAMPLE_RATE};
+
+#[cfg(feature = "tsm")]
+use crate::jitter::TimeScale;
+#[cfg(feature = "tsm")]
+use crate::tsm;
+
+/// 20 ms frame period in milliseconds.
+pub const FRAME_MS: u64 = 20;
+/// Periodic RTCP SR/RR emission interval (ms).
+pub const RTCP_INTERVAL_MS: u64 = 500;
+/// Upper bound on simultaneous decoded remote audio tracks.
+pub const MAX_RX_TRACKS: usize = 16;
+/// Maximum RFC 6716 Opus packet duration at 48 kHz (120 ms).
+pub const MAX_OPUS_PACKET_SAMPLES: usize = 5_760;
+/// Maximum RFC 6716 Opus encoded frame size in bytes (1,275 + TOC headroom).
+pub const MAX_OPUS_FRAME_BYTES: usize = 1_276;
+/// Maximum outbound RFC 2198 RED datagram size in bytes.
+pub const MAX_RED_DATAGRAM: usize = 1_400;
+/// Baseline expected packet loss hint passed to Opus LBRR (0% on clean links).
+pub const BASE_LOSS_HINT_PCT: u8 = 0;
+/// Maximum adaptive expected packet loss hint passed to Opus LBRR.
+pub const MAX_LOSS_HINT_PCT: u8 = 50;
+/// Cross-fade tail length (5 ms at 48 kHz) used after Stretch/Hold concealment.
+const MERGE_OVERLAP: usize = 240;
+
+pub const VAR_JITTER_TARGET_DELAY_MS: u64 = 40;
+const VAR_JITTER_TARGET_SAMPLES: usize = 2 * FRAME_SAMPLES;
+pub const VAR_JITTER_MAX_BUFFERED_SAMPLES: usize = 20 * FRAME_SAMPLES;
+const VAR_JITTER_MAX_PACKETS: usize = 128;
+const VAR_JITTER_MAX_PLC_RUN: u32 = 5;
+
+/// Minimal codec contract implemented by `media-android`'s `OpusCodec` and the iOS
+/// C function-pointer vtable over `PiccoloOpusCore`.
+pub trait AudioCodec {
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Option<usize>;
+    fn open_decoder(&mut self, id: u32);
+    fn close_decoder(&mut self, id: u32);
+    fn reset_decoder(&mut self, id: u32);
+    fn decode(&mut self, id: u32, packet: Option<&[u8]>, out: &mut [f32]) -> bool;
+    fn decode_fec(&mut self, id: u32, next: &[u8], out: &mut [f32]) -> bool;
+    fn set_bitrate(&mut self, bps: i32);
+    fn set_loss_hint(&mut self, pct: u8);
+    fn set_dtx(&mut self, dtx: bool);
+}
+
+/// Outbound RTP/RED/RTX/Opus configuration for [`MediaEngine::configure_tx`].
+#[derive(Debug, Clone, Copy)]
+pub struct TxConfig {
+    pub ssrc: u32,
+    pub payload_type: u8,
+    pub rtx_ssrc: u32,
+    pub rtx_pt: u8,
+    pub red_pt: u8,
+    pub red: bool,
+    pub rtx: bool,
+    pub publish: bool,
+    pub dtx: bool,
+    pub bitrate_bps: u32,
+    pub initial_seq: u16,
+    pub initial_ts: u32,
+    pub initial_rtx_seq: u16,
+    pub preserve_clock: bool,
+}
+
+impl Default for TxConfig {
+    fn default() -> Self {
+        Self {
+            ssrc: 0,
+            payload_type: 111,
+            rtx_ssrc: 0,
+            rtx_pt: 112,
+            red_pt: 63,
+            red: true,
+            rtx: true,
+            publish: false,
+            dtx: true,
+            bitrate_bps: DEFAULT_OPUS_BPS,
+            initial_seq: 0,
+            initial_ts: 0,
+            initial_rtx_seq: 0,
+            preserve_clock: false,
+        }
+    }
+}
+
+/// Routing metadata passed alongside each inbound RTP packet to [`MediaEngine::ingest_rtp`].
+#[derive(Debug, Clone, Copy)]
+pub struct RxMeta<'a> {
+    pub receiver_id: u32,
+    pub participant_id: u32,
+    pub track_id: u32,
+    pub generation: u32,
+    pub is_rtx: bool,
+    pub is_red: bool,
+    pub session_key: &'a str,
+}
+
+/// Per-track QST1 receive counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackStats {
+    pub track_id: u32,
+    pub source_epoch: u32,
+    pub played_ms: u32,
+    pub concealed_ms: u32,
+    pub underruns: u32,
+    pub buffer_ms: u32,
+    pub packets_lost: u32,
+    pub packets_recovered: u32,
+}
+
+/// Aggregate QST1 audio health counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HealthStats {
+    pub max_glitch_ms: u32,
+    pub uplink_drops: u32,
+}
+
+/// Canonical Opus DTX / silence packet check.
+pub fn opus_silence(payload: &[u8]) -> bool {
+    payload.len() <= 2 || payload == [0xf8, 0xff, 0xfe]
+}
+
+/// Compute the 48 kHz sample count of an Opus packet from its RFC 6716 TOC byte.
+pub fn opus_packet_samples(pkt: &[u8]) -> Option<usize> {
+    let toc = *pkt.first()?;
+    let config = toc >> 3;
+    let frame_samples: usize = if config < 12 {
+        match config & 3 {
+            0 => 480,
+            1 => 960,
+            2 => 1920,
+            _ => 2880,
+        }
+    } else if config < 16 {
+        if (config & 1) == 0 {
+            480
+        } else {
+            960
+        }
+    } else {
+        match config & 3 {
+            0 => 120,
+            1 => 240,
+            2 => 480,
+            _ => 960,
+        }
+    };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => {
+            let count = (*pkt.get(1)? & 0x3f) as usize;
+            if count == 0 {
+                return None;
+            }
+            count
+        }
+    };
+    let total = frame_samples.checked_mul(frames)?;
+    (total > 0 && total <= MAX_OPUS_PACKET_SAMPLES).then_some(total)
+}
+
+/// Validate that an Opus payload carries a supported 2.5 ms-multiple duration <= 120 ms.
+pub fn valid_opus_samples(payload: &[u8]) -> Option<usize> {
+    let samples = opus_packet_samples(payload)?;
+    (samples > 0 && samples <= MAX_OPUS_PACKET_SAMPLES && samples % 120 == 0).then_some(samples)
+}
+
+/// Write a standard 12-byte RFC 3550 RTP header followed by `payload` into `out`.
+pub fn encode_rtp_into(
+    pt: u8,
+    marker: bool,
+    seq: u16,
+    ts: u32,
+    ssrc: u32,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let total = 12usize.checked_add(payload.len())?;
+    if out.len() < total {
+        return None;
+    }
+    out[0] = 0x80;
+    out[1] = (u8::from(marker) << 7) | (pt & 0x7f);
+    out[2..4].copy_from_slice(&seq.to_be_bytes());
+    out[4..8].copy_from_slice(&ts.to_be_bytes());
+    out[8..12].copy_from_slice(&ssrc.to_be_bytes());
+    out[12..total].copy_from_slice(payload);
+    Some(total)
+}
+
+/// `#![no_std]` square root (Newton-Raphson) for RMS metering.
+fn sqrt_f32(x: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 {
+        return 0.0;
+    }
+    let mut g = if x > 1.0 { x * 0.5 } else { 0.5 };
+    for _ in 0..8 {
+        g = 0.5 * (g + x / g);
+    }
+    g
+}
+
+/// Compute clamped RMS `[0.0, 1.0]` over mono float PCM.
+pub fn compute_rms(pcm: &[f32]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for &s in pcm {
+        sum += s * s;
+    }
+    sqrt_f32(sum / pcm.len() as f32).min(1.0)
+}
+
+/// Extends 16-bit RTP sequence numbers to 64 bits with wraparound headroom.
+#[derive(Default)]
+pub struct SeqUnwrapper {
+    pub last: Option<u64>,
+}
+
+impl SeqUnwrapper {
+    pub fn unwrap(&mut self, seq: u16) -> u64 {
+        let ext = match self.last {
+            None => (seq as u64) + (1u64 << 16),
+            Some(prev) => {
+                let diff = seq.wrapping_sub(prev as u16) as i16 as i64;
+                (prev as i64 + diff) as u64
+            }
+        };
+        if self.last.is_none_or(|prev| ext > prev) {
+            self.last = Some(ext);
+        }
+        ext
+    }
+}
+
+/// Extends 32-bit RTP timestamps to 64 bits with wraparound headroom.
+#[derive(Default)]
+pub struct TsUnwrapper {
+    pub last: Option<u64>,
+}
+
+impl TsUnwrapper {
+    pub fn unwrap(&mut self, ts: u32) -> u64 {
+        let ext = match self.last {
+            None => (ts as u64) + (1u64 << 32),
+            Some(prev) => {
+                let diff = ts.wrapping_sub(prev as u32) as i32 as i64;
+                (prev as i64 + diff) as u64
+            }
+        };
+        if self.last.is_none_or(|prev| ext > prev) {
+            self.last = Some(ext);
+        }
+        ext
+    }
+}
+
+/// Variable-duration Opus packet stored inside [`VarJitter`].
+pub struct VarPacket {
+    pub ext_seq: u64,
+    pub timestamp: u64,
+    pub samples: usize,
+    pub payload: Vec<u8>,
+    pub dtx: bool,
+}
+
+pub enum VarPlayout {
+    Played,
+    Concealed { lost: bool },
+    Silence,
+}
+
+/// Variable-duration Opus jitter/playout queue (10 / 40 / 60 ms / <= 120 ms).
+pub struct VarJitter {
+    pub buf: BTreeMap<u64, VarPacket>,
+    pub next_ts: Option<u64>,
+    pub last_seq: Option<u64>,
+    pub started_at_ms: Option<u64>,
+    pub in_silence: bool,
+    pub plc_run: u32,
+    pub pending_pcm: VecDeque<f32>,
+    pub last_duration_samples: usize,
+}
+
+impl VarJitter {
+    pub fn new(initial_duration_samples: usize) -> Self {
+        Self {
+            buf: BTreeMap::new(),
+            next_ts: None,
+            last_seq: None,
+            started_at_ms: None,
+            in_silence: false,
+            plc_run: 0,
+            pending_pcm: VecDeque::with_capacity(MAX_OPUS_PACKET_SAMPLES + FRAME_SAMPLES),
+            last_duration_samples: initial_duration_samples,
+        }
+    }
+
+    pub fn buffered_samples(&self) -> usize {
+        self.pending_pcm.len() + self.buf.values().map(|p| p.samples).sum::<usize>()
+    }
+
+    pub fn level_ms(&self) -> u32 {
+        (self.buffered_samples() / (SAMPLE_RATE as usize / 1000)) as u32
+    }
+
+    pub fn push(&mut self, pkt: VarPacket, arrival_ms: u64) {
+        if let Some(next_ts) = self.next_ts {
+            if pkt.timestamp < next_ts {
+                return;
+            }
+        } else if self.started_at_ms.is_none() {
+            self.started_at_ms = Some(arrival_ms);
+        }
+        if self.buf.contains_key(&pkt.timestamp) {
+            return;
+        }
+        while self.buf.len() >= VAR_JITTER_MAX_PACKETS {
+            if let Some((&oldest, _)) = self.buf.first_key_value() {
+                self.buf.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let newest_samples = pkt.samples;
+        self.last_duration_samples = newest_samples;
+        self.buf.insert(pkt.timestamp, pkt);
+        self.trim_excess(newest_samples);
+    }
+
+    fn trim_excess(&mut self, newest_samples: usize) {
+        if self.buffered_samples() <= VAR_JITTER_MAX_BUFFERED_SAMPLES {
+            return;
+        }
+        let target = VAR_JITTER_TARGET_SAMPLES + newest_samples;
+        let mut trimmed = false;
+        while self.buffered_samples() > target && self.buf.len() > 1 {
+            if let Some((&oldest, _)) = self.buf.first_key_value() {
+                self.buf.remove(&oldest);
+                trimmed = true;
+            } else {
+                break;
+            }
+        }
+        if trimmed && self.next_ts.is_some() {
+            self.next_ts = self.buf.first_key_value().map(|(&ts, _)| ts);
+            self.in_silence = false;
+            self.plc_run = 0;
+        }
+    }
+
+    fn conceal<C: AudioCodec>(
+        &mut self,
+        codec: &mut C,
+        id: u32,
+        dec_scratch: &mut [f32],
+        next_ts: u64,
+        step: usize,
+    ) {
+        let step = (step / 120).max(1) * 120;
+        let buf = &mut dec_scratch[..step];
+        buf.fill(0.0);
+        let _ = codec.decode(id, None, buf);
+        self.pending_pcm.extend(buf.iter().copied());
+        self.next_ts = Some(next_ts + step as u64);
+        self.plc_run += 1;
+    }
+
+    pub fn render_20ms<C: AudioCodec>(
+        &mut self,
+        now_ms: u64,
+        id: u32,
+        codec: &mut C,
+        dec_scratch: &mut [f32],
+        out: &mut [f32],
+    ) -> VarPlayout {
+        let mut played_any = false;
+        let mut concealed_any = false;
+        let mut lost_any = false;
+
+        while self.pending_pcm.len() < FRAME_SAMPLES {
+            if let Some(next_ts) = self.next_ts {
+                while let Some((&ts, _)) = self.buf.first_key_value() {
+                    if ts < next_ts {
+                        self.buf.remove(&ts);
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                let Some((&first_ts, _)) = self.buf.first_key_value() else {
+                    break;
+                };
+                let ready = self.buffered_samples() >= VAR_JITTER_TARGET_SAMPLES
+                    || self
+                        .started_at_ms
+                        .is_some_and(|s| now_ms.saturating_sub(s) >= VAR_JITTER_TARGET_DELAY_MS);
+                if !ready {
+                    break;
+                }
+                self.next_ts = Some(first_ts);
+            }
+
+            let next_ts = self.next_ts.unwrap();
+            if let Some(p) = self.buf.remove(&next_ts) {
+                let n = p.samples.min(dec_scratch.len());
+                let buf = &mut dec_scratch[..n];
+                if codec.decode(id, Some(&p.payload), buf) {
+                    self.pending_pcm.extend(buf.iter().copied());
+                    played_any = true;
+                    self.plc_run = 0;
+                } else {
+                    buf.fill(0.0);
+                    let _ = codec.decode(id, None, buf);
+                    self.pending_pcm.extend(buf.iter().copied());
+                    concealed_any = true;
+                }
+                self.next_ts = Some(next_ts + p.samples as u64);
+                self.last_seq = Some(p.ext_seq);
+                self.last_duration_samples = p.samples;
+                self.in_silence = p.dtx;
+                continue;
+            }
+
+            if let Some((&first_ts, first_pkt)) = self.buf.first_key_value() {
+                let contiguous = self
+                    .last_seq
+                    .is_some_and(|s| first_pkt.ext_seq == s.saturating_add(1));
+                if contiguous || self.in_silence || self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
+                    self.in_silence = true;
+                    self.next_ts = Some(first_ts);
+                    break;
+                }
+                let gap = (first_ts - next_ts) as usize;
+                let step = self
+                    .last_duration_samples
+                    .min(gap)
+                    .min(dec_scratch.len())
+                    .min(FRAME_SAMPLES);
+                self.conceal(codec, id, dec_scratch, next_ts, step);
+                concealed_any = true;
+                lost_any = true;
+                continue;
+            }
+
+            if self.in_silence {
+                break;
+            }
+            if self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
+                self.in_silence = true;
+                self.next_ts = None;
+                self.started_at_ms = None;
+                break;
+            }
+            let step = self
+                .last_duration_samples
+                .clamp(120, FRAME_SAMPLES)
+                .min(dec_scratch.len());
+            self.conceal(codec, id, dec_scratch, next_ts, step);
+            concealed_any = true;
+            lost_any = true;
+        }
+
+        if self.pending_pcm.is_empty() && !played_any && !concealed_any {
+            return VarPlayout::Silence;
+        }
+        let avail = self.pending_pcm.len().min(FRAME_SAMPLES);
+        for slot in out.iter_mut().take(avail) {
+            *slot = self.pending_pcm.pop_front().unwrap_or(0.0);
+        }
+        if avail < FRAME_SAMPLES {
+            out[avail..FRAME_SAMPLES].fill(0.0);
+        }
+        if concealed_any {
+            VarPlayout::Concealed { lost: lost_any }
+        } else {
+            VarPlayout::Played
+        }
+    }
+}
+
+/// Kind of inbound media frame fed to [`RxTrack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxFrameKind {
+    Primary,
+    Retransmit,
+    Redundant,
+}
+
+/// Per-source receive state (jitter buffer, NACK tracker, RTCP stats, QST1 counters).
+pub struct RxTrack {
+    pub jitter: JitterBuffer,
+    spare_payloads: Vec<Vec<u8>>,
+    pub var_jitter: Option<VarJitter>,
+    pub first_20ms_arrival_ms: Option<u64>,
+    pub next_20ms_ts: Option<u64>,
+    pub last_20ms_seq: Option<u64>,
+    pub seq_unwrap: SeqUnwrapper,
+    pub ts_unwrap: TsUnwrapper,
+    pub receiver_id: u32,
+    pub participant_id: u32,
+    pub track_id: u32,
+    pub primary_ssrc: u32,
+    pub nack: NackTracker,
+    pub source_stats: Option<SourceStats>,
+    pub last_nack_ms: u64,
+    pub last_floor_decay_ms: u64,
+    pub active_floor_ms: u32,
+    pub session_key: String,
+    pub session_key_pid: u32,
+    pub session_key_gen: u32,
+    pub source_epoch: u32,
+    pub played_ms: u32,
+    pub concealed_ms: u32,
+    pub underruns: u32,
+    pub packets_lost: u32,
+    pub packets_recovered: u32,
+    pub glitch_run_ms: u32,
+    pub max_glitch_ms: u32,
+    pub last_used_ms: u64,
+    pub pcm_fifo: VecDeque<f32>,
+    pub tsm_scratch: Vec<f32>,
+    pub last_concealed_tail: [f32; MERGE_OVERLAP],
+    pub was_concealed: bool,
+    pub last_tsm_ms: u64,
+}
+
+impl RxTrack {
+    pub fn new(
+        receiver_id: u32,
+        participant_id: u32,
+        track_id: u32,
+        source_epoch: u32,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            jitter: JitterBuffer::new(JitterConfig::default()),
+            spare_payloads: Vec::with_capacity(JitterConfig::default().max_packets),
+            var_jitter: None,
+            first_20ms_arrival_ms: None,
+            next_20ms_ts: None,
+            last_20ms_seq: None,
+            seq_unwrap: SeqUnwrapper::default(),
+            ts_unwrap: TsUnwrapper::default(),
+            receiver_id,
+            participant_id,
+            track_id,
+            primary_ssrc: 0,
+            nack: NackTracker::default().with_reorder_wait_ms(15),
+            source_stats: None,
+            last_nack_ms: 0,
+            last_floor_decay_ms: 0,
+            active_floor_ms: 0,
+            session_key: String::new(),
+            session_key_pid: 0,
+            session_key_gen: 0,
+            source_epoch,
+            played_ms: 0,
+            concealed_ms: 0,
+            underruns: 0,
+            packets_lost: 0,
+            packets_recovered: 0,
+            glitch_run_ms: 0,
+            max_glitch_ms: 0,
+            last_used_ms: now_ms,
+            pcm_fifo: VecDeque::with_capacity(4 * FRAME_SAMPLES),
+            tsm_scratch: Vec::with_capacity(2 * FRAME_SAMPLES),
+            last_concealed_tail: [0.0; MERGE_OVERLAP],
+            was_concealed: false,
+            last_tsm_ms: 0,
+        }
+    }
+
+    pub fn promote_to_var_jitter(&mut self, initial_duration_samples: usize) -> &mut VarJitter {
+        if self.var_jitter.is_none() {
+            let mut vj = VarJitter::new(initial_duration_samples);
+            vj.next_ts = self.next_20ms_ts;
+            vj.last_seq = self.last_20ms_seq;
+            vj.started_at_ms = self.first_20ms_arrival_ms;
+            let start_ms = self.first_20ms_arrival_ms.unwrap_or(0);
+            for p in self.jitter.drain_packets() {
+                if self.next_20ms_ts.is_none_or(|nt| p.timestamp >= nt) {
+                    vj.push(
+                        VarPacket {
+                            ext_seq: p.ext_seq,
+                            timestamp: p.timestamp,
+                            samples: FRAME_SAMPLES,
+                            payload: p.payload,
+                            dtx: p.dtx,
+                        },
+                        start_ms,
+                    );
+                }
+            }
+            self.jitter.reset();
+            self.first_20ms_arrival_ms = None;
+            self.next_20ms_ts = None;
+            self.last_20ms_seq = None;
+            self.var_jitter = Some(vj);
+        }
+        self.var_jitter.as_mut().unwrap()
+    }
+
+    pub fn note_played(&mut self) {
+        self.played_ms = self.played_ms.saturating_add(FRAME_MS as u32);
+        self.glitch_run_ms = 0;
+    }
+
+    pub fn note_fec_recovered(&mut self) {
+        self.played_ms = self.played_ms.saturating_add(FRAME_MS as u32);
+        self.packets_lost = self.packets_lost.saturating_add(1);
+        self.packets_recovered = self.packets_recovered.saturating_add(1);
+        self.glitch_run_ms = 0;
+    }
+
+    pub fn note_concealed(&mut self, lost: bool) {
+        self.played_ms = self.played_ms.saturating_add(FRAME_MS as u32);
+        self.concealed_ms = self.concealed_ms.saturating_add(FRAME_MS as u32);
+        if lost {
+            self.packets_lost = self.packets_lost.saturating_add(1);
+            self.underruns = self.underruns.saturating_add(1);
+        }
+        self.glitch_run_ms = self.glitch_run_ms.saturating_add(FRAME_MS as u32);
+        if self.glitch_run_ms > self.max_glitch_ms {
+            self.max_glitch_ms = self.glitch_run_ms;
+        }
+    }
+
+    pub fn stats(&self) -> TrackStats {
+        TrackStats {
+            track_id: self.receiver_id,
+            source_epoch: self.source_epoch,
+            played_ms: self.played_ms,
+            concealed_ms: self.concealed_ms,
+            underruns: self.underruns,
+            buffer_ms: self.var_jitter.as_ref().map_or_else(
+                || {
+                    self.jitter
+                        .level_ms()
+                        .saturating_add((self.pcm_fifo.len() / 48) as u32)
+                },
+                VarJitter::level_ms,
+            ),
+            packets_lost: self.packets_lost,
+            packets_recovered: self.packets_recovered,
+        }
+    }
+
+    pub fn reset_rebuffer(&mut self) {
+        self.jitter.reset();
+        self.var_jitter = None;
+        self.first_20ms_arrival_ms = None;
+        self.next_20ms_ts = None;
+        self.last_20ms_seq = None;
+        self.nack.reset();
+        self.pcm_fifo.clear();
+        self.was_concealed = false;
+        self.last_tsm_ms = 0;
+        self.active_floor_ms = 0;
+        self.glitch_run_ms = 0;
+    }
+
+    pub fn push_frame(
+        &mut self,
+        seq: u16,
+        ts: u32,
+        payload: &[u8],
+        packet_samples: usize,
+        arrival_ms: u64,
+        kind: RxFrameKind,
+    ) -> (bool, u64) {
+        let ext_seq = self.seq_unwrap.unwrap(seq);
+        let ext_ts = self.ts_unwrap.unwrap(ts);
+        let dtx = opus_silence(payload);
+        if packet_samples != FRAME_SAMPLES && self.var_jitter.is_none() {
+            self.promote_to_var_jitter(packet_samples);
+        }
+        let kept = if let Some(vj) = self.var_jitter.as_mut() {
+            let is_new = vj.next_ts.is_none_or(|n| ext_ts >= n) && !vj.buf.contains_key(&ext_ts);
+            vj.push(
+                VarPacket {
+                    ext_seq,
+                    timestamp: ext_ts,
+                    samples: packet_samples,
+                    payload: payload.to_vec(),
+                    dtx,
+                },
+                arrival_ms,
+            );
+            is_new
+        } else {
+            if self.first_20ms_arrival_ms.is_none() {
+                self.first_20ms_arrival_ms = Some(arrival_ms);
+            }
+            if matches!(kind, RxFrameKind::Redundant)
+                && (!self.jitter.accepts(ext_ts) || self.jitter.has(ext_ts))
+            {
+                return (false, ext_ts);
+            }
+            let mut bytes = self
+                .spare_payloads
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(MAX_OPUS_FRAME_BYTES));
+            bytes.clear();
+            bytes.extend_from_slice(payload);
+            let pkt = Packet {
+                ext_seq,
+                timestamp: ext_ts,
+                payload: bytes,
+                dtx,
+            };
+            match kind {
+                RxFrameKind::Redundant => self.jitter.push_redundant(pkt),
+                RxFrameKind::Retransmit => {
+                    let is_new = self.jitter.accepts(ext_ts) && !self.jitter.has(ext_ts);
+                    self.jitter.push_retransmit(pkt, arrival_ms);
+                    is_new
+                }
+                RxFrameKind::Primary => {
+                    self.jitter.push(pkt, arrival_ms);
+                    true
+                }
+            }
+        };
+        (kept, ext_ts)
+    }
+}
+
+struct TxRedFrame {
+    seq: u16,
+    ts: u32,
+    payload: Vec<u8>,
+}
+
+/// Shared sans-IO audio media engine used by Rust, Android, and iOS.
+pub struct MediaEngine<C: AudioCodec> {
+    pub codec: C,
+    pub packetizer: Packetizer,
+    pub rx_tracks: BTreeMap<u32, RxTrack>,
+    pub ssrc_alias: BTreeMap<u32, u32>,
+    mixer: Mixer,
+    enc_buf: Vec<u8>,
+    rtp_buf: Vec<u8>,
+    red_buf: Vec<u8>,
+    rtx_buf: Vec<u8>,
+    rtcp_buf: Vec<u8>,
+    dec_buf: Vec<f32>,
+    dec_scratch: Vec<f32>,
+    pub publish_audio: bool,
+    pub pub_dtx: bool,
+    pub red: bool,
+    pub rtx: bool,
+    pub red_pt: u8,
+    pub rtx_pt: u8,
+    pub rtx_ssrc: u32,
+    pub rtx_seq: u16,
+    pub rtx_history: RtxHistory,
+    pub adaptive_red: AdaptiveRed,
+    pub bwe: BitrateController,
+    pub applied_bitrate_bps: u32,
+    pub tx_packets: u32,
+    pub tx_octets: u32,
+    pub last_sr_ms: u64,
+    last_sent: (u32, u64),
+    pub last_rr_ms: u64,
+    last_e2e_rtt_ms: Option<u64>,
+    in_dtx_silence: bool,
+    prev_tx: [TxRedFrame; 3],
+    prev_tx_len: usize,
+    pub loss_hint_pct: u8,
+    pub applied_loss_hint_pct: u8,
+    pub muted: bool,
+    pub track_muted: bool,
+    pub next_source_epoch: u32,
+    pub uplink_drops: u32,
+    pub tx_red_sent: u64,
+    pub tx_rtx_sent: u64,
+    pub rx_red_recovered: u64,
+    pub rx_rtx_recovered: u64,
+    pub last_tx_rms: f32,
+    pub last_rx_rms: f32,
+}
+
+impl<C: AudioCodec> MediaEngine<C> {
+    pub fn new(codec: C, tx: TxConfig) -> Self {
+        let base_bps = tx.bitrate_bps.clamp(MIN_OPUS_BPS, MAX_OPUS_BPS);
+        let rtx_valid = tx.rtx && tx.rtx_pt != 0 && tx.rtx_ssrc != 0 && tx.rtx_ssrc != tx.ssrc;
+        Self {
+            codec,
+            packetizer: Packetizer::new(tx.ssrc, tx.payload_type, 1, tx.initial_seq, tx.initial_ts),
+            rx_tracks: BTreeMap::new(),
+            ssrc_alias: BTreeMap::new(),
+            mixer: Mixer::new(FRAME_SAMPLES),
+            enc_buf: vec![0u8; MAX_OPUS_FRAME_BYTES],
+            rtp_buf: vec![0u8; 12 + MAX_OPUS_FRAME_BYTES],
+            red_buf: vec![0u8; MAX_RED_DATAGRAM],
+            rtx_buf: vec![0u8; 12 + 2 + MAX_OPUS_FRAME_BYTES],
+            rtcp_buf: Vec::with_capacity(8 + 24 * MAX_RX_TRACKS),
+            dec_buf: vec![0.0f32; FRAME_SAMPLES],
+            dec_scratch: vec![0.0f32; MAX_OPUS_PACKET_SAMPLES],
+            publish_audio: tx.publish,
+            pub_dtx: tx.dtx,
+            red: tx.red && tx.red_pt != 0,
+            rtx: rtx_valid,
+            red_pt: if tx.red { tx.red_pt } else { 0 },
+            rtx_pt: if rtx_valid { tx.rtx_pt } else { 0 },
+            rtx_ssrc: if rtx_valid { tx.rtx_ssrc } else { 0 },
+            rtx_seq: tx.initial_rtx_seq,
+            rtx_history: RtxHistory::new(),
+            adaptive_red: AdaptiveRed::new(),
+            bwe: BitrateController::new(base_bps),
+            applied_bitrate_bps: base_bps,
+            tx_packets: 0,
+            tx_octets: 0,
+            last_sr_ms: 0,
+            last_sent: (0, 0),
+            last_rr_ms: 0,
+            last_e2e_rtt_ms: None,
+            in_dtx_silence: false,
+            prev_tx: core::array::from_fn(|_| TxRedFrame {
+                seq: 0,
+                ts: 0,
+                payload: Vec::with_capacity(MAX_OPUS_FRAME_BYTES),
+            }),
+            prev_tx_len: 0,
+            loss_hint_pct: BASE_LOSS_HINT_PCT,
+            applied_loss_hint_pct: BASE_LOSS_HINT_PCT,
+            muted: false,
+            track_muted: false,
+            next_source_epoch: 2,
+            uplink_drops: 0,
+            tx_red_sent: 0,
+            tx_rtx_sent: 0,
+            rx_red_recovered: 0,
+            rx_rtx_recovered: 0,
+            last_tx_rms: 0.0,
+            last_rx_rms: 0.0,
+        }
+    }
+
+    pub fn alloc_source_epoch(&mut self) -> u32 {
+        let e = self.next_source_epoch;
+        self.next_source_epoch = self.next_source_epoch.saturating_add(1).max(1);
+        e
+    }
+
+    pub fn clear_red_history(&mut self) {
+        self.prev_tx_len = 0;
+    }
+
+    pub fn clear_dtx_silence(&mut self) {
+        self.in_dtx_silence = false;
+    }
+
+    pub fn reset_tx_state(&mut self) {
+        self.clear_red_history();
+        self.in_dtx_silence = false;
+        self.rtx_history.clear();
+        self.adaptive_red.reset();
+        self.bwe.reset();
+        self.tx_packets = 0;
+        self.tx_octets = 0;
+        self.last_e2e_rtt_ms = None;
+        self.last_sr_ms = 0;
+    }
+
+    pub fn configure_tx(&mut self, tx: TxConfig) {
+        self.publish_audio = tx.publish;
+        self.red_pt = if tx.red { tx.red_pt } else { 0 };
+        self.red = tx.red && tx.red_pt != 0;
+        let rtx_valid = tx.rtx && tx.rtx_pt != 0 && tx.rtx_ssrc != 0 && tx.rtx_ssrc != tx.ssrc;
+        self.rtx_pt = if rtx_valid { tx.rtx_pt } else { 0 };
+        self.rtx = rtx_valid;
+        self.rtx_ssrc = if rtx_valid { tx.rtx_ssrc } else { 0 };
+        if self.pub_dtx != tx.dtx {
+            self.pub_dtx = tx.dtx;
+            self.codec.set_dtx(tx.dtx);
+        }
+        if tx.bitrate_bps > 0 {
+            self.set_base_bitrate(tx.bitrate_bps);
+        }
+        if !tx.preserve_clock && tx.ssrc != 0 {
+            let inc = self.alloc_source_epoch();
+            self.packetizer =
+                Packetizer::new(tx.ssrc, tx.payload_type, inc, tx.initial_seq, tx.initial_ts);
+            self.rtx_seq = tx.initial_rtx_seq;
+            self.reset_tx_state();
+        } else {
+            self.packetizer.payload_type = tx.payload_type;
+            if tx.ssrc != 0 && self.packetizer.ssrc != tx.ssrc {
+                self.packetizer.ssrc = tx.ssrc;
+            }
+        }
+    }
+
+    pub fn set_base_bitrate(&mut self, bps: u32) {
+        let clamped = bps.clamp(MIN_OPUS_BPS, MAX_OPUS_BPS);
+        self.bwe.set_base_bitrate(clamped);
+        self.applied_bitrate_bps = clamped;
+        self.codec.set_bitrate(clamped as i32);
+    }
+
+    pub fn set_dtx(&mut self, enabled: bool) {
+        self.pub_dtx = enabled;
+        self.codec.set_dtx(enabled);
+    }
+
+    pub fn set_loss_hint(&mut self, pct: u8) {
+        let clamped = pct.min(MAX_LOSS_HINT_PCT);
+        self.loss_hint_pct = clamped;
+        self.applied_loss_hint_pct = clamped;
+        self.codec.set_loss_hint(clamped);
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if muted {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.last_tx_rms = 0.0;
+        }
+    }
+
+    pub fn on_path_changed(&mut self) {
+        self.last_e2e_rtt_ms = None;
+        self.bwe.on_path_changed();
+        for tr in self.rx_tracks.values_mut() {
+            tr.jitter.on_path_changed();
+            tr.active_floor_ms = 0;
+        }
+    }
+
+    pub fn reset_rebuffer(&mut self) {
+        let ids: Vec<u32> = self.rx_tracks.keys().copied().collect();
+        for id in ids {
+            if let Some(tr) = self.rx_tracks.get_mut(&id) {
+                tr.reset_rebuffer();
+            }
+            self.codec.reset_decoder(id);
+        }
+    }
+
+    pub fn bind_alias(&mut self, ssrc: u32, key: u32) {
+        // Keep only the current alias for each decoder across repeated handovers.
+        self.ssrc_alias.retain(|_, v| *v != key);
+        self.ssrc_alias.insert(ssrc, key);
+    }
+
+    pub fn evict_key(&mut self, key: u32) {
+        self.codec.close_decoder(key);
+        self.rx_tracks.remove(&key);
+        self.ssrc_alias.retain(|_, v| *v != key);
+    }
+
+    pub fn drop_session(&mut self, session_key: &str) {
+        if session_key.is_empty() {
+            return;
+        }
+        let doomed: Vec<u32> = self
+            .rx_tracks
+            .iter()
+            .filter(|(_, tr)| tr.session_key == session_key)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in doomed {
+            self.evict_key(k);
+        }
+    }
+
+    pub fn clear_receivers(&mut self) {
+        let ids: Vec<u32> = self.rx_tracks.keys().copied().collect();
+        for id in ids {
+            self.codec.close_decoder(id);
+        }
+        self.rx_tracks.clear();
+        self.ssrc_alias.clear();
+    }
+
+    pub fn note_uplink_drops(&mut self, count: u32) {
+        self.uplink_drops = self.uplink_drops.saturating_add(count);
+    }
+
+    /// Encode one 20 ms mono 48 kHz PCM frame, adapting Opus bitrate, LBRR, and RED depth.
+    pub fn encode_frame(
+        &mut self,
+        pcm: &[f32],
+        is_quic: bool,
+        max_datagram_bytes: Option<usize>,
+        now_ms: u64,
+        mut emit_rtp: impl FnMut(&[u8]) -> bool,
+    ) {
+        if !self.publish_audio || pcm.len() != FRAME_SAMPLES {
+            return;
+        }
+        if self.muted || self.track_muted {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.last_tx_rms = 0.0;
+            self.packetizer.skip_frame();
+            return;
+        }
+        self.last_tx_rms = compute_rms(pcm);
+
+        let requested_depth = self.adaptive_red.depth(now_ms);
+        let red_enabled_quic = self.red && self.red_pt != 0 && is_quic;
+        let decision = if red_enabled_quic {
+            self.bwe.evaluate(requested_depth, now_ms)
+        } else {
+            self.bwe.evaluate(0, now_ms)
+        };
+        let target_depth = if red_enabled_quic {
+            decision.red_depth as usize
+        } else {
+            0
+        };
+        if decision.opus_bitrate_bps.abs_diff(self.applied_bitrate_bps) >= 2_000 {
+            self.codec.set_bitrate(decision.opus_bitrate_bps as i32);
+            self.applied_bitrate_bps = decision.opus_bitrate_bps;
+        }
+        // Suppress Opus LBRR while QUIC RED already carries full-quality previous audio.
+        let effective_loss_hint = if red_enabled_quic && target_depth >= 1 {
+            0
+        } else {
+            self.loss_hint_pct
+        };
+        if effective_loss_hint != self.applied_loss_hint_pct {
+            self.applied_loss_hint_pct = effective_loss_hint;
+            self.codec.set_loss_hint(effective_loss_hint);
+        }
+
+        let Some(n) = self.codec.encode(pcm, &mut self.enc_buf) else {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.packetizer.skip_frame();
+            return;
+        };
+        if n == 0 || n > self.enc_buf.len() {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.packetizer.skip_frame();
+            return;
+        }
+        let primary = &self.enc_buf[..n];
+        let dtx = opus_silence(primary);
+        if dtx {
+            if self.in_dtx_silence && n <= 1 {
+                self.packetizer.skip_frame();
+                return;
+            }
+            let hdr = self.packetizer.next_header();
+            let Some(pkt_len) = encode_rtp_into(
+                hdr.payload_type,
+                hdr.marker,
+                hdr.sequence,
+                hdr.timestamp,
+                hdr.ssrc,
+                primary,
+                &mut self.rtp_buf,
+            ) else {
+                self.packetizer.skip_frame();
+                return;
+            };
+            if emit_rtp(&self.rtp_buf[..pkt_len]) {
+                self.last_sent = (hdr.timestamp, now_ms);
+                self.tx_packets = self.tx_packets.wrapping_add(1);
+                self.tx_octets = self.tx_octets.wrapping_add(n as u32);
+                self.packetizer.commit(true);
+            } else {
+                self.uplink_drops = self.uplink_drops.saturating_add(1);
+                self.packetizer.commit(false);
+            }
+            self.in_dtx_silence = true;
+            self.clear_red_history();
+            return;
+        }
+
+        self.in_dtx_silence = false;
+        let hdr = self.packetizer.next_header();
+        self.rtx_history
+            .push(hdr.sequence, hdr.timestamp, hdr.marker, primary);
+
+        let Some(pkt_len) = encode_rtp_into(
+            hdr.payload_type,
+            hdr.marker,
+            hdr.sequence,
+            hdr.timestamp,
+            hdr.ssrc,
+            primary,
+            &mut self.rtp_buf,
+        ) else {
+            self.packetizer.skip_frame();
+            return;
+        };
+
+        let mut wire_pkt: &[u8] = &self.rtp_buf[..pkt_len];
+        let mut sent_red = false;
+        if red_enabled_quic && target_depth > 0 {
+            let max_back = target_depth.min(self.prev_tx_len).min(3);
+            let mut prev_refs: [(u32, &[u8]); 3] = [(0, &[]), (0, &[]), (0, &[])];
+            let mut prev_count = 0usize;
+            let mut expected_seq = hdr.sequence.wrapping_sub(1);
+            let mut slots = [0usize; 3];
+            for step in 0..max_back {
+                let slot = self.prev_tx_len - 1 - step;
+                if self.prev_tx[slot].seq == expected_seq {
+                    slots[prev_count] = slot;
+                    prev_count += 1;
+                    expected_seq = expected_seq.wrapping_sub(1);
+                } else {
+                    break;
+                }
+            }
+            for (i, &slot) in slots[..prev_count].iter().rev().enumerate() {
+                let f = &self.prev_tx[slot];
+                prev_refs[i] = (f.ts, f.payload.as_slice());
+            }
+            if prev_count > 0 {
+                let cap = max_datagram_bytes.map_or(self.red_buf.len(), |m| {
+                    m.saturating_sub(1).min(self.red_buf.len())
+                });
+                if let Some(red_len) = pack_red_multi_into(
+                    self.red_pt,
+                    hdr.payload_type,
+                    hdr.marker,
+                    hdr.sequence,
+                    hdr.timestamp,
+                    hdr.ssrc,
+                    &prev_refs[..prev_count],
+                    primary,
+                    &mut self.red_buf[..cap],
+                ) {
+                    wire_pkt = &self.red_buf[..red_len];
+                    sent_red = true;
+                }
+            }
+        }
+
+        let sent = if emit_rtp(wire_pkt) {
+            true
+        } else if sent_red {
+            sent_red = false;
+            emit_rtp(&self.rtp_buf[..pkt_len])
+        } else {
+            false
+        };
+        if sent {
+            self.last_sent = (hdr.timestamp, now_ms);
+            self.tx_packets = self.tx_packets.wrapping_add(1);
+            let payload_len = if sent_red { wire_pkt.len() - 12 } else { n };
+            self.tx_octets = self.tx_octets.wrapping_add(payload_len as u32);
+            if sent_red {
+                self.tx_red_sent = self.tx_red_sent.saturating_add(1);
+            }
+            self.packetizer.commit(false);
+        } else {
+            self.uplink_drops = self.uplink_drops.saturating_add(1);
+            self.packetizer.commit(false);
+        }
+
+        let is_contiguous = self.prev_tx_len > 0
+            && self.prev_tx[self.prev_tx_len - 1].seq == hdr.sequence.wrapping_sub(1);
+        if !is_contiguous {
+            self.prev_tx_len = 0;
+        }
+        let dst_idx = if self.prev_tx_len < 3 {
+            let idx = self.prev_tx_len;
+            self.prev_tx_len += 1;
+            idx
+        } else {
+            self.prev_tx.rotate_left(1);
+            2
+        };
+        let slot = &mut self.prev_tx[dst_idx];
+        slot.seq = hdr.sequence;
+        slot.ts = hdr.timestamp;
+        slot.payload.clear();
+        slot.payload.extend_from_slice(primary);
+    }
+
+    // The local transport hop and the full media path have different base delays.
+    fn transport_rtt(&mut self, rtt: Option<u32>, now_ms: u64) -> Option<u32> {
+        let rtt = rtt.filter(|&r| r > 0)?;
+        if let Some(last) = self.last_e2e_rtt_ms {
+            if now_ms.saturating_sub(last) <= 2_000 {
+                return None;
+            }
+            self.last_e2e_rtt_ms = None;
+            self.bwe.reset_rtt_baseline();
+        }
+        Some(rtt)
+    }
+
+    /// Process inbound compound RTCP (SR on listeners & publishers; RR/NACK/RTX on publishers).
+    pub fn ingest_rtcp(
+        &mut self,
+        pkt: &[u8],
+        is_quic: bool,
+        rtt_ms: Option<u32>,
+        now_ms: u64,
+        mut emit_rtp: impl FnMut(&[u8]) -> bool,
+    ) {
+        let Ok(parsed) = media_rtp::rtcp::parse_feedback(pkt) else {
+            return;
+        };
+        for rtcp_pkt in &parsed {
+            if let RtcpPacket::SenderReport { ssrc, ntp, .. } = *rtcp_pkt {
+                let key = self.ssrc_alias.get(&ssrc).copied().unwrap_or(ssrc);
+                if let Some(ss) = self
+                    .rx_tracks
+                    .get_mut(&key)
+                    .filter(|tr| tr.primary_ssrc == ssrc)
+                    .and_then(|tr| tr.source_stats.as_mut())
+                {
+                    ss.last_sr_middle = (ntp >> 16) as u32;
+                    ss.last_sr_arrival_ms = Some(now_ms);
+                }
+            }
+        }
+        if !self.publish_audio {
+            return;
+        }
+        let local_ssrc = self.packetizer.ssrc;
+
+        for rtcp_pkt in parsed {
+            let reports = match rtcp_pkt {
+                RtcpPacket::ReceiverReport { reports, .. }
+                | RtcpPacket::SenderReport { reports, .. } => reports,
+                _ => continue,
+            };
+            for rb in reports {
+                if rb.ssrc == local_ssrc {
+                    self.adaptive_red
+                        .on_receiver_report(rb.fraction_lost, now_ms);
+                    let e2e_rtt = rtt_ms_from_rr(now_ms, rb.last_sr, rb.delay_since_last_sr);
+                    let rtt_sample = if let Some(rtt) = e2e_rtt.filter(|&r| r > 0) {
+                        if self.last_e2e_rtt_ms.replace(now_ms).is_none() {
+                            self.bwe.reset_rtt_baseline();
+                        }
+                        Some(rtt)
+                    } else {
+                        self.transport_rtt(rtt_ms, now_ms)
+                    };
+                    self.bwe.on_feedback(rb.fraction_lost, rtt_sample, now_ms);
+                    let pct = ((rb.fraction_lost as u32 * 100 + 128) / 256) as u8;
+                    let smoothed = if pct >= self.loss_hint_pct {
+                        (self.loss_hint_pct as u32 * 3 + pct as u32 + 2) / 4
+                    } else {
+                        (self.loss_hint_pct as u32 * 3 + pct as u32) / 4
+                    }
+                    .clamp(BASE_LOSS_HINT_PCT as u32, MAX_LOSS_HINT_PCT as u32)
+                        as u8;
+                    if smoothed != self.loss_hint_pct {
+                        self.loss_hint_pct = smoothed;
+                        let red_active = self.red
+                            && self.red_pt != 0
+                            && is_quic
+                            && self
+                                .bwe
+                                .evaluate(self.adaptive_red.depth(now_ms), now_ms)
+                                .red_depth
+                                >= 1;
+                        let eff = if red_active { 0 } else { smoothed };
+                        if eff != self.applied_loss_hint_pct {
+                            self.applied_loss_hint_pct = eff;
+                            self.codec.set_loss_hint(eff);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut count = 0usize;
+        let mut unique_lost = 0usize;
+        let mut seqs = [0u16; NACK_MAX_BATCH];
+        for_each_nack(pkt, |media_ssrc, seq| {
+            if media_ssrc == local_ssrc && count < NACK_MAX_BATCH && !seqs[..count].contains(&seq) {
+                seqs[count] = seq;
+                count += 1;
+                if self.rtx_history.mark_nacked(seq) {
+                    unique_lost += 1;
+                }
+            }
+        });
+        if unique_lost > 0 {
+            self.adaptive_red.on_nack(unique_lost, now_ms);
+        }
+
+        if !self.rtx || self.rtx_pt == 0 || self.rtx_ssrc == 0 || self.rtx_ssrc == local_ssrc {
+            return;
+        }
+        for &seq in &seqs[..count] {
+            let Some(frame) = self.rtx_history.get(seq) else {
+                continue;
+            };
+            let Some(rtx_len) = pack_rtx_into(
+                self.rtx_pt,
+                frame.marker,
+                self.rtx_seq,
+                frame.timestamp,
+                self.rtx_ssrc,
+                frame.seq,
+                frame.payload,
+                &mut self.rtx_buf,
+            ) else {
+                continue;
+            };
+            if emit_rtp(&self.rtx_buf[..rtx_len]) {
+                self.rtx_seq = self.rtx_seq.wrapping_add(1);
+                self.tx_rtx_sent = self.tx_rtx_sent.saturating_add(1);
+            }
+        }
+    }
+
+    /// Emit periodic RFC 3550 SenderReport (when publishing) and ReceiverReport (when receiving).
+    pub fn tick_rtcp(
+        &mut self,
+        now_ms: u64,
+        rtt_ms: Option<u32>,
+        mut emit_rtcp: impl FnMut(&[u8]) -> bool,
+    ) {
+        if now_ms.saturating_sub(self.last_sr_ms) >= RTCP_INTERVAL_MS {
+            self.last_sr_ms = now_ms;
+            if self.publish_audio && self.tx_packets > 0 {
+                self.rtcp_buf.clear();
+                let ntp = ntp_from_monotonic_ms(now_ms);
+                let (timestamp, sent_ms) = self.last_sent;
+                let elapsed = now_ms.saturating_sub(sent_ms) as u32;
+                write_sender_report(
+                    self.packetizer.ssrc,
+                    ntp,
+                    timestamp.wrapping_add(elapsed.wrapping_mul(SAMPLE_RATE / 1000)),
+                    self.tx_packets,
+                    self.tx_octets,
+                    &mut self.rtcp_buf,
+                );
+                let _ = emit_rtcp(&self.rtcp_buf);
+            }
+            if self.publish_audio {
+                if let Some(rtt) = self.transport_rtt(rtt_ms, now_ms) {
+                    self.bwe.on_rtt(rtt, now_ms);
+                }
+            }
+        }
+        if now_ms.saturating_sub(self.last_rr_ms) >= RTCP_INTERVAL_MS {
+            self.last_rr_ms = now_ms;
+            let mut reports = [ReportBlock::default(); MAX_RX_TRACKS];
+            let mut count = 0;
+            for tr in self.rx_tracks.values_mut() {
+                if count == reports.len() {
+                    break;
+                }
+                if tr.primary_ssrc != 0 {
+                    if let Some(ss) = tr.source_stats.as_mut() {
+                        if ss.received > 0 {
+                            reports[count] = ss.report_block(tr.primary_ssrc, now_ms);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            if count > 0 {
+                self.rtcp_buf.clear();
+                write_receiver_report(self.packetizer.ssrc, &reports[..count], &mut self.rtcp_buf);
+                let _ = emit_rtcp(&self.rtcp_buf);
+            }
+        }
+    }
+
+    pub fn evict_lru_decoder(&mut self) {
+        let Some((&victim, _)) = self.rx_tracks.iter().min_by_key(|(_, tr)| tr.last_used_ms) else {
+            return;
+        };
+        self.evict_key(victim);
+    }
+
+    fn resolve_rtx_key(&self, meta: RxMeta<'_>) -> Option<u32> {
+        if meta.receiver_id != 0 {
+            if let Some((&k, _)) = self
+                .rx_tracks
+                .iter()
+                .find(|(_, tr)| tr.receiver_id == meta.receiver_id)
+            {
+                return Some(k);
+            }
+        }
+        if !meta.session_key.is_empty() {
+            if let Some((&k, _)) = self
+                .rx_tracks
+                .iter()
+                .find(|(_, tr)| tr.session_key == meta.session_key && tr.track_id == meta.track_id)
+            {
+                return Some(k);
+            }
+        }
+        self.rx_tracks
+            .iter()
+            .find(|(_, tr)| {
+                tr.participant_id == meta.participant_id && tr.track_id == meta.track_id
+            })
+            .map(|(&k, _)| k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_nack_for(
+        rtcp_buf: &mut Vec<u8>,
+        local_ssrc: u32,
+        tr: &mut RxTrack,
+        fallback_ssrc: u32,
+        ref_pkt: (u16, u64),
+        rtt_ms: Option<u32>,
+        now_ms: u64,
+        emit_rtcp: &mut impl FnMut(&[u8]) -> bool,
+    ) {
+        let (ref_seq, ref_ext_ts) = ref_pkt;
+        let rtt_opt = rtt_ms.filter(|&r| r > 0);
+        if let Some(rtt) = rtt_opt {
+            tr.nack
+                .set_retry_interval_ms((rtt as u64 + 15).clamp(40, 200));
+        }
+        if tr.var_jitter.is_none() {
+            tr.nack.prune_expired(|miss_seq| {
+                let back = ref_seq.wrapping_sub(miss_seq) as i16;
+                if back > 0 {
+                    let est_ext_ts = ref_ext_ts
+                        .saturating_sub((back as u64).saturating_mul(FRAME_SAMPLES as u64));
+                    return tr.jitter.wants(est_ext_ts);
+                }
+                true
+            });
+        }
+        let mut seqs = [0u16; NACK_MAX_BATCH];
+        let (n, has_fresh) = tr.nack.collect_nacks_with_fresh(now_ms, &mut seqs);
+        if n == 0 {
+            return;
+        }
+        let media_ssrc = if tr.primary_ssrc != 0 {
+            tr.primary_ssrc
+        } else {
+            fallback_ssrc
+        };
+        rtcp_buf.clear();
+        write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], rtcp_buf);
+        if emit_rtcp(rtcp_buf) && has_fresh {
+            tr.last_nack_ms = now_ms;
+            if let Some(rtt) = rtt_opt {
+                let target = rtt.saturating_add(15).clamp(40, 70);
+                if target > tr.active_floor_ms {
+                    tr.active_floor_ms = target;
+                    tr.last_floor_decay_ms = now_ms;
+                    tr.jitter.set_floor_ms(target);
+                }
+            }
+        }
+    }
+
+    /// Ingest an inbound RTP/RED/RTX packet. Caller supplies routing metadata and
+    /// `fallback_rtx_primary_ssrc` (optional SSRC lookup when RTX arrives before primary).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_rtp(
+        &mut self,
+        raw: &[u8],
+        meta: RxMeta<'_>,
+        current_gen: u32,
+        is_quic: bool,
+        rtt_ms: Option<u32>,
+        arrival_ms: u64,
+        now_ms: u64,
+        fallback_rtx_primary_ssrc: Option<u32>,
+        mut emit_rtcp: impl FnMut(&[u8]) -> bool,
+    ) {
+        if meta.is_rtx {
+            let Some((hdr, osn, orig_payload)) = unwrap_rtx(raw) else {
+                return;
+            };
+            let Some(packet_samples) = valid_opus_samples(orig_payload) else {
+                return;
+            };
+            let primary_key = if let Some(k) = self.resolve_rtx_key(meta) {
+                k
+            } else if let Some(k) = fallback_rtx_primary_ssrc {
+                if self.rx_tracks.len() >= MAX_RX_TRACKS {
+                    self.evict_lru_decoder();
+                }
+                let src_epoch = self.alloc_source_epoch();
+                self.codec.open_decoder(k);
+                let mut st = RxTrack::new(
+                    meta.receiver_id,
+                    meta.participant_id,
+                    meta.track_id,
+                    src_epoch,
+                    now_ms,
+                );
+                st.primary_ssrc = k;
+                if !meta.session_key.is_empty() {
+                    st.session_key = meta.session_key.to_owned();
+                    st.session_key_pid = meta.participant_id;
+                    st.session_key_gen = meta.generation;
+                }
+                self.rx_tracks.insert(k, st);
+                k
+            } else {
+                return;
+            };
+            let Some(tr) = self.rx_tracks.get_mut(&primary_key) else {
+                return;
+            };
+            if !meta.session_key.is_empty()
+                && !tr.session_key.is_empty()
+                && tr.session_key != meta.session_key
+            {
+                return;
+            }
+            if tr.track_id != 0 && meta.track_id != 0 && tr.track_id != meta.track_id {
+                return;
+            }
+            tr.last_used_ms = now_ms;
+            tr.nack.mark_received(osn);
+            let (recovered, _) = tr.push_frame(
+                osn,
+                hdr.timestamp,
+                orig_payload,
+                packet_samples,
+                arrival_ms,
+                RxFrameKind::Retransmit,
+            );
+            if recovered {
+                tr.packets_recovered = tr.packets_recovered.saturating_add(1);
+                self.rx_rtx_recovered = self.rx_rtx_recovered.saturating_add(1);
+            }
+            return;
+        }
+
+        let Ok(parsed) = RtpPacket::parse(raw) else {
+            return;
+        };
+        let pkt_ssrc = parsed.header.ssrc;
+        let pkt_seq = parsed.header.sequence;
+        let pkt_ts = parsed.header.timestamp;
+
+        let (primary_payload, red_opt) = if meta.is_red {
+            let Some(blocks) = unpack_red(raw) else {
+                return;
+            };
+            let mut arr = [(0u16, 0u16, &[][..]); 3];
+            let mut count = 0usize;
+            for (back, blk) in blocks.redundant_blocks() {
+                arr[count] = (back, blk.ts_offset, blk.payload);
+                count += 1;
+            }
+            (blocks.primary.payload, Some((arr, count)))
+        } else {
+            (parsed.payload, None)
+        };
+        let Some(packet_samples) = valid_opus_samples(primary_payload) else {
+            return;
+        };
+
+        let mut decoder_key = self.ssrc_alias.get(&pkt_ssrc).copied().unwrap_or(pkt_ssrc);
+        let aliased = decoder_key != pkt_ssrc;
+        if !self.rx_tracks.contains_key(&decoder_key) && !meta.session_key.is_empty() {
+            if let Some((&existing_key, _)) = self
+                .rx_tracks
+                .iter()
+                .find(|(_, tr)| tr.session_key == meta.session_key && tr.track_id == meta.track_id)
+            {
+                self.bind_alias(pkt_ssrc, existing_key);
+                decoder_key = existing_key;
+            }
+        }
+        let needs_new = match self.rx_tracks.get_mut(&decoder_key) {
+            None => true,
+            Some(tr) => {
+                let same_logical = !meta.session_key.is_empty()
+                    && tr.session_key == meta.session_key
+                    && tr.track_id == meta.track_id;
+                if same_logical {
+                    if meta.generation == 0 || meta.generation >= current_gen {
+                        tr.receiver_id = meta.receiver_id;
+                        tr.participant_id = meta.participant_id;
+                        tr.primary_ssrc = pkt_ssrc;
+                        tr.session_key_pid = meta.participant_id;
+                        tr.session_key_gen = meta.generation;
+                    }
+                    false
+                } else {
+                    (!tr.session_key.is_empty()
+                        && !meta.session_key.is_empty()
+                        && tr.session_key != meta.session_key)
+                        || tr.receiver_id != meta.receiver_id
+                        || tr.participant_id != meta.participant_id
+                        || tr.track_id != meta.track_id
+                }
+            }
+        };
+        if needs_new {
+            if aliased {
+                self.ssrc_alias.remove(&pkt_ssrc);
+                decoder_key = pkt_ssrc;
+            }
+            if self.rx_tracks.contains_key(&decoder_key) {
+                self.evict_key(decoder_key);
+            } else if self.rx_tracks.len() >= MAX_RX_TRACKS {
+                self.evict_lru_decoder();
+            }
+            decoder_key = pkt_ssrc;
+            let src_epoch = self.alloc_source_epoch();
+            self.codec.open_decoder(decoder_key);
+            let mut st = RxTrack::new(
+                meta.receiver_id,
+                meta.participant_id,
+                meta.track_id,
+                src_epoch,
+                now_ms,
+            );
+            st.primary_ssrc = decoder_key;
+            if !meta.session_key.is_empty() {
+                st.session_key = meta.session_key.to_owned();
+                st.session_key_pid = meta.participant_id;
+                st.session_key_gen = meta.generation;
+            }
+            self.rx_tracks.insert(decoder_key, st);
+        } else if let Some(tr) = self.rx_tracks.get_mut(&decoder_key) {
+            if tr.session_key.is_empty() && !meta.session_key.is_empty() {
+                tr.session_key = meta.session_key.to_owned();
+                tr.session_key_pid = meta.participant_id;
+                tr.session_key_gen = meta.generation;
+            }
+            if tr.primary_ssrc == 0 {
+                tr.primary_ssrc = decoder_key;
+            }
+        }
+
+        let local_ssrc = self.packetizer.ssrc;
+        let Some(tr) = self.rx_tracks.get_mut(&decoder_key) else {
+            return;
+        };
+        tr.last_used_ms = now_ms;
+        let arrival_rtp_ts = arrival_ms.wrapping_mul(SAMPLE_RATE as u64 / 1000) as u32;
+        if let Some(ss) = tr.source_stats.as_mut() {
+            ss.update_seq(pkt_seq);
+            ss.update_jitter(pkt_ts, arrival_rtp_ts);
+        } else {
+            let mut ss = SourceStats::new(pkt_seq);
+            ss.update_seq(pkt_seq);
+            ss.update_jitter(pkt_ts, arrival_rtp_ts);
+            tr.source_stats = Some(ss);
+        }
+        if is_quic {
+            tr.nack.record(pkt_seq, now_ms);
+        }
+        if let Some((red_arr, red_count)) = red_opt {
+            for &(back, ts_offset, red_payload) in &red_arr[..red_count] {
+                if let Some(red_samples) = valid_opus_samples(red_payload) {
+                    let red_seq = pkt_seq.wrapping_sub(back);
+                    let red_ts = pkt_ts.wrapping_sub(ts_offset as u32);
+                    tr.nack.mark_received(red_seq);
+                    let (recovered, _) = tr.push_frame(
+                        red_seq,
+                        red_ts,
+                        red_payload,
+                        red_samples,
+                        arrival_ms,
+                        RxFrameKind::Redundant,
+                    );
+                    if recovered {
+                        tr.packets_recovered = tr.packets_recovered.saturating_add(1);
+                        self.rx_red_recovered = self.rx_red_recovered.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let (_, ref_ext_ts) = tr.push_frame(
+            pkt_seq,
+            pkt_ts,
+            primary_payload,
+            packet_samples,
+            arrival_ms,
+            RxFrameKind::Primary,
+        );
+        if is_quic {
+            Self::emit_nack_for(
+                &mut self.rtcp_buf,
+                local_ssrc,
+                tr,
+                pkt_ssrc,
+                (pkt_seq, ref_ext_ts),
+                rtt_ms,
+                now_ms,
+                &mut emit_rtcp,
+            );
+        }
+    }
+
+    /// Mix one 20 ms mono 48 kHz render frame into `out_pcm`, returning RX RMS.
+    pub fn render_frame(
+        &mut self,
+        now_ms: u64,
+        out_pcm: &mut [f32; FRAME_SAMPLES],
+        is_muted_session: impl Fn(&str) -> bool,
+    ) -> f32 {
+        self.mixer.begin();
+        for (&id, tr) in self.rx_tracks.iter_mut() {
+            if !tr.session_key.is_empty() && is_muted_session(&tr.session_key) {
+                continue;
+            }
+            if tr.active_floor_ms > 0
+                && now_ms.saturating_sub(tr.last_nack_ms) >= 1_000
+                && now_ms.saturating_sub(tr.last_floor_decay_ms) >= 1_000
+            {
+                tr.active_floor_ms = tr.active_floor_ms.saturating_sub(20);
+                tr.last_floor_decay_ms = now_ms;
+                tr.jitter.set_floor_ms(tr.active_floor_ms);
+            }
+            if let Some(vj) = tr.var_jitter.as_mut() {
+                match vj.render_20ms(
+                    now_ms,
+                    id,
+                    &mut self.codec,
+                    &mut self.dec_scratch,
+                    &mut self.dec_buf,
+                ) {
+                    VarPlayout::Played => {
+                        self.mixer.add(&self.dec_buf, 1.0);
+                        tr.note_played();
+                    }
+                    VarPlayout::Concealed { lost } => {
+                        self.mixer.add(&self.dec_buf, 1.0);
+                        tr.note_concealed(lost);
+                    }
+                    VarPlayout::Silence => {}
+                }
+                continue;
+            }
+
+            let mut concealed_this_tick = false;
+            let mut lost_this_tick = false;
+            let mut fec_this_tick = false;
+            let mut silence_hit = false;
+            let mut pops = 0usize;
+            while tr.pcm_fifo.len() < FRAME_SAMPLES && pops < 2 {
+                pops += 1;
+                #[cfg(feature = "tsm")]
+                let (playout, scale) = {
+                    let fifo_ms = (tr.pcm_fifo.len() / 48) as u32;
+                    tr.jitter.pop_tsm(now_ms, fifo_ms)
+                };
+                #[cfg(not(feature = "tsm"))]
+                let playout = tr.jitter.pop(now_ms);
+                match playout {
+                    Playout::Frame(p) => {
+                        tr.next_20ms_ts = Some(p.timestamp + FRAME_TS);
+                        tr.last_20ms_seq = Some(p.ext_seq);
+                        if self.codec.decode(id, Some(&p.payload), &mut self.dec_buf) {
+                            #[cfg(feature = "tsm")]
+                            {
+                                let has_next = tr.jitter.has(p.timestamp + FRAME_TS);
+                                let max_shrink = if has_next {
+                                    tsm::MAX_PERIOD
+                                } else {
+                                    tr.pcm_fifo.len().min(tsm::MAX_PERIOD)
+                                };
+                                if tr.was_concealed {
+                                    tr.tsm_scratch.clear();
+                                    tsm::merge_with_max_lag(
+                                        &tr.last_concealed_tail,
+                                        &self.dec_buf,
+                                        0,
+                                        &mut tr.tsm_scratch,
+                                    );
+                                    tr.was_concealed = false;
+                                    tr.pcm_fifo.extend(tr.tsm_scratch.iter().copied());
+                                } else if scale == TimeScale::Compress
+                                    && !p.dtx
+                                    && pops == 1
+                                    && now_ms.saturating_sub(tr.last_tsm_ms) >= 60
+                                {
+                                    tr.tsm_scratch.clear();
+                                    let cut = tsm::compress(
+                                        &self.dec_buf,
+                                        max_shrink,
+                                        &mut tr.tsm_scratch,
+                                    );
+                                    if cut > 0 {
+                                        tr.last_tsm_ms = now_ms;
+                                    }
+                                    tr.pcm_fifo.extend(tr.tsm_scratch.iter().copied());
+                                } else if scale == TimeScale::Expand
+                                    && !p.dtx
+                                    && pops == 1
+                                    && now_ms.saturating_sub(tr.last_tsm_ms) >= 60
+                                {
+                                    tr.tsm_scratch.clear();
+                                    let add = tsm::expand(
+                                        &self.dec_buf,
+                                        tsm::MIN_PERIOD,
+                                        &mut tr.tsm_scratch,
+                                    );
+                                    if add > 0 {
+                                        tr.last_tsm_ms = now_ms;
+                                        tr.jitter.note_expanded();
+                                    }
+                                    tr.pcm_fifo.extend(tr.tsm_scratch.iter().copied());
+                                } else {
+                                    tr.pcm_fifo.extend(self.dec_buf.iter().copied());
+                                }
+                            }
+                            #[cfg(not(feature = "tsm"))]
+                            {
+                                tr.was_concealed = false;
+                                tr.pcm_fifo.extend(self.dec_buf.iter().copied());
+                            }
+                        } else {
+                            self.dec_buf.fill(0.0);
+                            if self.codec.decode(id, None, &mut self.dec_buf) {
+                                let start = self.dec_buf.len() - MERGE_OVERLAP;
+                                tr.last_concealed_tail
+                                    .copy_from_slice(&self.dec_buf[start..]);
+                                tr.was_concealed = true;
+                                tr.pcm_fifo.extend(self.dec_buf.iter().copied());
+                            }
+                            concealed_this_tick = true;
+                        }
+                        if tr.spare_payloads.len() < tr.spare_payloads.capacity() {
+                            tr.spare_payloads.push(p.payload);
+                        }
+                    }
+                    Playout::Lost { timestamp, next } => {
+                        tr.next_20ms_ts = Some(timestamp + FRAME_TS);
+                        let recovered = next.as_ref().is_some_and(|(np, dist)| {
+                            *dist == FRAME_TS
+                                && self.codec.decode_fec(id, &np.payload, &mut self.dec_buf)
+                        });
+                        if recovered {
+                            tr.was_concealed = false;
+                            tr.pcm_fifo.extend(self.dec_buf.iter().copied());
+                            fec_this_tick = true;
+                        } else {
+                            // Libopus PLC maintains overlap-add continuity with the next real frame.
+                            self.dec_buf.fill(0.0);
+                            if self.codec.decode(id, None, &mut self.dec_buf) {
+                                tr.pcm_fifo.extend(self.dec_buf.iter().copied());
+                            }
+                            concealed_this_tick = true;
+                            lost_this_tick = true;
+                        }
+                    }
+                    Playout::Stretch | Playout::Hold => {
+                        self.dec_buf.fill(0.0);
+                        if self.codec.decode(id, None, &mut self.dec_buf) {
+                            let start = self.dec_buf.len() - MERGE_OVERLAP;
+                            tr.last_concealed_tail
+                                .copy_from_slice(&self.dec_buf[start..]);
+                            tr.was_concealed = true;
+                            tr.pcm_fifo.extend(self.dec_buf.iter().copied());
+                        }
+                        concealed_this_tick = true;
+                    }
+                    Playout::Silence | Playout::NotStarted => {
+                        silence_hit = true;
+                        break;
+                    }
+                }
+            }
+            if tr.pcm_fifo.len() >= FRAME_SAMPLES {
+                for slot in self.dec_buf.iter_mut() {
+                    *slot = tr.pcm_fifo.pop_front().unwrap_or(0.0);
+                }
+                self.mixer.add(&self.dec_buf, 1.0);
+                if concealed_this_tick {
+                    tr.note_concealed(lost_this_tick);
+                } else if fec_this_tick {
+                    tr.note_fec_recovered();
+                } else {
+                    tr.note_played();
+                }
+            } else if silence_hit && !tr.pcm_fifo.is_empty() {
+                self.dec_buf.fill(0.0);
+                for slot in self.dec_buf.iter_mut() {
+                    match tr.pcm_fifo.pop_front() {
+                        Some(s) => *slot = s,
+                        None => break,
+                    }
+                }
+                self.mixer.add(&self.dec_buf, 1.0);
+                tr.was_concealed = false;
+                tr.note_played();
+            } else if silence_hit {
+                tr.was_concealed = false;
+            }
+        }
+        self.mixer.finish(out_pcm);
+        self.last_rx_rms = compute_rms(out_pcm);
+        self.last_rx_rms
+    }
+
+    /// Collect deduplicated per-receiver stats (newest first) and health counters.
+    pub fn stats_snapshot(
+        &self,
+        extra_uplink_drops: u32,
+        out: &mut Vec<TrackStats>,
+    ) -> HealthStats {
+        out.clear();
+        let mut entries: Vec<&RxTrack> = self
+            .rx_tracks
+            .values()
+            .filter(|tr| tr.receiver_id != 0)
+            .collect();
+        entries.sort_by(|a, b| {
+            b.last_used_ms
+                .cmp(&a.last_used_ms)
+                .then_with(|| a.receiver_id.cmp(&b.receiver_id))
+        });
+        let mut max_glitch_ms = 0u32;
+        for tr in entries {
+            if tr.max_glitch_ms > max_glitch_ms {
+                max_glitch_ms = tr.max_glitch_ms;
+            }
+            if !out.iter().any(|s| s.track_id == tr.receiver_id) {
+                out.push(tr.stats());
+            }
+        }
+        out.sort_by_key(|s| s.track_id);
+        HealthStats {
+            max_glitch_ms,
+            uplink_drops: self.uplink_drops.saturating_add(extra_uplink_drops),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockCodec {
+        bitrate: i32,
+        loss_hint: u8,
+        dtx: bool,
+        opened: Vec<u32>,
+    }
+
+    impl MockCodec {
+        fn new() -> Self {
+            Self {
+                bitrate: 32_000,
+                loss_hint: 0,
+                dtx: true,
+                opened: Vec::new(),
+            }
+        }
+    }
+
+    impl AudioCodec for MockCodec {
+        fn encode(&mut self, _pcm: &[f32], out: &mut [u8]) -> Option<usize> {
+            // Valid 20 ms mono Opus TOC byte (config 13, code 0).
+            out[0] = 0x68;
+            out[1..40].fill(0x5a);
+            Some(40)
+        }
+        fn open_decoder(&mut self, id: u32) {
+            if !self.opened.contains(&id) {
+                self.opened.push(id);
+            }
+        }
+        fn close_decoder(&mut self, id: u32) {
+            self.opened.retain(|&x| x != id);
+        }
+        fn reset_decoder(&mut self, _id: u32) {}
+        fn decode(&mut self, id: u32, packet: Option<&[u8]>, out: &mut [f32]) -> bool {
+            if !self.opened.contains(&id) {
+                return false;
+            }
+            out.fill(if packet.is_some() { 0.25 } else { 0.05 });
+            true
+        }
+        fn decode_fec(&mut self, _id: u32, _next: &[u8], _out: &mut [f32]) -> bool {
+            false
+        }
+        fn set_bitrate(&mut self, bps: i32) {
+            self.bitrate = bps;
+        }
+        fn set_loss_hint(&mut self, pct: u8) {
+            self.loss_hint = pct;
+        }
+        fn set_dtx(&mut self, dtx: bool) {
+            self.dtx = dtx;
+        }
+    }
+
+    #[test]
+    fn tx_red_coupling_nack_dedup_and_local_refusal_behavior() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                ssrc: 0x1111,
+                payload_type: 111,
+                rtx_ssrc: 0x1112,
+                rtx_pt: 112,
+                red_pt: 63,
+                red: true,
+                rtx: true,
+                publish: true,
+                dtx: true,
+                bitrate_bps: 32_000,
+                initial_seq: 10,
+                initial_ts: 9_600,
+                initial_rtx_seq: 1,
+                preserve_clock: false,
+            },
+        );
+        let pcm = [0.2f32; FRAME_SAMPLES];
+        let mut pkts = Vec::new();
+        // Clean link: plain PT 111, 32 kbps.
+        engine.encode_frame(&pcm, true, Some(1200), 1_000, |p| {
+            pkts.push(p.to_vec());
+            true
+        });
+        assert_eq!(pkts[0][1] & 0x7f, 111);
+        assert_eq!(engine.applied_bitrate_bps, 32_000);
+
+        // Local send refusal must NOT escalate RED depth.
+        engine.encode_frame(&pcm, true, Some(1200), 1_020, |_| false);
+        assert_eq!(engine.uplink_drops, 1);
+        assert_eq!(engine.adaptive_red.depth(1_020), 0);
+
+        // Duplicate NACK for seq 10 counts only once -> depth 1, bitrate 24 kbps, LBRR suppressed.
+        let mut nack = Vec::new();
+        write_nack_compound(0x9999, 0x1111, &[10], &mut nack);
+        let mut malformed = nack.clone();
+        malformed.push(0);
+        engine.ingest_rtcp(&malformed, true, None, 1_030, |_| {
+            panic!("invalid compound emitted RTX")
+        });
+        let mut rtx_pkts = Vec::new();
+        engine.ingest_rtcp(&nack, true, Some(40), 1_040, |p| {
+            rtx_pkts.push(p.to_vec());
+            true
+        });
+        engine.ingest_rtcp(&nack, true, Some(40), 1_060, |p| {
+            rtx_pkts.push(p.to_vec());
+            true
+        });
+        assert_eq!(rtx_pkts.len(), 2);
+        assert_eq!(engine.adaptive_red.depth(1_060), 1);
+
+        engine.encode_frame(&pcm, true, Some(1200), 1_080, |p| {
+            pkts.push(p.to_vec());
+            true
+        });
+        assert_eq!(engine.applied_bitrate_bps, 24_000);
+        assert_eq!(engine.codec.bitrate, 24_000);
+        assert_eq!(engine.codec.loss_hint, 0);
+
+        engine.encode_frame(&pcm, true, Some(1200), 1_100, |p| {
+            pkts.push(p.to_vec());
+            true
+        });
+        assert_eq!(pkts.last().unwrap()[1] & 0x7f, 63);
+        engine.tick_rtcp(1_500, None, |sr| {
+            let last = RtpPacket::parse(pkts.last().unwrap()).unwrap();
+            assert_eq!(
+                u32::from_be_bytes(sr[16..20].try_into().unwrap()),
+                last.header.timestamp + 400 * 48
+            );
+            let expected: usize = pkts.iter().map(|pkt| pkt.len() - 12).sum();
+            assert_eq!(
+                u32::from_be_bytes(sr[24..28].try_into().unwrap()),
+                expected as u32
+            );
+            true
+        });
+    }
+
+    #[test]
+    fn rx_handover_alias_listener_sr_and_mixer_render() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut opus = [0u8; 40];
+        opus[0] = 0x68;
+        let mut rtp = [0u8; 64];
+        for i in 0..3u16 {
+            let n =
+                encode_rtp_into(111, i == 0, i, i as u32 * 960, 0x2222, &opus, &mut rtp).unwrap();
+            engine.ingest_rtp(
+                &rtp[..n],
+                RxMeta {
+                    receiver_id: 7,
+                    participant_id: 2,
+                    track_id: 1,
+                    generation: 1,
+                    is_rtx: false,
+                    is_red: false,
+                    session_key: "bob",
+                },
+                1,
+                false,
+                None,
+                i as u64 * 20,
+                i as u64 * 20,
+                None,
+                |_| true,
+            );
+        }
+        // Listener records inbound SenderReport NTP middle bits even with publish == false.
+        let ntp = ntp_from_monotonic_ms(5_000);
+        let mut sr = Vec::new();
+        write_sender_report(0x2222, ntp, 48_000, 3, 120, &mut sr);
+        engine.ingest_rtcp(&sr, false, None, 5_040, |_| true);
+        let ss = engine.rx_tracks[&0x2222].source_stats.as_ref().unwrap();
+        assert_eq!(ss.last_sr_middle, ((ntp >> 16) & 0xffff_ffff) as u32);
+        assert_eq!(ss.last_sr_arrival_ms, Some(5_040));
+
+        // Handover onto new SSRC reuses existing decoder key via alias.
+        let n = encode_rtp_into(111, false, 3, 3 * 960, 0x3333, &opus, &mut rtp).unwrap();
+        engine.ingest_rtp(
+            &rtp[..n],
+            RxMeta {
+                receiver_id: 8,
+                participant_id: 2,
+                track_id: 1,
+                generation: 2,
+                is_rtx: false,
+                is_red: false,
+                session_key: "bob",
+            },
+            2,
+            false,
+            None,
+            60,
+            60,
+            None,
+            |_| true,
+        );
+        assert_eq!(engine.ssrc_alias.get(&0x3333), Some(&0x2222));
+        assert_eq!(engine.rx_tracks.len(), 1);
+
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        let rms = engine.render_frame(60, &mut out, |_| false);
+        assert!(rms > 0.1, "expected audible mixed frame, got {rms}");
+    }
+
+    #[test]
+    fn transport_and_end_to_end_delay_have_distinct_baselines() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                ssrc: 42,
+                ..Default::default()
+            },
+        );
+        engine.tick_rtcp(500, Some(10), |_| true);
+        let mut rr = Vec::new();
+        write_receiver_report(
+            3,
+            &[ReportBlock {
+                ssrc: 42,
+                last_sr: (ntp_from_monotonic_ms(1000) >> 16) as u32,
+                ..Default::default()
+            }],
+            &mut rr,
+        );
+        engine.ingest_rtcp(&rr, true, Some(10), 1100, |_| true);
+        assert_eq!(engine.bwe.wire_budget_bps(), 128_000);
+    }
+
+    #[test]
+    fn reused_route_does_not_keep_previous_session_audio() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut pkt = [0; 16];
+        encode_rtp_into(111, false, 1, 960, 42, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        for session_key in ["old", "new"] {
+            engine.ingest_rtp(
+                &pkt,
+                RxMeta {
+                    receiver_id: 1,
+                    participant_id: 1,
+                    track_id: 1,
+                    generation: 1,
+                    is_rtx: false,
+                    is_red: false,
+                    session_key,
+                },
+                1,
+                false,
+                None,
+                0,
+                0,
+                None,
+                |_| true,
+            );
+        }
+        engine.drop_session("old");
+        assert_eq!(engine.rx_tracks.len(), 1);
+    }
+}

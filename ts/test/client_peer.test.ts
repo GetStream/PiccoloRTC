@@ -5,7 +5,15 @@ import { PiccoloError } from "../src/errors.ts";
 import { PiccoloPeer } from "../src/peer.ts";
 import { decodeRequest, encodeEvent } from "../src/proto.ts";
 import { decodeStatsReport } from "../src/qst1.ts";
-import { encodeRtpPacket, parseRtpPacket } from "../src/rtp.ts";
+import {
+  encodeNackCompound,
+  encodeRtpPacket,
+  parseRtpPacket,
+  RED_PAYLOAD_TYPE,
+  RTX_PAYLOAD_TYPE,
+  unpackRedPacket,
+  unwrapRtxPacket,
+} from "../src/rtp.ts";
 import {
   ClientState,
   CloseCode,
@@ -43,6 +51,7 @@ class MockLink implements TransportLink {
   readonly sentEphemeral: Uint8Array[] = [];
   closed = false;
   onSend?: (frame: Uint8Array) => void;
+  onSendRTP?: (packet: Uint8Array) => boolean;
 
   constructor(transport: TransportKind = TransportKind.Ws) {
     this.transport = transport;
@@ -58,6 +67,7 @@ class MockLink implements TransportLink {
 
   sendRTP(packet: Uint8Array): boolean {
     if (this.closed) return false;
+    if (this.onSendRTP && !this.onSendRTP(packet)) return false;
     this.sentRTP.push(packet.slice());
     return true;
   }
@@ -1082,5 +1092,217 @@ describe("PiccoloClient & PiccoloPeer", () => {
     closedPeer.close();
     (closedPeer as unknown as { startStatsLoop(): void }).startStatsLoop();
     assert.equal((closedPeer as unknown as { statsTimer: unknown }).statsTimer, undefined);
+  });
+
+  it("couples RED depth with recommendedBitrateBps and onTargetBitrate in PiccoloPeer", async () => {
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const link = new MockLink(TransportKind.Quic);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-bwe",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 1,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const targets: number[] = [];
+    const peer = new PiccoloPeer({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      statsIntervalMs: 0,
+      audioSsrc: 0x3333_4444,
+      audioBitrateBps: 32_000,
+      onTargetBitrate: (bps) => targets.push(bps),
+    });
+    await peer.join();
+    await peer.publishAudio();
+
+    assert.equal(peer.recommendedBitrateBps, 32_000);
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 1, 2])), true);
+    assert.deepEqual(targets, []);
+
+    // Inject RTCP RR with fraction_lost=26 -> AdaptiveRed depth 3 -> coupled Opus bitrate 16000 bps.
+    const rr = new Uint8Array(32);
+    const dv = new DataView(rr.buffer);
+    rr[0] = 0x81;
+    rr[1] = 201;
+    dv.setUint16(2, 7, false);
+    dv.setUint32(4, 0x9999, false);
+    dv.setUint32(8, 0x3333_4444, false);
+    rr[12] = 26;
+    links[0]!.onRTCP?.(rr);
+
+    assert.equal(peer.recommendedBitrateBps, 16_000);
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 3, 4])), true);
+    assert.deepEqual(targets, [16_000]);
+
+    const pkt2 = parseRtpPacket(links[0]!.sentRTP[1]!);
+    assert.equal(pkt2.payloadType, RED_PAYLOAD_TYPE);
+    const blocks = unpackRedPacket(links[0]!.sentRTP[1]!, 111);
+    assert.ok(blocks && blocks.length === 2);
+    assert.deepEqual(blocks[0]!.payload, new Uint8Array([0xf8, 1, 2]));
+    assert.deepEqual(blocks[1]!.payload, new Uint8Array([0xf8, 3, 4]));
+    await peer.publishAudio({ ssrc: 0x3333_4445 });
+    assert.equal(peer.recommendedBitrateBps, 32_000);
+    await peer.leave();
+  });
+
+  it("falls back from RED to primary on send refusal without escalating RED", async () => {
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const link = new MockLink(TransportKind.Quic);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-fb-red",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 1,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const peer = new PiccoloPeer({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      statsIntervalMs: 0,
+      audioSsrc: 0x4444_5555,
+      audioBitrateBps: 32_000,
+    });
+    await peer.join();
+    await peer.publishAudio();
+
+    // Clean link: repeated send refusals must record uplinkDrops without escalating RED.
+    links[0]!.onSendRTP = () => false;
+    for (let i = 0; i < 4; i++) {
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, i])), false);
+    }
+    assert.equal(peer.sendStatsNow().health?.uplinkDrops, 4);
+    assert.equal(peer.recommendedBitrateBps, 32_000);
+
+    // Raise RED to depth 1 via RR (fraction_lost=12 -> 24000 bps).
+    const rr = new Uint8Array(32);
+    const dv = new DataView(rr.buffer);
+    rr[0] = 0x81;
+    rr[1] = 201;
+    dv.setUint16(2, 7, false);
+    dv.setUint32(4, 0x9999, false);
+    dv.setUint32(8, 0x4444_5555, false);
+    rr[12] = 12;
+    links[0]!.onRTCP?.(rr);
+    assert.equal(peer.recommendedBitrateBps, 24_000);
+
+    // Refuse only RED packets: PiccoloPeer must fall back to primary Opus without dropping or escalating.
+    let redRefused = 0;
+    links[0]!.onSendRTP = (pkt) => {
+      if (parseRtpPacket(pkt).payloadType === RED_PAYLOAD_TYPE) {
+        redRefused++;
+        return false;
+      }
+      return true;
+    };
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0xaa])), true);
+    assert.equal(redRefused, 1);
+    const fallbackPkt = parseRtpPacket(links[0]!.sentRTP.at(-1)!);
+    assert.equal(fallbackPkt.payloadType, 111);
+    assert.deepEqual(fallbackPkt.payload, new Uint8Array([0xf8, 0xaa]));
+    assert.equal(peer.sendStatsNow().health?.uplinkDrops, 4);
+    assert.equal(peer.recommendedBitrateBps, 24_000);
+    await peer.leave();
+  });
+
+  it("deduplicates repeated NACKs per sequence via RtxHistory.markNacked in PiccoloPeer", async () => {
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const link = new MockLink(TransportKind.Quic);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-nack-dedup",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 1,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const peer = new PiccoloPeer({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      statsIntervalMs: 0,
+      audioSsrc: 0x5555_6666,
+      audioBitrateBps: 32_000,
+    });
+    await peer.join();
+    await peer.publishAudio();
+
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x11])), true);
+    const seq1 = parseRtpPacket(links[0]!.sentRTP[0]!).sequenceNumber;
+
+    // Unknown seq must not escalate RED.
+    links[0]!.onRTCP?.(encodeNackCompound(0x9999, 0x5555_6666, [(seq1 + 50) & 0xffff]));
+    assert.equal(peer.recommendedBitrateBps, 32_000);
+
+    // Repeating NACK for the same seq must stay at RED depth 1 (24000 bps) while still sending RTX.
+    const nack1 = encodeNackCompound(0x9999, 0x5555_6666, [seq1]);
+    for (let i = 0; i < 4; i++) {
+      links[0]!.onRTCP?.(nack1);
+    }
+    assert.equal(peer.recommendedBitrateBps, 24_000);
+    assert.equal(links[0]!.sentRTP.length, 5);
+    const rtxPkt = parseRtpPacket(links[0]!.sentRTP[1]!);
+    assert.equal(rtxPkt.payloadType, RTX_PAYLOAD_TYPE);
+    assert.equal(rtxPkt.ssrc, peer.audioRtxSsrc);
+    const unwrapped = unwrapRtxPacket(links[0]!.sentRTP[1]!, 0x5555_6666, 111);
+    assert.ok(unwrapped);
+    assert.equal(unwrapped.origSeq, seq1);
+    assert.deepEqual(unwrapped.payload, new Uint8Array([0xf8, 0x11]));
+
+    // NACKing a second distinct seq escalates RED to depth 2 (20000 bps).
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x22])), true);
+    const seq2 = (seq1 + 1) & 0xffff;
+    links[0]!.onRTCP?.(encodeNackCompound(0x9999, 0x5555_6666, [seq2]));
+    assert.equal(peer.recommendedBitrateBps, 20_000);
+    await peer.leave();
   });
 });

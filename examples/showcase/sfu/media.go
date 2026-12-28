@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
-	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )
@@ -233,8 +233,13 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		senderSSRC uint32
 		block      rtcp.ReceptionReport
 	}
+	type srFwd struct {
+		mc *quicmedia.Conn
+		sr rtcp.SenderReport
+	}
 	var fwds []nackFwd
 	var rrFwds []rrFwd
+	var srFwds []srFwd
 	h := s.hub
 	h.mu.Lock()
 	active := !s.sess.closed && s.sess.conn != nil && s.sess.conn.id == s.connID
@@ -351,6 +356,49 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 					rrFwds = append(rrFwds, rrFwd{mc: pub.conn.mc, senderSSRC: msg.SSRC, block: fwdBlock})
 				}
 			}
+			if msg.SSRC != 0 {
+				var trackID uint32
+				for _, tr := range s.sess.tracks {
+					if tr == nil {
+						continue
+					}
+					for _, l := range tr.Layers {
+						if l != nil && l.Ssrc == msg.SSRC {
+							trackID = tr.TrackId
+							break
+						}
+					}
+					if trackID != 0 {
+						break
+					}
+				}
+				if trackID != 0 {
+					pubPID := s.sess.participantID
+					for _, peer := range h.sessions {
+						if peer.closed || peer.sessionID == s.sess.sessionID {
+							continue
+						}
+						for _, it := range peer.inbound {
+							if it != nil && it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused && it.Ssrc != 0 {
+								sr := rtcp.SenderReport{
+									SSRC:        it.Ssrc,
+									NTPTime:     msg.NTPTime,
+									RTPTime:     msg.RTPTime,
+									PacketCount: msg.PacketCount,
+									OctetCount:  msg.OctetCount,
+								}
+								if peer.conn != nil && peer.conn.mc != nil {
+									srFwds = append(srFwds, srFwd{mc: peer.conn.mc, sr: sr})
+								}
+								if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
+									srFwds = append(srFwds, srFwd{mc: peer.drainingConn.mc, sr: sr})
+								}
+								break
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -373,6 +421,12 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		})
 		if err == nil && len(raw) <= quicmedia.MaxRTPDatagram {
 			rrFwds[i].mc.SendRTCP(raw)
+		}
+	}
+	for i := range srFwds {
+		raw, err := rtcp.Marshal([]rtcp.Packet{&srFwds[i].sr})
+		if err == nil && len(raw) <= quicmedia.MaxRTPDatagram {
+			srFwds[i].mc.SendRTCP(raw)
 		}
 	}
 }

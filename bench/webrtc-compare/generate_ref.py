@@ -78,6 +78,16 @@ def normalize_rms(sig: np.ndarray, target_dbfs: float = -20.0) -> np.ndarray:
     return out.astype(np.float32)
 
 
+# Varied deterministic voice profiles across the five sentences (voice, speed wpm, pitch 0-99).
+VOICE_PROFILES = [
+    ("en-us", "150", "50"),
+    ("en-us+f3", "160", "60"),
+    ("en-gb", "145", "45"),
+    ("en-us+m3", "155", "40"),
+    ("en-us+f2", "148", "58"),
+]
+
+
 def synthesize_speech(target_len: int) -> tuple[np.ndarray, list[dict]]:
     parts: list[np.ndarray] = []
     sentences_meta: list[dict] = []
@@ -85,10 +95,11 @@ def synthesize_speech(target_len: int) -> tuple[np.ndarray, list[dict]]:
     cursor = 0
     with tempfile.TemporaryDirectory() as td:
         for i, text in enumerate(SENTENCES):
+            voice, speed, pitch = VOICE_PROFILES[i % len(VOICE_PROFILES)]
             raw_wav = os.path.join(td, f"s{i}_raw.wav")
             out_wav = os.path.join(td, f"s{i}_48k.wav")
             subprocess.run(
-                ["espeak-ng", "-s", "150", "-v", "en-us", "-w", raw_wav, text],
+                ["espeak-ng", "-s", speed, "-p", pitch, "-v", voice, "-w", raw_wav, text],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -230,7 +241,7 @@ def main() -> None:
         "speech_end_idx": int(speech_end_idx),
         "sentences": abs_sentences,
         "ref_wav_sha256": sha256_file(args.output_wav),
-        "source": args.input if args.input else "espeak-ng:en-us",
+        "source": args.input if args.input else "espeak-ng:varied-en",
     }
     with open(args.meta_out, "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)

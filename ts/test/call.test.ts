@@ -39,6 +39,8 @@ import {
 import { encodeCustomEventFrame } from "../src/wire.ts";
 
 class MockAudioAdapter implements AudioAdapter {
+  targetBitrate = 0;
+  setTargetBitrate(bps: number): void { this.targetBitrate = bps; }
   readonly supported = true;
   unlocked = 0;
   outputMuted = false;
@@ -1256,6 +1258,7 @@ describe("PiccoloCall", () => {
     assert.deepEqual(unwrapped.payload, new Uint8Array([1, 2, 3]));
 
     qAudio.pushTestOpus(new Uint8Array([10, 11, 12]));
+    assert.equal(qAudio.targetBitrate, 24_000);
     const redPkt = parseRtpPacket(qLink.sentRTP[4]!);
     assert.equal(redPkt.payloadType, RED_PAYLOAD_TYPE);
     const blocks = unpackRedPacket(qLink.sentRTP[4]!, 111);
@@ -1263,8 +1266,8 @@ describe("PiccoloCall", () => {
     assert.deepEqual(blocks[0]!.payload, new Uint8Array([7, 8, 9]));
     assert.deepEqual(blocks[1]!.payload, new Uint8Array([10, 11, 12]));
 
-    // Burst NACK (>= 3 seqs) escalates adaptive RED to depth 3 (n-3, n-2, n-1, n).
-    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1, 2, 3]));
+    // Burst NACK (>= 3 unique seqs) escalates adaptive RED to depth 3 (n-3, n-2, n-1, n).
+    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [2, 3, 4]));
     qAudio.pushTestOpus(new Uint8Array([13, 14, 15]));
     const blocks2 = unpackRedPacket(qLink.sentRTP[qLink.sentRTP.length - 1]!, 111);
     assert.ok(blocks2 && blocks2.length === 4);

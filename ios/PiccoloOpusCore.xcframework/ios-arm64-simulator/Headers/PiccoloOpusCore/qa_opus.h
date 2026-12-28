@@ -10,7 +10,7 @@ extern "C" {
 typedef struct QAOpusEncoder QAOpusEncoder;
 typedef struct QAOpusDecoder QAOpusDecoder;
 
-/* Create a VOIP Opus encoder with in-band FEC on (10% expected loss) and DTX on. */
+/* Create a VOIP Opus encoder with in-band FEC on (0% initial expected loss) and DTX on. */
 QAOpusEncoder *qa_opus_encoder_create(int32_t sample_rate, int32_t channels, int32_t bitrate_bps);
 void qa_opus_encoder_destroy(QAOpusEncoder *enc);
 

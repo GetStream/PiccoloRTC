@@ -112,6 +112,21 @@ fn fnv1a(s: &str) -> u64 {
     })
 }
 
+/// Apply equal jitter in `[base_ms - base_ms / 4, base_ms]` using SplitMix64.
+/// Returns `base_ms` unchanged when `*seed == 0` (deterministic tests) or `base_ms < 4`.
+pub fn jitter_backoff_ms(base_ms: u64, seed: &mut u64) -> u64 {
+    if *seed == 0 || base_ms < 4 {
+        return base_ms;
+    }
+    *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *seed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let span = base_ms / 4 + 1;
+    base_ms.saturating_sub(z % span)
+}
+
 /// Backs off when sessions keep dying right after they attach. Without it a server that accepts
 /// and then drops the client is redialed in a tight loop, because attaching resets the backoff.
 #[derive(Debug, Default)]
@@ -319,5 +334,26 @@ mod tests {
         g.short_lived = u32::MAX;
         g.on_attached(0);
         assert_eq!(g.on_lost(1, u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn jitter_backoff_is_deterministic_at_zero_seed_and_bounded_otherwise() {
+        let mut zero = 0u64;
+        assert_eq!(jitter_backoff_ms(1_000, &mut zero), 1_000);
+        assert_eq!(zero, 0);
+        let mut small = 42u64;
+        assert_eq!(jitter_backoff_ms(3, &mut small), 3);
+
+        let mut s1 = 1u64;
+        let mut s2 = 2u64;
+        let mut seen = alloc::collections::BTreeSet::new();
+        for _ in 0..32 {
+            let d = jitter_backoff_ms(1_000, &mut s1);
+            assert!((750..=1_000).contains(&d), "out of bounds: {d}");
+            seen.insert(d);
+            let d2 = jitter_backoff_ms(1_000, &mut s2);
+            assert!((750..=1_000).contains(&d2), "out of bounds: {d2}");
+        }
+        assert!(seen.len() > 1, "expected spread across attempts");
     }
 }

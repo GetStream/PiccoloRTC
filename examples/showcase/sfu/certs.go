@@ -91,9 +91,11 @@ func (c *devCA) CADER() []byte { return slices.Clone(c.caDER) }
 func (c *devCA) QUICTLSConfig() *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: []string{piccolo.ALPN}}
 }
+
 func (c *devCA) TCPTLSConfig() *tls.Config {
 	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: []string{piccolo.ALPN, "http/1.1"}}
 }
+
 func (c *devCA) ClientTLSConfig(serverName string) *tls.Config {
 	return &tls.Config{RootCAs: c.caPool, MinVersion: tls.VersionTLS13, ServerName: serverName}
 }

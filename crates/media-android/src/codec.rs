@@ -26,6 +26,8 @@ pub trait Codec {
     }
     /// Hint observed packet loss percentage (0..=50) to scale in-band FEC.
     fn set_loss_hint(&mut self, _pct: u8) {}
+    /// Update encoder target bitrate in bits/s.
+    fn set_bitrate(&mut self, _bps: i32) {}
     /// Enable or disable Opus discontinuous transmission (DTX).
     fn set_dtx(&mut self, _dtx: bool) {}
 }
@@ -64,6 +66,11 @@ impl OpusCodec {
     #[cfg(test)]
     pub(crate) fn expected_loss_pct(&self) -> u8 {
         self.enc.packet_loss_perc().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bitrate_bps(&self) -> i32 {
+        self.enc.bitrate().unwrap_or(0)
     }
 }
 
@@ -107,8 +114,52 @@ impl Codec for OpusCodec {
         let _ = self.enc.set_packet_loss_perc(pct.min(50));
     }
 
+    fn set_bitrate(&mut self, bps: i32) {
+        let _ = self.enc.set_bitrate(bps.clamp(6_000, 510_000));
+    }
+
     fn set_dtx(&mut self, dtx: bool) {
         let _ = self.enc.set_dtx(dtx);
+    }
+}
+
+impl media_base::engine::AudioCodec for OpusCodec {
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Option<usize> {
+        Codec::encode(self, pcm, out)
+    }
+
+    fn open_decoder(&mut self, id: u32) {
+        Codec::open(self, id);
+    }
+
+    fn close_decoder(&mut self, id: u32) {
+        Codec::close(self, id);
+    }
+
+    fn reset_decoder(&mut self, id: u32) {
+        if let Some(d) = self.decs.get_mut(&id) {
+            let _ = d.reset();
+        }
+    }
+
+    fn decode(&mut self, id: u32, packet: Option<&[u8]>, out: &mut [f32]) -> bool {
+        Codec::decode(self, id, packet, out)
+    }
+
+    fn decode_fec(&mut self, id: u32, next: &[u8], out: &mut [f32]) -> bool {
+        Codec::decode_fec(self, id, next, out)
+    }
+
+    fn set_bitrate(&mut self, bps: i32) {
+        Codec::set_bitrate(self, bps);
+    }
+
+    fn set_loss_hint(&mut self, pct: u8) {
+        Codec::set_loss_hint(self, pct);
+    }
+
+    fn set_dtx(&mut self, dtx: bool) {
+        Codec::set_dtx(self, dtx);
     }
 }
 

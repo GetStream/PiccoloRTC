@@ -558,7 +558,7 @@ export function parseNacks(compound: Uint8Array): ParsedNack[] {
   while (off + 4 <= compound.length) {
     const b0 = compound[off]!;
     if (b0 >>> 6 !== 2) {
-      break;
+      return [];
     }
     const hasPadding = (b0 & 0x20) !== 0;
     const fmt = b0 & 0x1f;
@@ -566,17 +566,17 @@ export function parseNacks(compound: Uint8Array): ParsedNack[] {
     const lenWords = view.getUint16(off + 2, false);
     const lenBytes = (lenWords + 1) * 4;
     if (off + lenBytes > compound.length) {
-      break;
+      return [];
     }
     let payloadEnd = lenBytes;
     if (hasPadding) {
       // RFC 3550 §6.4.1: padding is only allowed on the final sub-packet.
       if (off + lenBytes !== compound.length || lenBytes <= 4) {
-        break;
+        return [];
       }
       const pad = compound[off + lenBytes - 1]!;
       if (pad < 1 || pad > lenBytes - 4) {
-        break;
+        return [];
       }
       payloadEnd = lenBytes - pad;
     }
@@ -595,7 +595,7 @@ export function parseNacks(compound: Uint8Array): ParsedNack[] {
     }
     off += lenBytes;
   }
-  return out;
+  return off === compound.length ? out : [];
 }
 
 /** Parse RFC 3550 RR/SR `fraction_lost` values (0..255) matching `mediaSsrc`. */
@@ -606,24 +606,24 @@ export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number)
   let off = 0;
   while (off + 4 <= compound.length) {
     const b0 = compound[off]!;
-    if (b0 >>> 6 !== 2) break;
+    if (b0 >>> 6 !== 2) return [];
     const hasPadding = (b0 & 0x20) !== 0;
     const rc = b0 & 0x1f;
     const pt = compound[off + 1]!;
     const lenBytes = (view.getUint16(off + 2, false) + 1) * 4;
-    if (off + lenBytes > compound.length) break;
+    if (off + lenBytes > compound.length) return [];
     let payloadEnd = lenBytes;
     if (hasPadding) {
-      if (off + lenBytes !== compound.length || lenBytes <= 4) break;
+      if (off + lenBytes !== compound.length || lenBytes <= 4) return [];
       const pad = compound[off + lenBytes - 1]!;
-      if (pad < 1 || pad > lenBytes - 4) break;
+      if (pad < 1 || pad > lenBytes - 4) return [];
       payloadEnd = lenBytes - pad;
     }
     if ((pt === 200 || pt === 201) && rc > 0) {
       const rbStart = off + (pt === 200 ? 28 : 8);
+      if (rbStart + rc * 24 > off + payloadEnd) return [];
       for (let i = 0; i < rc; i++) {
         const rb = rbStart + i * 24;
-        if (rb + 24 > off + payloadEnd) break;
         if (view.getUint32(rb, false) === target) {
           out.push(compound[rb + 4]!);
         }
@@ -631,30 +631,48 @@ export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number)
     }
     off += lenBytes;
   }
-  return out;
+  return off === compound.length ? out : [];
 }
 
 /**
  * Adaptive RFC 2198 RED depth controller (0..3 redundant prior frames).
- * Starts at 0 on clean links, steps up immediately on NACK, RTCP RR fraction_lost,
- * or uplink drops, and decays one level per clean hold interval.
+ * Starts at 0 on clean links, steps up immediately on NACK or RTCP RR fraction_lost,
+ * and holds each tier independently (6 s for tier 1, 4 s for tiers 2-3).
  */
 export class AdaptiveRed {
   static readonly MAX_DEPTH = 3;
   static readonly BURST_WINDOW_MS = 1_000;
   static readonly HOLD_MS = 6_000;
+  static readonly BURST_HOLD_MS = 4_000;
   static readonly MED_LOSS_FRAC = 13;
   static readonly HIGH_LOSS_FRAC = 26;
 
-  private _depth = 0;
-  private hasLoss = false;
+  private readonly tierUntilMs = [0, 0, 0];
   private nacksInWindow = 0;
   private windowStartMs = 0;
-  private lastLossMs = 0;
-  private lastStepDownMs = 0;
+
+  private expire(nowMs: number): void {
+    for (let i = 0; i < this.tierUntilMs.length; i++) {
+      if (this.tierUntilMs[i]! !== 0 && nowMs >= this.tierUntilMs[i]!) {
+        this.tierUntilMs[i] = 0;
+      }
+    }
+  }
+
+  private raiseTo(target: number, nowMs: number): void {
+    const clamped = Math.min(Math.max(0, target), AdaptiveRed.MAX_DEPTH);
+    for (let d = 1; d <= clamped; d++) {
+      const hold = d === 1 ? AdaptiveRed.HOLD_MS : AdaptiveRed.BURST_HOLD_MS;
+      const until = nowMs + hold;
+      if (until > this.tierUntilMs[d - 1]!) {
+        this.tierUntilMs[d - 1] = until;
+      }
+    }
+  }
 
   onNack(lostCount: number, nowMs: number): void {
     if (lostCount <= 0) return;
+    this.expire(nowMs);
     if (this.nacksInWindow === 0 || (nowMs >= this.windowStartMs ? nowMs - this.windowStartMs : 0) > AdaptiveRed.BURST_WINDOW_MS) {
       this.windowStartMs = nowMs;
       this.nacksInWindow = 1;
@@ -667,54 +685,208 @@ export class AdaptiveRed {
         : lostCount >= 2 || this.nacksInWindow >= 2
           ? 2
           : 1;
-    if (target > this._depth) {
-      this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
-    }
-    this.hasLoss = true;
-    this.lastLossMs = nowMs;
-    this.lastStepDownMs = nowMs;
+    this.raiseTo(target, nowMs);
   }
 
   onReceiverReport(fractionLost: number, nowMs: number): void {
     if (fractionLost <= 0) return;
+    this.expire(nowMs);
     const target =
       fractionLost >= AdaptiveRed.HIGH_LOSS_FRAC
         ? AdaptiveRed.MAX_DEPTH
         : fractionLost >= AdaptiveRed.MED_LOSS_FRAC
           ? 2
           : 1;
-    if (target > this._depth) {
-      this._depth = Math.min(target, AdaptiveRed.MAX_DEPTH);
-    }
-    this.hasLoss = true;
-    this.lastLossMs = nowMs;
-    this.lastStepDownMs = nowMs;
-  }
-
-  onUplinkDrop(nowMs: number): void {
-    this.onNack(1, nowMs);
+    this.raiseTo(target, nowMs);
   }
 
   depth(nowMs: number): number {
-    if (this._depth > 0 && this.hasLoss) {
-      const sinceLoss = nowMs >= this.lastLossMs ? nowMs - this.lastLossMs : 0;
-      const sinceStep = nowMs >= this.lastStepDownMs ? nowMs - this.lastStepDownMs : 0;
-      if (sinceLoss >= AdaptiveRed.HOLD_MS && sinceStep >= AdaptiveRed.HOLD_MS) {
-        const steps = Math.min(Math.floor(sinceStep / AdaptiveRed.HOLD_MS), this._depth);
-        this._depth -= steps;
-        this.lastStepDownMs += steps * AdaptiveRed.HOLD_MS;
+    this.expire(nowMs);
+    let d = 0;
+    for (let i = 0; i < this.tierUntilMs.length; i++) {
+      if (this.tierUntilMs[i]! > nowMs) {
+        d = i + 1;
       }
     }
-    return this._depth;
+    return d;
   }
 
   reset(): void {
-    this._depth = 0;
-    this.hasLoss = false;
+    this.tierUntilMs[0] = 0;
+    this.tierUntilMs[1] = 0;
+    this.tierUntilMs[2] = 0;
     this.nacksInWindow = 0;
     this.windowStartMs = 0;
-    this.lastLossMs = 0;
-    this.lastStepDownMs = 0;
+  }
+}
+
+export interface RateDecision {
+  readonly opusBitrateBps: number;
+  readonly redDepth: number;
+}
+
+export function redCoupledBitrateBps(baseBps: number, redDepth: number): number {
+  const base = Math.max(12_000, baseBps);
+  const scaled =
+    redDepth === 0
+      ? base
+      : redDepth === 1
+        ? Math.floor((base * 3) / 4)
+        : redDepth === 2
+          ? Math.floor((base * 5) / 8)
+          : Math.floor(base / 2);
+  return Math.min(base, Math.max(12_000, scaled));
+}
+
+/**
+ * Delay-gradient and loss-based rate controller with RED coupling, matching
+ * Rust `media_rtp::bwe::BitrateController`.
+ */
+export class BitrateController {
+  static readonly MIN_OPUS_BPS = 12_000;
+  static readonly MAX_OPUS_BPS = 64_000;
+  static readonly DEFAULT_OPUS_BPS = 32_000;
+  static readonly MIN_WIRE_BPS = 32_000;
+  static readonly OVERHEAD_BPS = 16_000;
+  static readonly RTT_WINDOW_MS = 10_000;
+  static readonly QUEUE_HIGH_MS = 50;
+  static readonly QUEUE_LOW_MS = 25;
+  static readonly CONGESTION_HOLD_MS = 3_500;
+  static readonly BACKOFF_COOLDOWN_MS = 400;
+  static readonly PROBE_STEP_MS = 500;
+  static readonly PROBE_INC_BPS = 6_000;
+
+  private baseBitrateBps: number;
+  private maxWireBps: number;
+  private _wireBudgetBps: number;
+  private minRttMs: number | undefined;
+  private minRttAtMs = 0;
+  private lastQDelayMs = 0;
+  private lastBackoffMs = 0;
+  private lastProbeMs = 0;
+  private congestedUntilMs = 0;
+
+  constructor(baseBitrateBps = BitrateController.DEFAULT_OPUS_BPS) {
+    this.baseBitrateBps = Math.min(
+      BitrateController.MAX_OPUS_BPS,
+      Math.max(BitrateController.MIN_OPUS_BPS, baseBitrateBps),
+    );
+    this.maxWireBps = Math.max(96_000, this.baseBitrateBps * 4);
+    this._wireBudgetBps = this.maxWireBps;
+  }
+
+  get wireBudgetBps(): number {
+    return this._wireBudgetBps;
+  }
+
+  setBaseBitrate(bps: number): void {
+    this.baseBitrateBps = Math.min(
+      BitrateController.MAX_OPUS_BPS,
+      Math.max(BitrateController.MIN_OPUS_BPS, bps),
+    );
+    this.maxWireBps = Math.max(96_000, this.baseBitrateBps * 4);
+    if (this._wireBudgetBps > this.maxWireBps) {
+      this._wireBudgetBps = this.maxWireBps;
+    }
+  }
+
+  reset(): void {
+    this._wireBudgetBps = this.maxWireBps;
+    this.onPathChanged();
+  }
+
+  onPathChanged(): void {
+    this.lastBackoffMs = 0;
+    this.lastProbeMs = 0;
+    this.minRttMs = undefined;
+    this.minRttAtMs = 0;
+    this.lastQDelayMs = 0;
+    this.congestedUntilMs = 0;
+  }
+
+  onRtt(rttMs: number, nowMs: number): void {
+    if (rttMs <= 0) return;
+    if (
+      this.minRttMs === undefined ||
+      rttMs <= this.minRttMs ||
+      nowMs - this.minRttAtMs >= BitrateController.RTT_WINDOW_MS
+    ) {
+      this.minRttMs = rttMs;
+      this.minRttAtMs = nowMs;
+    }
+    this.lastQDelayMs = Math.max(0, rttMs - this.minRttMs);
+    if (
+      this.lastQDelayMs >= BitrateController.QUEUE_HIGH_MS &&
+      (this.lastBackoffMs === 0 ||
+        nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS)
+    ) {
+      this._wireBudgetBps = Math.max(
+        BitrateController.MIN_WIRE_BPS,
+        Math.floor((this._wireBudgetBps * 3) / 4),
+      );
+      this.lastBackoffMs = nowMs;
+      this.congestedUntilMs = Math.max(
+        this.congestedUntilMs,
+        nowMs + BitrateController.CONGESTION_HOLD_MS,
+      );
+    }
+  }
+
+  onFeedback(fractionLost: number, rttMs: number | undefined, nowMs: number): void {
+    if (rttMs !== undefined && rttMs > 0) {
+      this.onRtt(rttMs, nowMs);
+    }
+    if (this.lastQDelayMs >= 40 && fractionLost >= 13) {
+      const num = fractionLost >= 38 ? 2 : 3;
+      const den = fractionLost >= 38 ? 3 : 4;
+      this._wireBudgetBps = Math.max(
+        BitrateController.MIN_WIRE_BPS,
+        Math.floor((this._wireBudgetBps * num) / den),
+      );
+      this.lastBackoffMs = nowMs;
+      this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 4_000);
+    } else if (fractionLost >= 64) {
+      this._wireBudgetBps = Math.max(
+        BitrateController.MIN_WIRE_BPS,
+        Math.floor((this._wireBudgetBps * 7) / 8),
+      );
+      this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 2_500);
+    } else if (
+      fractionLost <= 5 &&
+      this.lastQDelayMs < BitrateController.QUEUE_LOW_MS &&
+      nowMs >= this.congestedUntilMs &&
+      (this.lastProbeMs === 0 || nowMs - this.lastProbeMs >= BitrateController.PROBE_STEP_MS)
+    ) {
+      this._wireBudgetBps = Math.min(
+        this.maxWireBps,
+        this._wireBudgetBps + BitrateController.PROBE_INC_BPS,
+      );
+      this.lastProbeMs = nowMs;
+    }
+  }
+
+  evaluate(requestedRedDepth: number, nowMs: number): RateDecision {
+    const payloadBps = Math.max(0, this._wireBudgetBps - BitrateController.OVERHEAD_BPS);
+    let cap = Math.min(3, Math.max(0, requestedRedDepth));
+    if (nowMs < this.congestedUntilMs && this._wireBudgetBps <= 72_000) {
+      cap = Math.min(cap, 1);
+      if (this._wireBudgetBps <= 44_000) {
+        cap = 0;
+      }
+    }
+    let chosenDepth = 0;
+    for (let d = cap; d >= 0; d--) {
+      if (Math.floor(payloadBps / (1 + d)) >= BitrateController.MIN_OPUS_BPS) {
+        chosenDepth = d;
+        break;
+      }
+    }
+    const share = Math.floor(payloadBps / (1 + chosenDepth));
+    const coupled = redCoupledBitrateBps(this.baseBitrateBps, chosenDepth);
+    return {
+      opusBitrateBps: Math.min(this.baseBitrateBps, Math.max(BitrateController.MIN_OPUS_BPS, Math.min(share, coupled))),
+      redDepth: chosenDepth,
+    };
   }
 }
 
@@ -723,6 +895,7 @@ export interface RtxHistoryEntry {
   readonly ts: number;
   readonly marker: boolean;
   readonly payload: Uint8Array;
+  nacked?: boolean;
 }
 
 /** Bounded 64-slot ring buffer storing plain primary Opus packets for RFC 4588 RTX. */
@@ -740,7 +913,18 @@ export class RtxHistory {
       ts: ts >>> 0,
       marker,
       payload: payload.slice(),
+      nacked: false,
     };
+  }
+
+  markNacked(seq: number): boolean {
+    const s = seq & 0xffff;
+    const entry = this.slots[s & (RtxHistory.SIZE - 1)];
+    if (!entry || entry.seq !== s || entry.nacked) {
+      return false;
+    }
+    entry.nacked = true;
+    return true;
   }
 
   lookup(seq: number): RtxHistoryEntry | undefined {

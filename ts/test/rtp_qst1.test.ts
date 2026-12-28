@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   AdaptiveRed,
+  BitrateController,
   encodeNackCompound,
   encodeRtpPacket,
   isPayloadTypeMuxSafe,
@@ -302,6 +303,7 @@ describe("RTP & QST1", () => {
     const badOverflow = padded.slice();
     badOverflow[badOverflow.length - 1] = (oldWords + 2) * 4;
     assert.deepEqual(parseNacks(badOverflow), []);
+    assert.deepEqual(parseNacks(new Uint8Array([...base, 0])), []);
   });
 
   it("sheds oldest RED frames to fit maxBytes and preserves NackTracker cooldown on recovered gaps", () => {
@@ -389,6 +391,7 @@ describe("RTP & QST1", () => {
     assert.equal(ar.depth(0), 0);
     ar.onReceiverReport(0, 100);
     assert.equal(ar.depth(100), 0);
+    // Verify independent per-tier holds: tier 1 holds 6s, tiers 2 and 3 hold 4s.
     ar.onNack(1, 1_000);
     assert.equal(ar.depth(1_000), 1);
     assert.equal(ar.depth(6_999), 1);
@@ -397,16 +400,20 @@ describe("RTP & QST1", () => {
     assert.equal(ar.depth(10_000), 1);
     ar.onNack(1, 10_400);
     assert.equal(ar.depth(10_400), 2);
-    assert.equal(ar.depth(16_399), 2);
-    assert.equal(ar.depth(16_400), 1);
-    assert.equal(ar.depth(22_400), 0);
+    assert.equal(ar.depth(14_399), 2);
+    assert.equal(ar.depth(14_400), 1);
+    assert.equal(ar.depth(16_399), 1);
+    assert.equal(ar.depth(16_400), 0);
     ar.onNack(2, 25_000);
     assert.equal(ar.depth(25_000), 2);
     ar.onNack(3, 25_200);
     assert.equal(ar.depth(25_200), 3);
-    assert.equal(ar.depth(31_200), 2);
-    assert.equal(ar.depth(37_200), 1);
-    assert.equal(ar.depth(43_200), 0);
+    assert.equal(ar.depth(29_199), 3);
+    assert.equal(ar.depth(29_200), 1);
+    assert.equal(ar.depth(31_199), 1);
+    assert.equal(ar.depth(31_200), 0);
+    ar.reset();
+    assert.equal(ar.depth(31_200), 0);
     ar.onReceiverReport(12, 50_000);
     assert.equal(ar.depth(50_000), 1);
     ar.onReceiverReport(25, 50_500);
@@ -415,8 +422,34 @@ describe("RTP & QST1", () => {
     assert.equal(ar.depth(51_000), 3);
     ar.reset();
     assert.equal(ar.depth(51_000), 0);
-    ar.onUplinkDrop(40_000);
-    assert.equal(ar.depth(40_000), 1);
+
+    // RtxHistory.markNacked deduplicates repeated NACKs for the same seq.
+    const nh = new RtxHistory();
+    nh.store(10, 9600, false, new Uint8Array([1, 2, 3]));
+    assert.equal(nh.markNacked(10), true);
+    assert.equal(nh.markNacked(10), false);
+    assert.equal(nh.markNacked(11), false);
+
+    // BitrateController couples wire budget with RED depth.
+    const bwe = new BitrateController(32_000);
+    const initialBudget = bwe.wireBudgetBps;
+    const clean = bwe.evaluate(0, 1_000);
+    assert.equal(clean.redDepth, 0);
+    assert.equal(clean.opusBitrateBps, 32_000);
+    const coupled = bwe.evaluate(2, 1_000);
+    assert.equal(coupled.redDepth, 2);
+    assert.ok(coupled.opusBitrateBps < 32_000 && coupled.opusBitrateBps >= BitrateController.MIN_OPUS_BPS);
+    bwe.onRtt(20, 1_500);
+    assert.equal(bwe.wireBudgetBps, initialBudget);
+    bwe.onFeedback(20, 80, 2_000);
+    assert.ok(bwe.wireBudgetBps < initialBudget);
+    assert.ok(bwe.evaluate(3, 2_000).redDepth <= 1);
+    const backedOffBudget = bwe.wireBudgetBps;
+    bwe.onPathChanged();
+    assert.equal(bwe.wireBudgetBps, backedOffBudget);
+    assert.equal(bwe.evaluate(3, 2_000).redDepth, 3);
+    bwe.reset();
+    assert.equal(bwe.wireBudgetBps, initialBudget);
 
     // Parse RFC 3550 RR fraction_lost matching target SSRC.
     const rr = new Uint8Array(32);
@@ -429,5 +462,7 @@ describe("RTP & QST1", () => {
     rr[12] = 25;
     assert.deepEqual(parseReceiverReportLoss(rr, 0x12345678), [25]);
     assert.deepEqual(parseReceiverReportLoss(rr, 0xdeadbeef), []);
+    rr[0] = 0x82;
+    assert.deepEqual(parseReceiverReportLoss(rr, 0x12345678), []);
   });
 });

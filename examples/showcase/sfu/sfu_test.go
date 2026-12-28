@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolo"
-	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
+	"github.com/GetStream/PiccoloRTC/go/quicmedia"
 	"github.com/pion/rtcp"
 	"github.com/thesyncim/gopus"
 )
@@ -1353,6 +1353,48 @@ func TestShowcaseSFUMediaREDMeteringRTXAndNACKRouting(t *testing.T) {
 	rr, ok := rrPkts[0].(*rtcp.ReceiverReport)
 	if !ok || len(rr.Reports) != 1 || rr.Reports[0].SSRC != pubPrimarySSRC || rr.Reports[0].FractionLost != 25 {
 		t.Fatalf("unexpected forwarded RR: %+v", rrPkts)
+	}
+
+	// 3d. SenderReport forwarding rewrites publisher SSRC to each subscriber's inbound SSRC.
+	sub1Mu.Lock()
+	beforeSub1 := len(*sub1Frames)
+	sub1Mu.Unlock()
+	sub2Mu.Lock()
+	beforeSub2 := len(*sub2Frames)
+	sub2Mu.Unlock()
+	pubSink.OnRTCP([]rtcp.Packet{
+		&rtcp.SenderReport{
+			SSRC:        pubPrimarySSRC,
+			NTPTime:     0x123456789abcdef0,
+			RTPTime:     96000,
+			PacketCount: 100,
+			OctetCount:  6400,
+		},
+	})
+	for _, tc := range []struct {
+		name     string
+		frames   *[][]byte
+		mu       *sync.Mutex
+		before   int
+		wantSSRC uint32
+	}{
+		{"sub1", sub1Frames, sub1Mu, beforeSub1, sub1InSSRC},
+		{"sub2", sub2Frames, sub2Mu, beforeSub2, sub2InSSRC},
+	} {
+		tc.mu.Lock()
+		got := append([][]byte(nil), (*tc.frames)[tc.before:]...)
+		tc.mu.Unlock()
+		if len(got) != 1 || got[0][0] != quicmedia.FlowRTCP {
+			t.Fatalf("%s expected 1 forwarded SR RTCP frame, got %d", tc.name, len(got))
+		}
+		srPkts, err := quicmedia.ParseCompound(got[0][1:])
+		if err != nil || len(srPkts) != 1 {
+			t.Fatalf("%s SR ParseCompound: pkts=%d err=%v", tc.name, len(srPkts), err)
+		}
+		sr, ok := srPkts[0].(*rtcp.SenderReport)
+		if !ok || sr.SSRC != tc.wantSSRC || sr.NTPTime != 0x123456789abcdef0 || sr.RTPTime != 96000 || sr.PacketCount != 100 || sr.OctetCount != 6400 {
+			t.Fatalf("%s unexpected forwarded SR: %+v", tc.name, srPkts[0])
+		}
 	}
 }
 

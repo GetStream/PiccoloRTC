@@ -74,13 +74,13 @@ func tunnelTestTLS(t *testing.T) (*tls.Config, *tls.Config) {
 	require.NoError(t, err)
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{ALPN, "http/1.1"},
-	}, &tls.Config{
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS13,
-	}
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS13,
+			NextProtos:   []string{ALPN, "http/1.1"},
+		}, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS13,
+		}
 }
 
 type gobwasServerWSConn struct {
@@ -661,4 +661,103 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 	require.LessOrEqual(t, cli.MaxDatagramSize(), quicmedia.MaxRTPDatagram)
 
 	require.NoError(t, cli.Leave(ctx, nil))
+}
+
+func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
+	t.Run("preserves_control_frames_and_evicts_oldest_rtp", func(t *testing.T) {
+		inner := newBlockingWriteReliableConn()
+		fc, mc := WrapMediaTunnel(context.Background(), inner)
+		defer func() { _ = fc.Close() }()
+
+		makeRTP := func(seq byte) []byte {
+			pkt := make([]byte, 12+4)
+			pkt[0] = 0x80
+			pkt[1] = quicmedia.DefaultPayloadType
+			pkt[3] = seq
+			return pkt
+		}
+
+		// Block the writer goroutine on an initial RTP write.
+		require.True(t, mc.SendRTP(makeRTP(0)))
+		<-inner.writeStarted
+
+		// Queue RTCP, final Stats, and Ephemeral frames at the head, then fill
+		// the rest with RTP and overflow by 20 more RTP packets.
+		rr, err := rtcp.Marshal([]rtcp.Packet{&rtcp.ReceiverReport{SSRC: 0x11223344}})
+		require.NoError(t, err)
+		require.True(t, mc.SendRTCP(rr))
+		require.NoError(t, mc.SendStats(quicmedia.StatsReport{
+			Seq:    7,
+			Final:  true,
+			Tracks: []quicmedia.TrackRxStats{{TrackID: 1, PlayedMs: 100}},
+		}))
+		eph := []byte{0x03, 'e', 'p', 'h'}
+		require.NoError(t, mc.SendDatagram(eph))
+
+		const controlCount = 3
+		const rtpSlots = tunnelMediaQueueCap - controlCount
+		const overflow = 20
+		for i := 1; i <= rtpSlots+overflow; i++ {
+			require.True(t, mc.SendRTP(makeRTP(byte(i))))
+		}
+
+		close(inner.releaseWrite)
+		require.Eventually(t, func() bool {
+			inner.mu.Lock()
+			defer inner.mu.Unlock()
+			return len(inner.written) == 1+tunnelMediaQueueCap
+		}, 2*time.Second, 10*time.Millisecond)
+
+		inner.mu.Lock()
+		defer inner.mu.Unlock()
+		// Frame 0 is the blocked initial RTP(0).
+		require.Equal(t, byte(quicmedia.FlowRTP), inner.written[0][0])
+		require.Equal(t, byte(0), inner.written[0][4])
+		// Control frames stay intact at the head in FIFO order.
+		require.Equal(t, byte(quicmedia.FlowRTCP), inner.written[1][0])
+		require.Equal(t, rr, inner.written[1][1:])
+		require.Equal(t, byte(quicmedia.FlowStats), inner.written[2][0])
+		require.Equal(t, byte(quicmedia.FlowEphemeral), inner.written[3][0])
+		require.Equal(t, eph, inner.written[3][1:])
+		// Oldest overflow RTP packets were evicted; newest rtpSlots remain in FIFO order.
+		for i := 0; i < rtpSlots; i++ {
+			got := inner.written[1+controlCount+i]
+			require.Equal(t, byte(quicmedia.FlowRTP), got[0])
+			require.Equal(t, byte(overflow+1+i), got[4])
+		}
+	})
+
+	t.Run("drops_new_rtp_when_full_of_control_frames", func(t *testing.T) {
+		inner := newBlockingWriteReliableConn()
+		fc, mc := WrapMediaTunnel(context.Background(), inner)
+		defer func() { _ = fc.Close() }()
+
+		blocker := make([]byte, 12+4)
+		blocker[0] = 0x80
+		blocker[1] = quicmedia.DefaultPayloadType
+		require.True(t, mc.SendRTP(blocker))
+		<-inner.writeStarted
+
+		rr, err := rtcp.Marshal([]rtcp.Packet{&rtcp.ReceiverReport{SSRC: 0x55667788}})
+		require.NoError(t, err)
+		for range tunnelMediaQueueCap {
+			require.True(t, mc.SendRTCP(rr))
+		}
+		// All 64 queued slots hold RTCP; incoming RTP must be dropped instead of evicting RTCP.
+		require.False(t, mc.SendRTP(blocker))
+
+		close(inner.releaseWrite)
+		require.Eventually(t, func() bool {
+			inner.mu.Lock()
+			defer inner.mu.Unlock()
+			return len(inner.written) == 1+tunnelMediaQueueCap
+		}, 2*time.Second, 10*time.Millisecond)
+
+		inner.mu.Lock()
+		defer inner.mu.Unlock()
+		for i := 1; i < len(inner.written); i++ {
+			require.Equal(t, byte(quicmedia.FlowRTCP), inner.written[i][0])
+			require.Equal(t, rr, inner.written[i][1:])
+		}
+	})
 }

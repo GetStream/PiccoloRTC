@@ -19,7 +19,8 @@ use media_protocol::framing::{
 };
 
 use crate::connectivity::{
-    FlapGuard, NetworkMonitor, PathChange, LINK_GRACE_MS, OFFLINE_PROBE_MS, REDIAL_DEBOUNCE_MS,
+    jitter_backoff_ms, FlapGuard, NetworkMonitor, PathChange, LINK_GRACE_MS, OFFLINE_PROBE_MS,
+    REDIAL_DEBOUNCE_MS,
 };
 use crate::fsm::{
     is_valid_migrate_url, parse_connector_target, valid_client_transition, ClientState,
@@ -128,6 +129,8 @@ pub struct EngineConfig {
     /// Optional bounded overlap window (ms, clamped `<= 500`) keeping the old
     /// media-capable link alive during same-session Resume handover. `0` disables.
     pub handover_overlap_ms: u64,
+    /// Optional PRNG seed for equal jitter on reconnect/handover backoff (`0` = deterministic).
+    pub jitter_seed: u64,
     pub codecs: Vec<CodecId>,
 }
 
@@ -150,6 +153,7 @@ impl Default for EngineConfig {
             attach_timeout_ms: DEFAULT_ATTACH_TIMEOUT_MS,
             token_timeout_ms: DEFAULT_TOKEN_TIMEOUT_MS,
             handover_overlap_ms: 0,
+            jitter_seed: 0,
             codecs: Vec::new(),
         }
     }
@@ -462,6 +466,7 @@ pub struct SignalEngine {
     pending_token: Option<PendingToken>,
     net: NetworkMonitor,
     flaps: FlapGuard,
+    jitter_seed: u64,
     /// The join token, kept only without a token provider: it is the one credential a retry
     /// or a fresh join can use.
     static_token: Vec<u8>,
@@ -496,6 +501,7 @@ impl SignalEngine {
             cfg.token_timeout_ms = DEFAULT_TOKEN_TIMEOUT_MS;
         }
         let active_url = cfg.url.clone();
+        let jitter_seed = cfg.jitter_seed;
         Ok(Self {
             cfg,
             state: ClientState::Idle,
@@ -515,6 +521,7 @@ impl SignalEngine {
             pending_token: None,
             net: NetworkMonitor::new(),
             flaps: FlapGuard::default(),
+            jitter_seed,
             static_token: Vec::new(),
             tracks: Vec::new(),
             tracks_rev: 0,
@@ -2150,7 +2157,8 @@ impl SignalEngine {
             r.attempts = r.attempts.saturating_sub(1);
             r.next_attempt_ms = now_ms.saturating_add(OFFLINE_PROBE_MS);
         } else {
-            r.next_attempt_ms = now_ms.saturating_add(r.backoff_ms);
+            let pause = jitter_backoff_ms(r.backoff_ms, &mut self.jitter_seed);
+            r.next_attempt_ms = now_ms.saturating_add(pause);
             r.backoff_ms = (r.backoff_ms.saturating_mul(2)).min(self.cfg.max_backoff_ms);
         }
     }
@@ -2239,7 +2247,8 @@ impl SignalEngine {
                 }
                 CloseAction::RetryBackoff => {}
             }
-            h.next_retry_ms = now_ms.saturating_add(h.retry_delay_ms);
+            let pause = jitter_backoff_ms(h.retry_delay_ms, &mut self.jitter_seed);
+            h.next_retry_ms = now_ms.saturating_add(pause);
             h.retry_delay_ms = (h.retry_delay_ms.saturating_mul(2)).min(MIGRATE_RETRY_MAX_MS);
             if h.next_retry_ms >= h.deadline_ms {
                 self.abort_handover(now_ms);
@@ -4697,5 +4706,79 @@ mod tests {
             3,
         );
         assert_eq!(eng2.state(), ClientState::Reconnecting);
+    }
+
+    #[test]
+    fn jitter_seed_varies_reconnect_backoff_within_bounds() {
+        let mk = |seed: u64| {
+            let cfg = EngineConfig {
+                url: "wss://sfu.example/signal/v2".into(),
+                call_cid: "default:j".into(),
+                has_token_provider: false,
+                transport_mode: TransportMode::Ws,
+                reconnect_backoff_ms: 200,
+                max_backoff_ms: 200,
+                jitter_seed: seed,
+                ..Default::default()
+            };
+            let mut eng = SignalEngine::new(cfg).unwrap();
+            eng.join(Some(b"tok".to_vec()), 0).unwrap();
+            let l1 = eng
+                .drain_commands()
+                .into_iter()
+                .find_map(|c| match c {
+                    EngineCommand::Dial { link_id, .. } => Some(link_id),
+                    _ => None,
+                })
+                .unwrap();
+            eng.on_link_connected(l1, 1);
+            let _ = eng.drain_commands();
+            eng.on_link_stream_bytes(
+                l1,
+                &encode_event_frame(&SfuEvent::Attached(Attached {
+                    session_id: "sess-j".into(),
+                    resume_token: b"res-j".to_vec(),
+                    self_participant_id: 1,
+                    epoch: 1,
+                    ..Default::default()
+                })),
+                2,
+            );
+            let _ = eng.drain_commands();
+            eng.on_link_failed(l1, CloseCode::Unavailable, 10);
+            let l2 = eng
+                .drain_commands()
+                .into_iter()
+                .find_map(|c| match c {
+                    EngineCommand::Dial { link_id, .. } => Some(link_id),
+                    _ => None,
+                })
+                .expect("immediate reconnect dial after disconnect");
+            eng.on_link_failed(l2, CloseCode::Unavailable, 100);
+            let _ = eng.drain_commands();
+            let mut dialed = None;
+            for t in 101..=400 {
+                eng.poll_timers(t);
+                if eng
+                    .drain_commands()
+                    .iter()
+                    .any(|c| matches!(c, EngineCommand::Dial { .. }))
+                {
+                    dialed = Some(t - 100);
+                    break;
+                }
+            }
+            dialed.expect("reconnect dial must fire within backoff bound")
+        };
+        let mut delays = std::collections::BTreeSet::new();
+        for seed in 1u64..=16 {
+            let d = mk(seed);
+            assert!((150..=200).contains(&d), "delay {d} outside [150, 200]");
+            delays.insert(d);
+        }
+        assert!(
+            delays.len() > 1,
+            "distinct seeds must spread reconnect delays"
+        );
     }
 }

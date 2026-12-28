@@ -265,6 +265,16 @@ impl Encoder {
         Ok(check(n)? as usize)
     }
 
+    /// Updates the encoder target bitrate in bits/s (6000..=510000).
+    pub fn set_bitrate(&mut self, bitrate_bps: i32) -> Result<()> {
+        if !(6_000..=510_000).contains(&bitrate_bps) {
+            return Err(Error::InvalidArgument("bitrate out of range"));
+        }
+        self.ctl_set(ffi::OPUS_SET_BITRATE_REQUEST, bitrate_bps)?;
+        self.cfg.bitrate_bps = bitrate_bps;
+        Ok(())
+    }
+
     /// Enables or disables DTX.
     pub fn set_dtx(&mut self, dtx: bool) -> Result<()> {
         self.ctl_set(ffi::OPUS_SET_DTX_REQUEST, dtx as i32)?;

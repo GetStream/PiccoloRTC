@@ -7,6 +7,7 @@ extern crate alloc;
 extern crate std;
 
 mod delay;
+pub mod engine;
 pub mod jitter;
 pub mod mixer;
 pub mod packetizer;

@@ -50,7 +50,7 @@ impl Default for JitterConfig {
             max_delay_ms: 120,
             start_delay_ms: 40,
             max_packets: 64,
-            max_plc_frames: 3,
+            max_plc_frames: 5,
             catchup: false,
             max_catchup_ms: 600,
             max_hold_ms: 300,
@@ -176,6 +176,8 @@ pub struct JitterBuffer {
     /// Q3 IIR-filtered post-pop cushion in ms (1/8 alpha) to gate `TimeScale::Compress`
     /// against transient single-tick bursts.
     filtered_cushion_q3: u32,
+    /// Whether `filtered_cushion_q3` holds a real sample (0 is a valid clean-link cushion).
+    filtered_cushion_init: bool,
     /// Bitmask of the last 64 played frames relative to `last_played_ts` (bit 0 = `last_played_ts`).
     played_mask: u64,
     /// Relative arrival delay histogram and reorder cost optimizer.
@@ -203,6 +205,7 @@ impl JitterBuffer {
             last_stretch_ms: None,
             grow: false,
             filtered_cushion_q3: 0,
+            filtered_cushion_init: false,
             played_mask: 0,
             delay: DelayEstimator::new(),
             stats: JitterStats::default(),
@@ -224,6 +227,7 @@ impl JitterBuffer {
         self.last_stretch_ms = None;
         self.grow = false;
         self.filtered_cushion_q3 = 0;
+        self.filtered_cushion_init = false;
         self.played_mask = 0;
         self.delay.reset();
     }
@@ -241,6 +245,7 @@ impl JitterBuffer {
         self.floor_ms = 0;
         self.grow = false;
         self.filtered_cushion_q3 = 0;
+        self.filtered_cushion_init = false;
     }
 
     /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
@@ -512,6 +517,7 @@ impl JitterBuffer {
                     self.stats.resyncs += 1;
                     self.plc_run = 0;
                     self.filtered_cushion_q3 = 0;
+                    self.filtered_cushion_init = false;
                     self.unhold();
                     self.next_ts = Some(anchor);
                     return (self.take(anchor), TimeScale::Normal);
@@ -577,7 +583,8 @@ impl JitterBuffer {
                 // True post-pop cushion (queued packets after popping next_ts + PCM FIFO).
                 let cushion_ms = self.level_ms().saturating_sub(20).saturating_add(fifo_ms);
                 let sample_q3 = cushion_ms << 3;
-                self.filtered_cushion_q3 = if self.filtered_cushion_q3 == 0 {
+                self.filtered_cushion_q3 = if !self.filtered_cushion_init {
+                    self.filtered_cushion_init = true;
                     sample_q3
                 } else {
                     (self.filtered_cushion_q3 * 7 + sample_q3 + 4) >> 3
@@ -588,8 +595,8 @@ impl JitterBuffer {
                     || (self.grow && cushion_ms < self.cfg.max_delay_ms)
                 {
                     TimeScale::Expand
-                } else if cushion_ms > goal_ms.saturating_add(40)
-                    && filtered_ms > goal_ms.saturating_add(30)
+                } else if cushion_ms > goal_ms.saturating_add(25)
+                    && filtered_ms > goal_ms.saturating_add(20)
                 {
                     TimeScale::Compress
                 } else {
@@ -663,6 +670,7 @@ impl JitterBuffer {
                 self.in_silence = true;
                 self.next_ts = None;
                 self.filtered_cushion_q3 = 0;
+                self.filtered_cushion_init = false;
                 self.started_at_ms = Some(now_ms);
                 self.unhold();
                 return (Playout::Silence, TimeScale::Normal);
@@ -689,6 +697,7 @@ impl JitterBuffer {
             // Clear next_ts so late/jittered DTX packets cannot freeze playout position.
             self.next_ts = None;
             self.filtered_cushion_q3 = 0;
+            self.filtered_cushion_init = false;
             self.started_at_ms = None;
             return (Playout::Silence, TimeScale::Normal);
         }
@@ -711,6 +720,7 @@ impl JitterBuffer {
             self.starved = true;
             self.next_ts = None;
             self.filtered_cushion_q3 = 0;
+            self.filtered_cushion_init = false;
             self.started_at_ms = None;
             self.unhold();
             return (Playout::Silence, TimeScale::Normal);
@@ -890,7 +900,7 @@ mod tests {
         arr.extend((30..40).map(|i| (pkt(i, i), i * 20))); // 400 ms outage, seq gap
         let s: String = run(&mut jb, &arr, 50).into_iter().collect();
         let first_l = s.find('L').unwrap();
-        assert_eq!(&s[first_l..first_l + 3], "LLL", "{s}");
+        assert_eq!(&s[first_l..first_l + 5], "LLLLL", "{s}");
         assert!(s[first_l..].contains('S'), "{s}");
         assert!(s.matches('F').count() >= 18, "{s}");
     }
@@ -1635,7 +1645,7 @@ mod tests {
 
         // Expand/compress deadband + IIR persistence filter around target_ms = 80 (floor):
         // post-pop cushion <= 65 is Expand; a single-tick burst spike does NOT Compress,
-        // while sustained excess (> goal + 40 and filtered > goal + 30) DOES Compress.
+        // while sustained excess (> goal + 25 and filtered > goal + 20) DOES Compress.
         jb.set_floor_ms(80);
         jb.push(speech(51, 70), 1_380);
         jb.push(speech(52, 71), 1_380);
@@ -1656,7 +1666,7 @@ mod tests {
         let (_, scale_spike) = jb.pop_tsm(1_420, 0);
         assert_eq!(scale_spike, TimeScale::Normal);
 
-        // Sustained excess drives filtered_ms > 110 -> Compress fires cleanly.
+        // Sustained excess drives filtered_ms > 100 -> Compress fires cleanly.
         let mut compressed = false;
         for (next_seq, step) in (61u64..).zip(1..20u64) {
             jb.push(speech(next_seq, 77 + (next_seq - 58)), 1_420 + step * 20);
@@ -1673,5 +1683,55 @@ mod tests {
         assert_eq!(jb.filtered_cushion_q3, 0);
         assert!(jb.level_ms() > 0);
         assert!(matches!(jb.pop_tsm(1_900, 0), (Playout::Frame(_), _)));
+    }
+
+    #[test]
+    fn four_frame_empty_buffer_burst_conceals_without_starving() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut arr: Vec<_> = (0..6u64).map(|i| (pkt(i, i), i * 20)).collect();
+        arr.extend((10..15u64).map(|i| (pkt(i, i), i * 20)));
+        let s: String = run(&mut jb, &arr, 20).into_iter().collect();
+        let first_l = s.find('L').unwrap();
+        assert_eq!(&s[first_l..first_l + 4], "LLLL", "{s}");
+        assert!(
+            !s[first_l..].contains('S'),
+            "4-frame burst must not hard-silence: {s}"
+        );
+        assert!(jb.stats.frames >= 10, "{s}");
+    }
+
+    #[test]
+    fn zero_cushion_keeps_iir_debounce_armed_against_single_burst() {
+        let speech = |seq: u64, slot: u64| Packet {
+            ext_seq: seq,
+            timestamp: slot * FRAME_TS,
+            payload: vec![seq as u8],
+            dtx: false,
+        };
+        let mut jb = JitterBuffer::new(JitterConfig {
+            start_delay_ms: 20,
+            ..JitterConfig::default()
+        });
+        // Prime with frame 0, then pop frame 1 with nothing behind it so the IIR
+        // initializes to a real 0 ms cushion sample.
+        jb.push(speech(0, 0), 0);
+        assert!(matches!(jb.pop_tsm(20, 0), (Playout::Frame(_), _)));
+        jb.push(speech(1, 1), 40);
+        assert!(matches!(jb.pop_tsm(40, 0), (Playout::Frame(_), _)));
+        assert!(jb.filtered_cushion_init);
+        assert_eq!(jb.filtered_cushion_q3, 0);
+
+        // A single 4-frame burst arrives (80 ms post-pop > start_delay 20 + 25),
+        // but IIR must debounce instead of firing Compress on the first burst tick.
+        for i in 2..=6u64 {
+            jb.push(speech(i, i), 60);
+        }
+        let (p2, scale) = jb.pop_tsm(60, 0);
+        assert!(matches!(p2, Playout::Frame(_)));
+        assert_eq!(
+            scale,
+            TimeScale::Normal,
+            "single burst after zero cushion must be debounced by IIR"
+        );
     }
 }
