@@ -174,6 +174,59 @@ class AnalyzeTest(unittest.TestCase):
             gates_part = {g["name"]: g["passed"] for g in evaluate_gates(rep_part)}
             self.assertFalse(gates_part["transport_wss:participants"])
 
+    def test_mid_span_lag_shift_and_eof_still_detect_real_clicks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            n = 6 * SR
+            t = np.arange(n + SR // 2, dtype=np.float64) / SR
+            # 200 Hz carrier (240 samples/cycle) with a smooth envelope trough at t=2.0 s,
+            # extending past recorded WAV EOF.
+            speech = 0.22 * (0.5 - 0.5 * np.cos(2.0 * np.pi * 0.5 * t)) * np.sin(2.0 * np.pi * 200.0 * t)
+            write_wav(d / "clean.wav", speech)
+
+            # First 2 s at 60 ms lag, remainder shifted smoothly by +20 ms (4 exact cycles).
+            base_lag = int(0.06 * SR)
+            shift = int(0.02 * SR)
+            split_ref = 2 * SR
+            wss = np.zeros(n, dtype=np.float64)
+            wss[base_lag : base_lag + split_ref] = speech[:split_ref]
+            p2_start = base_lag + split_ref
+            take = n - (p2_start + shift)
+            wss[p2_start + shift : p2_start + shift + take] = speech[split_ref : split_ref + take]
+            # Verify the synthetic shift itself introduces zero unreferenced clicks.
+            self.assertEqual(detect_clicks_lpc(wss, sr=SR)["lpc_clicks"], 0)
+            write_wav(d / "transport_wss.wav", wss)
+
+            summary = {
+                "speech_source": "synthetic",
+                "barge_offset": SR,
+                "scenarios": [
+                    {
+                        "scenario": "transport_wss",
+                        "target_transport": "ws",
+                        "peer_a": make_peer("ws"),
+                        "peer_b": make_peer("ws"),
+                    }
+                ],
+            }
+            (d / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+            rep_ok = analyze_suite(d, d / "summary.json", d / "clean.wav")
+            gates_ok = {g["name"]: g["passed"] for g in evaluate_gates(rep_ok)}
+            self.assertEqual(rep_ok["files"]["transport_wss"]["lpc_clicks"], 0)
+            self.assertTrue(gates_ok["transport_wss:clean_waveform"])
+
+            # A real 120-sample rewind glitch (half-cycle phase flip at 200 Hz) at the
+            # wave crest in the shifted second half must still fail.
+            wss_bad = wss.copy()
+            glitch_at = 5 * SR + 60
+            wss_bad[glitch_at : glitch_at + 120] = wss[glitch_at - 120 : glitch_at]
+            write_wav(d / "transport_wss.wav", wss_bad)
+            rep_bad = analyze_suite(d, d / "summary.json", d / "clean.wav")
+            gates_bad = {g["name"]: g["passed"] for g in evaluate_gates(rep_bad)}
+            self.assertGreaterEqual(rep_bad["files"]["transport_wss"]["lpc_clicks"], 1)
+            self.assertFalse(gates_bad["transport_wss:clean_waveform"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -243,33 +243,78 @@ def analyze_suite(
                         pieces = next_pieces
                     trimmed.extend(pieces)
                 spans = trimmed
+            # Split long spans into 0.75 s sub-windows (merging short trailing remainders)
+            # so adaptive jitter/TSM adjustments mid-utterance stay aligned to the reference.
+            win_samples = int(0.75 * SR)
+            min_tail = int(0.35 * SR)
+            gap_pad = int(0.01 * SR)
             span_pad = int(0.15 * SR)
+            cur_lag = global_lag
             ref_parts: list[np.ndarray] = []
             deg_parts: list[np.ndarray] = []
             deg_starts: list[int] = []
-            for s_start, s_end in spans:
-                r_seg = ref_src[s_start:s_end]
-                if r_seg.size < int(0.25 * SR):
-                    continue
-                est = s_start + global_lag
-                w_lo = max(0, est - span_pad)
-                w_hi = min(x.size, est + r_seg.size + span_pad)
-                if w_hi - w_lo >= r_seg.size:
-                    off, ncc = best_ncc_lag(r_seg, x[w_lo:w_hi])
-                    d_start = w_lo + off if ncc >= 0.25 else est
-                else:
-                    d_start = est
-                # Trim to the recorded overlap so spans running past EOF are not zero-padded.
-                if d_start < 0:
-                    skip = -d_start
-                    r_seg = r_seg[skip:]
-                    d_start = 0
-                avail = min(r_seg.size, x.size - d_start)
-                if avail < int(0.25 * SR):
-                    continue
-                ref_parts.append(r_seg[:avail])
-                deg_parts.append(x[d_start : d_start + avail])
-                deg_starts.append(d_start)
+            for outer_start, outer_end in spans:
+                sub_spans: list[tuple[int, int]] = []
+                pos = outer_start
+                while outer_end - pos > win_samples:
+                    nxt = pos + win_samples
+                    if outer_end - nxt < min_tail:
+                        break
+                    sub_spans.append((pos, nxt))
+                    pos = nxt
+                sub_spans.append((pos, outer_end))
+                prev_deg_end: int | None = None
+                prev_lag = cur_lag
+                for s_start, s_end in sub_spans:
+                    # Trim to the recorded overlap before best_ncc_lag so spans running past EOF
+                    # still align cleanly instead of skipping correlation.
+                    est = s_start + cur_lag
+                    if est < 0:
+                        s_start += -est
+                        est = 0
+                    max_len = x.size - est
+                    if s_end - s_start > max_len:
+                        s_end = s_start + max_len
+                    if s_end - s_start < int(0.25 * SR):
+                        continue
+                    r_seg = ref_src[s_start:s_end]
+                    w_lo = max(0, est - span_pad)
+                    w_hi = min(x.size, est + r_seg.size + span_pad)
+                    if w_hi - w_lo >= r_seg.size:
+                        off, ncc = best_ncc_lag(r_seg, x[w_lo:w_hi])
+                        if ncc >= 0.25:
+                            d_start = w_lo + off
+                            cur_lag = d_start - s_start
+                        else:
+                            d_start = est
+                    else:
+                        d_start = est
+                    if d_start < 0:
+                        skip = -d_start
+                        r_seg = r_seg[skip:]
+                        d_start = 0
+                    avail = min(r_seg.size, x.size - d_start)
+                    if avail < int(0.25 * SR):
+                        continue
+                    # Bridge any forward gap when cur_lag increases mid-sentence so clicks
+                    # right at a lag step are never skipped.
+                    if prev_deg_end is not None and d_start > prev_deg_end:
+                        g_lo = max(0, prev_deg_end - gap_pad)
+                        g_hi = min(x.size, d_start + gap_pad)
+                        r_lo = g_lo - prev_lag
+                        if r_lo < 0:
+                            g_lo += -r_lo
+                            r_lo = 0
+                        g_len = min(g_hi - g_lo, ref_src.size - r_lo)
+                        if g_len >= int(0.025 * SR):
+                            ref_parts.append(ref_src[r_lo : r_lo + g_len])
+                            deg_parts.append(x[g_lo : g_lo + g_len])
+                            deg_starts.append(g_lo)
+                    ref_parts.append(r_seg[:avail])
+                    deg_parts.append(x[d_start : d_start + avail])
+                    deg_starts.append(d_start)
+                    prev_deg_end = d_start + avail
+                    prev_lag = d_start - s_start
             if ref_parts:
                 art = analyze_span_artifacts(ref_parts, deg_parts, deg_starts, sr=SR)
                 for key in (

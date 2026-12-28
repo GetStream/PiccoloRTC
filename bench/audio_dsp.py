@@ -363,8 +363,8 @@ def detect_clicks_lpc(
                 r_peak_norm = r_peak / r_rms
                 raw_onset_match = (
                     delta == 0
-                    and r_rms > 2.0 * seg_rms
-                    and r_peak_norm >= 0.20
+                    and r_rms > 1.5 * seg_rms
+                    and r_peak_norm >= 0.50
                     and r_peak >= 0.5 * d_peak
                 )
                 if r_peak_norm >= 0.5 * d_peak_norm or raw_onset_match:
