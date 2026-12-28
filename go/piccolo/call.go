@@ -25,6 +25,7 @@ const (
 	defaultAudioChannels     uint32 = 1
 	defaultOpusFrameSamples  uint32 = 960
 	defaultCallStatsInterval        = time.Second
+	maxDedupEntries                 = 256
 )
 
 // CallAudioConfig configures optional outbound Opus audio publishing on Call.
@@ -145,9 +146,11 @@ type callRxTrack struct {
 	sourceEpoch   uint32
 	packets       uint64
 	recovered     uint64
-	hasSeq        bool
+	lastSeen      uint64
 	baseExtSeq    int64
 	maxExtSeq     int64
+	hasBadSeq     bool
+	badSeq        uint16
 	sessionID     string
 	participantID uint32
 }
@@ -192,6 +195,8 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	c.muted = muted
 	if muted {
 		c.txPrevLen = 0
+		c.inDTXSilence = false
+		c.nextMarker = true
 	}
 	pub := c.published
 	c.mu.Unlock()
@@ -276,6 +281,28 @@ func (a *AudioController) IsParticipantMuted(sessionID string) bool {
 	return ok
 }
 
+// OpusBitrate returns the recommended encoder bitrate in bits per second
+// for the current RED depth. Apply it before encoding the next WriteOpus payload.
+func (a *AudioController) OpusBitrate(base uint32) uint32 {
+	const floor = 12_000
+	c := a.call
+	if c.audio.DisableRED || c.client.Transport() != "quic" {
+		return max(base, floor)
+	}
+	c.mu.Lock()
+	depth := c.adaptiveRed.Depth(c.nowMs())
+	c.mu.Unlock()
+	switch depth {
+	case 1:
+		base = uint32(min(uint64(base)*3, 1<<32-1) / 4)
+	case 2:
+		base = uint32(min(uint64(base)*5, 1<<32-1) / 8)
+	case 3:
+		base /= 2
+	}
+	return max(base, floor)
+}
+
 // WriteOpus RTP-packetizes opusPayload with an incrementing sequence number and
 // timestamp and sends it on FlowRTP. durationSamples defaults to 960 when 0.
 // Returns false when empty, muted, not published, or dropped by the transport.
@@ -294,12 +321,23 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	c.mu.Lock()
 	if !c.published || !c.canPublishLocked(conn) {
 		c.txPrevLen = 0
+		c.inDTXSilence = false
+		c.nextMarker = false
 		c.mu.Unlock()
 		return false
 	}
 	if c.muted {
 		c.rtpTS += durationSamples
 		c.txPrevLen = 0
+		c.inDTXSilence = false
+		c.nextMarker = true
+		c.mu.Unlock()
+		return false
+	}
+	dtx := opusSilence(opusPayload)
+	if dtx && c.inDTXSilence && len(opusPayload) <= 1 {
+		c.rtpTS += durationSamples
+		c.nextMarker = true
 		c.mu.Unlock()
 		return false
 	}
@@ -307,8 +345,41 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	ts := c.rtpTS
 	c.rtpSeq = seq + 1
 	c.rtpTS = ts + durationSamples
-	c.txHistory.Store(seq, ts, false, opusPayload)
-	nowMs := uint64(time.Now().UnixMilli())
+	if dtx {
+		c.txPrevLen = 0
+		c.inDTXSilence = true
+		c.mu.Unlock()
+		var pktBuf [quicmedia.MaxRTPDatagram]byte
+		total := quicmedia.MinRTP + len(opusPayload)
+		var pkt []byte
+		if total <= len(pktBuf) {
+			pkt = pktBuf[:total]
+		} else {
+			pkt = make([]byte, total)
+		}
+		pkt[0] = 0x80
+		pkt[1] = c.audio.PayloadType & 0x7f
+		binary.BigEndian.PutUint16(pkt[2:4], seq)
+		binary.BigEndian.PutUint32(pkt[4:8], ts)
+		binary.BigEndian.PutUint32(pkt[8:12], c.audio.SSRC)
+		copy(pkt[quicmedia.MinRTP:], opusPayload)
+		ok := c.client.SendRTP(pkt)
+		if !ok {
+			c.uplinkDrops.Add(1)
+			c.mu.Lock()
+			if c.rtpSeq == seq+1 {
+				c.inDTXSilence = false
+			}
+			c.txPrevLen = 0
+			c.mu.Unlock()
+		}
+		return ok
+	}
+	c.inDTXSilence = false
+	marker := c.nextMarker
+	c.nextMarker = false
+	c.txHistory.Store(seq, ts, marker, opusPayload)
+	nowMs := c.nowMs()
 	targetDepth := int(c.adaptiveRed.Depth(nowMs))
 
 	var prevBufs [3][1023]byte
@@ -371,7 +442,7 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 			pktBuf[:0],
 			c.audio.REDPayloadType,
 			c.audio.PayloadType,
-			false,
+			marker,
 			seq,
 			ts,
 			c.audio.SSRC,
@@ -391,6 +462,9 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		}
 		pkt[0] = 0x80
 		pkt[1] = c.audio.PayloadType & 0x7f
+		if marker {
+			pkt[1] |= 0x80
+		}
 		binary.BigEndian.PutUint16(pkt[2:4], seq)
 		binary.BigEndian.PutUint32(pkt[4:8], ts)
 		binary.BigEndian.PutUint32(pkt[8:12], c.audio.SSRC)
@@ -467,6 +541,7 @@ type Call struct {
 	client        *Client
 	audio         CallAudioConfig
 	statsInterval time.Duration
+	monoStart     time.Time
 
 	mu                sync.Mutex
 	sessionID         string
@@ -481,6 +556,8 @@ type Call struct {
 	rtxSeq            uint16
 	txHistory         quicmedia.RTXHistory
 	adaptiveRed       quicmedia.AdaptiveRED
+	inDTXSilence      bool
+	nextMarker        bool
 	txPrev            [3]struct {
 		seq     uint16
 		ts      uint32
@@ -491,6 +568,7 @@ type Call struct {
 	nackTrackers    map[uint32]*quicmedia.NackTracker
 	rxTracks        map[uint32]*callRxTrack
 	nextSourceEpoch uint32
+	rxOrder         uint64
 
 	nextSubID uint64
 	audioSubs []subEntry[func(InboundAudioPacket)]
@@ -503,6 +581,7 @@ type Call struct {
 	statsDone    chan struct{}
 	closed       bool
 	left         bool
+	leaveGID     uint64
 	leaveDone    chan struct{}
 
 	rxPackets         atomic.Uint64
@@ -519,7 +598,7 @@ func NewCall(cfg CallConfig) *Call {
 		audio.TrackID = defaultAudioTrackID
 	}
 	if audio.SSRC == 0 {
-		audio.SSRC = randomNonZeroSSRC()
+		audio.SSRC = randomDistinctSSRC(0)
 	}
 	if audio.PayloadType == 0 {
 		audio.PayloadType = quicmedia.DefaultPayloadType
@@ -560,7 +639,13 @@ func NewCall(cfg CallConfig) *Call {
 		statsInterval = 0
 	}
 
+	var seed [8]byte
+	rand.Read(seed[:])
 	c := &Call{
+		monoStart:         time.Now(),
+		rtpSeq:            binary.BigEndian.Uint16(seed[:2]),
+		rtxSeq:            binary.BigEndian.Uint16(seed[2:4]),
+		rtpTS:             binary.BigEndian.Uint32(seed[4:]),
 		audio:             audio,
 		statsInterval:     statsInterval,
 		mutedParticipants: make(map[string]struct{}),
@@ -598,16 +683,22 @@ func (c *Call) Join(ctx context.Context) error {
 		return err
 	}
 	if c.audio.Publish {
-		c.mu.Lock()
-		muted := c.muted
-		c.mu.Unlock()
-		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
-			_ = c.client.Leave(ctx, nil)
-			return err
+		for {
+			c.mu.Lock()
+			muted := c.muted
+			c.mu.Unlock()
+			if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
+				_ = c.client.Leave(ctx, nil)
+				return err
+			}
+			c.mu.Lock()
+			if c.muted == muted {
+				c.published = true
+				c.mu.Unlock()
+				break
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Lock()
-		c.published = true
-		c.mu.Unlock()
 		c.emitState()
 	}
 	c.startStatsLoop()
@@ -617,20 +708,28 @@ func (c *Call) Join(ctx context.Context) error {
 // Leave idempotently stops the periodic QST1 loop, sends a final QST1 report
 // with Final=true when media is active, and leaves the call.
 func (c *Call) Leave(ctx context.Context) error {
+	gid := currentGID()
 	c.mu.Lock()
 	if c.left {
 		done := c.leaveDone
+		self := gid != 0 && c.leaveGID == gid
 		c.mu.Unlock()
-		if done != nil {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return ctx.Err()
+		if !self && done != nil {
+			c.client.mu.Lock()
+			inCB := c.client.isCallbackGoroutineLocked(gid)
+			c.client.mu.Unlock()
+			if !inCB {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 		return nil
 	}
 	c.left = true
+	c.leaveGID = gid
 	done := make(chan struct{})
 	c.leaveDone = done
 	stopCh := c.statsStop
@@ -639,7 +738,12 @@ func (c *Call) Leave(ctx context.Context) error {
 	c.statsDone = nil
 	c.mu.Unlock()
 
-	defer close(done)
+	defer func() {
+		c.mu.Lock()
+		c.leaveGID = 0
+		c.mu.Unlock()
+		close(done)
+	}()
 	if stopCh != nil {
 		close(stopCh)
 	}
@@ -836,7 +940,7 @@ func (c *Call) emitState() {
 	snap := c.stateSnapshot()
 	for i, s := range subs {
 		st := snap
-		if i > 0 {
+		if i < len(subs)-1 {
 			st = cloneCallStateView(snap)
 		}
 		s.fn(st)
@@ -903,11 +1007,9 @@ func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
 		tracks = make([]quicmedia.TrackRxStats, 0, len(c.rxTracks))
 		for _, tr := range c.rxTracks {
 			var packetsLost uint32
-			if tr.hasSeq {
-				expected := uint64(tr.maxExtSeq - tr.baseExtSeq + 1)
-				if expected > tr.packets {
-					packetsLost = uint32(expected - tr.packets)
-				}
+			expected := uint64(tr.maxExtSeq - tr.baseExtSeq + 1)
+			if expected > tr.packets {
+				packetsLost = uint32(expected - tr.packets)
 			}
 			tracks = append(tracks, quicmedia.TrackRxStats{
 				TrackID:          tr.trackID,
@@ -920,9 +1022,6 @@ func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
 		slices.SortFunc(tracks, func(a, b quicmedia.TrackRxStats) int {
 			return cmp.Compare(a.TrackID, b.TrackID)
 		})
-		if len(tracks) > quicmedia.MaxStatsTracks {
-			tracks = tracks[:quicmedia.MaxStatsTracks]
-		}
 	}
 	c.mu.Unlock()
 	report := quicmedia.StatsReport{
@@ -960,6 +1059,7 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
 			c.muted = true
 			c.txPrevLen = 0
+			c.inDTXSilence = false
 			changed = true
 		}
 	}
@@ -1001,6 +1101,8 @@ func (c *Call) handleClosed() {
 	c.txHistory.Reset()
 	c.adaptiveRed.Reset()
 	c.txPrevLen = 0
+	c.inDTXSilence = false
+	c.nextMarker = false
 	stopCh := c.statsStop
 	c.statsStop = nil
 	c.mu.Unlock()
@@ -1069,8 +1171,12 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	subs := slices.Clone(c.partSubs)
 	c.mu.Unlock()
 
-	for _, s := range subs {
-		s.fn(slices.Clone(snap.Participants))
+	for i, s := range subs {
+		parts := snap.Participants
+		if i < len(subs)-1 {
+			parts = cloneParticipantViews(snap.Participants)
+		}
+		s.fn(parts)
 	}
 	c.emitState()
 }
@@ -1093,25 +1199,14 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 	if len(pkts) == 0 {
 		return
 	}
-	nowMs := uint64(time.Now().UnixMilli())
+	nowMs := c.nowMs()
 	for _, p := range pkts {
+		var reports []rtcp.ReceptionReport
 		switch msg := p.(type) {
 		case *rtcp.ReceiverReport:
-			for _, rb := range msg.Reports {
-				if rb.SSRC == c.audio.SSRC && rb.FractionLost > 0 {
-					c.mu.Lock()
-					c.adaptiveRed.OnReceiverReport(rb.FractionLost, nowMs)
-					c.mu.Unlock()
-				}
-			}
+			reports = msg.Reports
 		case *rtcp.SenderReport:
-			for _, rb := range msg.Reports {
-				if rb.SSRC == c.audio.SSRC && rb.FractionLost > 0 {
-					c.mu.Lock()
-					c.adaptiveRed.OnReceiverReport(rb.FractionLost, nowMs)
-					c.mu.Unlock()
-				}
-			}
+			reports = msg.Reports
 		case *rtcp.TransportLayerNack:
 			if msg.MediaSSRC != c.audio.SSRC {
 				continue
@@ -1131,11 +1226,22 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 			}
 			c.mu.Unlock()
 		}
+		for _, rb := range reports {
+			if rb.SSRC == c.audio.SSRC && rb.FractionLost > 0 {
+				c.mu.Lock()
+				c.adaptiveRed.OnReceiverReport(rb.FractionLost, nowMs)
+				c.mu.Unlock()
+			}
+		}
 	}
 	if c.audio.DisableRTX || c.audio.RTXSSRC == 0 {
 		return
 	}
 	const maxRTXPerNack = 16
+	rtxCooldownMs := uint64(40)
+	if rttMs := time.Duration(c.lastRTTNanos.Load()).Milliseconds(); rttMs > 40 {
+		rtxCooldownMs = uint64(rttMs)
+	}
 	sentRTX := 0
 	for _, p := range pkts {
 		if sentRTX >= maxRTXPerNack {
@@ -1159,7 +1265,7 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 					c.mu.Unlock()
 					return false
 				}
-				ts, marker, origPayload, found := c.txHistory.Lookup(seq)
+				ts, marker, origPayload, found := c.txHistory.LookupForRTX(seq, nowMs, rtxCooldownMs)
 				if !found {
 					c.mu.Unlock()
 					return true
@@ -1254,19 +1360,34 @@ func (c *Call) handleRTP(raw []byte) {
 		redCount := 0
 		primaryIdx := -1
 		for i, sp := range split {
-			if _, ok := quicmedia.RTPPayload(sp); !ok {
+			spPayload, ok := quicmedia.RTPPayload(sp)
+			if !ok {
 				continue
 			}
 			spMarker := sp[1]&0x80 != 0
 			spPT := sp[1] & 0x7f
+			if primaryPT == 0 && (route.Codec == piccolopb.CodecId_CODEC_ID_OPUS || route.Codec == piccolopb.CodecId_CODEC_ID_UNSPECIFIED) && spPT != 96 && spPT != 111 {
+				continue
+			}
 			spSeq := binary.BigEndian.Uint16(sp[2:4])
 			spTS := binary.BigEndian.Uint32(sp[4:8])
+			isRec := i < len(split)-1
+			if isRec {
+				nextTS := binary.BigEndian.Uint32(split[i+1][4:8])
+				isOpus := spPT != 0 && spPT != 8 &&
+					(route.Codec == piccolopb.CodecId_CODEC_ID_OPUS || route.Codec == piccolopb.CodecId_CODEC_ID_UNSPECIFIED)
+				if isOpus {
+					redSamples, ok := opusPacketSamples(spPayload)
+					if !ok || redSamples > nextTS-spTS {
+						continue
+					}
+				}
+			}
 			binary.BigEndian.PutUint32(sp[8:12], primarySSRC)
 			outRoute := route
 			outRoute.IsRTX = false
 			outRoute.IsRED = false
 			outRoute.PayloadType = spPT
-			isRec := i < len(split)-1
 			if redCount < len(redSeqs) {
 				redSeqs[redCount] = spSeq
 				if !isRec {
@@ -1345,15 +1466,55 @@ func (c *Call) deliverAudioRTPWithNack(
 	} else {
 		key = dedupKey{participantID: route.ParticipantID, trackID: route.TrackID}
 	}
+	rxID := route.ReceiverID
+	if rxID == 0 {
+		rxID = primarySSRC
+		if rxID == 0 {
+			rxID = route.TrackID
+		}
+	}
 	isQUIC := c.client.Transport() == "quic"
 	var missingBuf [quicmedia.DefaultNackMaxPerBurst]uint16
 	var missing []uint16
 
 	c.mu.Lock()
+	if sessionID != "" {
+		if _, muted := c.mutedParticipants[sessionID]; muted {
+			c.mu.Unlock()
+			return
+		}
+	}
+	tr := c.rxTracks[rxID]
+	restart := false
+	if tr != nil && tr.packets > 0 {
+		delta := int16(seq - uint16(tr.maxExtSeq))
+		if delta > 3000 || delta < -3000 {
+			if tr.hasBadSeq && seq == tr.badSeq {
+				restart = true
+				tr.hasBadSeq = false
+			} else {
+				tr.hasBadSeq = true
+				tr.badSeq = seq + 1
+				c.mu.Unlock()
+				return
+			}
+		} else {
+			tr.hasBadSeq = false
+		}
+	}
 	d := c.dedup[key]
 	if d == nil {
+		if len(c.dedup) >= maxDedupEntries {
+			// Evict one entry when the map is full so churning speakers cannot grow memory without bound.
+			for oldKey := range c.dedup {
+				delete(c.dedup, oldKey)
+				break
+			}
+		}
 		d = &quicmedia.RTPSeqDedup{}
 		c.dedup[key] = d
+	} else if restart {
+		*d = quicmedia.RTPSeqDedup{}
 	}
 	allowed := d.Allow(seq)
 	if !allowed {
@@ -1363,13 +1524,10 @@ func (c *Call) deliverAudioRTPWithNack(
 		}
 		return
 	}
-	if sessionID != "" {
-		if _, muted := c.mutedParticipants[sessionID]; muted {
-			c.mu.Unlock()
-			return
-		}
-	}
 	if !skipNack && isQUIC && primarySSRC != 0 {
+		if restart {
+			delete(c.nackTrackers, primarySSRC)
+		}
 		nt := c.nackTrackers[primarySSRC]
 		if nt == nil && !isRecovered && len(c.nackTrackers) < 64 {
 			nt = &quicmedia.NackTracker{}
@@ -1383,69 +1541,48 @@ func (c *Call) deliverAudioRTPWithNack(
 			}
 		}
 	}
-	rxID := route.ReceiverID
-	if rxID == 0 {
-		rxID = primarySSRC
-		if rxID == 0 {
-			rxID = route.TrackID
+	if tr == nil {
+		if len(c.rxTracks) >= quicmedia.MaxStatsTracks {
+			var oldest *callRxTrack
+			for _, candidate := range c.rxTracks {
+				if oldest == nil || candidate.lastSeen < oldest.lastSeen {
+					oldest = candidate
+				}
+			}
+			delete(c.rxTracks, oldest.trackID)
+			tr = oldest
+			*tr = callRxTrack{}
+		} else {
+			tr = &callRxTrack{}
 		}
+		c.rxTracks[rxID] = tr
 	}
-	tr := c.rxTracks[rxID]
-	if tr == nil && len(c.rxTracks) < quicmedia.MaxStatsTracks {
+	if tr.packets == 0 || restart {
 		c.nextSourceEpoch++
 		if c.nextSourceEpoch == 0 {
 			c.nextSourceEpoch = 1
 		}
-		tr = &callRxTrack{
-			trackID:       rxID,
-			sourceEpoch:   c.nextSourceEpoch,
-			sessionID:     sessionID,
-			participantID: route.ParticipantID,
+		*tr = callRxTrack{trackID: rxID, sourceEpoch: c.nextSourceEpoch, baseExtSeq: int64(seq), maxExtSeq: int64(seq)}
+		tr.packets++
+		if isRecovered {
+			tr.recovered++
 		}
-		c.rxTracks[rxID] = tr
-	}
-	if tr != nil {
-		tr.trackID = rxID
-		if sessionID != "" {
-			tr.sessionID = sessionID
-		}
-		tr.participantID = route.ParticipantID
-		if !tr.hasSeq {
-			tr.hasSeq = true
-			tr.baseExtSeq = int64(seq)
-			tr.maxExtSeq = int64(seq)
-			tr.packets = 1
-			if isRecovered {
-				tr.recovered = 1
-			} else {
-				tr.recovered = 0
-			}
-		} else {
-			delta := int16(seq - uint16(tr.maxExtSeq))
-			if delta > 3000 || delta < -3000 {
-				tr.baseExtSeq = int64(seq)
-				tr.maxExtSeq = int64(seq)
-				tr.packets = 1
-				if isRecovered {
-					tr.recovered = 1
-				} else {
-					tr.recovered = 0
-				}
-			} else {
-				ext := tr.maxExtSeq + int64(delta)
-				if ext > tr.maxExtSeq {
-					tr.maxExtSeq = ext
-				}
-				if ext < tr.baseExtSeq {
-					tr.baseExtSeq = ext
-				}
-				tr.packets++
-				if isRecovered {
-					tr.recovered++
-				}
-			}
+	} else {
+		delta := int16(seq - uint16(tr.maxExtSeq))
+		ext := tr.maxExtSeq + int64(delta)
+		tr.maxExtSeq = max(tr.maxExtSeq, ext)
+		tr.baseExtSeq = min(tr.baseExtSeq, ext)
+		tr.packets++
+		if isRecovered {
+			tr.recovered++
 		}
 	}
+	c.rxOrder++
+	tr.lastSeen = c.rxOrder
+	if sessionID != "" {
+		tr.sessionID = sessionID
+	}
+	tr.participantID = route.ParticipantID
 	var subs []subEntry[func(InboundAudioPacket)]
 	if !c.outputMuted {
 		subs = c.audioSubs
@@ -1579,24 +1716,86 @@ func encodeEventPayload(payload any) ([]byte, error) {
 	}
 }
 
-func randomNonZeroSSRC() uint32 {
+func randomDistinctSSRC(exclude uint32) uint32 {
 	var b [4]byte
 	for {
-		if _, err := rand.Read(b[:]); err != nil {
-			return 1
-		}
-		if v := binary.BigEndian.Uint32(b[:]); v != 0 {
+		rand.Read(b[:])
+		if v := binary.BigEndian.Uint32(b[:]); v != 0 && v != exclude {
 			return v
 		}
 	}
 }
 
-func randomDistinctSSRC(exclude uint32) uint32 {
-	for {
-		if v := randomNonZeroSSRC(); v != exclude {
-			return v
+func (c *Call) nowMs() uint64 {
+	if c.monoStart.IsZero() {
+		return uint64(time.Now().UnixMilli())
+	}
+	return uint64(time.Since(c.monoStart).Milliseconds())
+}
+
+func opusSilence(payload []byte) bool {
+	return len(payload) <= 2 ||
+		(len(payload) == 3 && payload[0] == 0xf8 && payload[1] == 0xff && payload[2] == 0xfe)
+}
+
+func opusPacketSamples(pkt []byte) (uint32, bool) {
+	const maxOpusPacketSamples = 5760
+	if len(pkt) == 0 {
+		return 0, false
+	}
+	toc := pkt[0]
+	config := toc >> 3
+	var frameSamples uint32
+	switch {
+	case config < 12:
+		switch config & 3 {
+		case 0:
+			frameSamples = 480
+		case 1:
+			frameSamples = 960
+		case 2:
+			frameSamples = 1920
+		default:
+			frameSamples = 2880
+		}
+	case config < 16:
+		if config&1 == 0 {
+			frameSamples = 480
+		} else {
+			frameSamples = 960
+		}
+	default:
+		switch config & 3 {
+		case 0:
+			frameSamples = 120
+		case 1:
+			frameSamples = 240
+		case 2:
+			frameSamples = 480
+		default:
+			frameSamples = 960
 		}
 	}
+	var frames uint32
+	switch toc & 3 {
+	case 0:
+		frames = 1
+	case 1, 2:
+		frames = 2
+	default:
+		if len(pkt) < 2 {
+			return 0, false
+		}
+		frames = uint32(pkt[1] & 0x3f)
+		if frames == 0 {
+			return 0, false
+		}
+	}
+	total := frameSamples * frames
+	if total == 0 || total > maxOpusPacketSamples || total%120 != 0 {
+		return 0, false
+	}
+	return total, true
 }
 
 func classifyQuality(state ClientState, rtt time.Duration) ConnectionQuality {

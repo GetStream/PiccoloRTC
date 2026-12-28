@@ -44,15 +44,19 @@ mod bare {
         fn abort() -> !;
     }
     struct Malloc;
+    // SAFETY: Both allocation paths use C storage released by free.
     unsafe impl GlobalAlloc for Malloc {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             if l.align() <= 16 {
+                // SAFETY: iOS malloc provides at least 16-byte alignment.
                 unsafe { malloc(l.size()) }
             } else {
+                // SAFETY: Layout permits rounding up to the requested power-of-two alignment.
                 unsafe { aligned_alloc(l.align(), l.size().next_multiple_of(l.align())) }
             }
         }
         unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
+            // SAFETY: Both allocation paths return storage compatible with free.
             unsafe { free(p) }
         }
     }
@@ -60,6 +64,7 @@ mod bare {
     static A: Malloc = Malloc;
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo) -> ! {
+        // SAFETY: C abort has no preconditions and never returns.
         unsafe { abort() }
     }
     #[no_mangle]
@@ -236,7 +241,16 @@ impl QASignal {
 
     fn push_event(&mut self, formatted: String) {
         if self.event_queue.len() >= MAX_PENDING_EVENTS {
-            self.event_queue.pop_front();
+            const DROP_ORDER: [&str; 3] = [
+                "\"type\":\"state_delta\"",
+                "\"type\":\"state_snapshot\"",
+                "\"type\":\"state_changed\"",
+            ];
+            let victim = DROP_ORDER
+                .iter()
+                .find_map(|tag| self.event_queue.iter().position(|e| e.contains(tag)))
+                .unwrap_or(0);
+            let _ = self.event_queue.remove(victim);
         }
         self.event_queue.push_back(formatted);
     }
@@ -315,6 +329,7 @@ unsafe fn opt_cstr<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
         return None;
     }
+    // SAFETY: The caller supplies a readable terminated string for the borrow.
     unsafe { CStr::from_ptr(p) }.to_str().ok()
 }
 
@@ -322,16 +337,38 @@ unsafe fn opt_slice<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {
     if len == 0 {
         return Some(&[]);
     }
-    if p.is_null() || !p.is_aligned() {
+    if !valid_range(p, len) {
         return None;
     }
-    if len
-        .checked_mul(core::mem::size_of::<T>())
-        .is_none_or(|b| b > isize::MAX as usize)
-    {
-        return None;
-    }
+    // SAFETY: The caller lends one initialized allocation for the checked range.
     Some(unsafe { core::slice::from_raw_parts(p, len) })
+}
+
+fn valid_range<T>(p: *const T, len: usize) -> bool {
+    !p.is_null()
+        && p.is_aligned()
+        && len.checked_mul(size_of::<T>()).is_some_and(|bytes| {
+            bytes <= isize::MAX as usize && p.addr().checked_add(bytes).is_some()
+        })
+}
+
+unsafe fn signal_mut<'a>(h: *mut QASignal) -> Option<&'a mut QASignal> {
+    // SAFETY: Caller passes null or an exclusive live QASignal handle.
+    valid_range(h, 1).then(|| unsafe { &mut *h })
+}
+
+unsafe fn signal_ref<'a>(h: *const QASignal) -> Option<&'a QASignal> {
+    // SAFETY: Caller passes null or a live QASignal handle for the call duration.
+    valid_range(h, 1).then(|| unsafe { &*h })
+}
+
+unsafe fn signal_input<'a, T>(
+    h: *mut QASignal,
+    p: *const T,
+    len: usize,
+) -> Option<(&'a mut QASignal, &'a [T])> {
+    // SAFETY: Caller passes a live handle and readable array that do not alias.
+    unsafe { Some((signal_mut(h)?, opt_slice(p, len)?)) }
 }
 
 fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
@@ -349,9 +386,10 @@ fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> boo
     a_start < b_end && b_start < a_end
 }
 
-fn write_str_out(s: &str, buf: *mut c_char, cap: usize) -> usize {
+unsafe fn write_str_out(s: &str, buf: *mut c_char, cap: usize) -> usize {
     let bytes = s.as_bytes();
-    if !buf.is_null() && bytes.len() < cap {
+    if bytes.len() < cap && valid_range(buf, bytes.len() + 1) {
+        // SAFETY: Caller buffer has room for the string bytes and NUL terminator.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len());
             *buf.add(bytes.len()) = 0;
@@ -380,13 +418,16 @@ pub extern "C" fn qa_signal_abi_version() -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASignal {
-    if cfg.is_null() || !cfg.is_aligned() {
+    if !valid_range(cfg, 1) {
         return core::ptr::null_mut();
     }
+    // SAFETY: The caller guarantees a readable size prefix even for older configs.
+    let struct_size = unsafe { cfg.cast::<u32>().read() } as usize;
+    if struct_size != core::mem::size_of::<QASignalConfig>() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: The aligned config advertises the complete current layout.
     let c = unsafe { &*cfg };
-    if c.struct_size as usize != core::mem::size_of::<QASignalConfig>() {
-        return core::ptr::null_mut();
-    }
     if c.e2ee {
         return core::ptr::null_mut();
     }
@@ -397,16 +438,16 @@ pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASig
         3 => TransportMode::Ws,
         _ => return core::ptr::null_mut(),
     };
-    let mut codecs = Vec::new();
-    if c.codecs_len > 0 {
-        let Some(raw) = (unsafe { opt_slice(c.codecs, c.codecs_len) }) else {
-            return core::ptr::null_mut();
-        };
-        if raw.len() > 32 {
-            return core::ptr::null_mut();
-        }
-        codecs = raw.iter().map(|&v| CodecId::from_u32(v)).collect();
+
+    if c.codecs_len > 32 {
+        return core::ptr::null_mut();
     }
+    // SAFETY: The caller lends the bounded codec array for this call.
+    let Some(raw) = (unsafe { opt_slice(c.codecs, c.codecs_len) }) else {
+        return core::ptr::null_mut();
+    };
+
+    let codecs = raw.iter().map(|&v| CodecId::from_u32(v)).collect();
     QASignal::from_template(EngineConfig {
         transport_mode: mode,
         include_metadata: c.include_metadata,
@@ -428,7 +469,8 @@ pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASig
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_free(h: *mut QASignal) {
-    if !h.is_null() {
+    if valid_range(h, 1) {
+        // SAFETY: The caller transfers ownership of this live Box exactly once.
         drop(unsafe { Box::from_raw(h) });
     }
 }
@@ -443,22 +485,23 @@ pub unsafe extern "C" fn qa_signal_join(
     unified_session_id: *const c_char,
     now_ms: u64,
 ) -> i32 {
-    let (Some(h), Some(url), Some(cid)) =
-        (unsafe { h.as_mut() }, unsafe { opt_cstr(url) }, unsafe {
-            opt_cstr(call_cid)
-        })
-    else {
+    // SAFETY: The caller owns the handle and lends terminated strings and token bytes.
+    let (Some((h, tok)), Some(url), Some(cid)) = (unsafe {
+        (
+            signal_input(h, token, token_len),
+            opt_cstr(url),
+            opt_cstr(call_cid),
+        )
+    }) else {
         return -1;
     };
     if url.is_empty() || cid.is_empty() {
         return -1;
     }
-    let Some(tok) = (unsafe { opt_slice(token, token_len) }) else {
-        return -1;
-    };
     if h.eng.is_some() {
         return -2;
     }
+    // SAFETY: The optional session ID is null or a live terminated string.
     let usid = unsafe { opt_cstr(unified_session_id) }.unwrap_or("");
     let fnv = |bytes: &[u8]| -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
@@ -507,10 +550,8 @@ pub unsafe extern "C" fn qa_signal_supply_token(
     token_len: usize,
     now_ms: u64,
 ) -> bool {
-    let Some(h) = (unsafe { h.as_mut() }) else {
-        return false;
-    };
-    let Some(tok) = (unsafe { opt_slice(token, token_len) }) else {
+    // SAFETY: The owner lends a readable input array for this call.
+    let Some((h, tok)) = (unsafe { signal_input(h, token, token_len) }) else {
         return false;
     };
     let Some(eng) = h.eng.as_mut() else {
@@ -523,7 +564,8 @@ pub unsafe extern "C" fn qa_signal_supply_token(
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_fail_token(h: *mut QASignal, req_id: u64, now_ms: u64) -> bool {
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    let Some(h) = (unsafe { signal_mut(h) }) else {
         return false;
     };
     let Some(eng) = h.eng.as_mut() else {
@@ -536,7 +578,8 @@ pub unsafe extern "C" fn qa_signal_fail_token(h: *mut QASignal, req_id: u64, now
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_network_changed(h: *mut QASignal, now_ms: u64) {
-    if let Some(h) = unsafe { h.as_mut() } {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    if let Some(h) = unsafe { signal_mut(h) } {
         if let Some(eng) = h.eng.as_mut() {
             eng.network_changed(now_ms);
             h.sync_queues();
@@ -552,9 +595,9 @@ pub unsafe extern "C" fn qa_signal_network_path(
     addresses: *const c_char,
     now_ms: u64,
 ) {
-    // SAFETY: per the header, `h` is a live handle used from one serial context, and both
-    // strings are null or NUL-terminated and valid for this call.
-    let (h, network, addresses) = unsafe { (h.as_mut(), opt_cstr(network), opt_cstr(addresses)) };
+    let (h, network, addresses) =
+        // SAFETY: The handle owner lends terminated network strings or null pointers.
+        unsafe { (signal_mut(h), opt_cstr(network), opt_cstr(addresses)) };
     let Some(h) = h else {
         return;
     };
@@ -575,14 +618,15 @@ pub unsafe extern "C" fn qa_signal_on_link_viability(
     now_ms: u64,
 ) {
     // SAFETY: per the header, `h` is null or a live handle used from one serial context.
-    if let Some(eng) = unsafe { h.as_mut() }.and_then(|h| h.eng.as_mut()) {
+    if let Some(eng) = unsafe { signal_mut(h) }.and_then(|h| h.eng.as_mut()) {
         eng.on_link_viability(link_id, viable, now_ms);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_leave(h: *mut QASignal, _now_ms: u64) {
-    if let Some(h) = unsafe { h.as_mut() } {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    if let Some(h) = unsafe { signal_mut(h) } {
         if let Some(eng) = h.eng.as_mut() {
             eng.leave(None);
             h.sync_queues();
@@ -592,7 +636,8 @@ pub unsafe extern "C" fn qa_signal_leave(h: *mut QASignal, _now_ms: u64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_tick(h: *mut QASignal, now_ms: u64) {
-    if let Some(h) = unsafe { h.as_mut() } {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    if let Some(h) = unsafe { signal_mut(h) } {
         if let Some(eng) = h.eng.as_mut() {
             eng.poll_timers(now_ms);
             h.sync_queues();
@@ -607,18 +652,23 @@ pub unsafe extern "C" fn qa_signal_publish(
     count: usize,
     _now_ms: u64,
 ) -> i32 {
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: Caller passes null or an exclusive live handle.
+    if unsafe { signal_mut(h) }.is_none() {
         return -1;
-    };
-    let Some(specs) = (unsafe { opt_slice(tracks, count) }) else {
-        return -1;
-    };
-    if specs.len() > 16 {
+    }
+    if count > 16 {
         return -2;
     }
+    // SAFETY: Caller lends a live handle and readable track array for this call.
+    let Some((h, specs)) = (unsafe { signal_input(h, tracks, count) }) else {
+        return -1;
+    };
+
     let mut out = Vec::with_capacity(specs.len());
     for s in specs {
+        // SAFETY: The optional field is null or a terminated string owned by the caller.
         let fmtp = unsafe { opt_cstr(s.fmtp) }.unwrap_or("");
+        // SAFETY: The optional field is null or a terminated string owned by the caller.
         let rid = unsafe { opt_cstr(s.rid) }.unwrap_or("");
         let encodings = if s.codec != 0 || s.payload_type != 0 {
             alloc::vec![Encoding {
@@ -675,18 +725,23 @@ pub unsafe extern "C" fn qa_signal_subscribe(
     count: usize,
     _now_ms: u64,
 ) -> i32 {
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: Caller passes null or an exclusive live handle.
+    if unsafe { signal_mut(h) }.is_none() {
         return -1;
-    };
-    let Some(items) = (unsafe { opt_slice(subs, count) }) else {
-        return -1;
-    };
-    if items.len() > 256 {
+    }
+    if count > 256 {
         return -2;
     }
+    // SAFETY: Caller lends a live handle and readable subscription array for this call.
+    let Some((h, items)) = (unsafe { signal_input(h, subs, count) }) else {
+        return -1;
+    };
+
     let mut out = Vec::with_capacity(items.len());
     for it in items {
+        // SAFETY: The optional field is null or a terminated string owned by the caller.
         let session_id = unsafe { opt_cstr(it.session_id) }.unwrap_or("");
+        // SAFETY: The optional field is null or a terminated string owned by the caller.
         let rid = unsafe { opt_cstr(it.rid) }.unwrap_or("");
         out.push(TrackSubscription {
             participant_id: it.participant_id,
@@ -720,29 +775,28 @@ pub unsafe extern "C" fn qa_signal_set_muted(
     muted: bool,
     _now_ms: u64,
 ) -> i32 {
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    let Some(h) = (unsafe { signal_mut(h) }) else {
         return -1;
     };
-    let mut updated = h.last_tracks.clone();
-    let Some(track) = updated.iter_mut().find(|t| t.track_id == track_id) else {
+    let Some(index) = h.last_tracks.iter().position(|t| t.track_id == track_id) else {
         return -1;
     };
-    track.muted = muted;
+    let previous = core::mem::replace(&mut h.last_tracks[index].muted, muted);
     if let Some(eng) = h.eng.as_mut() {
-        if eng.publish(updated.clone()).is_err() {
+        if eng.publish(h.last_tracks.clone()).is_err() {
+            h.last_tracks[index].muted = previous;
             return -2;
         }
-        h.last_tracks = updated;
         h.sync_queues();
-    } else {
-        h.last_tracks = updated;
     }
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_state(h: *const QASignal) -> u32 {
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: The handle is null or remains live and stable during the query.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return 5;
     };
     h.eng.as_ref().map_or(0, |e| e.state() as u32)
@@ -750,7 +804,8 @@ pub unsafe extern "C" fn qa_signal_state(h: *const QASignal) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_generation(h: *const QASignal) -> u32 {
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: The handle is null or remains live and stable during the query.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return 0;
     };
     h.eng.as_ref().map_or(0, SignalEngine::generation)
@@ -758,7 +813,8 @@ pub unsafe extern "C" fn qa_signal_generation(h: *const QASignal) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_active_transport(h: *const QASignal) -> u32 {
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: The handle is null or remains live and stable during the query.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return 0;
     };
     h.eng
@@ -769,7 +825,8 @@ pub unsafe extern "C" fn qa_signal_active_transport(h: *const QASignal) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_active_link_id(h: *const QASignal) -> u32 {
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: The handle is null or remains live and stable during the query.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return 0;
     };
     h.eng
@@ -780,7 +837,8 @@ pub unsafe extern "C" fn qa_signal_active_link_id(h: *const QASignal) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_media_capable(h: *const QASignal) -> bool {
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: The handle is null or remains live and stable during the query.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return false;
     };
     h.eng.as_ref().is_some_and(SignalEngine::media_capable)
@@ -792,13 +850,16 @@ pub unsafe extern "C" fn qa_signal_active_url(
     buf: *mut c_char,
     cap: usize,
 ) -> usize {
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: The handle is null or remains live and stable during the query.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return 0;
     };
     let Some(eng) = h.eng.as_ref() else {
         return 0;
     };
-    write_str_out(eng.active_url(), buf, cap)
+    let url = eng.active_url();
+    // SAFETY: Caller supplies a writable output buffer (non-aliasing with the handle) or probes with null.
+    unsafe { write_str_out(url, buf, cap) }
 }
 
 #[no_mangle]
@@ -807,10 +868,11 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc(
     ssrc: u32,
     out: *mut QASignalTrackRoute,
 ) -> bool {
-    if out.is_null() {
+    if !valid_range(out, 1) {
         return false;
     }
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: Caller passes null or a live handle.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return false;
     };
     let Some(eng) = h.eng.as_ref() else {
@@ -819,6 +881,7 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc(
     let Some(route) = eng.resolve_ssrc(ssrc) else {
         return false;
     };
+    // SAFETY: `out` is aligned, non-null, and writable by caller contract.
     unsafe {
         core::ptr::write(
             out,
@@ -846,10 +909,11 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc_media(
     payload_type: u8,
     out: *mut QASignalTrackRoute,
 ) -> bool {
-    if out.is_null() {
+    if !valid_range(out, 1) {
         return false;
     }
-    let Some(h) = (unsafe { h.as_ref() }) else {
+    // SAFETY: Caller passes null or a live handle.
+    let Some(h) = (unsafe { signal_ref(h) }) else {
         return false;
     };
     let Some(eng) = h.eng.as_ref() else {
@@ -858,6 +922,7 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc_media(
     let Some(r) = eng.resolve_ssrc_media(ssrc, payload_type) else {
         return false;
     };
+    // SAFETY: `out` is aligned, non-null, and writable by caller contract.
     unsafe {
         core::ptr::write(
             out,
@@ -880,7 +945,8 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc_media(
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_on_link_connected(h: *mut QASignal, link_id: u32, now_ms: u64) {
-    if let Some(h) = unsafe { h.as_mut() } {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    if let Some(h) = unsafe { signal_mut(h) } {
         if let Some(eng) = h.eng.as_mut() {
             eng.on_link_connected(link_id, now_ms);
             h.sync_queues();
@@ -895,7 +961,8 @@ pub unsafe extern "C" fn qa_signal_on_link_failed(
     close_code: u32,
     now_ms: u64,
 ) {
-    if let Some(h) = unsafe { h.as_mut() } {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    if let Some(h) = unsafe { signal_mut(h) } {
         if let Some(eng) = h.eng.as_mut() {
             eng.on_link_failed(link_id, CloseCode::from_u32(close_code), now_ms);
             h.sync_queues();
@@ -914,7 +981,7 @@ unsafe fn feed(
     f: impl FnOnce(&mut SignalEngine, &[u8]),
 ) {
     // SAFETY: forwarded from the caller.
-    let (Some(h), Some(bytes)) = (unsafe { h.as_mut() }, unsafe { opt_slice(data, len) }) else {
+    let Some((h, bytes)) = (unsafe { signal_input(h, data, len) }) else {
         return;
     };
     if let Some(eng) = h.eng.as_mut() {
@@ -973,12 +1040,13 @@ pub unsafe extern "C" fn qa_signal_on_uni_frame(
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_poll_tunneled_media(
-    h: *mut QASignal,
+    handle: *mut QASignal,
     out_link_id: *mut u32,
     buf: *mut u8,
     cap: usize,
 ) -> usize {
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    let Some(h) = (unsafe { signal_mut(handle) }) else {
         return 0;
     };
     let Some(eng) = h.eng.as_mut() else {
@@ -987,15 +1055,23 @@ pub unsafe extern "C" fn qa_signal_poll_tunneled_media(
     let Some(len) = eng.peek_tunneled_datagram_len() else {
         return 0;
     };
-    if buf.is_null() || cap < len {
+    if cap < len || !valid_range(buf, len) {
         return len;
+    }
+    if !out_link_id.is_null()
+        && (!valid_range(out_link_id, 1)
+            || ranges_overlap(out_link_id.cast(), size_of::<u32>(), buf, len))
+    {
+        return 0;
     }
     let Some((link_id, pkt)) = eng.pop_tunneled_datagram() else {
         return 0;
     };
     if !out_link_id.is_null() {
+        // SAFETY: The aligned link output is writable and separate from the packet.
         unsafe { core::ptr::write(out_link_id, link_id) };
     }
+    // SAFETY: The caller buffer fits the queued packet and is separate from engine storage.
     unsafe {
         core::ptr::copy_nonoverlapping(pkt.as_ptr(), buf, pkt.len());
     }
@@ -1010,7 +1086,7 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
     len: usize,
     out: *mut QASignalDatagramResult,
 ) -> i32 {
-    if out.is_null() {
+    if !valid_range(out, 1) {
         return QA_SIGNAL_DG_NONE;
     }
     let mut res = QASignalDatagramResult {
@@ -1025,11 +1101,19 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
         payload: core::ptr::null(),
         payload_len: 0,
     };
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(dg, len) }) else {
+    if ranges_overlap(out.cast(), size_of::<QASignalDatagramResult>(), dg, len) {
+        // SAFETY: The checked output is writable even if initially uninitialized.
+        unsafe { core::ptr::write(out, res) };
+        return QA_SIGNAL_DG_NONE;
+    }
+    // SAFETY: The owner lends a readable input array for this call.
+    let Some((h, slice)) = (unsafe { signal_input(h, dg, len) }) else {
+        // SAFETY: The checked output is writable even if initially uninitialized.
         unsafe { core::ptr::write(out, res) };
         return QA_SIGNAL_DG_NONE;
     };
     let Some(eng) = h.eng.as_mut() else {
+        // SAFETY: The checked output is writable even if initially uninitialized.
         unsafe { core::ptr::write(out, res) };
         return QA_SIGNAL_DG_NONE;
     };
@@ -1090,6 +1174,7 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
         }
         None => QA_SIGNAL_DG_NONE,
     };
+    // SAFETY: The checked output is writable even if initially uninitialized.
     unsafe { core::ptr::write(out, res) };
     if kind == QA_SIGNAL_DG_CUSTOM_EVENT {
         h.sync_queues();
@@ -1099,7 +1184,8 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_send_rtp(h: *mut QASignal, pkt: *const u8, len: usize) -> bool {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(pkt, len) }) else {
+    // SAFETY: The owner lends a readable input array for this call.
+    let Some((h, slice)) = (unsafe { signal_input(h, pkt, len) }) else {
         return false;
     };
     let Some(eng) = h.eng.as_mut() else {
@@ -1112,7 +1198,8 @@ pub unsafe extern "C" fn qa_signal_send_rtp(h: *mut QASignal, pkt: *const u8, le
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_send_rtcp(h: *mut QASignal, pkt: *const u8, len: usize) -> bool {
-    let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(pkt, len) }) else {
+    // SAFETY: The owner lends a readable input array for this call.
+    let Some((h, slice)) = (unsafe { signal_input(h, pkt, len) }) else {
         return false;
     };
     let Some(eng) = h.eng.as_mut() else {
@@ -1132,15 +1219,17 @@ pub unsafe extern "C" fn qa_signal_send_stats(
     count: usize,
     health: *const QASignalAudioHealthStats,
 ) -> bool {
-    let Some(h) = (unsafe { h.as_mut() }) else {
-        return false;
-    };
-    let Some(raw_tracks) = (unsafe { opt_slice(tracks, count) }) else {
-        return false;
-    };
-    if raw_tracks.len() > media_protocol::MAX_STATS_TRACKS {
+    if !health.is_null() && !valid_range(health, 1) {
         return false;
     }
+    if count > media_protocol::MAX_STATS_TRACKS {
+        return false;
+    }
+    // SAFETY: Caller lends a live handle and readable track array for this call.
+    let Some((h, raw_tracks)) = (unsafe { signal_input(h, tracks, count) }) else {
+        return false;
+    };
+
     let Some(eng) = h.eng.as_mut() else {
         return false;
     };
@@ -1149,11 +1238,12 @@ pub unsafe extern "C" fn qa_signal_send_stats(
         *dst = to_rx_stats(src);
     }
     let converted = &converted[..raw_tracks.len()];
-    let ah =
-        unsafe { health.as_ref() }.map_or_else(AudioHealthStats::default, |x| AudioHealthStats {
-            max_glitch_ms: x.max_glitch_ms,
-            uplink_drops: x.uplink_drops,
-        });
+    // SAFETY: Optional health struct is non-null, aligned, and readable for this call.
+    let health = unsafe { health.as_ref() };
+    let ah = health.map_or_else(AudioHealthStats::default, |x| AudioHealthStats {
+        max_glitch_ms: x.max_glitch_ms,
+        uplink_drops: x.uplink_drops,
+    });
     let ok = eng.send_stats(seq, is_final, converted, ah).is_ok();
     h.sync_queues();
     ok
@@ -1167,10 +1257,9 @@ pub unsafe extern "C" fn qa_signal_send_event(
     data_len: usize,
     reliable: bool,
 ) -> i32 {
-    let (Some(h), Some(name), Some(slice)) =
-        (unsafe { h.as_mut() }, unsafe { opt_cstr(name) }, unsafe {
-            opt_slice(data, data_len)
-        })
+    let (Some((h, slice)), Some(name)) =
+        // SAFETY: The owner lends a readable input array for this call.
+        (unsafe { (signal_input(h, data, data_len), opt_cstr(name)) })
     else {
         return -1;
     };
@@ -1193,7 +1282,7 @@ pub unsafe extern "C" fn qa_signal_poll_command(
     h: *mut QASignal,
     out: *mut QASignalCommand,
 ) -> i32 {
-    if out.is_null() {
+    if !valid_range(out, 1) {
         return QA_SIGNAL_CMD_NONE;
     }
     let mut res = QASignalCommand {
@@ -1205,11 +1294,14 @@ pub unsafe extern "C" fn qa_signal_poll_command(
         data: core::ptr::null(),
         len: 0,
     };
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    let Some(h) = (unsafe { signal_mut(h) }) else {
+        // SAFETY: The checked output is writable even if initially uninitialized.
         unsafe { core::ptr::write(out, res) };
         return QA_SIGNAL_CMD_NONE;
     };
     let Some(cmd) = h.cmd_queue.pop_front() else {
+        // SAFETY: The checked output is writable even if initially uninitialized.
         unsafe { core::ptr::write(out, res) };
         return QA_SIGNAL_CMD_NONE;
     };
@@ -1217,8 +1309,6 @@ pub unsafe extern "C" fn qa_signal_poll_command(
         FfiCmd::CustomEvent(bytes) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_CUSTOM_EVENT;
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
         }
         FfiCmd::Engine(EngineCommand::Dial {
             link_id,
@@ -1229,8 +1319,6 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.kind = QA_SIGNAL_CMD_DIAL;
             res.link_id = link_id;
             res.transport = transport_kind_to_u32(transport);
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
         }
         FfiCmd::Engine(EngineCommand::SendStream {
             link_id,
@@ -1241,22 +1329,16 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.kind = QA_SIGNAL_CMD_SEND_STREAM;
             res.link_id = link_id;
             res.transport = transport_kind_to_u32(transport);
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
         }
         FfiCmd::Engine(EngineCommand::SendUniStream { link_id, bytes }) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_SEND_UNI_STREAM;
             res.link_id = link_id;
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
         }
         FfiCmd::Engine(EngineCommand::SendDatagram { link_id, bytes }) => {
             h.last_cmd_buf = bytes;
             res.kind = QA_SIGNAL_CMD_SEND_DATAGRAM;
             res.link_id = link_id;
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
         }
         FfiCmd::Engine(EngineCommand::CloseLink { link_id }) => {
             h.last_cmd_buf.clear();
@@ -1272,11 +1354,14 @@ pub unsafe extern "C" fn qa_signal_poll_command(
             res.kind = QA_SIGNAL_CMD_REQUEST_TOKEN;
             res.link_id = link_id;
             res.req_id = req_id;
-            res.data = h.last_cmd_buf.as_ptr();
-            res.len = h.last_cmd_buf.len();
         }
     }
+    if res.kind != QA_SIGNAL_CMD_CLOSE_LINK {
+        res.data = h.last_cmd_buf.as_ptr();
+        res.len = h.last_cmd_buf.len();
+    }
     let kind = res.kind;
+    // SAFETY: The checked output is writable even if initially uninitialized.
     unsafe { core::ptr::write(out, res) };
     kind
 }
@@ -1287,17 +1372,19 @@ pub unsafe extern "C" fn qa_signal_poll_event(
     buf: *mut c_char,
     cap: usize,
 ) -> usize {
-    let Some(h) = (unsafe { h.as_mut() }) else {
+    // SAFETY: The caller has exclusive use of the live handle or passes null.
+    let Some(h) = (unsafe { signal_mut(h) }) else {
         return 0;
     };
     let Some(ev) = h.event_queue.front() else {
         return 0;
     };
     let len = ev.len();
-    if buf.is_null() || len >= cap {
+    if len >= cap || !valid_range(buf, len + 1) {
         return len;
     }
-    write_str_out(ev, buf, cap);
+    // SAFETY: Caller supplies a writable output buffer or probes with null.
+    unsafe { write_str_out(ev, buf, cap) };
     let _ = h.event_queue.pop_front();
     len
 }
@@ -1318,17 +1405,31 @@ pub unsafe extern "C" fn qa_signal_pack_rtp(
     out: *mut u8,
     out_cap: usize,
 ) -> usize {
-    if out.is_null() || out_cap > isize::MAX as usize {
+    const HEADER: usize = media_rtp::rtp::RTP_FIXED_HEADER_LEN;
+    if pt > 127
+        || !valid_range(out, out_cap)
+        || out_cap < HEADER
+        || payload_len > out_cap - HEADER
+        || (payload_len != 0 && !valid_range(payload, payload_len))
+        || ranges_overlap(payload, payload_len, out, out_cap)
+    {
         return 0;
     }
-    if ranges_overlap(payload, payload_len, out as *const u8, out_cap) {
-        return 0;
+    let mut header = [0u8; HEADER];
+    header[0] = 0x80;
+    header[1] = (u8::from(marker) << 7) | pt;
+    header[2..4].copy_from_slice(&seq.to_be_bytes());
+    header[4..8].copy_from_slice(&ts.to_be_bytes());
+    header[8..].copy_from_slice(&ssrc.to_be_bytes());
+    // SAFETY: Both copies fit the disjoint destination, which may be uninitialized.
+    unsafe {
+        out.copy_from_nonoverlapping(header.as_ptr(), HEADER);
+        if payload_len != 0 {
+            out.add(HEADER)
+                .copy_from_nonoverlapping(payload, payload_len);
+        }
     }
-    let Some(p) = (unsafe { opt_slice(payload, payload_len) }) else {
-        return 0;
-    };
-    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
-    media::pack_rtp(pt, marker, seq, ts, ssrc, p, dst).unwrap_or(0)
+    HEADER + payload_len
 }
 
 #[no_mangle]
@@ -1344,38 +1445,72 @@ pub unsafe extern "C" fn qa_signal_parse_rtp(
     payload_offset: *mut usize,
     payload_len: *mut usize,
 ) -> bool {
+    fn output<T>(p: *mut T) -> (*const u8, usize) {
+        (p.cast(), if p.is_null() { 0 } else { size_of::<T>() })
+    }
+    if !seq.is_aligned()
+        || !ts.is_aligned()
+        || !ssrc.is_aligned()
+        || !payload_offset.is_aligned()
+        || !payload_len.is_aligned()
+    {
+        return false;
+    }
+    let outputs = [
+        output(pt),
+        output(marker),
+        output(seq),
+        output(ts),
+        output(ssrc),
+        output(payload_offset),
+        output(payload_len),
+    ];
+    for (i, &(p, n)) in outputs.iter().enumerate() {
+        if ranges_overlap(pkt, len, p, n)
+            || outputs[..i]
+                .iter()
+                .any(|&(q, m)| ranges_overlap(p, n, q, m))
+        {
+            return false;
+        }
+    }
+    // SAFETY: The caller lends the packet for this read-only parse.
     let Some(slice) = (unsafe { opt_slice(pkt, len) }) else {
         return false;
     };
     let Some(hdr) = media::parse_rtp(slice) else {
         return false;
     };
-    if !pt.is_null() {
-        unsafe { core::ptr::write(pt, hdr.pt) };
-    }
-    if !marker.is_null() {
-        unsafe { core::ptr::write(marker, hdr.marker) };
-    }
-    if !seq.is_null() {
-        unsafe { core::ptr::write(seq, hdr.seq) };
-    }
-    if !ts.is_null() {
-        unsafe { core::ptr::write(ts, hdr.ts) };
-    }
-    if !ssrc.is_null() {
-        unsafe { core::ptr::write(ssrc, hdr.ssrc) };
-    }
-    if !payload_offset.is_null() {
-        unsafe { core::ptr::write(payload_offset, hdr.payload_offset) };
-    }
-    if !payload_len.is_null() {
-        unsafe { core::ptr::write(payload_len, hdr.payload_len) };
+    // SAFETY: Non-null outputs are aligned, mutually disjoint and writable by contract.
+    unsafe {
+        if !pt.is_null() {
+            core::ptr::write(pt, hdr.pt);
+        }
+        if !marker.is_null() {
+            core::ptr::write(marker, hdr.marker);
+        }
+        if !seq.is_null() {
+            core::ptr::write(seq, hdr.seq);
+        }
+        if !ts.is_null() {
+            core::ptr::write(ts, hdr.ts);
+        }
+        if !ssrc.is_null() {
+            core::ptr::write(ssrc, hdr.ssrc);
+        }
+        if !payload_offset.is_null() {
+            core::ptr::write(payload_offset, hdr.payload_offset);
+        }
+        if !payload_len.is_null() {
+            core::ptr::write(payload_len, hdr.payload_len);
+        }
     }
     true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn qa_signal_validate_rtcp(pkt: *const u8, len: usize) -> bool {
+    // SAFETY: The caller lends the packet for this read-only parse.
     let Some(slice) = (unsafe { opt_slice(pkt, len) }) else {
         return false;
     };
@@ -1389,13 +1524,45 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn rejects_rtp_output_inside_packet() {
+        use core::ptr::null_mut;
+        let mut packet = [0u8; 12];
+        packet[0] = 0x80;
+        let p = packet.as_mut_ptr();
+        // SAFETY: Both pointers come from the same live packet.
+        assert!(!unsafe {
+            qa_signal_parse_rtp(
+                p,
+                12,
+                p,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        });
+    }
+
+    #[test]
+    fn rejects_padding_before_final_rtcp_packet() {
+        let padded = [0xa0, 201, 0, 2, 0, 0, 0, 1, 0, 0, 0, 4];
+        assert!(media::validate_rtcp(&padded));
+        assert!(!media::validate_rtcp(&padded.repeat(2)));
+    }
+
+    #[test]
     fn opt_slice_rejects_misaligned_and_oversized() {
         let backing = [0u32; 4];
         let base = backing.as_ptr().cast::<u8>();
-        let misaligned = unsafe { base.add(1) }.cast::<u32>();
+        let misaligned = base.wrapping_add(1).cast::<u32>();
+        // SAFETY: The misaligned pointer must never be dereferenced.
         assert!(unsafe { opt_slice(misaligned, 1) }.is_none());
+        // SAFETY: The oversized count must be rejected before borrowing.
         assert!(unsafe { opt_slice(backing.as_ptr(), usize::MAX / 2) }.is_none());
         // Zero length returns empty slice regardless of pointer value.
+        // SAFETY: The misaligned pointer must never be dereferenced.
         assert_eq!(unsafe { opt_slice(misaligned, 0) }, Some(&[][..]));
     }
 
@@ -1404,7 +1571,7 @@ mod tests {
         let mut buf = [0xAAu8; 64];
         let buf_len = buf.len();
         let base = buf.as_mut_ptr();
-        // Direct overlap: payload inside out (both derived from `base` for valid provenance).
+        // SAFETY: Both ranges come from the same buffer and must be rejected before borrowing.
         let n = unsafe {
             qa_signal_pack_rtp(111, false, 1, 960, 0x1234, base.add(8), 8, base, buf_len)
         };
@@ -1412,6 +1579,7 @@ mod tests {
 
         // Oversized out_cap (> isize::MAX).
         let payload = [1u8, 2, 3, 4];
+        // SAFETY: The arrays are live and invalid capacities are rejected before use.
         let n = unsafe {
             qa_signal_pack_rtp(
                 111,
@@ -1427,7 +1595,7 @@ mod tests {
         };
         assert_eq!(n, 0);
 
-        // Non-overlapping calls succeed.
+        // SAFETY: The payload and destination are separate live arrays.
         let rtp_n = unsafe {
             qa_signal_pack_rtp(
                 111,
@@ -1465,11 +1633,13 @@ mod tests {
             codecs: core::ptr::null(),
             codecs_len: 0,
         };
+        // SAFETY: The config storage and any codec array live through this call.
         let h = unsafe { qa_signal_new(&cfg) };
         let url = CString::new("wss://sfu.example:443").unwrap();
         let cid = CString::new("default:probe").unwrap();
         let tok = b"jwt";
         assert_eq!(
+            // SAFETY: The test owns the handle and keeps join arguments live through the call.
             unsafe {
                 qa_signal_join(
                     h,
@@ -1485,16 +1655,21 @@ mod tests {
         );
         let mut cmd = core::mem::MaybeUninit::<QASignalCommand>::uninit();
         let mut link_id = 0u32;
+        // SAFETY: The handle is live and the command slot is writable.
         while unsafe { qa_signal_poll_command(h, cmd.as_mut_ptr()) } != QA_SIGNAL_CMD_NONE {
+            // SAFETY: The preceding ABI call initialized this output.
             let c = unsafe { cmd.assume_init_ref() };
             if c.kind == QA_SIGNAL_CMD_DIAL {
                 link_id = c.link_id;
             }
         }
+        // SAFETY: The test owns the live handle for this call.
         unsafe { qa_signal_on_link_connected(h, link_id, 5) };
+        // SAFETY: The handle is live and the command slot is writable.
         while unsafe { qa_signal_poll_command(h, cmd.as_mut_ptr()) } != QA_SIGNAL_CMD_NONE {}
         // Drain prior state_changed events so Attached is at the front of event_queue.
         let mut drain_buf = [0 as c_char; 512];
+        // SAFETY: The test lends a writable event buffer or probes with null.
         while unsafe { qa_signal_poll_event(h, drain_buf.as_mut_ptr(), drain_buf.len()) } > 0 {}
 
         // Feed Attached event.
@@ -1507,36 +1682,44 @@ mod tests {
         })
         .encode_frame_into(&mut raw)
         .unwrap();
+        // SAFETY: The message storage stays live for the call.
         unsafe { qa_signal_on_ws_message(h, link_id, raw.as_ptr(), raw.len(), 10) };
 
         // Null-buffer probe with large cap must NOT pop or drop the event.
+        // SAFETY: The test lends a writable event buffer or probes with null.
         let ev_len = unsafe { qa_signal_poll_event(h, core::ptr::null_mut(), usize::MAX) };
         assert!(ev_len > 0);
         // Undersized probe must NOT pop or drop the event.
         let mut tiny_ev = [0 as c_char; 4];
         assert_eq!(
+            // SAFETY: The test lends a writable event buffer or probes with null.
             unsafe { qa_signal_poll_event(h, tiny_ev.as_mut_ptr(), tiny_ev.len()) },
             ev_len
         );
         // Properly sized buffer receives the exact event (state_changed connecting -> attached).
         let mut ev_buf = vec![0 as c_char; ev_len + 1];
         assert_eq!(
+            // SAFETY: The test lends a writable event buffer or probes with null.
             unsafe { qa_signal_poll_event(h, ev_buf.as_mut_ptr(), ev_buf.len()) },
             ev_len
         );
+        // SAFETY: A successful poll wrote a terminator within this buffer.
         let ev_str = unsafe { CStr::from_ptr(ev_buf.as_ptr()) }.to_str().unwrap();
         assert!(
             ev_str.contains("\"type\":\"state_changed\"") && ev_str.contains("\"to\":\"attached\""),
             "{ev_str}"
         );
         // Next event is the attached event.
+        // SAFETY: The test lends a writable event buffer or probes with null.
         let att_len = unsafe { qa_signal_poll_event(h, core::ptr::null_mut(), usize::MAX) };
         assert!(att_len > 0);
         let mut att_buf = vec![0 as c_char; att_len + 1];
         assert_eq!(
+            // SAFETY: The test lends a writable event buffer or probes with null.
             unsafe { qa_signal_poll_event(h, att_buf.as_mut_ptr(), att_buf.len()) },
             att_len
         );
+        // SAFETY: A successful poll wrote a terminator within this buffer.
         let att_str = unsafe { CStr::from_ptr(att_buf.as_ptr()) }
             .to_str()
             .unwrap();
@@ -1547,17 +1730,20 @@ mod tests {
         frame[0] = 0; // FLOW_RTP
         frame[1] = 0x80;
         frame[2] = 111;
+        // SAFETY: The message storage stays live for the call.
         unsafe { qa_signal_on_ws_message(h, link_id, frame.as_ptr(), frame.len(), 15) };
 
         // Null-buffer and undersized probes must return required length AND preserve the frame.
         let mut out_link = 99u32;
         assert_eq!(
+            // SAFETY: The test supplies writable outputs or a null probe.
             unsafe { qa_signal_poll_tunneled_media(h, &mut out_link, core::ptr::null_mut(), 1500) },
             frame.len()
         );
         assert_eq!(out_link, 99);
         let mut tiny = [0u8; 4];
         assert_eq!(
+            // SAFETY: The test supplies writable outputs or a null probe.
             unsafe {
                 qa_signal_poll_tunneled_media(h, &mut out_link, tiny.as_mut_ptr(), tiny.len())
             },
@@ -1566,6 +1752,7 @@ mod tests {
         assert_eq!(out_link, 99);
         let mut full = [0u8; 64];
         assert_eq!(
+            // SAFETY: The test supplies writable outputs or a null probe.
             unsafe {
                 qa_signal_poll_tunneled_media(h, &mut out_link, full.as_mut_ptr(), full.len())
             },
@@ -1575,6 +1762,7 @@ mod tests {
         assert_eq!(&full[..frame.len()], &frame);
 
         // active_media_link_id matches attached link_id without allocating.
+        // SAFETY: The test owns the live handle for this call.
         assert_eq!(unsafe { qa_signal_active_link_id(h) }, link_id);
 
         // send_stats works for a valid track count.
@@ -1592,19 +1780,121 @@ mod tests {
             max_glitch_ms: 0,
             uplink_drops: 0,
         };
+        // SAFETY: The test lends live track and health records.
         assert!(unsafe { qa_signal_send_stats(h, 1, false, &track, 1, &health) });
 
         // cmd_queue stays bounded at MAX_PENDING_EVENTS.
         for _ in 0..(MAX_PENDING_EVENTS + 50) {
+            // SAFETY: The test owns the handle exclusively between calls.
             unsafe { &mut *h }.push_cmd(FfiCmd::CustomEvent(Vec::new()));
         }
+        // SAFETY: The test still owns the live handle.
         assert_eq!(unsafe { &*h }.cmd_queue.len(), MAX_PENDING_EVENTS);
 
         // Misaligned config pointer is rejected safely.
-        let raw = [0u8; core::mem::size_of::<QASignalConfig>() + 8];
-        let misaligned = unsafe { raw.as_ptr().add(1) } as *const QASignalConfig;
+        let misaligned = core::ptr::from_ref(&cfg)
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<QASignalConfig>();
+        // SAFETY: Alignment is rejected before the config prefix is read.
         assert!(unsafe { qa_signal_new(misaligned) }.is_null());
 
+        // Undersized struct_size is rejected before forming a reference.
+        let mut small = [0u32; 2];
+        small[0] = 4;
+        // SAFETY: The config storage and any codec array live through this call.
+        assert!(unsafe { qa_signal_new(small.as_ptr().cast::<QASignalConfig>()) }.is_null());
+
+        // Overlapping dg and out in qa_signal_classify_datagram is rejected safely.
+        let mut dg_out = [0u8; core::mem::size_of::<QASignalDatagramResult>() + 16];
+        let out_ptr = dg_out.as_mut_ptr().cast::<QASignalDatagramResult>();
+        let dg_ptr = dg_out.as_ptr();
+        assert_eq!(
+            // SAFETY: The datagram and result storage remain live throughout classification.
+            unsafe { qa_signal_classify_datagram(h, link_id, dg_ptr, 16, out_ptr) },
+            QA_SIGNAL_DG_NONE
+        );
+
+        // SAFETY: The test releases its handle once after the last use.
         unsafe { qa_signal_free(h) };
+    }
+
+    #[test]
+    fn null_handle_returns_minus_one_before_count_bounds() {
+        // SAFETY: Both calls pass a null handle and must return -1 before reading arrays.
+        assert_eq!(
+            unsafe { qa_signal_publish(core::ptr::null_mut(), core::ptr::null(), 17, 0) },
+            -1
+        );
+        // SAFETY: Both calls pass a null handle and must return -1 before reading arrays.
+        assert_eq!(
+            unsafe { qa_signal_subscribe(core::ptr::null_mut(), core::ptr::null(), 257, 0) },
+            -1
+        );
+    }
+
+    #[test]
+    fn push_event_evicts_state_delta_and_snapshot_before_attached() {
+        let mut sig = QASignal {
+            cfg_template: EngineConfig::default(),
+            eng: None,
+            last_tracks: Vec::new(),
+            pending_subs: None,
+            pending_path: None,
+            cmd_queue: VecDeque::new(),
+            event_queue: VecDeque::new(),
+            last_cmd_buf: Vec::new(),
+        };
+        sig.push_event("{\"type\":\"attached\",\"session_id\":\"s1\"}".into());
+        sig.push_event("{\"type\":\"state_snapshot\",\"epoch\":1}".into());
+        for i in 0..(MAX_PENDING_EVENTS - 2) {
+            sig.push_event(alloc::format!(
+                "{{\"type\":\"state_delta\",\"version\":{i}}}"
+            ));
+        }
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+
+        // Overflow must evict state_delta first, leaving attached and state_snapshot intact.
+        sig.push_event("{\"type\":\"state_changed\",\"to\":\"attached\"}".into());
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"attached\"")));
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+
+        // Drain all state_delta entries by pushing non-evictable events, then confirm
+        // state_snapshot is evicted before attached.
+        for _ in 0..(MAX_PENDING_EVENTS - 3) {
+            sig.push_event("{\"type\":\"closed\",\"code\":0}".into());
+        }
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"attached\"")));
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+        assert!(!sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_delta\"")));
+
+        // One more overflow with no state_delta left must evict state_snapshot, not attached.
+        sig.push_event("{\"type\":\"closed\",\"code\":1}".into());
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"attached\"")));
+        assert!(!sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
     }
 }

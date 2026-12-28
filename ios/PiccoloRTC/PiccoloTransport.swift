@@ -35,8 +35,8 @@ final class PiccoloTransportManager: @unchecked Sendable {
     var onWSMessage: ((UInt32, Data) -> Void)?
     var onDatagram: ((UInt32, Data) -> Void)?
     var onDatagramError: ((UInt32, PiccoloError) -> Void)?
-    /// Default path: whether it is usable, and the interfaces it uses.
-    var onPath: ((Bool, String) -> Void)?
+    /// Default path: availability, interface names and known IP addresses.
+    var onPath: ((Bool, String, String?) -> Void)?
     /// Whether the OS can currently move data on a link.
     var onViability: ((UInt32, Bool) -> Void)?
     var onBetterPath: (() -> Void)?
@@ -118,16 +118,40 @@ final class PiccoloTransportManager: @unchecked Sendable {
     func startPathMonitor() {
         guard monitor == nil else { return }
         let m = NWPathMonitor()
-        m.pathUpdateHandler = { [weak self] path in
+        monitor = m
+        m.pathUpdateHandler = { [weak self, weak m] path in
+            guard let self, let m, self.monitor === m else { return }
+            guard path.status == .satisfied else {
+                self.onPath?(false, "", nil)
+                return
+            }
             let interfaces = path.availableInterfaces
                 .filter { path.usesInterfaceType($0.type) }
                 .map(\.name)
                 .sorted()
-                .joined(separator: ",")
-            self?.onPath?(path.status == .satisfied, interfaces)
+            self.onPath?(true, interfaces.joined(separator: ","), Self.addresses(for: interfaces))
         }
         m.start(queue: queue)
-        monitor = m
+    }
+
+    private static func addresses(for interfaces: [String]) -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return nil }
+        defer { freeifaddrs(head) }
+        var addresses = [String]()
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let entry = cursor?.pointee {
+            cursor = entry.ifa_next
+            guard let addr = entry.ifa_addr,
+                  let ifaName = entry.ifa_name,
+                  addr.pointee.sa_family == AF_INET || addr.pointee.sa_family == AF_INET6,
+                  interfaces.contains(String(cString: ifaName)) else { continue }
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(NI_MAXHOST),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            addresses.append(String(cString: host))
+        }
+        return addresses.sorted().joined(separator: ",")
     }
 
     func stopPathMonitor() {
@@ -441,13 +465,14 @@ final class PiccoloTransportManager: @unchecked Sendable {
         completion?(error)
     }
 
-    private static func isTunneledMediaFrame(_ data: Data, transport: TransportKind) -> Bool {
-        guard !data.isEmpty else { return false }
+    private static func tunneledFlowByte(_ data: Data, transport: TransportKind) -> UInt8? {
+        guard !data.isEmpty else { return nil }
         switch transport {
         case .quic:
-            return false
+            return nil
         case .ws:
-            return data[data.startIndex] < 0x08
+            let b = data[data.startIndex]
+            return b < 0x08 ? b : nil
         case .tcp:
             var i = data.startIndex
             var len: UInt64 = 0
@@ -455,18 +480,24 @@ final class PiccoloTransportManager: @unchecked Sendable {
             var consumed = 0
             while i < data.endIndex && consumed < 10 {
                 let b = data[i]
-                if consumed == 9 && b > 1 { return false }
+                if consumed == 9 && b > 1 { return nil }
                 len |= UInt64(b & 0x7f) << shift
                 i = data.index(after: i)
                 consumed += 1
                 if b < 0x80 {
-                    guard len > 0, i < data.endIndex else { return false }
-                    return data[i] < 0x08
+                    if consumed > 1 && b == 0 { return nil }
+                    guard len > 0, i < data.endIndex else { return nil }
+                    let flow = data[i]
+                    return flow < 0x08 ? flow : nil
                 }
                 shift += 7
             }
-            return false
+            return nil
         }
+    }
+
+    private static func isTunneledMediaFrame(_ data: Data, transport: TransportKind) -> Bool {
+        tunneledFlowByte(data, transport: transport) != nil
     }
 
     private static func encodeVarintPrefixed(_ data: Data) -> Data {
@@ -879,9 +910,15 @@ final class PiccoloTransportManager: @unchecked Sendable {
         link.closed = true
         link.datagramWaitingTimer?.cancel()
         link.datagramWaitingTimer = nil
-        let pendingSignals = link.signalHead < link.signalQueue.count
-            ? Array(link.signalQueue[link.signalHead...])
-            : []
+        var pendingSignals: [Data] = []
+        if link.mediaHead < link.mediaQueue.count {
+            for frame in link.mediaQueue[link.mediaHead...] where Self.tunneledFlowByte(frame, transport: link.transport) == 0x02 {
+                pendingSignals.append(frame)
+            }
+        }
+        if link.signalHead < link.signalQueue.count {
+            pendingSignals.append(contentsOf: link.signalQueue[link.signalHead...])
+        }
         link.signalQueue.removeAll()
         link.signalHead = 0
         link.mediaQueue.removeAll()

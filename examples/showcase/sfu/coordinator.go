@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 )
@@ -52,6 +53,9 @@ func (c *LoadBalancedCoordinator) pruneLocked(now time.Time) {
 }
 
 func (c *LoadBalancedCoordinator) PlanMigration(_ context.Context, h *Hub, sessionIDs []string, excludeNodeID, forcedTargetID string) (MigrationPlan, error) {
+	if len(sessionIDs) > maxParticipants {
+		return MigrationPlan{}, errors.New("too many sessions")
+	}
 	if len(sessionIDs) == 0 {
 		return MigrationPlan{}, errors.New("no sessions to migrate")
 	}
@@ -82,7 +86,6 @@ func (c *LoadBalancedCoordinator) PlanMigration(_ context.Context, h *Hub, sessi
 	}
 
 	assignments := make(map[string]string, len(sessionIDs))
-	leaseCopy := make(map[string]string, len(sessionIDs))
 	for _, sid := range sessionIDs {
 		best := candidates[0]
 		for _, id := range candidates[1:] {
@@ -90,15 +93,19 @@ func (c *LoadBalancedCoordinator) PlanMigration(_ context.Context, h *Hub, sessi
 				best = id
 			}
 		}
-		assignments[sid], leaseCopy[sid] = best, best
+		assignments[sid] = best
 		counts[best]++
 	}
 	c.mu.Lock()
 	now := time.Now()
 	c.pruneLocked(now)
+	if len(c.leases) >= 4*maxParticipants {
+		c.mu.Unlock()
+		return MigrationPlan{}, errors.New("too many pending migrations")
+	}
 	c.nextSeq++
 	leaseID := fmt.Sprintf("lease-%d", c.nextSeq)
-	c.leases[leaseID] = &migrationLease{assignments: leaseCopy, expiresAt: now.Add(defaultLeaseTTL)}
+	c.leases[leaseID] = &migrationLease{assignments: maps.Clone(assignments), expiresAt: now.Add(defaultLeaseTTL)}
 	c.mu.Unlock()
 	return MigrationPlan{LeaseID: leaseID, Assignments: assignments}, nil
 }

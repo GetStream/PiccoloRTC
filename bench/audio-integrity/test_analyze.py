@@ -77,6 +77,36 @@ class AnalyzeTest(unittest.TestCase):
         clk = detect_clicks_lpc(deg, ref_aligned=ref)
         self.assertGreaterEqual(clk["lpc_clicks"], 1)
 
+    def test_isolated_click_in_quiet_frame(self) -> None:
+        ref = np.zeros(SR // 10)
+        ref[1200] = 0.005
+        deg = ref.copy()
+        deg[2400] = 0.06
+        self.assertIn(2400, detect_clicks_lpc(deg, ref_aligned=ref)["lpc_positions"])
+
+    def test_gain_scaled_clean_transient(self) -> None:
+        ref = np.zeros(SR // 10)
+        ref[2400] = 0.03
+        clicks = detect_clicks_lpc(5 * ref, ref_aligned=ref)
+        self.assertEqual(clicks["d2_clicks"], 0)
+        self.assertEqual(clicks["lpc_clicks"], 0)
+
+    def test_bit_exact_quiet_spike_has_no_false_positive(self) -> None:
+        # Single 0.003 sample has frame RMS ~9.7e-5 (< 1e-4) but peak >= 0.002.
+        sig = np.zeros(SR // 10, dtype=np.float64)
+        sig[2400] = 0.003
+        clicks = detect_clicks_lpc(sig, ref_aligned=sig)
+        self.assertEqual(clicks["lpc_clicks"], 0)
+        self.assertEqual(clicks["d2_clicks"], 0)
+
+    def test_extreme_gain_clipping_click_is_not_masked(self) -> None:
+        ref = np.zeros(SR // 10, dtype=np.float64)
+        ref[2400] = 0.01
+        deg = 30.0 * ref
+        clicks = detect_clicks_lpc(deg, ref_aligned=ref)
+        self.assertGreaterEqual(clicks["lpc_clicks"], 1)
+        self.assertGreaterEqual(clicks["d2_clicks"], 1)
+
     def test_envelope_xcorr_tracks_signed_lag(self) -> None:
         t = np.arange(5 * SR, dtype=np.float64) / SR
         env = (np.sin(2.0 * np.pi * 2.5 * t) > -0.1).astype(np.float64)

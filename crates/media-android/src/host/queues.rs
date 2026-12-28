@@ -1,6 +1,24 @@
 //! Poll-only event queue, token broker, signal listener, and bounded inbound RTP/RTCP queues.
 use super::*;
 
+/// A ring endpoint has one owner at a time. Reject overlapping JNI calls without waiting.
+pub(super) struct Endpoint<T>(Mutex<T>);
+
+impl<T> Endpoint<T> {
+    pub(super) fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    pub(super) fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut guard = match self.0.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        Some(f(&mut guard))
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Poll-only event queue (bounded reliable FIFO)
 // -----------------------------------------------------------------------------
@@ -9,13 +27,16 @@ use super::*;
 pub(super) enum EventPriority {
     /// May be dropped on overflow (sets `resync_required`).
     Delta,
-    /// Always preserved across queue pressure (lifecycle, errors, token requests, attached).
+    /// Evicted after `Delta` and before `Critical` (`state_changed`, `error`).
+    Replaceable,
+    /// Always preserved across queue pressure (attached, snapshot, grants, remote mute, token, closed).
     Critical,
 }
 
 pub(super) struct EventQueueInner {
     pub(super) reliable: VecDeque<(EventPriority, String)>,
     pub(super) resync_notice_needed: bool,
+    pub(super) critical_dropped: u64,
     pub(super) closed: bool,
 }
 
@@ -24,12 +45,20 @@ pub(super) struct EventQueue {
     pub(super) cv: Condvar,
 }
 
+fn is_closed_event(ev: &str) -> bool {
+    serde_json::from_str::<Value>(ev)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "closed"))
+        .unwrap_or(false)
+}
+
 impl EventQueue {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(EventQueueInner {
                 reliable: VecDeque::new(),
                 resync_notice_needed: false,
+                critical_dropped: 0,
                 closed: false,
             }),
             cv: Condvar::new(),
@@ -43,13 +72,28 @@ impl EventQueue {
                 return;
             }
             if g.reliable.len() >= MAX_RELIABLE_EVENTS {
-                // Evict the oldest droppable delta to make room for a critical event.
+                // Evict oldest droppable delta first, then replaceable state/error entries,
+                // before ever evicting a lifecycle-critical event.
                 if let Some(pos) = g
                     .reliable
                     .iter()
                     .position(|(p, _)| *p == EventPriority::Delta)
                 {
                     g.reliable.remove(pos);
+                    g.resync_notice_needed = true;
+                } else if let Some(pos) = g
+                    .reliable
+                    .iter()
+                    .position(|(p, _)| *p == EventPriority::Replaceable)
+                {
+                    g.reliable.remove(pos);
+                    g.resync_notice_needed = true;
+                } else if priority == EventPriority::Replaceable {
+                    g.resync_notice_needed = true;
+                    return;
+                } else {
+                    g.reliable.pop_front();
+                    g.critical_dropped = g.critical_dropped.saturating_add(1);
                     g.resync_notice_needed = true;
                 }
             }
@@ -70,15 +114,27 @@ impl EventQueue {
         let mut g = self.inner.lock().ok()?;
         loop {
             if let Some((_, ev)) = g.reliable.pop_front() {
+                if g.resync_notice_needed && is_closed_event(&ev) {
+                    g.resync_notice_needed = false;
+                    g.critical_dropped = 0;
+                }
                 return Some(ev);
             }
             if g.resync_notice_needed && !g.closed {
                 g.resync_notice_needed = false;
+                let critical_dropped = std::mem::take(&mut g.critical_dropped);
+                let message = if critical_dropped > 0 {
+                    format!(
+                        "event queue overflowed ({critical_dropped} critical event(s) dropped); fetch snapshot to resync state"
+                    )
+                } else {
+                    "event queue overflowed; fetch snapshot to resync state".into()
+                };
                 return Some(
                     json!({
                         "type": "error",
                         "code": "event_overflow",
-                        "message": "event queue overflowed; fetch snapshot to resync state",
+                        "message": message,
                     })
                     .to_string(),
                 );
@@ -193,6 +249,11 @@ impl TokenProvider for TokenProviderBroker {
                 if g.closed {
                     return Err(SignalError::ClientClosed);
                 }
+                if g.waiters.len() >= MAX_RELIABLE_EVENTS {
+                    return Err(SignalError::Unavailable(
+                        "too many pending token requests".into(),
+                    ));
+                }
                 let req_id = g.next_req_id;
                 g.next_req_id = g.next_req_id.saturating_add(1).max(1);
                 let (tx, rx) = oneshot::channel();
@@ -225,7 +286,7 @@ impl TokenProvider for TokenProviderBroker {
 
 pub(super) struct HostListener {
     pub(super) events: Arc<EventQueue>,
-    pub(super) ctl: mpsc::UnboundedSender<Ctl>,
+    pub(super) shutdown: Arc<Notify>,
     pub(super) media_blocked: Arc<AtomicBool>,
     pub(super) transport_is_quic: Arc<AtomicBool>,
     pub(super) inbound_dirty: Arc<AtomicBool>,
@@ -234,7 +295,7 @@ pub(super) struct HostListener {
     pub(super) last_epoch: AtomicU32,
     pub(super) last_generation: AtomicU32,
     pub(super) last_session: Mutex<String>,
-    pub(super) closed_once: AtomicBool,
+    pub(super) closed_once: Arc<AtomicBool>,
 }
 
 impl Listener for HostListener {
@@ -289,10 +350,10 @@ impl Listener for HostListener {
                 })
                 .to_string(),
             );
-            let _ = self.ctl.send(Ctl::TerminalE2ee);
+            self.shutdown.notify_one();
         } else if !info.media_capable {
             self.events.push_reliable(
-                EventPriority::Critical,
+                EventPriority::Replaceable,
                 json!({
                     "type": "error",
                     "code": "media_unavailable",
@@ -361,7 +422,7 @@ impl Listener for HostListener {
             "to": to.as_str(),
         });
         self.events
-            .push_reliable(EventPriority::Critical, ev.to_string());
+            .push_reliable(EventPriority::Replaceable, ev.to_string());
     }
 
     fn on_closed(&self, code: CloseCode) {
@@ -375,7 +436,7 @@ impl Listener for HostListener {
             self.events
                 .push_reliable(EventPriority::Critical, ev.to_string());
         }
-        let _ = self.ctl.send(Ctl::RemoteClosed);
+        self.shutdown.notify_one();
     }
 
     fn wants_state_snapshots(&self) -> bool {

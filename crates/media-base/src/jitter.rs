@@ -2,12 +2,12 @@
 //!
 //! Packets are keyed by unwrapped RTP timestamp. Each 20 ms tick, [`JitterBuffer::pop`]
 //! returns what to render:
-//! * `Frame` — the packet for this slot;
-//! * `Lost` — a gap caused by loss, with the next buffered packet (if any) so the caller
+//! * `Frame`: the packet for this slot;
+//! * `Lost`: a gap caused by loss, with the next buffered packet (if any) so the caller
 //!   can try DRED recovery before falling back to PLC;
-//! * `Silence` — intentional silence (DTX/mute: timestamp gap with contiguous sequence
+//! * `Silence`: intentional silence (DTX/mute: timestamp gap with contiguous sequence
 //!   numbers, or the stream paused after a DTX packet); no unbounded PLC;
-//! * `NotStarted` — nothing buffered yet.
+//! * `NotStarted`: nothing buffered yet.
 //!
 //! Delay adapts within [min, max]: the target tracks the observed jitter via a
 //! NetEq-style relative arrival delay histogram (97th percentile, exponential forgetting)
@@ -187,7 +187,8 @@ pub struct JitterBuffer {
 }
 
 impl JitterBuffer {
-    pub fn new(cfg: JitterConfig) -> Self {
+    pub fn new(mut cfg: JitterConfig) -> Self {
+        cfg.max_delay_ms = cfg.max_delay_ms.max(cfg.min_delay_ms);
         let target_ms = cfg.start_delay_ms;
         let max_packets = cfg.max_packets;
         JitterBuffer {
@@ -272,7 +273,7 @@ impl JitterBuffer {
             } else {
                 JitterConfig::default().max_delay_ms
             };
-            self.unhold();
+            self.held = 0;
         }
     }
 
@@ -286,21 +287,6 @@ impl JitterBuffer {
 
     pub fn target_ms(&self) -> u32 {
         self.target_ms
-    }
-
-    /// Frames held so far (always 0 without `tsm`, so the checks fold away).
-    fn held(&self) -> u32 {
-        if cfg!(feature = "tsm") {
-            self.held
-        } else {
-            0
-        }
-    }
-
-    fn unhold(&mut self) {
-        if cfg!(feature = "tsm") {
-            self.held = 0;
-        }
     }
 
     fn catchup(&self) -> bool {
@@ -430,8 +416,9 @@ impl JitterBuffer {
             self.recycle(p.payload);
             return false;
         }
+        let ts = p.timestamp;
         self.enqueue(p);
-        true
+        self.has(ts)
     }
 
     /// Whether a packet with media timestamp `ts` is buffered.
@@ -451,10 +438,10 @@ impl JitterBuffer {
     /// hold, and the frames it covered are then skipped).
     pub fn wants(&self, ts: u64) -> bool {
         self.accepts(ts)
-            && !(self.held() > 0
+            && !(self.held > 0
                 && self
                     .next_ts
-                    .is_some_and(|n| ts < n + self.held() as u64 * FRAME_TS))
+                    .is_some_and(|n| ts < n + self.held as u64 * FRAME_TS))
     }
 
     fn insert(&mut self, p: Packet, arrival_ms: u64) {
@@ -548,36 +535,22 @@ impl JitterBuffer {
                     let i = self.buf.index(anchor).unwrap_or_else(|i| i);
                     self.discard(i);
                     self.stats.resyncs += 1;
-                    self.plc_run = 0;
                     self.filtered_cushion_q3 = 0;
                     self.filtered_cushion_init = false;
-                    self.unhold();
-                    self.next_ts = Some(anchor);
+
                     return (self.take(anchor), TimeScale::Normal);
                 }
             }
         }
         let Some(next_ts) = self.next_ts else {
             // Start (or restart after silence) once the target delay has been buffered.
-            let Some(started) = self.started_at_ms else {
-                return (
-                    if self.last_seq.is_some() {
-                        Playout::Silence
-                    } else {
-                        Playout::NotStarted
-                    },
-                    TimeScale::Normal,
-                );
+            let waiting = if self.last_seq.is_some() {
+                Playout::Silence
+            } else {
+                Playout::NotStarted
             };
-            let Some(first) = self.buf.first_ts() else {
-                return (
-                    if self.last_seq.is_some() {
-                        Playout::Silence
-                    } else {
-                        Playout::NotStarted
-                    },
-                    TimeScale::Normal,
-                );
+            let Some((started, first)) = self.started_at_ms.zip(self.buf.first_ts()) else {
+                return (waiting, TimeScale::Normal);
             };
             let prime_ms = if self.starved && tsm_fifo_ms.is_some() {
                 // Post-outage recovery: 1-frame cushion prevents immediate re-starvation
@@ -595,14 +568,7 @@ impl JitterBuffer {
                     .clamp(20, self.cfg.max_delay_ms.max(self.floor_ms))
             };
             if now_ms.saturating_sub(started) < prime_ms as u64 && self.level_ms() < prime_ms + 20 {
-                return (
-                    if self.last_seq.is_some() {
-                        Playout::Silence
-                    } else {
-                        Playout::NotStarted
-                    },
-                    TimeScale::Normal,
-                );
+                return (waiting, TimeScale::Normal);
             }
             self.next_ts = Some(first);
             self.in_silence = false;
@@ -676,18 +642,17 @@ impl JitterBuffer {
             }
         }
         #[cfg_attr(not(feature = "tsm"), allow(unused_mut))]
-        let mut next_ts = self.next_ts.unwrap();
+        let mut next_ts = next_ts;
         // Nothing for this slot.
         if let Some(p) = self.buf.at_or_after(next_ts) {
-            #[cfg(feature = "tsm")]
             let ts = p.timestamp;
             let contiguous = self.last_seq.is_some_and(|s| p.ext_seq == s + 1);
             #[cfg(feature = "tsm")]
-            if self.held() > 0 && !contiguous && !self.in_silence {
+            if self.held > 0 && !contiguous && !self.in_silence {
                 // Resuming after a hold with packets missing: the hold already filled
                 // the time of up to `held` of them, so skip those (merge) rather than
                 // conceal them again and keep the extra delay.
-                let skip = ((ts - next_ts) / FRAME_TS).min(self.held() as u64);
+                let skip = ((ts - next_ts) / FRAME_TS).min(self.held as u64);
                 self.held = 0;
                 self.stats.merged += skip;
                 next_ts += skip * FRAME_TS;
@@ -704,15 +669,13 @@ impl JitterBuffer {
                 self.filtered_cushion_q3 = 0;
                 self.filtered_cushion_init = false;
                 self.started_at_ms = Some(now_ms);
-                self.unhold();
+                self.held = 0;
                 return (Playout::Silence, TimeScale::Normal);
             }
-            if self.in_silence {
-                // A non-contiguous jump while in silence means a real packet was lost at
-                // talkspurt onset: leave silence and emit Lost so FEC/PLC recovers onset.
-                self.in_silence = false;
-            }
-            self.next_ts = Some(next_ts + FRAME_TS);
+            // A missing onset ends silence. A partial frame gap must not
+            // advance past the first packet on the new timestamp grid.
+            self.in_silence = false;
+            self.next_ts = Some((next_ts + FRAME_TS).min(ts));
             self.plc_run += 1;
             return (
                 Playout::Lost {
@@ -744,7 +707,7 @@ impl JitterBuffer {
                 TimeScale::Normal,
             );
         }
-        if self.plc_run >= self.cfg.max_plc_frames || self.held() > 0 {
+        if self.plc_run >= self.cfg.max_plc_frames || self.held > 0 {
             // Stream stopped (outage or DTX without a DTX packet): stop concealing.
             self.in_silence = true;
             self.starved = true;
@@ -752,7 +715,7 @@ impl JitterBuffer {
             self.filtered_cushion_q3 = 0;
             self.filtered_cushion_init = false;
             self.started_at_ms = None;
-            self.unhold();
+            self.held = 0;
             return (Playout::Silence, TimeScale::Normal);
         }
         if self.grow {
@@ -777,16 +740,26 @@ impl JitterBuffer {
 
     fn take<'a>(&mut self, ts: u64) -> Playout<'a> {
         let p = self.buf.remove(&ts).unwrap();
-        self.next_ts = Some(ts + FRAME_TS);
+        let next_ts = ts + FRAME_TS;
+        let stale = self.buf.index(next_ts).unwrap_or_else(|i| i);
+        if stale > 0 {
+            self.discard(stale);
+        }
+        self.next_ts = Some(next_ts);
         self.last_seq = Some(p.ext_seq);
         if let Some(prev) = self.last_played_ts {
             if ts > prev {
-                let shift = (ts - prev) / FRAME_TS;
-                self.played_mask = if shift >= 64 {
-                    1
+                let delta = ts - prev;
+                if delta % FRAME_TS != 0 {
+                    self.played_mask = 1;
                 } else {
-                    (self.played_mask << shift) | 1
-                };
+                    let shift = delta / FRAME_TS;
+                    self.played_mask = if shift >= 64 {
+                        1
+                    } else {
+                        (self.played_mask << shift) | 1
+                    };
+                }
             }
         } else {
             self.played_mask = 1;
@@ -794,13 +767,8 @@ impl JitterBuffer {
         self.last_played_ts = Some(ts);
         self.plc_run = 0;
         self.starved = false;
-        self.unhold();
-        if p.dtx {
-            // The sender entered DTX: subsequent empty slots are silence, not loss.
-            self.in_silence = true;
-        } else {
-            self.in_silence = false;
-        }
+        self.held = 0;
+        self.in_silence = p.dtx;
         Playout::Frame(p)
     }
 }
@@ -840,6 +808,18 @@ mod tests {
             });
         }
         out
+    }
+
+    #[test]
+    fn regression_fractional_gap_keeps_next_frame() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.push(pkt(1, 0), 0);
+        let mut next = pkt(3, 2);
+        next.timestamp -= FRAME_TS / 2;
+        jb.push(next, 30);
+        assert!(matches!(jb.pop(100), Playout::Frame(_)));
+        assert!(matches!(jb.pop(120), Playout::Lost { .. }));
+        assert!(matches!(jb.pop(140), Playout::Frame(p) if p.ext_seq == 3));
     }
 
     #[test]
@@ -1412,7 +1392,7 @@ mod tests {
             now += 60;
         }
         // Spike was at arrival ~280 ms; after 45 bursts (now = 2700 ms > 2000 ms), only the 40 ms
-        // bundle spread (+20 ms margin = 60 ms) remains — decayed completely instead of 6 s hold.
+        // bundle spread (+20 ms margin = 60 ms) remains, decayed completely instead of 6 s hold.
         jb.pop(now);
         assert!(
             jb.target_ms() <= 60,
@@ -1940,5 +1920,21 @@ mod tests {
         let first_l = s.find('L').expect("expected loss run");
         assert_eq!(&s[first_l..first_l + 7], "LLLLLLL", "{s}");
         assert!(!jb.starved);
+    }
+
+    #[test]
+    fn played_mask_resets_on_unaligned_timestamp_jump() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.push(pkt(1, 0), 0);
+        jb.push(pkt(2, 1), 20);
+        let mut unaligned = pkt(3, 2);
+        unaligned.timestamp += FRAME_TS / 2;
+        jb.push(unaligned, 40);
+        assert!(matches!(jb.take(1_000_000), Playout::Frame(_)));
+        assert!(matches!(jb.take(1_000_000 + FRAME_TS), Playout::Frame(_)));
+        assert_eq!(jb.played_mask, 0b11);
+        let unaligned_ts = 1_000_000 + 2 * FRAME_TS + FRAME_TS / 2;
+        assert!(matches!(jb.take(unaligned_ts), Playout::Frame(_)));
+        assert_eq!(jb.played_mask, 1);
     }
 }

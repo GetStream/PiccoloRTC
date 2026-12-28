@@ -22,13 +22,8 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
 export function encodeUvarint(value: number | bigint): Uint8Array {
-  let v = typeof value === "bigint" ? BigInt.asUintN(64, value) : BigInt(value >>> 0);
   const out: number[] = [];
-  while (v >= 0x80n) {
-    out.push(Number((v & 0x7fn) | 0x80n));
-    v >>= 7n;
-  }
-  out.push(Number(v));
+  writeUvarintInto(value, out);
   return Uint8Array.from(out);
 }
 
@@ -48,6 +43,7 @@ export type UvarintRead =
 
 /** Decode unsigned LEB128 varint matching Go `binary.ReadUvarint` and Rust `decode_uvarint`. */
 export function decodeUvarint(buf: Uint8Array, offset = 0): UvarintRead {
+  if (!Number.isInteger(offset) || offset < 0) return { kind: "incomplete" };
   let x = 0n;
   let s = 0n;
   for (let i = 0; offset + i < buf.length; i++) {
@@ -55,6 +51,7 @@ export function decodeUvarint(buf: Uint8Array, offset = 0): UvarintRead {
     if (i === MAX_UVARINT_LEN) return { kind: "overflow" };
     if (i === MAX_UVARINT_LEN - 1 && b > 1) return { kind: "overflow" };
     if (b < 0x80) {
+      if (i > 0 && b === 0) return { kind: "overflow" };
       return { kind: "complete", value: x | (BigInt(b) << s), consumed: i + 1 };
     }
     x |= BigInt(b & 0x7f) << s;

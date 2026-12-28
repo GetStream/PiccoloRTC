@@ -18,7 +18,7 @@ int32_t qa_opus_encoder_set_bitrate(QAOpusEncoder *enc, int32_t bitrate_bps);
 int32_t qa_opus_encoder_set_dtx(QAOpusEncoder *enc, int32_t enabled);
 int32_t qa_opus_encoder_set_packet_loss_perc(QAOpusEncoder *enc, int32_t pct);
 
-/* Encode one float32 frame; returns encoded byte count (> 0) or negative error code. */
+/* Encode exactly 20 ms per channel into a separate buffer. Returns byte count or negative error. */
 int32_t qa_opus_encode_float(
     QAOpusEncoder *enc,
     const float *pcm,
@@ -31,7 +31,7 @@ QAOpusDecoder *qa_opus_decoder_create(int32_t sample_rate, int32_t channels);
 void qa_opus_decoder_destroy(QAOpusDecoder *dec);
 
 /*
- * Decode one Opus packet into float32 PCM.
+ * Decode into a separate PCM buffer. frame_size is samples per channel, up to 120 ms.
  * When `packet == NULL && packet_len == 0`, runs native Opus PLC.
  * When `decode_fec != 0`, reconstructs the lost previous frame from `packet`'s LBRR data.
  * Returns decoded samples per channel (> 0) or negative error code.

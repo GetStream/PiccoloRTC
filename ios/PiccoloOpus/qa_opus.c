@@ -6,16 +6,31 @@
 
 struct QAOpusEncoder {
     OpusEncoder *inner;
+    int32_t frame_samples;
+    int32_t channels;
 };
 
 struct QAOpusDecoder {
     OpusDecoder *inner;
+    int32_t max_samples;
+    int32_t channels;
 };
 
+static int valid_format(int32_t rate, int32_t channels) {
+    return (channels == 1 || channels == 2) &&
+           (rate == 8000 || rate == 12000 || rate == 16000 || rate == 24000 || rate == 48000);
+}
+
+static int valid_buffers(const float *pcm, size_t samples, const uint8_t *packet, size_t bytes) {
+    const uintptr_t a = (uintptr_t)pcm;
+    const uintptr_t b = (uintptr_t)packet;
+    const size_t pcm_bytes = samples * sizeof(float);
+    return pcm != NULL && a % _Alignof(float) == 0 && a <= UINTPTR_MAX - pcm_bytes &&
+           b <= UINTPTR_MAX - bytes && (a + pcm_bytes <= b || b + bytes <= a);
+}
+
 QAOpusEncoder *qa_opus_encoder_create(int32_t sample_rate, int32_t channels, int32_t bitrate_bps) {
-    if ((sample_rate != 8000 && sample_rate != 12000 && sample_rate != 16000 &&
-         sample_rate != 24000 && sample_rate != 48000) ||
-        (channels != 1 && channels != 2) ||
+    if (!valid_format(sample_rate, channels) ||
         bitrate_bps < 500 || bitrate_bps > 512000) {
         return NULL;
     }
@@ -23,10 +38,16 @@ QAOpusEncoder *qa_opus_encoder_create(int32_t sample_rate, int32_t channels, int
     int err = OPUS_OK;
     OpusEncoder *inner = opus_encoder_create(sample_rate, channels, OPUS_APPLICATION_VOIP, &err);
     if (inner == NULL || err != OPUS_OK) {
+        if (inner != NULL) {
+            opus_encoder_destroy(inner);
+        }
         return NULL;
     }
 
     if (opus_encoder_ctl(inner, OPUS_SET_BITRATE(bitrate_bps)) != OPUS_OK ||
+        opus_encoder_ctl(inner, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)) != OPUS_OK ||
+        opus_encoder_ctl(inner, OPUS_SET_EXPERT_FRAME_DURATION(OPUS_FRAMESIZE_20_MS)) != OPUS_OK ||
+        opus_encoder_ctl(inner, OPUS_SET_COMPLEXITY(9)) != OPUS_OK ||
         opus_encoder_ctl(inner, OPUS_SET_INBAND_FEC(1)) != OPUS_OK ||
         opus_encoder_ctl(inner, OPUS_SET_PACKET_LOSS_PERC(0)) != OPUS_OK ||
         opus_encoder_ctl(inner, OPUS_SET_DTX(1)) != OPUS_OK) {
@@ -40,6 +61,8 @@ QAOpusEncoder *qa_opus_encoder_create(int32_t sample_rate, int32_t channels, int
         return NULL;
     }
     enc->inner = inner;
+    enc->frame_samples = sample_rate / 50;
+    enc->channels = channels;
     return enc;
 }
 
@@ -79,22 +102,24 @@ int32_t qa_opus_encode_float(
     int32_t frame_size,
     uint8_t *out,
     int32_t max_out_bytes) {
-    if (enc == NULL || pcm == NULL || out == NULL || frame_size <= 0 || max_out_bytes <= 0) {
+    if (enc == NULL || out == NULL || frame_size != enc->frame_samples || max_out_bytes <= 0 ||
+        !valid_buffers(pcm, (size_t)frame_size * enc->channels, out, (size_t)max_out_bytes)) {
         return OPUS_BAD_ARG;
     }
     return (int32_t)opus_encode_float(enc->inner, pcm, frame_size, out, max_out_bytes);
 }
 
 QAOpusDecoder *qa_opus_decoder_create(int32_t sample_rate, int32_t channels) {
-    if ((sample_rate != 8000 && sample_rate != 12000 && sample_rate != 16000 &&
-         sample_rate != 24000 && sample_rate != 48000) ||
-        (channels != 1 && channels != 2)) {
+    if (!valid_format(sample_rate, channels)) {
         return NULL;
     }
 
     int err = OPUS_OK;
     OpusDecoder *inner = opus_decoder_create(sample_rate, channels, &err);
     if (inner == NULL || err != OPUS_OK) {
+        if (inner != NULL) {
+            opus_decoder_destroy(inner);
+        }
         return NULL;
     }
 
@@ -104,6 +129,8 @@ QAOpusDecoder *qa_opus_decoder_create(int32_t sample_rate, int32_t channels) {
         return NULL;
     }
     dec->inner = inner;
+    dec->max_samples = sample_rate * 120 / 1000;
+    dec->channels = channels;
     return dec;
 }
 
@@ -122,16 +149,11 @@ int32_t qa_opus_decode_float(
     float *out_pcm,
     int32_t frame_size,
     int32_t decode_fec) {
-    if (dec == NULL || out_pcm == NULL || frame_size <= 0 || packet_len < 0) {
+    if (dec == NULL || frame_size <= 0 || frame_size > dec->max_samples || packet_len < 0 ||
+        !valid_buffers(out_pcm, (size_t)frame_size * dec->channels, packet, (size_t)packet_len)) {
         return OPUS_BAD_ARG;
     }
-    if (packet == NULL) {
-        if (packet_len != 0 || decode_fec != 0) {
-            return OPUS_BAD_ARG;
-        }
-        return (int32_t)opus_decode_float(dec->inner, NULL, 0, out_pcm, frame_size, 0);
-    }
-    if (packet_len == 0) {
+    if ((packet == NULL) != (packet_len == 0) || (packet == NULL && decode_fec)) {
         return OPUS_BAD_ARG;
     }
     if (decode_fec && opus_packet_has_lbrr(packet, packet_len) <= 0) {

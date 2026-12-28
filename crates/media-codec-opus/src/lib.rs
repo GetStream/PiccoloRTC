@@ -4,12 +4,12 @@
 //! Format contract (ARCHITECTURE.md §4): 48 kHz, mono, float32 PCM, 20 ms
 //! frames ([`FRAME_SAMPLES`] = 960 samples), `OPUS_APPLICATION_VOIP`.
 //!
-//! * [`Encoder`] — fixed-bitrate VOIP encoder with DTX and DRED controls.
-//! * [`Decoder`] — decode, packet-loss concealment, independent runtime flags
+//! * [`Encoder`]: fixed-bitrate VOIP encoder with DTX and DRED controls.
+//! * [`Decoder`]: decode, packet-loss concealment, independent runtime flags
 //!   for Deep PLC and OSCE (see [`DecoderFeatures`]).
-//! * [`DredDecoder`] — parses the DRED extension of a later packet and lets a
+//! * [`DredDecoder`]: parses the DRED extension of a later packet and lets a
 //!   [`Decoder`] reconstruct lost frames from it (jitter-buffer gap filling).
-//! * [`capabilities`] — what is compiled in and the exact DRED model identity.
+//! * [`capabilities`]: what is compiled in and the exact DRED model identity.
 //!
 //! All types are `Send` but not `Sync`. Nothing allocates on the per-frame
 //! path: callers provide the PCM and packet buffers.
@@ -88,8 +88,8 @@ fn check(ret: c_int) -> Result<c_int> {
 /// Whether an Opus packet carries in-band FEC (LBRR) for the frame before it
 /// (`opus_packet_has_lbrr`, libopus 1.5+). False for malformed packets.
 pub fn packet_has_lbrr(packet: &[u8]) -> bool {
-    // SAFETY: packet holds packet.len() bytes.
     !packet.is_empty()
+        // SAFETY: The checked length fits the borrowed packet.
         && unsafe {
             ffi::opus_packet_has_lbrr(packet.as_ptr(), packet.len().min(i32::MAX as usize) as i32)
         } > 0
@@ -100,7 +100,7 @@ pub fn packet_has_lbrr(packet: &[u8]) -> bool {
 /// frames; the receiver should treat the interval as silence (comfort noise),
 /// not as loss, and must not equate DTX with privacy mute.
 pub fn is_dtx_packet(packet: &[u8]) -> bool {
-    packet.len() <= 2
+    matches!(packet.len(), 1 | 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +128,7 @@ pub struct EncoderConfig {
     /// * ≤16 kbps: no DRED at any loss percentage.
     /// * 24 kbps: coverage is budget-limited to ~55 ms (10 % loss) /
     ///   ~135 ms (20 %) median per packet whatever the duration (≥50).
-    ///   The packet grows by ~3–5 B (61 → 64–66 B/packet, i.e. DRED is
+    ///   The packet grows by ~3 to 5 B (61 -> 64 to 66 B/packet, i.e. DRED is
     ///   partly additive to the configured bitrate); at exactly 5 % loss the
     ///   stream jumps to ~84 B/packet (~34 kbps) for only ~15 ms of DRED.
     /// * Longer coverage needs more bitrate (48 kbps/20 %: ~455 ms;
@@ -288,6 +288,10 @@ impl Encoder {
             return Err(Error::InvalidArgument(
                 "DRED duration must be 0..=104 (10 ms units)",
             ));
+        }
+        if !BUILD_NEURAL && frames_10ms == 0 {
+            self.cfg.dred_duration_frames = 0;
+            return Ok(());
         }
         self.ctl_set(ffi::OPUS_SET_DRED_DURATION_REQUEST, frames_10ms as i32)?;
         self.cfg.dred_duration_frames = frames_10ms;
@@ -486,6 +490,15 @@ pub struct Decoder {
 // SAFETY: see `Encoder`.
 unsafe impl Send for Decoder {}
 
+fn validate_frame_len(samples: usize) -> Result<()> {
+    if samples == 0 || samples % 120 != 0 || samples > 5760 {
+        return Err(Error::InvalidArgument(
+            "frame length must be a non-zero multiple of 120 samples, at most 5760",
+        ));
+    }
+    Ok(())
+}
+
 impl Decoder {
     /// Highest decoder complexity without Deep PLC (4 keeps OSCE BWE legal).
     const CLASSIC_PLC_COMPLEXITY: i32 = 4;
@@ -544,6 +557,11 @@ impl Decoder {
 
     /// Changes the local neural features at run time (e.g. CPU policy).
     pub fn set_features(&mut self, features: DecoderFeatures) -> Result<()> {
+        if !BUILD_NEURAL && features.osce_bwe {
+            return Err(Error::Opus {
+                code: ffi::OPUS_UNIMPLEMENTED,
+            });
+        }
         self.features = features;
         self.apply_features()
     }
@@ -593,11 +611,7 @@ impl Decoder {
     /// of 2.5 ms = 120 samples; normally 960). Uses Deep PLC when enabled in
     /// [`DecoderFeatures`], classic PLC otherwise.
     pub fn conceal(&mut self, out: &mut [f32]) -> Result<usize> {
-        if out.is_empty() || out.len() % 120 != 0 || out.len() > 5760 {
-            return Err(Error::InvalidArgument(
-                "conceal length must be a non-zero multiple of 120 samples, ≤ 5760",
-            ));
-        }
+        validate_frame_len(out.len())?;
         self.set_complexity(self.features.conceal_complexity())?;
         // SAFETY: NULL data requests PLC; out holds out.len() floats.
         let n = unsafe {
@@ -621,11 +635,7 @@ impl Decoder {
         if !packet_has_lbrr(next) {
             return Err(Error::InvalidArgument("packet carries no in-band FEC"));
         }
-        if out.is_empty() || out.len() % 120 != 0 || out.len() > 5760 {
-            return Err(Error::InvalidArgument(
-                "frame length must be a non-zero multiple of 120 samples, ≤ 5760",
-            ));
-        }
+        validate_frame_len(out.len())?;
         self.set_complexity(self.features.decode_complexity())?;
         // SAFETY: next holds next.len() bytes; out holds out.len() floats (mono).
         let n = unsafe {
@@ -659,11 +669,7 @@ impl Decoder {
         offset_samples: u32,
         out: &mut [f32],
     ) -> Result<usize> {
-        if out.is_empty() || out.len() % 120 != 0 || out.len() > 5760 {
-            return Err(Error::InvalidArgument(
-                "frame length must be a non-zero multiple of 120 samples, ≤ 5760",
-            ));
-        }
+        validate_frame_len(out.len())?;
         let info = dred.info.ok_or(Error::DredUnavailable)?;
         if !info.covers(offset_samples, out.len() as u32) {
             return Err(Error::DredUnavailable);
@@ -937,6 +943,11 @@ mod plain_tests {
     use super::*;
 
     #[test]
+    fn empty_packet_is_not_dtx() {
+        assert!(!is_dtx_packet(&[]));
+    }
+
+    #[test]
     fn plain_round_trip() {
         let c = capabilities();
         assert!(!c.dred && !c.deep_plc && !c.osce && !c.osce_bwe);
@@ -983,6 +994,7 @@ mod tests {
     #[test]
     fn encoder_reset_reapplies_dred() {
         let mut e = Encoder::new(EncoderConfig {
+            bitrate_bps: 24_000,
             dred_duration_frames: 50,
             expected_loss_pct: 10,
             ..Default::default()

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -1128,8 +1130,10 @@ func TestShowcaseSFUMediaREDMeteringRTXAndNACKRouting(t *testing.T) {
 	}
 
 	hub := &Hub{
+		stopCh:   make(chan struct{}),
 		sessions: make(map[string]*Session),
 	}
+	defer close(hub.stopCh)
 	pubMC, pubFrames, pubMu := newTunnel(t)
 	sub1MC, sub1Frames, sub1Mu := newTunnel(t)
 	sub2MC, sub2Frames, sub2Mu := newTunnel(t)
@@ -1217,12 +1221,9 @@ func TestShowcaseSFUMediaREDMeteringRTXAndNACKRouting(t *testing.T) {
 	}
 	pubSink.OnRTP(redPkt)
 
-	if lvl := pub.audioLevel.Load(); lvl == 0 {
-		t.Fatalf("expected non-zero audio level after RED packet, got %d", lvl)
-	}
-	if pub.lastAudioNs.Load() == 0 {
-		t.Fatal("expected lastAudioNs to be updated after RED packet")
-	}
+	waitUntil(t, time.Second, "nonzero RED audio level and timestamp", func() bool {
+		return pub.audioLevel.Load() != 0 && pub.lastAudioNs.Load() != 0
+	})
 
 	// 2. RTX forwarding without corrupting primary uplinkDedup.
 	var rtxBuf [quicmedia.MaxRTPDatagram]byte
@@ -1421,5 +1422,262 @@ func TestNewDevCAExtraHosts(t *testing.T) {
 	}
 	if !foundIP || !foundDNS {
 		t.Fatalf("expected extra SANs 10.0.0.2 and sfu.local, got ips=%v dns=%v", leaf.IPAddresses, leaf.DNSNames)
+	}
+}
+
+func TestUnknownSSRCDoesNotConsumePrimarySequence(t *testing.T) {
+	pub := &Session{conn: &activeConn{id: 1}, tracks: []*piccolopb.Track{{
+		TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Layers: []*piccolopb.Layer{{Ssrc: 7}},
+	}}}
+	sink := sessionMediaSink{hub: &Hub{}, sess: pub, connID: 1}
+	pkt := []byte{0x80, 99, 0, 1, 0, 0, 0, 1, 0, 0, 0, 8, 1}
+	sink.OnRTP(pkt)
+	if pub.txPackets.Load() != 0 {
+		t.Fatal("accepted unknown SSRC for a bound track")
+	}
+	pkt[11] = 7
+	sink.OnRTP(pkt)
+	if pub.txPackets.Load() != 1 {
+		t.Fatal("lost the matching packet")
+	}
+}
+
+func TestControlRejectsInvalidPosts(t *testing.T) {
+	h := &Hub{}
+	handler := newControlHandler(h, nil)
+	const body = `{"level":"poor"}`
+	for _, tc := range []struct {
+		origin, mediaType, data string
+		status                  int
+	}{
+		{"https://other.invalid", "application/json", body, 403},
+		{"", "text/plain", body, 415},
+		{"", "application/json", body + "{}", 400},
+		{"", "application/json", body + strings.Repeat(" ", 65536), 413},
+		{"", "application/json", "null", 400},
+	} {
+		req := httptest.NewRequest("POST", "/quality", strings.NewReader(tc.data))
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		req.Header.Set("Content-Type", tc.mediaType)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.status || h.qualityOverride != "" {
+			t.Errorf("got %d, want %d with unchanged quality", w.Code, tc.status)
+		}
+	}
+	// Same-scheme, same-host Origins (including default ports) are accepted.
+	for _, origin := range []string{"https://sfu.local", "https://sfu.local:443"} {
+		req := httptest.NewRequest("POST", "https://sfu.local/quality", strings.NewReader(`{"level":""}`))
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("origin %s: got %d, want 200", origin, w.Code)
+		}
+	}
+	reqMismatch := httptest.NewRequest("POST", "https://sfu.local/quality", strings.NewReader(`{"level":""}`))
+	reqMismatch.Header.Set("Origin", "http://sfu.local")
+	reqMismatch.Header.Set("Content-Type", "application/json")
+	wMismatch := httptest.NewRecorder()
+	handler.ServeHTTP(wMismatch, reqMismatch)
+	if wMismatch.Code != http.StatusForbidden {
+		t.Errorf("http origin on https request: got %d, want 403", wMismatch.Code)
+	}
+}
+
+func TestWebSocketRejectsCrossOriginUpgrade(t *testing.T) {
+	env := startShowcaseEnv(t)
+	client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{TLSClientConfig: env.ca.ClientTLSConfig("localhost")}}
+	req, err := http.NewRequest("GET", "https://"+env.hub.Node("sfu-a").Addr()+wsSignalPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.Header.Set("Origin", "https://other.invalid")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin upgrade returned %s", resp.Status)
+	}
+}
+
+func TestMatchTrackPrimaryBeforeRTXAndExactSR(t *testing.T) {
+	t1 := &piccolopb.Track{
+		TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+		Layers: []*piccolopb.Layer{{Ssrc: 100, RtxSsrc: 200}},
+	}
+	t2 := &piccolopb.Track{
+		TrackId: 2, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+		Layers: []*piccolopb.Layer{{Ssrc: 200, RtxSsrc: 300}},
+	}
+	tr, isRTX, isUnbound := matchTrack([]*piccolopb.Track{t1, t2}, nil, 200)
+	if tr != t2 || isRTX || isUnbound {
+		t.Fatalf("expected primary track 2, got tr=%v isRTX=%v isUnbound=%v", tr, isRTX, isUnbound)
+	}
+	if matchExactPrimaryTrack([]*piccolopb.Track{t1}, nil, 200) != nil {
+		t.Fatal("exact primary match must not match RTX SSRC")
+	}
+	if matchExactPrimaryTrack([]*piccolopb.Track{t1, t2}, nil, 200) != t2 {
+		t.Fatal("exact primary match failed for SSRC 200")
+	}
+}
+
+func TestJoinRejectsColonAndOversizedTrackLimits(t *testing.T) {
+	h, err := NewHub("default:limits", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	node := &SFUNode{id: "sfu-a", epoch: 1, hub: h, replicatedTracks: make(map[string]uint32)}
+	ac := &activeConn{id: 1, node: node, transport: "quic", writeCh: make(chan []byte, 4), doneCh: make(chan struct{})}
+
+	_, code := h.handleAttach(node, ac, &piccolopb.Attach{
+		Generation: 1,
+		Mode:       &piccolopb.Attach_Join{Join: &piccolopb.Join{UnifiedSessionId: "bad:id"}},
+	})
+	if code != piccolopb.CloseCode_CLOSE_CODE_INVALID {
+		t.Fatalf("expected CLOSE_CODE_INVALID for colon in UnifiedSessionId, got %v", code)
+	}
+
+	_, code = h.handleAttach(node, ac, &piccolopb.Attach{
+		Generation: 1,
+		ActiveTracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+			TrackId: 1,
+			Layers:  make([]*piccolopb.Layer, maxTrackLayers+1),
+		}}},
+		Mode: &piccolopb.Attach_Join{Join: &piccolopb.Join{UnifiedSessionId: "ok"}},
+	})
+	if code != piccolopb.CloseCode_CLOSE_CODE_INVALID {
+		t.Fatalf("expected CLOSE_CODE_INVALID for too many layers, got %v", code)
+	}
+}
+
+func TestCallStateSnapshotChunksOversizedPayload(t *testing.T) {
+	h, err := NewHub("default:chunks", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	bigCustom := []byte(strings.Repeat("x", 30*1024))
+	for i := range 3 {
+		sid := fmt.Sprintf("s-%d", i)
+		h.sessions[sid] = &Session{
+			sessionID:     sid,
+			participantID: uint32(i + 1),
+			userID:        sid,
+			custom:        bigCustom,
+		}
+	}
+	chunks := h.buildCallStateChunksLocked(1, 1)
+	if len(chunks) < 2 {
+		t.Fatalf("expected chunked snapshot, got %d chunk(s)", len(chunks))
+	}
+	for i, ch := range chunks {
+		if ch.ChunkIndex != uint32(i) {
+			t.Fatalf("chunk %d has index %d", i, ch.ChunkIndex)
+		}
+		if ch.MoreChunks != (i < len(chunks)-1) {
+			t.Fatalf("chunk %d has MoreChunks=%v", i, ch.MoreChunks)
+		}
+		if sz := piccolo.TypedFrameSize(ch); sz > piccolo.MaxMessageBytes {
+			t.Fatalf("chunk %d exceeds MaxMessageBytes: %d", i, sz)
+		}
+	}
+}
+
+func TestDedupLRUEvictionAndNACKIsolationAndUnboundBinding(t *testing.T) {
+	h := &Hub{sessions: make(map[string]*Session), stopCh: make(chan struct{})}
+	defer func() {
+		close(h.stopCh)
+		h.wg.Wait()
+	}()
+	pub := &Session{
+		sessionID: "pub", participantID: 1, conn: &activeConn{id: 1, mc: quicmedia.NewTunnelConn(context.Background(), func([]byte) bool { return true })},
+		tracks: []*piccolopb.Track{{TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO}},
+	}
+	sub1 := &Session{
+		sessionID: "sub1", participantID: 2, conn: &activeConn{id: 2},
+		inbound: map[uint32]*piccolopb.InboundTrack{1: {ReceiverId: 1, ParticipantId: 1, TrackId: 1, Ssrc: 9001}},
+	}
+	sub2 := &Session{
+		sessionID: "sub2", participantID: 3, conn: &activeConn{id: 3},
+		inbound: map[uint32]*piccolopb.InboundTrack{1: {ReceiverId: 1, ParticipantId: 1, TrackId: 1, Ssrc: 9001}},
+	}
+	h.sessions["pub"], h.sessions["sub1"], h.sessions["sub2"] = pub, sub1, sub2
+
+	// Unbound audio ingress binds observed SSRC 777 without mutating track layers.
+	// RTX payload type packets must not claim initial binding.
+	pubSink := sessionMediaSink{hub: h, sess: pub, connID: 1}
+	rtxPkt := make([]byte, quicmedia.MinRTP+3)
+	rtxPkt[0], rtxPkt[1] = 0x80, quicmedia.RTXPayloadType
+	binary.BigEndian.PutUint16(rtxPkt[2:4], 1)
+	binary.BigEndian.PutUint32(rtxPkt[8:12], 666)
+	pubSink.OnRTP(rtxPkt)
+	if pub.inferredIngressSSRC[1] != 0 {
+		t.Fatalf("RTX PT packet must not bind unbound audio track, got %d", pub.inferredIngressSSRC[1])
+	}
+	pkt := make([]byte, quicmedia.MinRTP+3)
+	pkt[0], pkt[1] = 0x80, 111
+	binary.BigEndian.PutUint16(pkt[2:4], 1)
+	binary.BigEndian.PutUint32(pkt[8:12], 777)
+	pubSink.OnRTP(pkt)
+	if pub.inferredIngressSSRC[1] != 777 {
+		t.Fatalf("expected unbound audio track to infer SSRC 777, got %d", pub.inferredIngressSSRC[1])
+	}
+	if len(pub.tracks[0].Layers) != 0 {
+		t.Fatalf("expected track layers to remain unmutated, got %v", pub.tracks[0].Layers)
+	}
+
+	// Verify LRU eviction retains recently used SSRC 100 while evicting oldest unused SSRC 101.
+	// Bind SSRCs 100..164 onto pub2 so every packet passes matchTrack.
+	layers := make([]*piccolopb.Layer, 0, 65)
+	for ssrc := uint32(100); ssrc <= 164; ssrc++ {
+		layers = append(layers, &piccolopb.Layer{Ssrc: ssrc})
+	}
+	pub2 := &Session{
+		sessionID: "pub2", participantID: 4, conn: &activeConn{id: 4},
+		tracks: []*piccolopb.Track{{TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO, Layers: layers}},
+	}
+	pub2Sink := sessionMediaSink{hub: h, sess: pub2, connID: 4}
+	for ssrc := uint32(100); ssrc < 164; ssrc++ {
+		binary.BigEndian.PutUint32(pkt[8:12], ssrc)
+		pub2Sink.OnRTP(pkt)
+	}
+	// Refresh 100 with a newer seq before inserting 164.
+	binary.BigEndian.PutUint16(pkt[2:4], 2)
+	binary.BigEndian.PutUint32(pkt[8:12], 100)
+	pub2Sink.OnRTP(pkt)
+	binary.BigEndian.PutUint16(pkt[2:4], 1)
+	binary.BigEndian.PutUint32(pkt[8:12], 164)
+	pub2Sink.OnRTP(pkt)
+	if _, ok := pub2.dedup[100]; !ok {
+		t.Fatal("expected recently used SSRC 100 to survive LRU eviction")
+	}
+	if _, ok := pub2.dedup[101]; ok {
+		t.Fatal("expected least recently used SSRC 101 to be evicted")
+	}
+
+	// NACK coalescing is isolated per subscriber so sub1 does not suppress sub2.
+	var forwarded int
+	pub.conn.mc = quicmedia.NewTunnelConn(context.Background(), func(frame []byte) bool {
+		if len(frame) > 0 && frame[0] == quicmedia.FlowRTCP {
+			forwarded++
+		}
+		return true
+	})
+	nack := &rtcp.TransportLayerNack{SenderSSRC: 99, MediaSSRC: 9001, Nacks: []rtcp.NackPair{{PacketID: 42}}}
+	(&sessionMediaSink{hub: h, sess: sub1, connID: 2}).OnRTCP([]rtcp.Packet{nack})
+	(&sessionMediaSink{hub: h, sess: sub2, connID: 3}).OnRTCP([]rtcp.Packet{nack})
+	if forwarded != 2 {
+		t.Fatalf("expected 2 forwarded NACKs (one per subscriber), got %d", forwarded)
 	}
 }

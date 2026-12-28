@@ -7,13 +7,15 @@ use crate::{
     STATS_FLAG_HAS_EXT, STATS_VERSION,
 };
 
+const MAX_VARINT: u64 = (1 << 62) - 1;
+
 /// Encode a QUIC variable-length integer (RFC 9000 §16).
 pub fn put_varint(v: u64, out: &mut Vec<u8>) -> Result<(), WireError> {
     match v {
         0..=63 => out.push(v as u8),
         64..=16383 => out.extend_from_slice(&((v as u16) | 0x4000).to_be_bytes()),
         16384..=1_073_741_823 => out.extend_from_slice(&((v as u32) | 0x8000_0000).to_be_bytes()),
-        1_073_741_824..=4_611_686_018_427_387_903 => {
+        1_073_741_824..=MAX_VARINT => {
             out.extend_from_slice(&(v | 0xc000_0000_0000_0000).to_be_bytes())
         }
         _ => return Err(WireError::Varint),
@@ -75,8 +77,11 @@ pub fn encode_stats_report(
     if seq == 0 || tracks.len() > MAX_STATS_TRACKS {
         return Err(WireError::InvalidStats);
     }
-    for i in 0..tracks.len() {
-        if tracks[..i].iter().any(|p| p.track_id == tracks[i].track_id) {
+    if seq > MAX_VARINT {
+        return Err(WireError::Varint);
+    }
+    for (i, track) in tracks.iter().enumerate() {
+        if tracks[..i].iter().any(|p| p.track_id == track.track_id) {
             return Err(WireError::InvalidStats);
         }
     }
@@ -136,12 +141,11 @@ pub fn decode_stats_report(
     if seq == 0 {
         return Err(WireError::InvalidStats);
     }
-    let mut rem = &b[1 + n..];
-    let count = *rem.first().ok_or(WireError::InvalidStats)? as usize;
-    if count > MAX_STATS_TRACKS {
+    let (&count, mut rem) = b[1 + n..].split_first().ok_or(WireError::InvalidStats)?;
+    let count = count as usize;
+    if count > MAX_STATS_TRACKS || rem.len() < count * 8 {
         return Err(WireError::InvalidStats);
     }
-    rem = &rem[1..];
     let mut tracks = Vec::with_capacity(count);
     for _ in 0..count {
         let mut vals = [0u32; 8];
@@ -310,5 +314,15 @@ mod tests {
             Err(WireError::InvalidStats)
         );
         assert_eq!(out, vec![0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn oversized_sequence_preserves_output() {
+        let mut out = Vec::from([42]);
+        assert_eq!(
+            encode_stats_report(1 << 62, false, &[], AudioHealthStats::default(), &mut out),
+            Err(WireError::Varint)
+        );
+        assert_eq!(out, [42]);
     }
 }

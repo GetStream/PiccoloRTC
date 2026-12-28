@@ -226,16 +226,34 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(pct, 100.0)
         self.assertLessEqual(max_gap, 40.0)
 
+    def test_recovery_requires_matching_speech_and_two_full_windows(self) -> None:
+        rng = np.random.default_rng(42)
+        ref = rng.normal(0, 0.1, SAMPLE_RATE)
+        noise = rng.normal(0, 0.1, SAMPLE_RATE)
+        self.assertIsNone(compute_blackout_recovery_ms(noise, SAMPLE_RATE, 0, 0, ref))
+        short = ref[:int(0.030 * SAMPLE_RATE)]
+        self.assertIsNone(compute_blackout_recovery_ms(short, SAMPLE_RATE, 0, 0, ref))
+        delayed = np.r_[np.zeros(2400), ref]
+        self.assertEqual(compute_blackout_recovery_ms(delayed, SAMPLE_RATE, 0, 50, ref), 0.0)
+
     def test_sustained_recovery_rejects_impulse_and_pre_record_event(self) -> None:
+        rng = np.random.default_rng(7)
         out = np.zeros(SAMPLE_RATE, dtype=np.float32)
         # Single sample impulse at 19 ms must not satisfy sustained recovery.
         out[int(0.019 * SAMPLE_RATE)] = 0.9
-        self.assertIsNone(compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 1000.0))
+        self.assertIsNone(compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 1000.0, out))
+        # Constant DC must be rejected.
+        dc = np.full(SAMPLE_RATE, 0.2, dtype=np.float32)
+        self.assertIsNone(compute_blackout_recovery_ms(dc, SAMPLE_RATE, 1000.0, 1000.0, dc))
         # Event before recording start returns None instead of clamping to 0.
-        out[int(0.2 * SAMPLE_RATE) : int(0.3 * SAMPLE_RATE)] = 0.2
-        self.assertIsNone(compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 900.0))
+        seg_len = int(0.1 * SAMPLE_RATE)
+        out[int(0.2 * SAMPLE_RATE) : int(0.2 * SAMPLE_RATE) + seg_len] = rng.normal(0.0, 0.15, seg_len).astype(np.float32)
+        self.assertIsNone(compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 900.0, out))
+        # 5x amplitude (25x energy) mismatch must be rejected symmetrically.
+        self.assertIsNone(compute_blackout_recovery_ms(out * 5.0, SAMPLE_RATE, 1000.0, 1000.0, out))
+        self.assertIsNone(compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 1000.0, out * 5.0))
         # Sustained speech at 200 ms returns ~185 ms (first 20 ms window overlapping speech).
-        rec = compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 1000.0)
+        rec = compute_blackout_recovery_ms(out, SAMPLE_RATE, 1000.0, 1000.0, out)
         self.assertIsNotNone(rec)
         self.assertGreaterEqual(rec, 180.0)
         self.assertLessEqual(rec, 205.0)
@@ -396,6 +414,29 @@ class ScoreTest(unittest.TestCase):
                 {"recv_start_unix_ms": 1000.0},
             )
             self.assertAlmostEqual(res["active_coverage_pct"], 100.0, delta=2.0)
+
+    def test_recovery_summary_includes_censored_failures(self) -> None:
+        from orchestrator import fmt_recovery, recovery_summary
+
+        rows = [
+            {"score": {"recovery_ms": 150.0}},
+            {"score": {"recovery_ms": None}},
+            {"score": {"recovery_ms": None}},
+        ]
+        summary = recovery_summary(rows)
+        self.assertEqual(summary["recovered"], 1)
+        self.assertEqual(summary["total"], 3)
+        self.assertAlmostEqual(summary["recovery_rate"], 0.333, places=3)
+        self.assertEqual(summary["censored_median_ms"], 5000.0)
+        rendered = fmt_recovery(rows, is_event=True)
+        self.assertEqual(rendered, "1/3 (>=5000 150..>=5000)")
+        self.assertEqual(fmt_recovery(rows, is_event=False), "n/a")
+        majority = [
+            {"score": {"recovery_ms": 150.0}},
+            {"score": {"recovery_ms": 220.0}},
+            {"score": {"recovery_ms": None}},
+        ]
+        self.assertEqual(fmt_recovery(majority, is_event=True), "2/3 (220 150..>=5000)")
 
 
 if __name__ == "__main__":

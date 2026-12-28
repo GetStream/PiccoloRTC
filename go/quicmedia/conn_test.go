@@ -609,3 +609,38 @@ func TestConnNonRTPEvictsOldestRTPWhenFull(t *testing.T) {
 	require.Equal(t, 1, statsN)
 	require.Equal(t, 1, ephN)
 }
+
+func TestHandleEphemeralRejectsOversizedFrames(t *testing.T) {
+	sink := &recordingSink{}
+	cc := &Conn{
+		ctx:    context.Background(),
+		doneCh: make(chan struct{}),
+		sink:   sink,
+	}
+	cc.handleEphemeral(nil)
+	cc.handleEphemeral(make([]byte, MaxRTPDatagram+1))
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Empty(t, sink.activities)
+}
+
+func TestNackTrackerTracksFull64SlotWindow(t *testing.T) {
+	var nt NackTracker
+	now := time.Now()
+	nt.Record(1)
+	// Skip 64 packets (seqs 2..65) and receive seq 66.
+	nt.Record(66)
+	var out [DefaultNackMaxPerBurst]uint16
+	got := nt.CollectInto(out[:0], now)
+	require.NotEmpty(t, got)
+	require.Equal(t, uint16(2), got[0], "oldest missing seq at full 64-slot distance must remain tracked")
+}
+
+func TestSendStatsNilQUICReturnsCanceledBeforeQueueError(t *testing.T) {
+	cc := &Conn{
+		ctx:    context.Background(),
+		doneCh: make(chan struct{}),
+	}
+	err := cc.SendStats(StatsReport{Seq: 1, Final: false})
+	require.ErrorIs(t, err, context.Canceled)
+}

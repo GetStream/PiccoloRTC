@@ -876,26 +876,34 @@ func (s *CallStateStore) apply(cs *piccolopb.CallState, wantDelta bool) (ApplyRe
 	}
 
 	if !cs.IsSnapshot {
-		var added map[uint32]struct{}
+		// Validate partial updates against membership at that point in the commit.
+		var membership map[uint32]bool
 		for _, ch := range chunks {
+			for _, id := range ch.RemovedParticipantIds {
+				if membership == nil {
+					membership = make(map[uint32]bool)
+				}
+				membership[id] = false
+			}
 			for _, p := range ch.Participants {
 				if p == nil || p.ParticipantId == 0 {
 					continue
 				}
+				id := p.ParticipantId
 				if p.UserId != "" {
-					if _, exists := s.byID[p.ParticipantId]; !exists {
-						if added == nil {
-							added = make(map[uint32]struct{})
-						}
-						added[p.ParticipantId] = struct{}{}
+					if membership == nil {
+						membership = make(map[uint32]bool)
 					}
+					membership[id] = true
 					continue
 				}
-				if _, exists := s.byID[p.ParticipantId]; !exists {
-					if _, wasAdded := added[p.ParticipantId]; !wasAdded {
-						s.needsResync = true
-						return ApplyResyncNeeded, false, CallStateDelta{}
-					}
+				present, changed := membership[id]
+				if !changed {
+					_, present = s.byID[id]
+				}
+				if !present {
+					s.needsResync = true
+					return ApplyResyncNeeded, false, CallStateDelta{}
 				}
 			}
 		}
@@ -1128,22 +1136,18 @@ func (s *CallStateStore) apply(cs *piccolopb.CallState, wantDelta bool) (ApplyRe
 	if wantDelta {
 		// Coalesce same-commit upsert+remove against final membership.
 		if len(delta.RemovedIDs) > 0 && len(delta.Participants) > 0 {
-			n := 0
-			for _, pv := range delta.Participants {
-				if _, ok := s.byID[pv.ParticipantID]; ok {
-					delta.Participants[n] = pv
-					n++
+			delta.Participants = slices.DeleteFunc(delta.Participants, func(p ParticipantView) bool {
+				_, present := s.byID[p.ParticipantID]
+				return !present
+			})
+			seen := make(map[uint32]bool)
+			delta.RemovedIDs = slices.DeleteFunc(delta.RemovedIDs, func(id uint32) bool {
+				if _, present := s.byID[id]; present || seen[id] {
+					return true
 				}
-			}
-			delta.Participants = delta.Participants[:n]
-			m := 0
-			for _, id := range delta.RemovedIDs {
-				if _, ok := s.byID[id]; !ok {
-					delta.RemovedIDs[m] = id
-					m++
-				}
-			}
-			delta.RemovedIDs = delta.RemovedIDs[:m]
+				seen[id] = true
+				return false
+			})
 		}
 		delta.Truncated = s.truncated
 		delta.Total = s.total

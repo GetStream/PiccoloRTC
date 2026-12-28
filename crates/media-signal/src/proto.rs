@@ -11,6 +11,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::wire::{decode_uvarint, encode_uvarint as put_varint, uvarint_len, UvarintRead};
 use crate::{SignalError, MAX_MESSAGE_BYTES};
 
 const MAX_DEPTH: usize = 16;
@@ -211,23 +212,6 @@ const WT_START_GROUP: u8 = 3;
 const WT_END_GROUP: u8 = 4;
 const WT_FIXED32: u8 = 5;
 
-fn varint_len(mut v: u64) -> usize {
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
-    }
-    n
-}
-
-fn put_varint(mut v: u64, dst: &mut Vec<u8>) {
-    while v >= 0x80 {
-        dst.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    dst.push(v as u8);
-}
-
 fn put_tag(field: u32, wt: u8, dst: &mut Vec<u8>) {
     put_varint(((field as u64) << 3) | (wt as u64), dst);
 }
@@ -251,7 +235,7 @@ fn finish_len_delimited(len_pos: usize, dst: &mut Vec<u8>) {
     if len < 0x80 {
         dst[len_pos] = len as u8;
     } else {
-        let vlen = varint_len(len as u64);
+        let vlen = uvarint_len(len as u64);
         let extra = vlen - 1;
         dst.resize(dst.len() + extra, 0);
         dst.copy_within(body_start..body_start + len, body_start + extra);
@@ -363,26 +347,30 @@ impl<'a> Reader<'a> {
 
     #[inline(never)]
     fn read_varint(&mut self) -> Result<u64, ProtoError> {
-        let mut val: u64 = 0;
-        let mut shift: u32 = 0;
-        let start = self.pos;
-        for i in 0..10usize {
-            let idx = start + i;
-            if idx >= self.buf.len() {
-                return Err(ProtoError::Truncated);
+        match decode_uvarint(&self.buf[self.pos..]) {
+            UvarintRead::Complete(value, n) if n == uvarint_len(value) => {
+                self.pos += n;
+                Ok(value)
             }
-            let b = self.buf[idx];
-            if i == 9 && b > 1 {
-                return Err(ProtoError::InvalidVarint);
-            }
-            val |= ((b & 0x7f) as u64) << shift;
-            if b < 0x80 {
-                self.pos = idx + 1;
-                return Ok(val);
-            }
-            shift += 7;
+            UvarintRead::Incomplete => Err(ProtoError::Truncated),
+            _ => Err(ProtoError::InvalidVarint),
         }
-        Err(ProtoError::InvalidVarint)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, ProtoError> {
+        u32::try_from(self.read_varint()?).map_err(|_| ProtoError::InvalidVarint)
+    }
+
+    fn enum_val(&mut self, wt: u8) -> Result<u32, ProtoError> {
+        if wt != WT_VARINT {
+            return Err(ProtoError::InvalidWireType(wt));
+        }
+        let value = self.read_varint()?;
+        // Negative int32 enum values are sign extended to 64 bits.
+        if value > u64::from(u32::MAX) && value < i32::MIN as u64 {
+            return Err(ProtoError::InvalidVarint);
+        }
+        Ok(value as u32)
     }
 
     fn read_tag(&mut self) -> Result<(u32, u8), ProtoError> {
@@ -422,17 +410,11 @@ impl<'a> Reader<'a> {
     }
 
     #[inline(never)]
-    fn read_str(&mut self) -> Result<&'a str, ProtoError> {
-        let b = self.read_bytes()?;
-        core::str::from_utf8(b).map_err(|_| ProtoError::InvalidUtf8)
-    }
-
-    #[inline(never)]
     fn u32_val(&mut self, wt: u8) -> Result<u32, ProtoError> {
         if wt != WT_VARINT {
             return Err(ProtoError::InvalidWireType(wt));
         }
-        Ok(self.read_varint()? as u32)
+        self.read_u32()
     }
 
     #[inline(never)]
@@ -461,10 +443,7 @@ impl<'a> Reader<'a> {
 
     #[inline(never)]
     fn str_val(&mut self, wt: u8) -> Result<&'a str, ProtoError> {
-        if wt != WT_BYTES {
-            return Err(ProtoError::InvalidWireType(wt));
-        }
-        self.read_str()
+        core::str::from_utf8(self.bytes_val(wt)?).map_err(|_| ProtoError::InvalidUtf8)
     }
 
     #[inline(never)]
@@ -493,7 +472,7 @@ impl<'a> Reader<'a> {
             WT_VARINT => {
                 check_vec_cap(out.len(), max)?;
                 charge_budget(budget, core::mem::size_of::<u32>())?;
-                out.push(self.read_varint()? as u32);
+                out.push(self.read_u32()?);
                 Ok(())
             }
             WT_BYTES => {
@@ -501,7 +480,7 @@ impl<'a> Reader<'a> {
                 while !sub.is_empty() {
                     check_vec_cap(out.len(), max)?;
                     charge_budget(budget, core::mem::size_of::<u32>())?;
-                    out.push(sub.read_varint()? as u32);
+                    out.push(sub.read_u32()?);
                 }
                 Ok(())
             }
@@ -1283,7 +1262,7 @@ impl Attach {
                     WT_VARINT => {
                         check_vec_cap(self.codecs.len(), MAX_CODECS_PER_FRAME)?;
                         charge_budget(budget, core::mem::size_of::<CodecId>())?;
-                        self.codecs.push(CodecId::from_u32(r.read_varint()? as u32));
+                        self.codecs.push(CodecId::from_u32(r.enum_val(wt)?));
                     }
                     WT_BYTES => {
                         let mut sub = Reader::new(r.read_bytes()?);
@@ -1291,7 +1270,7 @@ impl Attach {
                             check_vec_cap(self.codecs.len(), MAX_CODECS_PER_FRAME)?;
                             charge_budget(budget, core::mem::size_of::<CodecId>())?;
                             self.codecs
-                                .push(CodecId::from_u32(sub.read_varint()? as u32));
+                                .push(CodecId::from_u32(sub.enum_val(WT_VARINT)?));
                         }
                     }
                     _ => return Err(ProtoError::InvalidWireType(wt)),
@@ -1718,7 +1697,7 @@ impl Track {
             let (f, wt) = r.read_tag()?;
             match f {
                 1 => self.track_id = r.u32_val(wt)?,
-                2 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
+                2 => self.track_type = TrackType::from_u32(r.enum_val(wt)?),
                 3 => self.muted = r.bool_val(wt)?,
                 4 => self.paused = r.bool_val(wt)?,
                 5 => {
@@ -1774,7 +1753,7 @@ impl Encoding {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => self.codec = CodecId::from_u32(r.u32_val(wt)?),
+                1 => self.codec = CodecId::from_u32(r.enum_val(wt)?),
                 2 => self.payload_type = r.u32_val(wt)?,
                 3 => self.rtx_payload_type = r.u32_val(wt)?,
                 4 => self.red_payload_type = r.u32_val(wt)?,
@@ -1858,23 +1837,18 @@ impl PublishLayer {
         }
         put_str_field(5, &self.scalability_mode, dst);
     }
-    fn decode_at(buf: &[u8], depth: usize) -> Result<Self, ProtoError> {
+    fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
         let _ = check_depth(depth)?;
         let mut m = Self::default();
         let mut r = Reader::new(buf);
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => m.rid = String::from(r.str_val(wt)?),
+                1 => r.read_str_into(wt, &mut m.rid, budget)?,
                 2 => m.active = r.bool_val(wt)?,
                 3 => m.max_bitrate_bps = r.u32_val(wt)?,
-                4 => {
-                    if wt != WT_FIXED32 {
-                        return Err(ProtoError::InvalidWireType(wt));
-                    }
-                    m.scale_resolution_down_by_bits = r.read_fixed32()?;
-                }
-                5 => m.scalability_mode = String::from(r.str_val(wt)?),
+                4 => m.scale_resolution_down_by_bits = r.fixed32_val(wt)?,
+                5 => r.read_str_into(wt, &mut m.scalability_mode, budget)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -1914,12 +1888,12 @@ impl PublishOption {
         for (profile, &bps) in self.audio_bitrates.iter().enumerate() {
             if bps != 0 {
                 let p = begin_len_delimited(10, dst);
-                put_u32_field(1, profile as u32, dst);
+                put_enum_field(1, profile as u32, dst);
                 put_u32_field(2, bps, dst);
                 finish_len_delimited(p, dst);
             }
         }
-        put_u32_field(11, self.degradation_preference, dst);
+        put_enum_field(11, self.degradation_preference, dst);
     }
     fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
         let mut m = Self::default();
@@ -1932,8 +1906,8 @@ impl PublishOption {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
-                2 => self.codec = CodecId::from_u32(r.u32_val(wt)?),
+                1 => self.track_type = TrackType::from_u32(r.enum_val(wt)?),
+                2 => self.codec = CodecId::from_u32(r.enum_val(wt)?),
                 3 => self.max_bitrate_bps = r.u32_val(wt)?,
                 4 => self.max_width = r.u32_val(wt)?,
                 5 => self.max_height = r.u32_val(wt)?,
@@ -1941,14 +1915,9 @@ impl PublishOption {
                 7 => self.paused = r.bool_val(wt)?,
                 8 => {
                     check_vec_cap(self.layers.len(), MAX_ACTIVE_RIDS_PER_FRAME)?;
-                    let l = PublishLayer::decode_at(r.bytes_val(wt)?, next)?;
-                    charge_budget(
-                        budget,
-                        core::mem::size_of::<PublishLayer>()
-                            + l.rid.len()
-                            + l.scalability_mode.len(),
-                    )?;
-                    self.layers.push(l);
+                    charge_budget(budget, core::mem::size_of::<PublishLayer>())?;
+                    self.layers
+                        .push(PublishLayer::decode_at(r.bytes_val(wt)?, next, budget)?);
                 }
                 9 => self.track_id = r.u32_val(wt)?,
                 10 => {
@@ -1957,7 +1926,7 @@ impl PublishOption {
                     while !r2.is_empty() {
                         let (af, awt) = r2.read_tag()?;
                         match af {
-                            1 => profile = r2.u32_val(awt)?,
+                            1 => profile = r2.enum_val(awt)?,
                             2 => bps = r2.u32_val(awt)?,
                             _ => r2.skip(af, awt, next)?,
                         }
@@ -1966,7 +1935,7 @@ impl PublishOption {
                         *slot = bps;
                     }
                 }
-                11 => self.degradation_preference = r.u32_val(wt)?,
+                11 => self.degradation_preference = r.enum_val(wt)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -2088,7 +2057,7 @@ impl TrackSubscription {
                 5 => self.height = r.u32_val(wt)?,
                 6 => self.max_fps = r.u32_val(wt)?,
                 7 => r.read_str_into(wt, &mut self.session_id, budget)?,
-                8 => self.track_type = TrackType::from_u32(r.u32_val(wt)?),
+                8 => self.track_type = TrackType::from_u32(r.enum_val(wt)?),
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -2195,7 +2164,7 @@ impl RemoteMute {
             let (f, wt) = r.read_tag()?;
             match f {
                 1 => self.track_id = r.u32_val(wt)?,
-                2 => self.reason = TrackUnpublishReason::from_u32(r.u32_val(wt)?),
+                2 => self.reason = TrackUnpublishReason::from_u32(r.enum_val(wt)?),
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -2320,7 +2289,7 @@ impl Migrate {
                     self.resume_token = b.to_vec();
                 }
                 3 => self.deadline_ms = r.u32_val(wt)?,
-                4 => self.reason = GoAwayReason::from_u32(r.u32_val(wt)?),
+                4 => self.reason = GoAwayReason::from_u32(r.enum_val(wt)?),
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -2348,7 +2317,7 @@ impl Close {
         while !r.is_empty() {
             let (f, wt) = r.read_tag()?;
             match f {
-                1 => self.code = CloseCode::from_u32(r.u32_val(wt)?),
+                1 => self.code = CloseCode::from_u32(r.enum_val(wt)?),
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -2569,6 +2538,18 @@ mod tests {
         let mut buf = Vec::new();
         msg.encode_frame_into(&mut buf).unwrap();
         assert_eq!(buf, want, "encoded SfuEvent mismatch for {go_hex}");
+    }
+
+    #[test]
+    fn rejects_overflowing_call_state_numbers() {
+        for tag in [0x10, 0x48, 0x4a] {
+            let mut frame = vec![FRAME_CALL_STATE, tag];
+            if tag == 0x4a {
+                frame.push(5);
+            }
+            put_varint(1 << 32, &mut frame);
+            assert_eq!(SfuEvent::decode(&frame), Err(ProtoError::InvalidVarint));
+        }
     }
 
     #[test]
@@ -3502,5 +3483,31 @@ mod tests {
             let decoded = SfuRequest::decode(&raw).unwrap().unwrap();
             assert!(matches!(decoded, SfuRequest::Attach(a) if a.active_tracks == tracks));
         }
+    }
+
+    #[test]
+    fn publish_option_accepts_sign_extended_negative_enum_values() {
+        let mut ab = Vec::new();
+        put_tag(1, WT_VARINT, &mut ab);
+        put_varint((-1i32) as i64 as u64, &mut ab);
+        put_u32_field(2, 48_000, &mut ab);
+
+        let mut raw = Vec::new();
+        put_tag(10, WT_BYTES, &mut raw);
+        put_varint(ab.len() as u64, &mut raw);
+        raw.extend_from_slice(&ab);
+        put_tag(11, WT_VARINT, &mut raw);
+        put_varint((-2i32) as i64 as u64, &mut raw);
+
+        let mut budget = MAX_DECODED_BYTES_PER_FRAME;
+        let opt = PublishOption::decode_at(&raw, 0, &mut budget).unwrap();
+        assert_eq!(opt.audio_bitrates, [0; 3]);
+        assert_eq!(opt.degradation_preference, (-2i32) as u32);
+
+        let mut encoded = Vec::new();
+        opt.encode_into(&mut encoded);
+        let mut budget2 = MAX_DECODED_BYTES_PER_FRAME;
+        let round = PublishOption::decode_at(&encoded, 0, &mut budget2).unwrap();
+        assert_eq!(round.degradation_preference, (-2i32) as u32);
     }
 }

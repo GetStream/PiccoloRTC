@@ -6,10 +6,14 @@ import {
   FLOW_STATS,
   MAX_PENDING_MEDIA_WRITES,
   MAX_TUNNEL_MEDIA_FRAME,
+  STATS_FLAG_FINAL,
+  STATS_VERSION,
   type TransportKind,
   type TransportLink,
 } from "./types.ts";
 import { decodeFlow, encodeFlow } from "./wire.ts";
+
+const MAX_PENDING_SIGNAL_BYTES = 512 * 1024;
 
 /** Underlying reliable binary frame transport used by `MediaTunnelLink`. */
 export interface ReliableFrameChannel {
@@ -49,6 +53,7 @@ export class MediaTunnelLink implements TransportLink {
     resolve: () => void;
     reject: (err: Error) => void;
   }> = [];
+  private signalQueueBytes = 0;
   private readonly mediaQueue: Uint8Array[] = [];
   private flushing = false;
   private closed = false;
@@ -123,8 +128,11 @@ export class MediaTunnelLink implements TransportLink {
     this.closed = true;
     const closeErr = err ?? new PiccoloError("closed", "transport closed");
     while (this.signalQueue.length > 0) {
-      this.signalQueue.shift()!.reject(closeErr);
+      const sig = this.signalQueue.shift()!;
+      this.signalQueueBytes -= sig.frame.byteLength;
+      sig.reject(closeErr);
     }
+    this.signalQueueBytes = 0;
     this.mediaQueue.length = 0;
     if (this._onClose) {
       this._onClose(err);
@@ -137,6 +145,10 @@ export class MediaTunnelLink implements TransportLink {
     if (this.closed) {
       return Promise.reject(new PiccoloError("closed", "transport closed"));
     }
+    if (this.signalQueueBytes + frame.byteLength > MAX_PENDING_SIGNAL_BYTES) {
+      return Promise.reject(new PiccoloError("transport", "signaling write queue full"));
+    }
+    this.signalQueueBytes += frame.byteLength;
     return new Promise((resolve, reject) => {
       this.signalQueue.push({ frame, resolve, reject });
       this.scheduleFlush();
@@ -151,7 +163,15 @@ export class MediaTunnelLink implements TransportLink {
       return false;
     }
     if (this.mediaQueue.length >= MAX_PENDING_MEDIA_WRITES) {
-      return false;
+      if (flowId === FLOW_RTP) {
+        return false;
+      }
+      // Evict the oldest RTP datagram so RTCP, QST1, and ephemeral control frames get through under load.
+      const rtpIdx = this.mediaQueue.findIndex((buf) => buf[0] === FLOW_RTP);
+      if (rtpIdx < 0) {
+        return false;
+      }
+      this.mediaQueue.splice(rtpIdx, 1);
     }
     this.mediaQueue.push(encodeFlow(flowId, payload));
     this.scheduleFlush();
@@ -167,6 +187,45 @@ export class MediaTunnelLink implements TransportLink {
   }
 
   sendStats(frame: Uint8Array): boolean {
+    if (
+      frame.length > 0 &&
+      (frame[0]! >>> 4) === STATS_VERSION &&
+      (frame[0]! & STATS_FLAG_FINAL) !== 0
+    ) {
+      if (this.closed || frame.length > this.maxDatagramSize) {
+        return false;
+      }
+      if (this.channel.canSendMedia && !this.channel.canSendMedia()) {
+        return false;
+      }
+      const encoded = encodeFlow(FLOW_STATS, frame);
+      let splicedBytes = 0;
+      for (const queued of this.mediaQueue) {
+        if (queued.byteLength > 0 && queued[0] === FLOW_STATS) {
+          splicedBytes += queued.byteLength;
+        }
+      }
+      if (this.signalQueueBytes + splicedBytes + encoded.byteLength > MAX_PENDING_SIGNAL_BYTES) {
+        return false;
+      }
+      // Splice queued FLOW_STATS frames ahead of FINAL so stats stay in order on the wire.
+      let write = 0;
+      for (let i = 0; i < this.mediaQueue.length; i++) {
+        const queued = this.mediaQueue[i]!;
+        if (queued.byteLength > 0 && queued[0] === FLOW_STATS) {
+          this.signalQueueBytes += queued.byteLength;
+          this.signalQueue.push({ frame: queued, resolve: () => {}, reject: () => {} });
+        } else {
+          this.mediaQueue[write++] = queued;
+        }
+      }
+      this.mediaQueue.length = write;
+      // Route final QST1 through signalQueue so Close never overtakes it on the wire.
+      this.signalQueueBytes += encoded.byteLength;
+      this.signalQueue.push({ frame: encoded, resolve: () => {}, reject: () => {} });
+      this.scheduleFlush();
+      return true;
+    }
     return this.enqueueMedia(FLOW_STATS, frame);
   }
 
@@ -185,32 +244,19 @@ export class MediaTunnelLink implements TransportLink {
       while (!this.closed) {
         // Strict signaling priority: drain all queued control frames before media.
         const sig = this.signalQueue.shift();
-        if (sig) {
-          try {
-            await this.channel.send(sig.frame);
-            sig.resolve();
-          } catch (err) {
-            const e = err instanceof Error ? err : new PiccoloError("transport", String(err));
-            sig.reject(e);
-            this.handleClose(e);
-            this.channel.close();
-            return;
-          }
-          continue;
+        if (sig) this.signalQueueBytes -= sig.frame.byteLength;
+        const frame = sig?.frame ?? this.mediaQueue.shift();
+        if (!frame) break;
+        try {
+          await this.channel.send(frame);
+          sig?.resolve();
+        } catch (err) {
+          const e = err instanceof Error ? err : new PiccoloError("transport", String(err));
+          sig?.reject(e);
+          this.handleClose(e);
+          this.channel.close();
+          return;
         }
-        const media = this.mediaQueue.shift();
-        if (media) {
-          try {
-            await this.channel.send(media);
-          } catch (err) {
-            const e = err instanceof Error ? err : new PiccoloError("transport", String(err));
-            this.handleClose(e);
-            this.channel.close();
-            return;
-          }
-          continue;
-        }
-        break;
       }
     } finally {
       this.flushing = false;
@@ -227,6 +273,7 @@ export class MediaTunnelLink implements TransportLink {
     for (const sig of this.signalQueue.splice(0)) {
       this.channel.send(sig.frame).then(sig.resolve, sig.reject);
     }
+    this.signalQueueBytes = 0;
     this.channel.close();
     this.handleClose();
   }

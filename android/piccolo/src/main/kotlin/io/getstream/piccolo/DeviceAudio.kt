@@ -278,16 +278,7 @@ class DeviceAudio @JvmOverloads constructor(
                 requestFocus()
                 am.mode = AudioManager.MODE_IN_COMMUNICATION
             }
-            val t = try {
-                buildTrack()
-            } catch (e: Exception) {
-                if (manageAudioFocus) {
-                    abandonFocus()
-                    am.mode = previousMode
-                }
-                emit("error", mapOf("error" to "playout: ${e.message}"))
-                return false
-            }
+            val t = buildTrack()
             run.track = t
             val r = if (recordPermissionGranted(ctx)) {
                 try {
@@ -320,47 +311,48 @@ class DeviceAudio @JvmOverloads constructor(
             emit("started", mapOf("capture" to captureAvailable, "aec" to aecActive, "software_aec" to softwareAecActive, "ns" to nsActive, "agc" to agcActive))
             return true
         } catch (e: Exception) {
-            rollbackRun(run)
+            teardownRun(run)
             emit("error", mapOf("error" to "start: ${e.message}"))
             return false
         }
     }
 
-    private fun rollbackRun(run: RunState) {
-        running = false
-        if (currentRun === run) currentRun = null
-        teardownRun(run)
-    }
-
     fun stop() {
-        val run = currentRun
-        if (!running && run == null) return
-        running = false
-        currentRun = null
+        val run = currentRun ?: return
         teardownRun(run)
         emit("stopped", emptyMap())
     }
 
-    private fun teardownRun(run: RunState?) {
-        var workersAlive = false
-        if (run != null) {
-            run.token.set(false)
-            // Stopping first unblocks a read() or write() the audio threads are stuck in (a
-            // stalled Bluetooth route, say); release only once they are out of it.
-            runCatching { run.record?.stop() }
-            runCatching { run.track?.pause(); run.track?.flush(); run.track?.stop() }
+    private fun teardownRun(run: RunState) {
+        running = false
+        currentRun = null
+        run.token.set(false)
+        // Stopping first unblocks a read() or write() the audio threads are stuck in (a
+        // stalled Bluetooth route, say); release only once they are out of it.
+        runCatching { run.record?.stop() }
+        runCatching { run.track?.pause(); run.track?.flush(); run.track?.stop() }
+        var interrupted = false
+        try {
             run.captureThread?.join(1000)
-            run.renderThread?.join(1000)
-            if (run.callbackRegistered) {
-                runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
-                run.callbackRegistered = false
+        } catch (_: InterruptedException) {
+            interrupted = true
+        }
+        if (!interrupted) {
+            try {
+                run.renderThread?.join(1000)
+            } catch (_: InterruptedException) {
+                interrupted = true
             }
-            workersAlive = run.hasLiveWorkers()
-            if (!workersAlive) {
-                run.releaseMedia()
-            } else {
-                retiredRuns += run
-            }
+        }
+        if (run.callbackRegistered) {
+            runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
+            run.callbackRegistered = false
+        }
+        val workersAlive = run.hasLiveWorkers()
+        if (!workersAlive) {
+            run.releaseMedia()
+        } else {
+            retiredRuns += run
         }
         captureAvailable = false
         aecActive = false
@@ -378,6 +370,9 @@ class DeviceAudio @JvmOverloads constructor(
                 if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
             }
             runCatching { am.mode = previousMode }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -567,14 +562,22 @@ class DeviceAudio @JvmOverloads constructor(
                 levels.out(out, BLOCK)
                 renderCallbacks++
                 if (outputMuted || focusLost) out.fill(0f, 0, BLOCK)
-                val w = t.write(out, 0, BLOCK, AudioTrack.WRITE_BLOCKING)
-                if (w < 0) {
-                    if (w == AudioTrack.ERROR_DEAD_OBJECT) {
-                        handleDeadObject(run, "playout: ERROR_DEAD_OBJECT")
+                var offset = 0
+                var remaining = BLOCK
+                while (remaining > 0 && run.token.get()) {
+                    val w = t.write(out, offset, remaining, AudioTrack.WRITE_BLOCKING)
+                    if (w <= 0) {
+                        if (w == AudioTrack.ERROR_DEAD_OBJECT) {
+                            handleDeadObject(run, "playout: ERROR_DEAD_OBJECT")
+                        } else if (w < 0) {
+                            Thread.sleep(10)
+                        }
                         break
                     }
-                    Thread.sleep(10)
+                    offset += w
+                    remaining -= w
                 }
+                if (!run.token.get()) break
             }
         } finally {
             finishWorker(run)

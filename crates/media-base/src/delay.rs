@@ -69,7 +69,9 @@ impl MinTransitRing {
         let back = self.idx(self.len);
         self.entries[back] = (arrival_ms, transit);
         self.len += 1;
-        (transit - self.entries[self.head].1).max(0) as u32
+        transit
+            .abs_diff(self.entries[self.head].1)
+            .min(u32::MAX as u64) as u32
     }
 }
 
@@ -166,7 +168,8 @@ impl DelayEstimator {
     /// Observe a non-duplicate, non-retransmitted packet with unwrapped RTP timestamp `ts`
     /// and local monotonic arrival time `arrival_ms`.
     pub(crate) fn observe(&mut self, ts: u64, arrival_ms: u64) {
-        let transit = arrival_ms as i64 - (ts / TS_PER_MS) as i64;
+        let transit = (arrival_ms as i128 - (ts / TS_PER_MS) as i128)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         let rel_ms = self.transit.observe(arrival_ms, transit);
         let bucket = (rel_ms / BUCKET_MS) as usize;
         let reordered = self.max_ts.is_some_and(|m| ts < m);
@@ -230,6 +233,13 @@ impl DelayEstimator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_large_transit_delta_does_not_wrap() {
+        let mut ring = MinTransitRing::new();
+        ring.observe(0, -1);
+        assert_eq!(ring.observe(1, i64::MAX), u32::MAX);
+    }
 
     #[test]
     fn histogram_conserves_exact_probability_mass() {
@@ -333,5 +343,32 @@ mod tests {
             rare <= 20,
             "expected reorder optimizer to reject 0.5% 200 ms outliers, got {rare}"
         );
+    }
+
+    #[test]
+    fn transit_handles_timestamps_and_arrivals_above_i64_max() {
+        let mut est = DelayEstimator::new();
+        let base_ts = u64::MAX - (MIN_SAMPLES as u64 * FRAME_TS);
+        let base_arrival = base_ts / TS_PER_MS;
+        // Large ts and matching arrival_ms keep relative delay at 0 ms.
+        for i in 0..MIN_SAMPLES as u64 {
+            est.observe(base_ts + i * FRAME_TS, base_arrival + i * 20);
+        }
+        assert_eq!(est.estimate_ms(), Some(0));
+
+        // Large arrival_ms (> i64::MAX) with ts=0 clamps to i64::MAX without wrapping.
+        let mut pos = DelayEstimator::new();
+        for _ in 0..MIN_SAMPLES {
+            pos.observe(0, u64::MAX);
+        }
+        assert_eq!(pos.estimate_ms(), Some(0));
+
+        // Huge negative transit delta (arrival_ms=0, ts=u64::MAX) stays ordered without wrapping.
+        let mut neg = DelayEstimator::new();
+        for _ in 0..MIN_SAMPLES - 1 {
+            neg.observe(u64::MAX, 0);
+        }
+        neg.observe(u64::MAX, 40);
+        assert_eq!(neg.estimate_ms(), Some(40));
     }
 }

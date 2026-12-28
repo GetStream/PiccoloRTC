@@ -1,4 +1,4 @@
-//! Async Signal v2 transports: QUIC (`stream-sfu-v2` + Flows 0–3), TLS/TCP
+//! Async Signal v2 transports: QUIC (`stream-sfu-v2` + Flows 0..3), TLS/TCP
 //! (`stream-sfu-v2`), and binary WebSocket (`/signal/v2`).
 //!
 //! All state and control messages travel on the mandatory reliable ordered
@@ -22,8 +22,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use media_protocol::framing::{
-    decode_stats_report, encode_stats_report, put_varint, varint_len, AudioHealthStats,
-    TrackRxStats,
+    decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
 };
 use media_protocol::MAX_STATS_FRAME;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -50,8 +49,8 @@ const MAX_WS_CONTROL_PER_WINDOW: usize = 16;
 const WS_CONTROL_WINDOW: Duration = Duration::from_secs(1);
 const RX_CHUNK_SIZE: usize = 8192;
 const MAX_RETAINED_BUF: usize = 16 * 1024;
-const STATS_BUCKET_CAP: u32 = 4;
-const STATS_REFILL_INTERVAL: Duration = Duration::from_millis(1000);
+const STATS_BUCKET_CAP: u64 = 4;
+const STATS_REFILL_INTERVAL: Duration = Duration::from_secs(1);
 const TUNNEL_MEDIA_QUEUE_CAP: usize = 64;
 const TUNNEL_MAX_RTP_AGE: Duration = Duration::from_millis(250);
 const TUNNEL_SIG_QUEUE_CAP: usize = 64;
@@ -69,7 +68,7 @@ fn is_valid_rtcp_header(pkt: &[u8]) -> bool {
 
 struct StatsGate {
     last_seq: Option<u64>,
-    tokens: u32,
+    tokens: u64,
     last_refill: tokio::time::Instant,
     final_seen: bool,
 }
@@ -91,10 +90,15 @@ impl StatsGate {
         if !is_final || self.final_seen {
             let now = tokio::time::Instant::now();
             let elapsed = now.saturating_duration_since(self.last_refill);
-            let add = (elapsed.as_millis() / STATS_REFILL_INTERVAL.as_millis()) as u32;
-            if add > 0 {
-                self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
-                self.last_refill = now;
+            let interval_ms = STATS_REFILL_INTERVAL.as_millis();
+            if let Some(add_u128) = elapsed.as_millis().checked_div(interval_ms) {
+                if add_u128 > 0 {
+                    let add = add_u128.min(u64::MAX as u128) as u64;
+                    self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
+                    let advance_ms =
+                        add_u128.saturating_mul(interval_ms).min(u64::MAX as u128) as u64;
+                    self.last_refill += Duration::from_millis(advance_ms);
+                }
             }
             if self.tokens == 0 {
                 return false;
@@ -307,7 +311,7 @@ pub(crate) fn encode_stats_frame(
     Ok(Bytes::from(raw))
 }
 
-/// Multiplexes QUIC datagram Flows 0–3 (`RTP`, `RTCP`, `QST1`, `FlowEphemeral`)
+/// Multiplexes QUIC datagram Flows 0..3 (`RTP`, `RTCP`, `QST1`, `FlowEphemeral`)
 /// over a single `quinn::Connection`.
 pub struct QuicMediaConn {
     conn: quinn::Connection,
@@ -367,21 +371,21 @@ impl QuicMediaConn {
         let uni_sink = Arc::clone(&sink);
         let uni_handle = tokio::spawn(async move {
             let sem = Arc::new(tokio::sync::Semaphore::new(crate::MAX_INCOMING_UNI_STREAMS));
+            let mut tasks = tokio::task::JoinSet::new();
             while let Ok(mut rs) = uni_conn.accept_uni().await {
+                while tasks.try_join_next().is_some() {}
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
                     let _ = rs.stop(0u32.into());
                     continue;
                 };
                 let sink = Arc::clone(&uni_sink);
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _permit = permit;
                     let res = tokio::time::timeout(
                         Duration::from_secs(10),
                         rs.read_to_end(crate::MAX_UNI_STREAM_MESSAGE_BYTES),
                     )
                     .await;
-                    // Release concurrency permit immediately after reading so a slow
-                    // sink callback cannot starve incoming uni-streams.
-                    drop(permit);
                     match res {
                         Ok(Ok(buf)) if !buf.is_empty() => {
                             let target = {
@@ -405,6 +409,7 @@ impl QuicMediaConn {
                     }
                 });
             }
+            tasks.abort_all();
         });
         Arc::new(Self {
             conn,
@@ -573,10 +578,10 @@ impl QuicMediaConn {
         if payload.is_empty() {
             return Err(SignalError::InvalidFrameLength(0));
         }
-        let total = varint_len(flow_id) + payload.len();
+        let total = 1 + payload.len();
         self.check_datagram_size(total)?;
         let mut buf = Vec::with_capacity(total);
-        put_varint(flow_id, &mut buf)?;
+        buf.push(flow_id as u8);
         buf.extend_from_slice(payload);
         self.conn
             .send_datagram(Bytes::from(buf))
@@ -1596,7 +1601,7 @@ impl<R: AsyncRead + Unpin + Send> ReliableReader for VarintAsyncReader<R> {
                 }
                 match self.rd.read(&mut self.scratch).await {
                     Ok(0) => return Err(SignalError::Eof),
-                    Ok(n) => self.framer.push(&self.scratch[..n]),
+                    Ok(n) => self.framer.try_push(&self.scratch[..n])?,
                     Err(e) => return Err(SignalError::Transport(e.to_string())),
                 }
             }
@@ -1803,6 +1808,18 @@ impl ReliableWriter for WsWriter {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn stats_refill_preserves_partial_intervals() {
+        let mut gate = StatsGate::new();
+        for seq in 1..=4 {
+            assert!(gate.allow(seq, false));
+        }
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        assert!(gate.allow(5, false));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(gate.allow(6, false));
+    }
+
     #[test]
     fn interleave_addrs_alternates_and_caps() {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -1994,7 +2011,7 @@ mod tests {
     fn stats_gate_allows_only_one_final_bypass_and_uses_1s_refill() {
         assert_eq!(STATS_REFILL_INTERVAL, Duration::from_millis(1000));
         let mut gate = StatsGate::new();
-        for seq in 1..=STATS_BUCKET_CAP as u64 {
+        for seq in 1..=STATS_BUCKET_CAP {
             assert!(gate.allow(seq, false));
         }
         assert!(!gate.allow(5, false));

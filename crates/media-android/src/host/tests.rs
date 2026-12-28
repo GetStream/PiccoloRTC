@@ -1158,7 +1158,7 @@ fn event_queue_drains_closed_then_returns_none() {
 
 #[test]
 fn opus_duration_and_silence_helpers() {
-    assert!(opus_silence(&[]));
+    assert!(!opus_silence(&[]));
     assert!(opus_silence(&[0xf8]));
     assert!(opus_silence(&[0xf8, 0xff, 0xfe]));
     assert!(!opus_silence(&[0xf8, 0x01, 0x02, 0x03]));
@@ -1397,11 +1397,10 @@ fn paused_receiver_drops_rtp_without_reopening_decoder() {
 #[test]
 fn on_state_delta_marks_inbound_dirty() {
     let events = EventQueue::new();
-    let (ctl_tx, _ctl_rx) = mpsc::unbounded_channel();
     let dirty = Arc::new(AtomicBool::new(false));
     let listener = HostListener {
         events,
-        ctl: ctl_tx,
+        shutdown: Arc::new(Notify::new()),
         media_blocked: Arc::new(AtomicBool::new(false)),
         transport_is_quic: Arc::new(AtomicBool::new(false)),
         inbound_dirty: Arc::clone(&dirty),
@@ -1410,7 +1409,7 @@ fn on_state_delta_marks_inbound_dirty() {
         last_epoch: AtomicU32::new(1),
         last_generation: AtomicU32::new(0),
         last_session: Mutex::new("s1".into()),
-        closed_once: AtomicBool::new(false),
+        closed_once: Arc::new(AtomicBool::new(false)),
     };
     listener.on_state_delta(StateDelta {
         epoch: 1,
@@ -3582,7 +3581,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         let rtx_seq_start = audio.rtx_seq;
         let mut nack1 = Vec::new();
         write_nack_compound(99, primary_ssrc, &[seq0], &mut nack1);
-        audio.ingest_rtcp(1, &nack1, &client, 1_100);
+        audio.ingest_rtcp(1, &nack1, &client, 1_060);
         assert_eq!(audio.tx_rtx_sent, 1);
 
         let raw_r0 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
@@ -3600,7 +3599,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         assert_eq!(pay0, decode_rtp(pkt0).unwrap().4);
 
         // Next frame on QUIC now packs RED depth 1 (n-1 only).
-        audio.capture_frame(&tone, &client, 1_120);
+        audio.capture_frame(&tone, &client, 1_060);
         let raw3 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
             .unwrap()
@@ -3612,7 +3611,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
 
         // Burst NACK of 3 unique unseen seqs (seq1, seq2, seq3) escalates RED to depth 3.
         let seq2 = seq1.wrapping_add(1);
-        audio.capture_frame(&tone, &client, 1_140);
+        audio.capture_frame(&tone, &client, 1_080);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
             .unwrap()
@@ -3624,7 +3623,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
             &[seq1, seq2, seq2.wrapping_add(1)],
             &mut nack,
         );
-        audio.ingest_rtcp(1, &nack, &client, 1_200);
+        audio.ingest_rtcp(1, &nack, &client, 1_100);
         assert_eq!(audio.tx_rtx_sent, 4);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
@@ -3645,7 +3644,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         assert_eq!(h1.ssrc, rtx_ssrc);
         assert_eq!(osn1, seq2);
 
-        audio.capture_frame(&tone, &client, 1_220);
+        audio.capture_frame(&tone, &client, 1_100);
         let raw4 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
             .unwrap()
@@ -3661,6 +3660,12 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         assert_eq!(red3[2].1.ts_offset, FRAME_SAMPLES as u16);
 
         // Independent tier decay: burst tiers expire at +4 s (depth 1), tier 1 at +6 s (plain Opus).
+        // Seed one adjacent frame at 5_180 so the 4 s jump resets pause history before checking RED.
+        audio.capture_frame(&tone, &client, 5_180);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         audio.capture_frame(&tone, &client, 5_200);
         let raw5 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
@@ -4973,7 +4978,7 @@ fn pull_render_10ms_cadence_refills_without_short_reads() {
         Arc::new(AtomicU64::new(0)),
     );
     let notify = Arc::new(Notify::new());
-    let render = Mutex::new(cons);
+    let render = Endpoint::new(cons);
     refill_render(&mut audio, &mut prod, 0);
     assert_eq!(RING - prod.slots(), FRAME_SAMPLES);
 
@@ -5010,4 +5015,128 @@ fn pull_render_10ms_cadence_refills_without_short_reads() {
         wake_count >= 5,
         "expected refill wake at 10 ms boundary, got {wake_count}"
     );
+}
+
+#[test]
+fn event_queue_bounds_all_critical_events() {
+    let q = EventQueue::new();
+    for i in 0..(MAX_RELIABLE_EVENTS + 50) {
+        q.push_reliable(EventPriority::Critical, format!(r#"{{"i":{i}}}"#));
+    }
+    let g = q.inner.lock().unwrap();
+    assert_eq!(g.reliable.len(), MAX_RELIABLE_EVENTS);
+    assert!(g.reliable.front().unwrap().1.contains(r#""i":50"#));
+    assert!(g.resync_notice_needed);
+    assert_eq!(g.critical_dropped, 50);
+    drop(g);
+    for _ in 0..MAX_RELIABLE_EVENTS {
+        assert!(q.poll(Duration::from_millis(10)).is_some());
+    }
+    let overflow = q.poll(Duration::from_millis(10)).unwrap();
+    assert!(overflow.contains(r#""code":"event_overflow""#));
+    assert!(overflow.contains("50 critical"));
+}
+
+#[test]
+fn event_queue_evicts_replaceable_before_critical() {
+    let q = EventQueue::new();
+    q.push_reliable(EventPriority::Critical, r#"{"type":"attached"}"#.into());
+    for i in 0..(MAX_RELIABLE_EVENTS - 1) {
+        q.push_reliable(
+            EventPriority::Replaceable,
+            format!(r#"{{"type":"state_changed","i":{i}}}"#),
+        );
+    }
+    // Critical event must evict oldest replaceable entry, preserving attached.
+    q.push_reliable(
+        EventPriority::Critical,
+        r#"{"type":"grants_changed"}"#.into(),
+    );
+    let g = q.inner.lock().unwrap();
+    assert_eq!(g.reliable.len(), MAX_RELIABLE_EVENTS);
+    assert_eq!(g.critical_dropped, 0);
+    assert!(g.reliable.front().unwrap().1.contains(r#""attached""#));
+    assert!(g.reliable.back().unwrap().1.contains(r#""grants_changed""#));
+}
+
+#[test]
+fn event_queue_does_not_evict_critical_for_replaceable() {
+    let q = EventQueue::new();
+    for i in 0..MAX_RELIABLE_EVENTS {
+        q.push_reliable(EventPriority::Critical, format!(r#"{{"i":{i}}}"#));
+    }
+    q.push_reliable(
+        EventPriority::Replaceable,
+        r#"{"type":"state_changed","to":"reconnecting"}"#.into(),
+    );
+    let g = q.inner.lock().unwrap();
+    assert_eq!(g.reliable.len(), MAX_RELIABLE_EVENTS);
+    assert_eq!(g.critical_dropped, 0);
+    assert!(g.reliable.front().unwrap().1.contains(r#""i":0"#));
+    assert!(g.resync_notice_needed);
+}
+
+#[test]
+fn update_muted_set_reports_false_at_cap_and_true_for_existing() {
+    let set = Mutex::new(HashSet::new());
+    let has_any = AtomicBool::new(false);
+    for i in 0..media_signal::state::MAX_TRACKED_PARTICIPANTS {
+        assert!(update_muted_set(&set, &has_any, &format!("s{i}"), true));
+    }
+    assert!(!update_muted_set(&set, &has_any, "overflow-session", true));
+    assert!(update_muted_set(&set, &has_any, "s0", true));
+    assert!(update_muted_set(&set, &has_any, "s0", false));
+    assert!(update_muted_set(&set, &has_any, "overflow-session", true));
+}
+
+#[test]
+fn control_overflow_emits_single_terminal_event() {
+    let (tx, _rx) = mpsc::channel(1);
+    let overflow_once = AtomicBool::new(false);
+    let closed_once = Arc::new(AtomicBool::new(false));
+    let events = EventQueue::new();
+    let shutdown = Arc::new(Notify::new());
+
+    tx.try_send(Ctl::Mute(false)).unwrap();
+    enqueue_ctl(
+        &tx,
+        &overflow_once,
+        &closed_once,
+        &events,
+        &shutdown,
+        Ctl::Mute(true),
+    );
+    enqueue_ctl(
+        &tx,
+        &overflow_once,
+        &closed_once,
+        &events,
+        &shutdown,
+        Ctl::Join,
+    );
+
+    let listener = HostListener {
+        events: Arc::clone(&events),
+        shutdown: Arc::clone(&shutdown),
+        media_blocked: Arc::new(AtomicBool::new(false)),
+        transport_is_quic: Arc::new(AtomicBool::new(false)),
+        inbound_dirty: Arc::new(AtomicBool::new(false)),
+        inbound_auth_gen: Arc::new(AtomicU64::new(0)),
+        has_snapshot: Arc::new(AtomicBool::new(false)),
+        last_epoch: AtomicU32::new(0),
+        last_generation: AtomicU32::new(0),
+        last_session: Mutex::new(String::new()),
+        closed_once: Arc::clone(&closed_once),
+    };
+    listener.on_closed(CloseCode::Leave);
+
+    let mut got = Vec::new();
+    while let Some(ev) = events.poll(Duration::from_millis(5)) {
+        got.push(ev);
+    }
+    assert_eq!(got.len(), 2, "expected single error + closed, got {got:?}");
+    assert!(got[0].contains(r#""code":"control_overflow""#));
+    assert!(got[0].contains(r#""type":"error""#));
+    assert!(got[1].contains(r#""type":"closed""#));
+    assert!(got[1].contains(r#""code":"control_overflow""#));
 }

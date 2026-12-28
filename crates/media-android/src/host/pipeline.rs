@@ -151,14 +151,18 @@ pub(super) fn update_muted_set(
     has_any: &AtomicBool,
     session_id: &str,
     muted: bool,
-) {
+) -> bool {
     let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
     if muted {
+        if !set.contains(session_id) && set.len() >= media_signal::state::MAX_TRACKED_PARTICIPANTS {
+            return false;
+        }
         set.insert(session_id.to_owned());
     } else {
         set.remove(session_id);
     }
     has_any.store(!set.is_empty(), Ordering::Release);
+    true
 }
 
 pub(super) struct AudioPipeline {
@@ -183,7 +187,6 @@ pub(super) struct AudioPipeline {
     pub(super) age_drops: u64,
     pub(super) stats_send_failures: u32,
     pub(super) stats_seq: u64,
-    pub(super) stats_cursor: usize,
     pub(super) last_stats_ms: u64,
 }
 
@@ -246,7 +249,6 @@ impl AudioPipeline {
             age_drops: 0,
             stats_send_failures: 0,
             stats_seq: 0,
-            stats_cursor: 0,
             last_stats_ms: 0,
         }
     }
@@ -317,13 +319,13 @@ impl AudioPipeline {
         if session_id.is_empty() {
             return;
         }
-        update_muted_set(
+        let updated = update_muted_set(
             &self.muted_participants,
             &self.has_muted_participants,
             session_id,
             muted,
         );
-        if muted {
+        if muted && updated {
             self.engine.drop_session(session_id);
         }
     }
@@ -844,8 +846,9 @@ impl AudioPipeline {
             self.capture_drops.saturating_add(ring_drops),
             &mut raw_tracks,
         );
-        let all: Vec<TrackRxStats> = raw_tracks
+        let mut tracks: Vec<TrackRxStats> = raw_tracks
             .into_iter()
+            .take(MAX_STATS_TRACKS)
             .map(|t| TrackRxStats {
                 track_id: t.track_id,
                 source_epoch: t.source_epoch,
@@ -857,17 +860,6 @@ impl AudioPipeline {
                 packets_recovered: t.packets_recovered,
             })
             .collect();
-        let total = all.len();
-        let mut tracks = Vec::with_capacity(total.min(MAX_STATS_TRACKS));
-        if total <= MAX_STATS_TRACKS {
-            tracks.extend(all);
-        } else {
-            let start = self.stats_cursor % total;
-            for i in 0..MAX_STATS_TRACKS {
-                tracks.push(all[(start + i) % total]);
-            }
-            self.stats_cursor = (start + MAX_STATS_TRACKS) % total;
-        }
         let health = AudioHealthStats {
             max_glitch_ms: h.max_glitch_ms,
             uplink_drops: h.uplink_drops,

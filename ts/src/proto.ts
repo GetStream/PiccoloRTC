@@ -98,8 +98,8 @@ class Writer {
     this.buf.push(1);
   }
 
-  bytes(field: number, value: Uint8Array | undefined): void {
-    if (!value || value.length === 0) return;
+  bytes(field: number, value: Uint8Array | undefined, always = false): void {
+    if (!value || (!always && value.length === 0)) return;
     this.putTag(field, WT_BYTES);
     writeUvarintInto(value.length, this.buf);
     for (let i = 0; i < value.length; i++) this.buf.push(value[i]!);
@@ -107,10 +107,7 @@ class Writer {
 
   str(field: number, value: string | undefined, always = false): void {
     if (!value && !always) return;
-    const encoded = value ? textEncoder.encode(value) : new Uint8Array(0);
-    this.putTag(field, WT_BYTES);
-    writeUvarintInto(encoded.length, this.buf);
-    for (let i = 0; i < encoded.length; i++) this.buf.push(encoded[i]!);
+    this.bytes(field, textEncoder.encode(value ?? ""), always);
   }
 
   packedU32(field: number, values: readonly number[]): void {
@@ -215,9 +212,20 @@ class Reader {
     return { field: Number(field), wt: Number(v & 7n) };
   }
 
+  private checkU32(v: bigint, allowSignedEnum = false): number {
+    if (v <= 0xffff_ffffn) return Number(v);
+    if (allowSignedEnum && v >= 0xffff_ffff_8000_0000n) return Number(v & 0xffff_ffffn);
+    throw new PiccoloError("protocol", "proto uint32 overflow");
+  }
+
   u32(wt: number): number {
     if (wt !== WT_VARINT) throw new PiccoloError("protocol", `expected varint, got wire type ${wt}`);
-    return Number(this.readVarint() & 0xffff_ffffn);
+    return this.checkU32(this.readVarint(), false);
+  }
+
+  enumVal(wt: number): number {
+    if (wt !== WT_VARINT) throw new PiccoloError("protocol", `expected varint, got wire type ${wt}`);
+    return this.checkU32(this.readVarint(), true);
   }
 
   bool(wt: number): boolean {
@@ -261,18 +269,18 @@ class Reader {
     return b.slice();
   }
 
-  u32List(wt: number, dst: number[], max: number, budget: Budget): void {
+  u32List(wt: number, dst: number[], max: number, budget: Budget, allowSignedEnum = false): void {
     if (wt === WT_VARINT) {
       checkCap(dst.length, max, "u32 list");
       charge(budget, 4);
-      dst.push(Number(this.readVarint() & 0xffff_ffffn));
+      dst.push(this.checkU32(this.readVarint(), allowSignedEnum));
       return;
     }
     const packed = new Reader(this.bytes(wt));
     while (!packed.empty) {
       checkCap(dst.length, max, "u32 list");
       charge(budget, 4);
-      dst.push(Number(packed.readVarint() & 0xffff_ffffn));
+      dst.push(this.checkU32(packed.readVarint(), allowSignedEnum));
     }
   }
 
@@ -586,7 +594,7 @@ function readEncoding(buf: Uint8Array, depth: number, budget: Budget): Encoding 
   while (!r.empty) {
     const { field, wt } = r.readTag();
     switch (field) {
-      case 1: e.codec = r.u32(wt) as CodecId; break;
+      case 1: e.codec = r.enumVal(wt) as CodecId; break;
       case 2: e.payloadType = r.u32(wt); break;
       case 3: e.rtxPayloadType = r.u32(wt); break;
       case 4: e.redPayloadType = r.u32(wt); break;
@@ -629,7 +637,7 @@ function readTrack(buf: Uint8Array, depth: number, budget: Budget): Track {
     const { field, wt } = r.readTag();
     switch (field) {
       case 1: t.trackId = r.u32(wt); break;
-      case 2: t.trackType = r.u32(wt) as TrackType; break;
+      case 2: t.trackType = r.enumVal(wt) as TrackType; break;
       case 3: t.muted = r.bool(wt); break;
       case 4: t.paused = r.bool(wt); break;
       case 5:
@@ -677,7 +685,7 @@ function readTrackSubscription(buf: Uint8Array, depth: number, budget: Budget): 
       case 5: s.height = r.u32(wt); break;
       case 6: s.maxFps = r.u32(wt); break;
       case 7: s.sessionId = r.str(wt, budget); break;
-      case 8: s.trackType = r.u32(wt) as TrackType; break;
+      case 8: s.trackType = r.enumVal(wt) as TrackType; break;
       default: r.skip(wt);
     }
   }
@@ -714,7 +722,7 @@ function readAudioBitrate(buf: Uint8Array, depth: number): AudioBitrate {
   const ab: AudioBitrate = { profile: 0, maxBitrateBps: 0 };
   while (!r.empty) {
     const { field, wt } = r.readTag();
-    if (field === 1) ab.profile = r.u32(wt);
+    if (field === 1) ab.profile = r.enumVal(wt);
     else if (field === 2) ab.maxBitrateBps = r.u32(wt);
     else r.skip(wt);
   }
@@ -740,8 +748,8 @@ function readPublishOption(buf: Uint8Array, depth: number, budget: Budget): Publ
   while (!r.empty) {
     const { field, wt } = r.readTag();
     switch (field) {
-      case 1: o.trackType = r.u32(wt) as TrackType; break;
-      case 2: o.codec = r.u32(wt) as CodecId; break;
+      case 1: o.trackType = r.enumVal(wt) as TrackType; break;
+      case 2: o.codec = r.enumVal(wt) as CodecId; break;
       case 3: o.maxBitrateBps = r.u32(wt); break;
       case 4: o.maxWidth = r.u32(wt); break;
       case 5: o.maxHeight = r.u32(wt); break;
@@ -758,7 +766,7 @@ function readPublishOption(buf: Uint8Array, depth: number, budget: Budget): Publ
         charge(budget, 16);
         o.audioBitrates.push(readAudioBitrate(r.bytes(wt), next));
         break;
-      case 11: o.degradationPreference = r.u32(wt); break;
+      case 11: o.degradationPreference = r.enumVal(wt); break;
       default: r.skip(wt);
     }
   }
@@ -836,7 +844,7 @@ function readSessionUpdate(buf: Uint8Array, depth: number, budget: Budget): Sess
         while (!mr.empty) {
           const { field: f2, wt: wt2 } = mr.readTag();
           if (f2 === 1) rm.trackId = mr.u32(wt2);
-          else if (f2 === 2) rm.reason = mr.u32(wt2);
+          else if (f2 === 2) rm.reason = mr.enumVal(wt2);
           else mr.skip(wt2);
         }
         u.remoteMutes.push(rm);
@@ -1040,7 +1048,7 @@ function readAttach(buf: Uint8Array, depth: number, budget: Budget): Attach {
       case 5: a.e2ee = r.bool(wt); break;
       case 6: {
         const codecs = a.codecs ?? [];
-        r.u32List(wt, codecs, MAX_CODECS_PER_FRAME, budget);
+        r.u32List(wt, codecs, MAX_CODECS_PER_FRAME, budget, true);
         a.codecs = codecs as CodecId[];
         break;
       }
@@ -1106,7 +1114,7 @@ export function decodeRequest(frame: Uint8Array): SfuRequest {
       let code = 0;
       while (!r.empty) {
         const { field, wt } = r.readTag();
-        if (field === 1) code = r.u32(wt);
+        if (field === 1) code = r.enumVal(wt);
         else r.skip(wt);
       }
       return { type: "close", code };
@@ -1137,7 +1145,7 @@ export function decodeEvent(frame: Uint8Array): SfuEvent {
         if (field === 1) m.url = r.str(wt, budget);
         else if (field === 2) m.resumeToken = r.bytesCopy(wt, budget);
         else if (field === 3) m.deadlineMs = r.u32(wt);
-        else if (field === 4) m.reason = r.u32(wt);
+        else if (field === 4) m.reason = r.enumVal(wt);
         else r.skip(wt);
       }
       return { type: "migrate", migrate: m };
@@ -1147,7 +1155,7 @@ export function decodeEvent(frame: Uint8Array): SfuEvent {
       let code = 0;
       while (!r.empty) {
         const { field, wt } = r.readTag();
-        if (field === 1) code = r.u32(wt);
+        if (field === 1) code = r.enumVal(wt);
         else r.skip(wt);
       }
       return { type: "close", code };

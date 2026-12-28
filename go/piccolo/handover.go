@@ -232,14 +232,6 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 
 	resCh := make(chan dialResult, 2)
 	var won atomic.Bool
-	closeLoser := func(fc ReliableConn, mc *quicmedia.Conn) {
-		if mc != nil {
-			mc.Close()
-		}
-		if fc != nil {
-			_ = fc.Close()
-		}
-	}
 	go func() {
 		cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
 		if err != nil {
@@ -248,7 +240,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		}
 		fc, mc := cc.ReliableConn(), qcMediaConn(qc)
 		if !won.CompareAndSwap(false, true) {
-			closeLoser(fc, mc)
+			(&clientLink{fc: fc, media: mc}).closeAll()
 			return
 		}
 		resCh <- dialResult{isQUIC: true, fc: fc, mc: mc}
@@ -267,7 +259,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 			defer tCancel()
 			fc, mc, err := dialTCP(tCtx)
 			if err == nil && !won.CompareAndSwap(false, true) {
-				closeLoser(fc, mc)
+				(&clientLink{fc: fc, media: mc}).closeAll()
 				return
 			}
 			resCh <- dialResult{isQUIC: false, fc: fc, mc: mc, err: err}

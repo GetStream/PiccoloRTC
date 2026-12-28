@@ -49,8 +49,8 @@ Direction is enforced strictly: servers reject `0x2x` frames received from clien
 | Control stream | QUIC stream 0 (`ALPN: stream-sfu-v2`) | `[uvarint len][type][payload]` (`1..=64 KiB`) | Reliable, ordered; signaling frames only (`0x10..0x25`) |
 | Control + tunnel | TLS/TCP (`ALPN: stream-sfu-v2`) | `[uvarint len][type][payload]` (`1..=64 KiB`) | Reliable, ordered; signaling (`>= 0x08`) prioritized over media (`< 0x08`) |
 | Control + tunnel | WSS (`ALPN: http/1.1`, `/signal/v2`) | 1 binary WS message = `[type][payload]` (`<= 64 KiB`) | Reliable, ordered; signaling prioritized over media |
-| Media datagrams | QUIC datagram | Strict 1-byte flow ID (`0x00..0x03`) + payload | Unreliable; multi-byte QUIC varints are rejected |
-| Media tunnel | TLS/TCP or WSS | Same frame tag `0x00..0x03` + payload | `1,400 B` payload cap; 64-slot non-blocking media write queue |
+| Media datagrams | QUIC datagram | Strict 1-byte flow ID (`0x00..=0x03` defined; `0x04..=0x07` reserved and ignored for forward compatibility) + payload | Unreliable; multi-byte QUIC varints are rejected |
+| Media tunnel | TLS/TCP or WSS | Same frame tag (`0x00..=0x03` defined; `0x04..=0x07` reserved and ignored for forward compatibility) + payload | `1,400 B` payload cap; 64-slot non-blocking media write queue |
 | Large `CustomEvent` | QUIC uni-stream | `[type][payload → FIN]` | `<= 256 KiB + 128 B`; priority `-1` (`quinn`) / `0.5` (`NWConnection`), max 16 concurrent, 10 s timeout |
 | Large `CustomEvent` | TCP/WSS `0x30 FrameFragment` | 6-byte header + chunk (`<= 4 KiB`) | Never nested; rejected on QUIC Stream 0; max 65 chunks, 4 concurrent, 512 KiB buffered/link |
 
@@ -130,8 +130,8 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 324,720 B (317.1 KiB) | 147,926 B (144.5 KiB) | 173,960 B (169.9 KiB) | 56, all `_qa_signal_*` | 335,872 B |
-| `PiccoloOpusCore.xcframework` | 353,184 B (344.9 KiB) | 192,885 B (188.4 KiB) | 198,064 B (193.4 KiB) | 10, all `_qa_opus_*` | 460,800 B |
+| `QuicAudioSignalCore.xcframework` | 325,032 B (317.4 KiB) | 149,403 B (145.9 KiB) | 177,032 B (172.9 KiB) | 56, all `_qa_signal_*` | 335,872 B |
+| `PiccoloOpusCore.xcframework` | 354,016 B (345.7 KiB) | 193,155 B (188.6 KiB) | 198,392 B (193.7 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.
 

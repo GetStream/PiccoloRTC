@@ -9,14 +9,14 @@ PiccoloRTC targets mobile/edge real-time audio with strict binary size ceilings 
 - **Zero-copy borrow & in-place packing:** Borrow `&[u8]` directly from validated caller pointers and pack RTP headers straight into the caller's output slab (`qa_signal_pack_rtp`).
 - **Keep JSON off hot paths:** Reserve `json.rs` serialization for cold control/snapshot boundaries; never call `serde_json` or `format!` per RTP packet or audio frame.
 - **Protect `#![no_std]` binary size (`[profile.size]`):** Avoid pulling in `std`, regex engines, heavy `core::fmt` machinery, or generic monomorphization bloat under `--features bare`. CI budgets:
-  - `libquicaudio_signal_core.a` `<= 230,400` bytes (38 `_qa_signal_*` exports)
+  - `libquicaudio_signal_core.a` `<= 335,872` bytes (56 `_qa_signal_*` exports)
   - `libpiccolo_opus_core.a` `<= 460,800` bytes (10 `_qa_opus_*` exports)
   - Check via `./.agents/skills/rust/scripts/verify-rust.sh symbols` (macOS).
 
 ## Zero-Cost JNI Shims (`media-android`)
 
 - **Poll-only boundary:** Zero Rust→Java callbacks and zero JVM thread attachment on audio/network threads.
-- **Zero-copy PCM via `DirectByteBuffer`:** Process capture and render audio at native frame granularity (`AUDIO_CHUNK = 960` samples = 20 ms @ 48 kHz). Slice `&[f32]` for read-only capture (`nativePushCaptureDirect`) and `&mut [f32]` for render (`nativePullRenderDirect`) — no intermediate `Vec<f32>` copy.
+- **Zero-copy PCM via `DirectByteBuffer`:** Process capture and render audio at native frame granularity (`AUDIO_CHUNK = 960` samples = 20 ms @ 48 kHz). Slice `&[f32]` for read-only capture (`nativePushCaptureDirect`) and `&mut [f32]` for render (`nativePullRenderDirect`) with no intermediate `Vec<f32>` copy.
 - **Stack scratch buffers on hot paths:** Match `with_byte_array_bytes` and `new_jstring` in `crates/media-android/src/jni_bridge.rs`:
   - Packets `<= STACK_PACKET_CAP` (`2048` B): read into stack `[0i8; STACK_PACKET_CAP]` via `get_byte_array_region`, heap-allocating via `convert_byte_array` only for oversized payloads.
   - Strings `<= STACK_UTF16_CAP` (`512` B): encode UTF-16 onto a stack `[0u16; STACK_UTF16_CAP]` before calling `NewString`.

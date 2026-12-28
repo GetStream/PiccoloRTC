@@ -59,17 +59,11 @@ impl ClientInner {
         };
         let abs_deadline = tokio::time::Instant::now() + deadline;
 
+        let eligible =
+            |state| state == ClientState::Attached || (supersede && state == ClientState::Handover);
         let (expected_link_id, target, tok, rt_handle) = {
             let st = lock_mu(&self.mu);
-            if st.state == ClientState::Closed {
-                return;
-            }
-            let eligible = if supersede {
-                matches!(st.state, ClientState::Attached | ClientState::Handover)
-            } else {
-                st.state == ClientState::Attached
-            };
-            if !eligible {
+            if !eligible(st.state) {
                 return;
             }
             let Some(cur_lnk) = st.lnk.as_ref() else {
@@ -118,15 +112,7 @@ impl ClientInner {
 
         let (handover_id, prev_task, cancel_rx) = {
             let mut st = lock_mu(&self.mu);
-            if st.state == ClientState::Closed {
-                return;
-            }
-            let eligible = if supersede {
-                matches!(st.state, ClientState::Attached | ClientState::Handover)
-            } else {
-                st.state == ClientState::Attached
-            };
-            if !eligible || st.lnk.as_ref().is_none_or(|l| l.id != expected_link_id) {
+            if !eligible(st.state) || st.lnk.as_ref().is_none_or(|l| l.id != expected_link_id) {
                 return;
             }
             if tokio::time::Instant::now() >= abs_deadline {
@@ -287,16 +273,10 @@ impl ClientInner {
                     }
                     break None;
                 }
-                Err(SignalError::Closed(CloseCode::ResumeExpired))
-                    if !use_fresh && allow_fresh_on_unauth && self.cfg.tokens.is_some() =>
-                {
-                    resume_expired = true;
-                    use_fresh = true;
-                    immediate = true;
-                }
-                Err(SignalError::Closed(CloseCode::Unauthorized))
-                    if !use_fresh && allow_fresh_on_unauth && self.cfg.tokens.is_some() =>
-                {
+                Err(SignalError::Closed(
+                    code @ (CloseCode::ResumeExpired | CloseCode::Unauthorized),
+                )) if !use_fresh && allow_fresh_on_unauth && self.cfg.tokens.is_some() => {
+                    resume_expired = code == CloseCode::ResumeExpired;
                     use_fresh = true;
                     immediate = true;
                 }
@@ -481,7 +461,12 @@ impl ClientInner {
             l.close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, &mut shutdown)
                 .await;
         }
-        let allow_fresh = self.cfg.migrate_policy.is_some() || same_host(&self.cfg.url, &target);
+        let allow_fresh = target == self.cfg.url
+            || self
+                .cfg
+                .migrate_policy
+                .as_ref()
+                .map_or_else(|| same_host(&self.cfg.url, &target), |p| p(&target));
         self.reconnect_loop(initial_code, target, allow_fresh, None)
             .await;
     }

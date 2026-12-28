@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -124,20 +129,81 @@ func (h *Hub) StatusSnapshot() statusResponseJSON {
 	}
 }
 
+func sameOriginControl(r *http.Request) bool {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	u, err := url.Parse(origins[0])
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	var defaultPort string
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	default:
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") != (r.TLS != nil) {
+		return false
+	}
+	normOrigin, ok1 := normalizeHostPort(u.Host, defaultPort)
+	normHost, ok2 := normalizeHostPort(r.Host, defaultPort)
+	return ok1 && ok2 && normOrigin == normHost
+}
+
 func newControlHandler(hub *Hub, ca *devCA) http.Handler {
 	mux := http.NewServeMux()
 	jsonPost := func(pattern string, fn func(r *http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if !sameOriginControl(r) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+			typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || typ != "application/json" || len(r.Header.Values("Content-Type")) != 1 {
+				http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			res, err := fn(r)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				status := http.StatusBadRequest
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeJSON(w, status, map[string]string{"error": err.Error()})
 				return
 			}
 			writeJSON(w, http.StatusOK, res)
 		})
 	}
 	decode := func(r *http.Request, dst any) error {
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(dst); err != nil {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return err
+			}
+			return errInvalidJSON
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return errInvalidJSON
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if dec.Decode(dst) != nil || dec.Decode(&struct{}{}) != io.EOF {
 			return errInvalidJSON
 		}
 		return nil

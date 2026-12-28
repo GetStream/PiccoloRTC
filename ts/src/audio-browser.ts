@@ -9,7 +9,76 @@ import type {
 } from "./call.ts";
 import type { InboundAudioFrame } from "./types.ts";
 
-const PLAYOUT_WORKLET = `class PcmPlayout extends AudioWorkletProcessor{constructor(){super();this.c=24000;this.r=this.w=this.n=this.f=this.p=this.u=this.b=0;this.ring=new Float32Array(this.c);this.t=2880;this.m=9600;this.on=false;this.d=false;this.port.onmessage=({data:d})=>{if(d?.type==="reset"){this.r=this.w=this.n=this.f=0;this.on=false;this.d=false;return;}if(d?.type==="dtx"){this.d=true;return;}if(!(d instanceof Float32Array))return;this.d=false;for(let i=0;i<d.length;i++){if(this.n>=this.c){this.r=(this.r+1)%this.c;this.n--;}this.ring[this.w]=d[i];this.w=(this.w+1)%this.c;this.n++;}if(this.n>this.m){const k=this.n-this.t;this.r=(this.r+k)%this.c;this.n-=k;}};}process(_,o){const out=o[0]?.[0];if(!out)return true;if(!this.on){if(this.n<this.t){out.fill(0);return true;}this.on=true;this.f=0;}let s=false;for(let i=0;i<out.length;i++){if(this.n>0){let v=this.ring[this.r];this.r=(this.r+1)%this.c;this.n--;if(this.f<64)v*=this.f++/64;out[i]=v;this.p++;}else{out[i]=0;s=true;}}if(s){this.on=false;this.f=0;if(!this.d)this.u++;this.d=false;}if(++this.b>=180){this.b=0;this.port.postMessage({playedMs:Math.round(this.p/48),underruns:this.u,bufferMs:Math.round(this.n/48)});}return true;}}registerProcessor("pcm-playout",PcmPlayout);`;
+const PLAYOUT_WORKLET = `
+class PcmPlayout extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ring = new Float32Array(24000);
+    this.read = this.write = this.count = this.phase = 0;
+    this.played = this.underruns = this.blocks = 0;
+    this.fade = this.last = this.tail = 0;
+    this.active = this.dtx = false;
+    this.port.onmessage = ({ data }) => {
+      if (data?.type === "dtx") { this.dtx = true; return; }
+      if (!(data instanceof Float32Array)) return;
+      this.dtx = false;
+      const size = this.ring.length;
+      for (let i = 0; i < data.length; i++) {
+        this.ring[this.write] = data[i];
+        this.write = (this.write + 1) % size;
+      }
+      this.count += data.length;
+      if (this.count > 9600) {
+        this.count = 2880;
+        this.read = (this.write + size - this.count) % size;
+      }
+    };
+  }
+
+  process(_, outputs) {
+    const out = outputs[0]?.[0];
+    if (!out) return true;
+    if (!this.active && this.count >= 2880) {
+      this.active = true;
+      this.phase = this.fade = 0;
+    }
+    const size = this.ring.length;
+    for (let i = 0; i < out.length; i++) {
+      if (this.active && !this.count) {
+        this.active = false;
+        this.tail = 64;
+        if (!this.dtx) this.underruns++;
+        this.dtx = false;
+      }
+      if (!this.active) {
+        out[i] = this.tail ? this.last * (--this.tail / 64) : 0;
+        continue;
+      }
+      // Keep fractional source position across render quanta without rounding drift.
+      let value = this.ring[this.read];
+      if (this.phase && this.count > 1) {
+        value += (this.ring[(this.read + 1) % size] - value) * this.phase / sampleRate;
+      }
+      this.phase += 48000;
+      const step = Math.min(this.count, Math.floor(this.phase / sampleRate));
+      this.phase -= step * sampleRate;
+      this.read = (this.read + step) % size;
+      this.count -= step;
+      this.played += step;
+      this.last = out[i] = value * Math.min(1, ++this.fade / 64);
+    }
+    if (++this.blocks >= 180) {
+      this.blocks = 0;
+      this.port.postMessage({
+        playedMs: Math.round(this.played / 48),
+        underruns: this.underruns,
+        bufferMs: Math.round(this.count / 48),
+      });
+    }
+    return true;
+  }
+}
+registerProcessor("pcm-playout", PcmPlayout);`;
 const MIC_TAP_WORKLET = `class PcmTap extends AudioWorkletProcessor{process(i){const c=i[0]?.[0];if(c)this.port.postMessage(c.slice());return true;}}registerProcessor("pcm-tap",PcmTap);`;
 
 const REORDER_BUFFER_FRAMES = 3;
@@ -159,7 +228,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
 
   private sourceTimer: ReturnType<typeof setInterval> | undefined;
   private sourceEncoder: AudioEncoder | undefined;
-  private sourceTsUs = 0;
+  private encodedSamples = 0;
 
   private playedMs = 0;
   private underruns = 0;
@@ -180,7 +249,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
   }
 
   unlock(outputMuted = this.outputMuted): void {
-    this.outputMuted = outputMuted;
+    if (this.outputMuted !== outputMuted) this.setOutputMuted(outputMuted);
     if (typeof AudioContext === "undefined") return;
     if (!this.ctx || this.ctx.state === "closed") {
       this.ctx = new AudioContext({ sampleRate: SAMPLE_RATE });
@@ -207,8 +276,11 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.outputMuted = muted;
     if (!this.ctx || !this.gain) return;
     if (!muted && this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
-    this.gain.gain.cancelScheduledValues(this.ctx.currentTime);
-    this.gain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.012);
+    const g = this.gain.gain;
+    const t = this.ctx.currentTime;
+    if (typeof g.cancelAndHoldAtTime === "function") g.cancelAndHoldAtTime(t);
+    else g.cancelScheduledValues(t);
+    g.setTargetAtTime(muted ? 0 : 1, t, 0.012);
   }
 
   listInputDevices(): Promise<AudioDevice[]> {
@@ -417,6 +489,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     isMuted: () => boolean,
     onError: (msg: string) => void,
   ): Promise<void> {
+    this.stopMic();
     this.stopSource();
     const ctx = this.ctx;
     if (!ctx || !this.supported) throw new Error("WebCodecs audio unavailable");
@@ -432,19 +505,13 @@ export class BrowserAudioAdapter implements AudioAdapter {
     try {
       this.micEncoder = this.createOpusEncoder(ctx.sampleRate, onOpus, onError);
       this.micSource = ctx.createMediaStreamSource(stream);
-      let tsUs = 0;
       const enc = (s: Float32Array, sr: number) => {
         if (!this.micEncoder || this.micEncoder.state !== "configured") return;
         if (isMuted()) {
           this.setTxLevel(0);
           return;
         }
-        if (typeof this.captureProcessor === "function") {
-          this.captureProcessor(s, sr);
-        }
-        this.setTxLevel(rmsPct(s));
-        this.encodePcm(this.micEncoder, s, sr, tsUs);
-        tsUs += Math.round((s.length / sr) * 1_000_000);
+        this.encodePcm(this.micEncoder, s, sr);
       };
       if (ctx.audioWorklet) {
         if (!this.micTapLoaded) {
@@ -455,7 +522,10 @@ export class BrowserAudioAdapter implements AudioAdapter {
           } finally {
             URL.revokeObjectURL(u);
           }
-          if (gen !== this.micGen || this.ctx !== ctx) {
+          if (gen !== this.micGen) {
+            return;
+          }
+          if (this.ctx !== ctx) {
             this.stopMic();
             return;
           }
@@ -513,7 +583,6 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.stopSource();
     if (!this.supported) throw new Error("WebCodecs AudioEncoder unavailable");
     source.reset?.();
-    this.sourceTsUs = 0;
     this.sourceEncoder = this.createOpusEncoder(source.sampleRate, onOpus, onError);
     const pcm = new Float32Array(source.frameSamples);
     const intervalMs = Math.max(10, Math.round((source.frameSamples / source.sampleRate) * 1000));
@@ -524,12 +593,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
         return;
       }
       source.nextFrame(pcm);
-      if (typeof this.captureProcessor === "function") {
-        this.captureProcessor(pcm, source.sampleRate);
-      }
-      this.setTxLevel(rmsPct(pcm));
-      this.encodePcm(this.sourceEncoder, pcm, source.sampleRate, this.sourceTsUs);
-      this.sourceTsUs += Math.round((pcm.length / source.sampleRate) * 1_000_000);
+      this.encodePcm(this.sourceEncoder, pcm, source.sampleRate);
     }, intervalMs);
   }
 
@@ -604,6 +668,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
       },
       error: (e) => onError(e.message),
     });
+    this.encodedSamples = 0;
     this.encoderSampleRate = sampleRate;
     this.configureEncoder(enc);
     return enc;
@@ -638,17 +703,20 @@ export class BrowserAudioAdapter implements AudioAdapter {
     }
   }
 
-  private encodePcm(enc: AudioEncoder, pcm: Float32Array, sampleRate: number, tsUs: number): void {
+  private encodePcm(enc: AudioEncoder, pcm: Float32Array, sampleRate: number): void {
+    if (typeof this.captureProcessor === "function") this.captureProcessor(pcm, sampleRate);
+    this.setTxLevel(rmsPct(pcm));
     const data = new AudioData({
       format: "f32",
       sampleRate,
       numberOfFrames: pcm.length,
       numberOfChannels: 1,
-      timestamp: tsUs,
+      timestamp: Math.round(this.encodedSamples * 1_000_000 / sampleRate),
       data: pcm as Float32Array<ArrayBuffer>,
     });
     try {
       enc.encode(data);
+      this.encodedSamples += pcm.length;
     } finally {
       data.close();
     }

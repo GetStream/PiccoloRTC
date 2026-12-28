@@ -520,7 +520,7 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 					return
 				}
 				mc := quicmedia.NewConn(qc)
-				fc := NewQUICStreamConn(stream, quicmedia.NewFlowDatagramSender(qc, quicmedia.FlowEphemeral), func() error {
+				fc := NewQUICStreamConn(qc, stream, quicmedia.NewFlowDatagramSender(qc, quicmedia.FlowEphemeral), func() error {
 					mc.Stop()
 					err := qc.CloseWithError(0, "done")
 					mc.Wait()
@@ -801,4 +801,101 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 		require.Equal(t, 1, rtcpN)
 		require.Equal(t, 1, ephN)
 	})
+}
+
+func TestTunnelSerializesFinalStatsBeforeCloseWhenWriterBlocked(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, mc := WrapMediaTunnel(context.Background(), inner)
+	defer func() { _ = fc.Close() }()
+
+	// Occupy the tunnel writer with an earlier signaling frame.
+	earlyDone := make(chan error, 1)
+	go func() {
+		earlyDone <- fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	// Queue QST1 FINAL while the writer is already blocked.
+	require.NoError(t, mc.SendStats(quicmedia.StatsReport{Seq: 1, Final: true}))
+
+	// Queue FrameClientClose right after; it must wait behind FINAL.
+	closeFrame, err := MarshalTypedFrame(FrameClientClose, &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_LEAVE})
+	require.NoError(t, err)
+	closeDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		closeDone <- fc.WriteFrame(ctx, closeFrame)
+	}()
+
+	// Release the blocked writer and verify wire order: Publish, FINAL, Close.
+	close(inner.releaseWrite)
+	require.NoError(t, <-earlyDone)
+	require.NoError(t, <-closeDone)
+
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	require.Len(t, inner.written, 3)
+	require.Equal(t, byte(FramePublish), inner.written[0][0])
+	require.Equal(t, byte(quicmedia.FlowStats), inner.written[1][0])
+	require.NotZero(t, inner.written[1][1]&quicmedia.StatsFlagFinal)
+	require.Equal(t, byte(FrameClientClose), inner.written[2][0])
+}
+
+func TestTunnelFlushFinalStatsRespectsDeadlineWhenStalled(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, mc := WrapMediaTunnel(context.Background(), inner)
+	defer func() {
+		close(inner.releaseWrite)
+		_ = fc.Close()
+	}()
+
+	go func() {
+		_ = fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	require.NoError(t, mc.SendStats(quicmedia.StatsReport{Seq: 1, Final: true}))
+
+	fl := fc.(interface{ flushFinalStats(context.Context) error })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := fl.flushFinalStats(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestTunnelRejectsEmptyFrameAndPreservesPendingFinalOrder(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, mc := WrapMediaTunnel(context.Background(), inner)
+	tc := fc.(*tunnelConn)
+	defer func() {
+		close(inner.releaseWrite)
+		_ = fc.Close()
+	}()
+
+	require.Error(t, fc.WriteFrame(context.Background(), nil))
+	require.Error(t, fc.WriteFrame(context.Background(), []byte{}))
+
+	// Block the writer so mediaBuf can fill with non-RTP control frames.
+	go func() {
+		_ = fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	for range tunnelMediaQueueCap {
+		require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTCP, 0x80, 0xc9}))
+	}
+	require.NoError(t, mc.SendStats(quicmedia.StatsReport{Seq: 10, Final: true}))
+	// Non-final stats must be ignored while FINAL is pending.
+	require.False(t, tc.enqueueMedia([]byte{quicmedia.FlowStats, quicmedia.StatsVersion << 4, 11}))
+	// A newer FINAL replaces pendingFinal instead of entering mediaBuf ahead of it.
+	require.True(t, mc.SendStats(quicmedia.StatsReport{Seq: 12, Final: true}) == nil)
+
+	pending := tc.popPendingFlowStats()
+	require.Len(t, pending, 1)
+	snap, err := quicmedia.ParseStatsReport((*pending[0])[1:])
+	require.NoError(t, err)
+	require.True(t, snap.Final)
+	require.Equal(t, uint64(12), snap.Seq)
+	tc.putBuf(pending[0])
 }

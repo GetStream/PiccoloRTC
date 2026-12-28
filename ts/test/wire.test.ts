@@ -7,8 +7,10 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { describe, it } from "node:test";
 import { PiccoloError } from "../src/errors.ts";
+import { encodeStatsReport } from "../src/qst1.ts";
+import { MediaTunnelLink, type ReliableFrameChannel } from "../src/transport.ts";
 import { NodeConnector } from "../src/transports/node-tcp.ts";
-import { TransportMode } from "../src/types.ts";
+import { TransportKind, TransportMode } from "../src/types.ts";
 import {
   decodeCustomEvent,
   decodeFlow,
@@ -40,6 +42,7 @@ import {
 
 describe("wire framing", () => {
   it("encodes and decodes LEB128 varints and rejects overflow", () => {
+    assert.deepEqual(decodeUvarint(Uint8Array.of(1), -1), { kind: "incomplete" });
     for (const v of [0n, 1n, 127n, 128n, 16383n, 16384n, 65536n, 0xffff_ffffn, (1n << 64n) - 1n]) {
       const enc = encodeUvarint(v);
       const dec = decodeUvarint(enc);
@@ -178,7 +181,7 @@ describe("wire framing", () => {
     assert.throws(() => capAsm.push(fifth));
   });
 
-  it("rate-limits inbound WebSocket Ping/Pong frames to 16/s and closes on excess", async () => {
+  it("bounds WebSocket headers, reassembles binary frames and limits Ping/Pong to 16/s", async () => {
     const dir = mkdtempSync(join(tmpdir(), "piccolo-ws-rl-"));
     const keyPath = join(dir, "key.pem");
     const certPath = join(dir, "cert.pem");
@@ -208,8 +211,9 @@ describe("wire framing", () => {
         const accept = createHash("sha1")
           .update((m?.[1] ?? "").trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
           .digest("base64");
+        const extra = hdr.startsWith("GET /large ") ? "X-Pad: " + "a".repeat(16384) + "\r\n" : "";
         sock.write(
-          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extra}\r\n`,
         );
       };
       sock.on("data", onUpgrade);
@@ -219,6 +223,10 @@ describe("wire framing", () => {
       await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
       const { port } = server.address() as { port: number };
       const conn = new NodeConnector({ transportMode: TransportMode.Ws, ca: cert, serverName: "localhost" });
+      await assert.rejects(
+        conn.connect(`wss://127.0.0.1:${port}/large`, new AbortController().signal),
+        /upgrade header too large/,
+      );
       const link = await conn.connect(`wss://127.0.0.1:${port}/signal/v2`, new AbortController().signal);
       let closeErr: Error | undefined;
       const closed = new Promise<void>((resolve) => {
@@ -228,28 +236,37 @@ describe("wire framing", () => {
         };
       });
 
-      // Wait briefly for serverSock to be assigned from TLS handshake callback.
-      const deadline = Date.now() + 2_000;
-      while (!serverSock && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 5));
-      }
       assert.ok(serverSock);
-
-      // 16 mixed Ping/Pong frames within 1s must be allowed.
-      const batch16 = Buffer.concat([
+      const received = new Promise<Uint8Array>((resolve) => { link.onFrame = resolve; });
+      serverSock.write(Buffer.concat([
+        Buffer.from([2, 1, FRAME_SERVER_EVENT]),
         ...Array.from({ length: 8 }, () => serverFrame(0x9)),
         ...Array.from({ length: 8 }, () => serverFrame(0xa)),
-      ]);
-      serverSock.write(batch16);
-      await new Promise((r) => setTimeout(r, 50));
+        serverFrame(0, Uint8Array.of(42)),
+      ]));
+      const withTimeout = async <T>(p: Promise<T>, ms: number, msg: string): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            p,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(msg)), ms);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      };
+
+      assert.deepEqual(
+        await withTimeout(Promise.race([received, closed]), 2_000, "missing ws message"),
+        Uint8Array.of(FRAME_SERVER_EVENT, 42),
+      );
       assert.equal(closeErr, undefined, "16 Ping/Pong frames in 1s must not trigger close");
 
       // 17th control frame (Pong) within the same 1s window must close with protocol error.
       serverSock.write(serverFrame(0xa));
-      await Promise.race([
-        closed,
-        new Promise((_, reject) => setTimeout(() => reject(new Error("expected link close")), 2_000)),
-      ]);
+      await withTimeout(closed, 2_000, "expected link close");
       const finalErr = closeErr as unknown;
       assert.ok(finalErr instanceof PiccoloError);
       assert.equal(finalErr.code, "protocol");
@@ -259,5 +276,47 @@ describe("wire framing", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("orders FINAL QST1 before Close and bounds the MediaTunnelLink signaling queue", async () => {
+    const sent: Uint8Array[] = [];
+    let releaseFirst!: () => void;
+    let firstBlocked = true;
+    const channel: ReliableFrameChannel = {
+      transport: TransportKind.Tcp,
+      onMessage: undefined,
+      onClose: undefined,
+      async send(frame: Uint8Array): Promise<void> {
+        sent.push(frame.slice());
+        if (firstBlocked) {
+          firstBlocked = false;
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+      },
+      close(): void {},
+    };
+    const link = new MediaTunnelLink(channel);
+    const p1 = link.sendFrame(new Uint8Array(64).fill(0x11));
+    assert.equal(link.sendStats(encodeStatsReport({ seq: 1, isFinal: true, tracks: [] })), true);
+    const pClose = link.sendFrame(new Uint8Array([0x13, 0x08, 0x01]));
+    releaseFirst();
+    await Promise.all([p1, pClose]);
+    assert.equal(sent.length, 3);
+    assert.equal(sent[1]![0], FLOW_STATS);
+    assert.equal(sent[2]![0], 0x13);
+
+    // Signaling queue byte cap rejects oversized pending backlog.
+    firstBlocked = true;
+    const hold = link.sendFrame(new Uint8Array(1024));
+    const bulk: Promise<void>[] = [];
+    for (let i = 0; i < 8; i++) {
+      bulk.push(link.sendFrame(new Uint8Array(64 * 1024)));
+    }
+    await assert.rejects(link.sendFrame(new Uint8Array(64 * 1024)), /queue full/);
+    releaseFirst();
+    await Promise.all([hold, ...bulk]);
+    link.close();
   });
 });

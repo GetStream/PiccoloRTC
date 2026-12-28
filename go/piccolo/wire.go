@@ -138,20 +138,21 @@ func CloneTLS(cfg *tls.Config, alpns ...string) *tls.Config {
 
 // WriteVarintFrame writes a uvarint length-prefixed frame to w in a single Write call.
 func WriteVarintFrame(w io.Writer, payload []byte) error {
+	if len(payload) > MaxMessageBytes {
+		return fmt.Errorf("%w: frame size %d exceeds %d", ErrInvalid, len(payload), MaxMessageBytes)
+	}
 	var hdr [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(hdr[:], uint64(len(payload)))
 	total := n + len(payload)
 
 	bp := varintBufPool.Get().(*[]byte)
-	buf := *bp
-	if cap(buf) < total {
-		buf = make([]byte, total)
-	} else {
-		buf = buf[:total]
-	}
+	buf := reuseOrGrow(*bp, total)
 	copy(buf, hdr[:n])
 	copy(buf[n:], payload)
-	_, err := w.Write(buf)
+	written, err := w.Write(buf)
+	if err == nil && written != total {
+		err = io.ErrShortWrite
+	}
 	if cap(buf) <= maxPooledFrameCap {
 		*bp = buf[:0]
 		varintBufPool.Put(bp)
@@ -166,10 +167,36 @@ func reuseOrGrow(dst []byte, n int) []byte {
 	return make([]byte, n)
 }
 
-// ReadVarintFrame reads one bounded uvarint length-prefixed frame from r into dst[:0],
+func readCanonicalUvarint(r *bufio.Reader) (uint64, error) {
+	var x uint64
+	var s uint
+	for i := range binary.MaxVarintLen64 {
+		b, err := r.ReadByte()
+		if err != nil {
+			if i > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b > 1 {
+				return 0, errors.New("piccolo: varint overflows uint64")
+			}
+			if i > 0 && b == 0 {
+				return 0, errors.New("piccolo: non-minimal varint")
+			}
+			return x | uint64(b)<<s, nil
+		}
+		x |= uint64(b&0x7f) << s
+		s += 7
+	}
+	return 0, errors.New("piccolo: varint overflows uint64")
+}
+
+// ReadVarintFrame reads one bounded canonical uvarint length-prefixed frame from r into dst[:0],
 // reusing dst when its capacity is sufficient.
 func ReadVarintFrame(r *bufio.Reader, dst []byte) ([]byte, error) {
-	n, err := binary.ReadUvarint(r)
+	n, err := readCanonicalUvarint(r)
 	if err != nil {
 		return nil, err
 	}
@@ -291,8 +318,9 @@ func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
 
 // NewQUICStreamConn wraps one bidirectional QUIC stream as a ReliableConn.
 // When dgram is non-nil, the returned value also implements EphemeralSender.
-func NewQUICStreamConn(stream *quic.Stream, dgram EphemeralSender, onClose func() error) ReliableConn {
+func NewQUICStreamConn(qc *quic.Conn, stream *quic.Stream, dgram EphemeralSender, onClose func() error) ReliableConn {
 	base := &quicStreamConn{
+		qc:      qc,
 		stream:  stream,
 		r:       bufio.NewReaderSize(stream, 8192),
 		onClose: onClose,
@@ -720,7 +748,7 @@ func (c *ClientConn) ReadRawFrame(ctx context.Context) ([]byte, error) {
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
 // WriteUniFrame writes one raw [type][payload] frame on a fresh QUIC unidirectional
-// stream and closes it with FIN (FIN terminates the frame — no length prefix needed).
+// stream and closes it with FIN (FIN terminates the frame, so no length prefix is needed).
 func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 	if qc == nil {
 		return ErrUnavailable
@@ -1005,15 +1033,9 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 		}
 	}
 	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
-	fc := NewQUICStreamConn(stream, dgram, func() error {
+	fc := NewQUICStreamConn(conn, stream, dgram, func() error {
 		return closeResources(0, "closed")
 	})
-	switch w := fc.(type) {
-	case *quicStreamConn:
-		w.qc = conn
-	case *quicStreamDatagramConn:
-		w.qc = conn
-	}
 	return NewClientConn(fc), conn, nil
 }
 

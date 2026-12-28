@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,7 +49,7 @@ func startNodeListener(node *SFUNode, bindAddr string, ca *devCA) (*nodeListener
 		return nil, fmt.Errorf("bind %s (%s): %w", node.id, bindAddr, err)
 	}
 	quicTr := &quic.Transport{Conn: udpConn}
-	quicLn, err := quicTr.Listen(ca.QUICTLSConfig(), &quic.Config{
+	quicLn, err := quicTr.Listen(ca.ServerTLSConfig(piccolo.ALPN), &quic.Config{
 		EnableDatagrams:       true,
 		MaxIncomingUniStreams: piccolo.MaxIncomingUniStreams,
 		MaxIdleTimeout:        peerTimeout,
@@ -141,7 +142,7 @@ func (nl *nodeListener) serveQUIC(qc *quic.Conn) {
 	}
 	mc := quicmedia.NewConn(qc)
 	defer func() { mc.Stop(); _ = qc.CloseWithError(0, "closed"); mc.Wait() }()
-	fc := piccolo.NewQUICStreamConn(stream, mc.EphemeralSender(), func() error {
+	fc := piccolo.NewQUICStreamConn(qc, stream, mc.EphemeralSender(), func() error {
 		mc.Stop()
 		return qc.CloseWithError(0, "closed")
 	})
@@ -168,7 +169,7 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 	if tcp, ok := raw.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
-	tlsConn := tls.Server(raw, nl.ca.TCPTLSConfig())
+	tlsConn := tls.Server(raw, nl.ca.ServerTLSConfig(piccolo.ALPN, "http/1.1"))
 	hsCtx, cancel := context.WithTimeout(nl.ctx, handshakeTimeout)
 	err := tlsConn.HandshakeContext(hsCtx)
 	cancel()
@@ -183,7 +184,42 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
+	// Studio validates the browser origin and opens a separate upstream connection.
+	var originVal, hostVal string
+	seenOrigin, seenHost := false, false
 	u := ws.Upgrader{
+		OnHeader: func(key, value []byte) error {
+			k := string(key)
+			if strings.EqualFold(k, "Origin") {
+				if seenOrigin {
+					return ws.RejectConnectionError(ws.RejectionStatus(http.StatusForbidden))
+				}
+				seenOrigin = true
+				originVal = string(value)
+			} else if strings.EqualFold(k, "Host") {
+				if seenHost {
+					return ws.RejectConnectionError(ws.RejectionStatus(http.StatusBadRequest))
+				}
+				seenHost = true
+				hostVal = string(value)
+			}
+			return nil
+		},
+		OnBeforeUpgrade: func() (ws.HandshakeHeader, error) {
+			if !seenOrigin {
+				return nil, nil
+			}
+			parsed, err := url.Parse(originVal)
+			if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+				return nil, ws.RejectConnectionError(ws.RejectionStatus(http.StatusForbidden))
+			}
+			normOrigin, ok1 := normalizeHostPort(parsed.Host, "443")
+			normHost, ok2 := normalizeHostPort(hostVal, "443")
+			if !ok1 || !ok2 || normOrigin != normHost {
+				return nil, ws.RejectConnectionError(ws.RejectionStatus(http.StatusForbidden))
+			}
+			return nil, nil
+		},
 		OnRequest: func(uri []byte) error {
 			path, _, _ := strings.Cut(string(uri), "?")
 			if path != wsSignalPath {
@@ -205,6 +241,39 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 	defer close(stop)
 	go live.probe(wsConn, stop)
 	nl.node.serveConn(nl.ctx, fc, mc, nil, "wss")
+}
+
+func normalizeHostPort(hostport, defaultPort string) (string, bool) {
+	if hostport == "" || strings.ContainsAny(hostport, " /\\?#@") {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
+			inner := hostport[1 : len(hostport)-1]
+			if net.ParseIP(inner) == nil {
+				return "", false
+			}
+			return "[" + strings.ToLower(inner) + "]", true
+		}
+		if strings.Contains(hostport, ":") {
+			return "", false
+		}
+		return strings.ToLower(hostport), true
+	}
+	if host == "" || port == "" {
+		return "", false
+	}
+	if port == defaultPort {
+		if strings.Contains(host, ":") {
+			return "[" + strings.ToLower(host) + "]", true
+		}
+		return strings.ToLower(host), true
+	}
+	if strings.Contains(host, ":") {
+		return net.JoinHostPort(strings.ToLower(host), port), true
+	}
+	return strings.ToLower(host) + ":" + port, true
 }
 
 // livenessConn records when the peer was last heard from.

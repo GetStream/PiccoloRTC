@@ -37,7 +37,7 @@ func main() {
 
 	hub, err := NewHub(*callCID, *sfuAAddr, *sfuBAddr, ca, *sfuCAddr)
 	if err != nil {
-		slog.Error("start dual SFU hub failed", "err", err)
+		slog.Error("start SFU hub failed", "err", err)
 		os.Exit(1)
 	}
 	defer hub.Close()
@@ -50,6 +50,7 @@ func main() {
 	ctrlSrv := &http.Server{
 		Handler:           newControlHandler(hub, ca),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
 	}
 	go func() {
 		if err := ctrlSrv.Serve(ctrlLn); err != nil && err != http.ErrServerClosed {

@@ -92,7 +92,9 @@ docs/design/         Wire protocol spec (signal-v2.md)
 
 ## Build and test
 
-Matches all 6 jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+See the [WebRTC comparison](bench/webrtc-compare/README.md) and [audio integrity checks](bench/audio-integrity/README.md) for audio benchmarks.
+
+Local checks for the six jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
 ```sh
 ./.agents/skills/rust/scripts/verify-rust.sh fast
@@ -117,7 +119,7 @@ Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. [rel
 
 ## Status
 
-- Pre-1.0 (`0.1.0`), no git tags yet.
+- Tagged releases (`0.1.0`, `1.0.0`, `1.0.1`).
 - Audio-only and SFU-only: no video capture, P2P, ICE, STUN, TURN, or SDP.
 - Echo cancellation uses platform VoiceProcessingIO on iOS, browser AEC on Web, and Android hardware `AcousticEchoCanceler` with an automatic pure-Rust SIMD AEC3 fallback (`crates/media-aec`, powered by `sonora`).
 - No SFrame E2EE or bundled browser WebTransport yet. Rust crates are `publish = false`, the Android AAR builds from source, and iOS XCFrameworks ship `arm64` only.

@@ -329,4 +329,26 @@ describe("proto3 codec", () => {
     assert.throws(() => decodeEvent(new Uint8Array([0xfe, 0x01])));
     assert.throws(() => decodeRequest(new Uint8Array([0x10, 0x00])));
   });
+
+  it("rejects oversized uint32 varints while preserving sign-extended negative enums", () => {
+    // ServerClose code = 1n << 32n (not a valid uint32 or sign-extended negative int32) must throw.
+    const oversized = new Uint8Array([0x24, 0x08, 0x80, 0x80, 0x80, 0x80, 0x10]);
+    assert.throws(() => decodeEvent(oversized), /overflow/);
+
+    // ServerClose code = -1 sign-extended to 64-bit two's complement enum must succeed.
+    const negOne = new Uint8Array([
+      0x24, 0x08,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+    ]);
+    const decoded = decodeEvent(negOne);
+    assert.equal(decoded.type, "close");
+    if (decoded.type === "close") {
+      assert.equal(decoded.code, 0xffff_ffff);
+    }
+
+    // Plain uint32 field (ClientClose is enum; Attach.generation is uint32):
+    // tag 3 varint = (3 << 3) | 0 = 0x18, value = 1n << 32n must throw.
+    const badGen = new Uint8Array([0x10, 0x18, 0x80, 0x80, 0x80, 0x80, 0x10]);
+    assert.throws(() => decodeRequest(badGen), /overflow/);
+  });
 });

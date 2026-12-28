@@ -55,8 +55,6 @@ pub const fn red_coupled_bitrate_bps(base_bps: u32, red_depth: u8) -> u32 {
     };
     if scaled < MIN_OPUS_BPS {
         MIN_OPUS_BPS
-    } else if scaled > base {
-        base
     } else {
         scaled
     }
@@ -71,9 +69,10 @@ pub struct BitrateController {
     smoothed_rtt_ms: u32,
     min_rtt_ms: Option<u32>,
     min_rtt_at_ms: u64,
+    last_rtt_sample_ms: Option<u64>,
     last_q_delay_ms: u32,
-    last_backoff_ms: u64,
-    last_probe_ms: u64,
+    last_backoff_ms: Option<u64>,
+    last_probe_ms: Option<u64>,
     congested_until_ms: u64,
 }
 
@@ -100,9 +99,10 @@ impl BitrateController {
             smoothed_rtt_ms: 0,
             min_rtt_ms: None,
             min_rtt_at_ms: 0,
+            last_rtt_sample_ms: None,
             last_q_delay_ms: 0,
-            last_backoff_ms: 0,
-            last_probe_ms: 0,
+            last_backoff_ms: None,
+            last_probe_ms: None,
             congested_until_ms: 0,
         }
     }
@@ -127,19 +127,25 @@ impl BitrateController {
     pub fn on_path_changed(&mut self) {
         self.reset_rtt_baseline();
         self.congested_until_ms = 0;
-        self.last_backoff_ms = 0;
-        self.last_probe_ms = 0;
+        self.last_backoff_ms = None;
+        self.last_probe_ms = None;
     }
 
     pub fn reset_rtt_baseline(&mut self) {
         self.min_rtt_ms = None;
         self.min_rtt_at_ms = 0;
+        self.last_rtt_sample_ms = None;
         self.last_q_delay_ms = 0;
     }
 
     /// Observe an RTT sample (ms) at monotonic time `now_ms`.
     pub fn on_rtt(&mut self, rtt_ms: u32, now_ms: u64) {
         self.observe_rtt(rtt_ms, 0, now_ms);
+    }
+
+    fn can_back_off(&self, now_ms: u64) -> bool {
+        self.last_backoff_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= BACKOFF_COOLDOWN_MS)
     }
 
     fn observe_rtt(&mut self, sample_ms: u32, fraction_lost: u8, now_ms: u64) -> bool {
@@ -154,6 +160,7 @@ impl BitrateController {
             sample_ms
         };
         self.smoothed_rtt_ms = rtt_ms;
+        self.last_rtt_sample_ms = Some(now_ms);
         let min_rtt = match self.min_rtt_ms {
             None => {
                 self.min_rtt_at_ms = now_ms;
@@ -171,10 +178,7 @@ impl BitrateController {
         // A single delayed SR or RR is common on a jittery link. Require
         // sustained queuing and apply at most one cut per feedback interval.
         self.last_q_delay_ms = rtt_ms.min(sample_ms).saturating_sub(min_rtt);
-        if self.last_q_delay_ms >= QUEUE_HIGH_MS
-            && (self.last_backoff_ms == 0
-                || now_ms.saturating_sub(self.last_backoff_ms) >= BACKOFF_COOLDOWN_MS)
-        {
+        if self.last_q_delay_ms >= QUEUE_HIGH_MS && self.can_back_off(now_ms) {
             // A deep or persistent queue must cut the primary rate even
             // when the sender is not using its RED headroom.
             let budget =
@@ -190,7 +194,7 @@ impl BitrateController {
                 budget * 3 / 4
             };
             self.wire_budget_bps = budget.max(MIN_WIRE_BPS);
-            self.last_backoff_ms = now_ms;
+            self.last_backoff_ms = Some(now_ms);
             self.congested_until_ms = self
                 .congested_until_ms
                 .max(now_ms.saturating_add(CONGESTION_HOLD_MS));
@@ -201,27 +205,28 @@ impl BitrateController {
 
     /// Incorporate RTCP Receiver Report `fraction_lost` (0..=255) and optional RTT (ms).
     pub fn on_feedback(&mut self, fraction_lost: u8, rtt_ms: Option<u32>, now_ms: u64) {
-        let backed_off = rtt_ms
-            .filter(|&r| r > 0)
-            .is_some_and(|rtt| self.observe_rtt(rtt, fraction_lost, now_ms));
-        if !backed_off
-            && fraction_lost >= 64
-            && (self.last_backoff_ms == 0
-                || now_ms.saturating_sub(self.last_backoff_ms) >= BACKOFF_COOLDOWN_MS)
+        let backed_off = rtt_ms.is_some_and(|rtt| self.observe_rtt(rtt, fraction_lost, now_ms));
+        if self
+            .last_rtt_sample_ms
+            .is_none_or(|m| now_ms.saturating_sub(m) > RTT_WINDOW_MS)
         {
+            self.last_q_delay_ms = 0;
+        }
+        if !backed_off && fraction_lost >= 64 && self.can_back_off(now_ms) {
             self.wire_budget_bps = (self.wire_budget_bps.saturating_mul(7) / 8).max(MIN_WIRE_BPS);
-            self.last_backoff_ms = now_ms;
+            self.last_backoff_ms = Some(now_ms);
             self.congested_until_ms = self.congested_until_ms.max(now_ms.saturating_add(2_500));
         }
         if fraction_lost <= 5
             && self.last_q_delay_ms < QUEUE_LOW_MS
             && now_ms >= self.congested_until_ms
-            && (self.last_probe_ms == 0
-                || now_ms.saturating_sub(self.last_probe_ms) >= PROBE_STEP_MS)
+            && self
+                .last_probe_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= PROBE_STEP_MS)
         {
             self.wire_budget_bps =
                 (self.wire_budget_bps.saturating_add(PROBE_INC_BPS)).min(self.max_wire_bps);
-            self.last_probe_ms = now_ms;
+            self.last_probe_ms = Some(now_ms);
         }
     }
 
@@ -399,5 +404,15 @@ mod tests {
         let start = c.wire_budget_bps();
         c.on_feedback(80, Some(40), 1_500);
         assert!(c.wire_budget_bps() < start);
+    }
+
+    #[test]
+    fn backoff_cooldown_holds_at_timestamp_zero() {
+        let mut c = BitrateController::new(32_000);
+        c.on_feedback(80, None, 0);
+        let after_first = c.wire_budget_bps();
+        assert!(after_first < 128_000);
+        c.on_feedback(80, None, 0);
+        assert_eq!(c.wire_budget_bps(), after_first);
     }
 }

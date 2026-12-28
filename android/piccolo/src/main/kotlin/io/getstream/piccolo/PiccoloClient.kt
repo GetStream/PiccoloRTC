@@ -8,11 +8,20 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.security.KeyStore
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+
+// Token requests and subscription snapshots both supersede older pending work.
+internal fun latestTaskExecutor(name: String) = ThreadPoolExecutor(
+    1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(1),
+    { task -> Thread(task, name).apply { isDaemon = true } },
+    ThreadPoolExecutor.DiscardOldestPolicy(),
+)
 
 /**
  * Configuration for [PiccoloClient].
@@ -401,13 +410,12 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     private val terminalSeen = AtomicBoolean(false)
     private val closeLock = Any()
     private val pendingEvents = ArrayDeque<Pair<Long, CallEvent>>()
+    private var criticalOverflowNoticeNeeded = false
     private val drainScheduled = AtomicBoolean(false)
     private val lifecycleGen = AtomicLong(1L)
     private val latestTokenReqId = AtomicLong(0L)
     private val main = Handler(Looper.getMainLooper())
-    private val tokenExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "piccolo-token").apply { isDaemon = true }
-    }
+    private val tokenExecutor = latestTaskExecutor("piccolo-token")
 
     /** Typed callbacks delivered on the main thread. */
     @Volatile var listener: Listener? = null
@@ -575,6 +583,9 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     private fun isDroppable(event: CallEvent): Boolean =
         event is CallEvent.CustomEvent || event is CallEvent.StateUpdated
 
+    private fun isReplaceable(event: CallEvent): Boolean =
+        event is CallEvent.StateChanged || event is CallEvent.Error
+
     private fun postEvent(h: Long, gen: Long, event: CallEvent) {
         val scheduled = synchronized(closeLock) {
             if (h == 0L || handle != h || lifecycleGen.get() != gen) return
@@ -582,11 +593,15 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 if (pendingEvents.size >= MAX_PENDING_EVENTS) {
                     val dropIdx = pendingEvents.indexOfFirst { it.second is CallEvent.CustomEvent }
                         .takeIf { it >= 0 }
-                        ?: pendingEvents.indexOfFirst { isDroppable(it.second) }
+                        ?: pendingEvents.indexOfFirst { isDroppable(it.second) }.takeIf { it >= 0 }
+                        ?: pendingEvents.indexOfFirst { isReplaceable(it.second) }
                     if (dropIdx >= 0) {
                         pendingEvents.removeAt(dropIdx)
-                    } else if (isDroppable(event)) {
+                    } else if (isDroppable(event) || isReplaceable(event)) {
                         return
+                    } else {
+                        pendingEvents.removeFirst()
+                        criticalOverflowNoticeNeeded = true
                     }
                 }
                 pendingEvents.addLast(gen to event)
@@ -602,10 +617,22 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         while (true) {
             val next = synchronized(pendingEvents) {
                 val item = pendingEvents.removeFirstOrNull()
-                if (item == null) {
+                if (item != null) {
+                    if (item.second is CallEvent.Closed) {
+                        criticalOverflowNoticeNeeded = false
+                    }
+                    item
+                } else if (criticalOverflowNoticeNeeded) {
+                    criticalOverflowNoticeNeeded = false
+                    lifecycleGen.get() to CallEvent.Error(
+                        code = "event_overflow",
+                        message = "event queue overflowed; fetch snapshot to resync state",
+                        rawJson = "",
+                    )
+                } else {
                     drainScheduled.set(false)
+                    null
                 }
-                item
             } ?: break
             val (gen, event) = next
             if (lifecycleGen.get() != gen) continue
@@ -613,7 +640,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 listener?.onEvent(event)
             } catch (t: Throwable) {
                 synchronized(pendingEvents) {
-                    if (pendingEvents.isEmpty()) {
+                    if (pendingEvents.isEmpty() && !criticalOverflowNoticeNeeded) {
                         drainScheduled.set(false)
                     } else {
                         main.post(::drainPendingEvents)
@@ -628,7 +655,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         try {
             drainPendingEvents()
         } catch (t: Throwable) {
-            val more = synchronized(pendingEvents) { pendingEvents.isNotEmpty() }
+            val more = synchronized(pendingEvents) { pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded }
             if (more) {
                 main.post { finishClosedDrain(expectedGen) }
             } else {
@@ -636,7 +663,10 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     if (lifecycleGen.get() == expectedGen) {
                         lifecycleGen.incrementAndGet()
                     }
-                    synchronized(pendingEvents) { pendingEvents.clear() }
+                    synchronized(pendingEvents) {
+                        pendingEvents.clear()
+                        criticalOverflowNoticeNeeded = false
+                    }
                 }
             }
             throw t
@@ -645,7 +675,10 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             if (lifecycleGen.get() == expectedGen) {
                 lifecycleGen.incrementAndGet()
             }
-            synchronized(pendingEvents) { pendingEvents.clear() }
+            synchronized(pendingEvents) {
+                pendingEvents.clear()
+                criticalOverflowNoticeNeeded = false
+            }
         }
     }
 
@@ -853,39 +886,33 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     }
 
     override fun pushCapture(pcm: FloatArray, n: Int): Int {
-        if (n < 0 || n > pcm.size) {
-            throw IndexOutOfBoundsException("n=$n out of bounds for pcm.size=${pcm.size}")
-        }
         val h = handle
-        return if (h != 0L) NativeBridge.nativePushCapture(h, pcm, n) else 0
+        if (h == 0L) {
+            if (n < 0 || n > pcm.size) {
+                throw IndexOutOfBoundsException("n=$n out of bounds for pcm.size=${pcm.size}")
+            }
+            return 0
+        }
+        return NativeBridge.nativePushCapture(h, pcm, n)
     }
 
     override fun pullRender(out: FloatArray, n: Int): Int {
-        if (n < 0 || n > out.size) {
-            throw IndexOutOfBoundsException("n=$n out of bounds for out.size=${out.size}")
-        }
         val h = handle
         if (h == 0L) {
+            if (n < 0 || n > out.size) {
+                throw IndexOutOfBoundsException("n=$n out of bounds for out.size=${out.size}")
+            }
             out.fill(0f, 0, n)
             return 0
         }
         return NativeBridge.nativePullRender(h, out, n)
     }
 
-    internal fun pushCaptureDirect(buf: ByteBuffer, n: Int): Int {
-        val h = handle
-        return if (h != 0L) NativeBridge.nativePushCaptureDirect(h, buf, n) else 0
-    }
+    internal fun pushCaptureDirect(buf: ByteBuffer, n: Int): Int =
+        NativeBridge.nativePushCaptureDirect(handle, buf, n)
 
-    internal fun pullRenderDirect(buf: ByteBuffer, n: Int): Int {
-        val h = handle
-        if (h == 0L) {
-            val limit = minOf(n * 4, buf.capacity()) and -4
-            for (i in 0 until limit step 4) buf.putFloat(i, 0f)
-            return 0
-        }
-        return NativeBridge.nativePullRenderDirect(h, buf, n)
-    }
+    internal fun pullRenderDirect(buf: ByteBuffer, n: Int): Int =
+        NativeBridge.nativePullRenderDirect(handle, buf, n)
 
     /** Send one raw RTP packet on Flow 0 (QUIC datagram or TCP/WSS tunnel). */
     fun sendRtp(pkt: ByteArray): Boolean {
@@ -982,7 +1009,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             val h = synchronized(closeLock) {
                 val cur = handle
                 handle = 0L
-                val hasPending = !isMain && synchronized(pendingEvents) { pendingEvents.isNotEmpty() }
+                val hasPending = !isMain && synchronized(pendingEvents) { pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded }
                 if (hasPending) {
                     // Fence further native/poll enqueues via handle == 0L while preserving
                     // already-queued events (including terminal StateChanged/Closed) until the
@@ -990,7 +1017,10 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     drainGen = lifecycleGen.get()
                 } else {
                     lifecycleGen.incrementAndGet()
-                    synchronized(pendingEvents) { pendingEvents.clear() }
+                    synchronized(pendingEvents) {
+                        pendingEvents.clear()
+                        criticalOverflowNoticeNeeded = false
+                    }
                 }
                 cur
             }

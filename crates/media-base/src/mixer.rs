@@ -23,7 +23,7 @@ impl Mixer {
     }
 
     pub fn begin(&mut self) {
-        self.acc.iter_mut().for_each(|s| *s = 0.0);
+        self.acc.fill(0.0);
     }
 
     pub fn add(&mut self, src: &[f32], gain: f32) {
@@ -37,12 +37,13 @@ impl Mixer {
         const CEIL: f32 = 0.95;
         let mut limited = false;
         for (o, &a) in out.iter_mut().zip(&self.acc) {
+            let s = if a.is_finite() { a } else { 0.0 };
             self.gain = (self.gain + self.release).min(1.0);
-            if a.abs() * self.gain > CEIL {
-                self.gain = CEIL / a.abs();
+            if s.abs() * self.gain > CEIL {
+                self.gain = CEIL / s.abs();
                 limited = true;
             }
-            *o = (a * self.gain).clamp(-CEIL, CEIL);
+            *o = (s * self.gain).clamp(-CEIL, CEIL);
         }
         if limited {
             self.limited_blocks += 1;
@@ -70,5 +71,15 @@ mod tests {
         m.finish(&mut out);
         assert!(out.iter().all(|s| s.abs() <= 0.95 + 1e-6));
         assert_eq!(m.limited_blocks, 1);
+    }
+
+    #[test]
+    fn sanitizes_nan_and_inf() {
+        let mut m = Mixer::new(4);
+        let mut out = [0.0; 4];
+        m.begin();
+        m.add(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25], 1.0);
+        m.finish(&mut out);
+        assert_eq!(out, [0.0, 0.0, 0.0, 0.25]);
     }
 }

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -323,10 +324,7 @@ func (l *clientLink) closeAll() {
 	if l == nil {
 		return
 	}
-	l.stopMedia()
-	if l.fc != nil {
-		_ = l.fc.Close()
-	}
+	l.closeNonBlocking()
 	if l.media != nil {
 		l.media.Wait()
 	}
@@ -440,7 +438,7 @@ func (c *Client) isCallbackGoroutineLocked(gid uint64) bool {
 
 // Client manages the full Piccolo client lifecycle behind one handle:
 // connect/fallback, materialized CallState, declarative Publish/Subscribe,
-// QUIC Flow 0–3 media forwarding, automatic reconnect/token refresh, and
+// QUIC Flow 0..3 media forwarding, automatic reconnect/token refresh, and
 // make-before-break Migrate handover with rollback on target failure.
 type Client struct {
 	cfg       ClientConfig
@@ -596,14 +594,7 @@ func (c *Client) flushTransitions() {
 		c.closePending = false
 		c.inDispatch = true
 		c.dispatchGID = currentGID()
-		c.closedNotified = true
-		code := c.winCloseCode
-		c.transitionHead = 0
-		c.pendingTransitions = nil
-		c.mu.Unlock()
-		c.listener.OnClosed(code)
-		c.mu.Lock()
-		close(c.closedDone)
+		c.finishCloseNotifyLocked()
 		c.inDispatch = false
 		c.dispatchGID = 0
 		c.dispatchCond.Broadcast()
@@ -1801,14 +1792,20 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 	if err := c.validatePublishSize(cp); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
 		return ErrClosed
 	}
+	prevTracks := c.tracks
+	prevTracksSet := c.tracksSet
 	c.tracks = cp
 	c.tracksSet = true
 	c.tracksRev++
+	myRev := c.tracksRev
 	lnk := c.lnk
 	c.mu.Unlock()
 	if lnk == nil {
@@ -1823,12 +1820,24 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 	if !isCurrent {
 		return nil
 	}
+	restore := func() {
+		c.mu.Lock()
+		if c.tracksRev == myRev {
+			c.tracks = prevTracks
+			c.tracksSet = prevTracksSet
+		}
+		c.mu.Unlock()
+	}
 	if err := ctx.Err(); err != nil {
+		restore()
 		return err
 	}
 	err := c.sendTyped(ctx, lnk, FramePublish, &piccolopb.Publish{Tracks: latest})
-	if err != nil && !errors.Is(err, ErrInvalid) {
-		c.retireAndReconnect(lnk)
+	if err != nil {
+		restore()
+		if !errors.Is(err, ErrInvalid) {
+			c.retireAndReconnect(lnk)
+		}
 	}
 	return err
 }
@@ -2251,21 +2260,17 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	}
 
 	var finalErr error
+	var shutdownDeadline time.Time
 	if lnk != nil {
 		lnk.detachMedia()
+		shutdownDeadline = time.Now().Add(200 * time.Millisecond)
 		if finalStats != nil && lnk.media != nil {
 			if len(finalStats.Tracks) > quicmedia.MaxStatsTracks {
 				finalErr = quicmedia.ErrInvalidStats
 			} else {
 				fs := *finalStats
 				fs.Final = true
-				if len(finalStats.Tracks) > 0 {
-					tracks := make([]quicmedia.TrackRxStats, len(finalStats.Tracks))
-					copy(tracks, finalStats.Tracks)
-					fs.Tracks = tracks
-				} else {
-					fs.Tracks = nil
-				}
+				fs.Tracks = slices.Clone(finalStats.Tracks)
 				finalDone := make(chan error, 1)
 				go func() {
 					finalDone <- lnk.media.SendStats(fs)
@@ -2280,9 +2285,15 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 				case <-finalTimer.C:
 					finalErr = context.DeadlineExceeded
 				}
+				if finalErr == nil && ctx.Err() == nil {
+					if fl, ok := lnk.fc.(interface{ flushFinalStats(context.Context) error }); ok {
+						flushCtx, flushCancel := context.WithDeadline(ctx, shutdownDeadline)
+						finalErr = fl.flushFinalStats(flushCtx)
+						flushCancel()
+					}
+				}
 			}
 		}
-		shutdownDeadline := time.Now().Add(200 * time.Millisecond)
 		if ctx.Err() == nil {
 			if rem := time.Until(shutdownDeadline); rem > 0 {
 				closeCtx, closeCancel := context.WithTimeout(ctx, rem)
@@ -2303,41 +2314,20 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 			}
 		}
 		lnk.closeNonBlocking()
-		c.cancel()
-		if !inCallback {
-			if rem := time.Until(shutdownDeadline); rem > 0 && ctx.Err() == nil {
-				done := make(chan struct{})
-				go func() {
-					c.wg.Wait()
-					close(done)
-				}()
-				timer := time.NewTimer(rem)
-				select {
-				case <-done:
-					timer.Stop()
-				case <-ctx.Done():
-					timer.Stop()
-				case <-timer.C:
-				}
-			}
-		}
 	} else {
-		c.cancel()
-		if !inCallback {
-			done := make(chan struct{})
-			go func() {
-				c.wg.Wait()
-				close(done)
-			}()
-			timer := time.NewTimer(200 * time.Millisecond)
-			select {
-			case <-done:
-				timer.Stop()
-			case <-ctx.Done():
-				timer.Stop()
-			case <-timer.C:
-			}
+		shutdownDeadline = time.Now().Add(200 * time.Millisecond)
+	}
+	c.cancel()
+	if rem := time.Until(shutdownDeadline); !inCallback && rem > 0 && ctx.Err() == nil {
+		done := make(chan struct{})
+		go func() { c.wg.Wait(); close(done) }()
+		timer := time.NewTimer(rem)
+		select {
+		case <-done:
+		case <-ctx.Done():
+		case <-timer.C:
 		}
+		timer.Stop()
 	}
 	c.emitClose()
 	return finalErr

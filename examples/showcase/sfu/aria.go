@@ -57,7 +57,6 @@ func (c *hintedConnector) Connect(ctx context.Context, target string) (piccolo.R
 // AriaPeer is a Go SDK participant streaming live Opus audio, QST1 stats, and auto-replies.
 type AriaPeer struct {
 	call      *piccolo.Call
-	connector *hintedConnector
 	chimeLeft atomic.Int32
 	replyCh   chan any
 	ctx       context.Context
@@ -99,11 +98,10 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 		StatsInterval: 2 * time.Second,
 	})
 	peer := &AriaPeer{
-		call:      call,
-		connector: conn,
-		replyCh:   make(chan any, 8),
-		ctx:       aCtx,
-		cancel:    cancel,
+		call:    call,
+		replyCh: make(chan any, 8),
+		ctx:     aCtx,
+		cancel:  cancel,
 	}
 
 	call.OnEvent("chat.message", func(data []byte) {
@@ -180,8 +178,11 @@ func (a *AriaPeer) audioLoop() {
 		slog.Error("aria gopus encoder init failed", "err", err)
 		return
 	}
-	_ = enc.SetBitrate(32000)
+	const baseBitrate = uint32(32000)
+	appliedBitrate := baseBitrate
+	_ = enc.SetBitrate(int(appliedBitrate))
 	pcm, opusBuf := make([]float32, audioFrameSamples), make([]byte, 512)
+	silence := []byte{0xf8, 0xff, 0xfe}
 	chords := [5]float64{261.63, 329.63, 392.00, 493.88, 587.33}
 	var phases [5]float64
 	var lfo, chime float64
@@ -200,7 +201,13 @@ func (a *AriaPeer) audioLoop() {
 			return
 		case <-ticker.C:
 			if a.call.Audio.Muted() {
+				a.call.Audio.WriteOpus(silence, audioFrameSamples)
 				continue
+			}
+			if target := a.call.Audio.OpusBitrate(baseBitrate); target != appliedBitrate {
+				if err := enc.SetBitrate(int(target)); err == nil {
+					appliedBitrate = target
+				}
 			}
 			rem := a.chimeLeft.Load()
 			if rem > 0 {

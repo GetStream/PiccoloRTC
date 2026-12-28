@@ -24,7 +24,7 @@ CALL_CID = "default:bench-compare"
 TURN_USER = "bench"
 TURN_PASS = "benchpass"
 RECORD_DURATION_MS = 21_500  # 19 s ref + 2.5 s tail/latency headroom
-# Trigger mid-call impairments solidly inside Sentence 1 active speech (6.79..11.86 s).
+# Trigger mid-call impairments solidly inside Sentence 1 active speech.
 ACTIVE_EVENT_AT_S = 7.5
 
 
@@ -122,8 +122,8 @@ def kill_container_peers() -> None:
         dexec(
             c,
             "pkill -9 -x piccolo-peer 2>/dev/null || true; "
-            "pkill -9 -f '/opt/bench/webrtc-peer/peer.mjs' 2>/dev/null || true; "
-            "pkill -9 -f 'chromium' 2>/dev/null || true",
+            "pkill -9 -f '/opt/bench/webrtc-peer/[p]eer.mjs' 2>/dev/null || true; "
+            "pkill -9 -f '[c]hromium' 2>/dev/null || true",
             check=False,
         )
 
@@ -386,6 +386,8 @@ def run_piccolo_once(
     ready_r = work_dir / f"{run_id}_piccolo_r.ready"
     go = work_dir / f"{run_id}_piccolo.go"
     nc_file = work_dir / f"{run_id}_piccolo.netchange"
+    for p in (ready_s, ready_r, go, nc_file):
+        p.unlink(missing_ok=True)
     nc_flag = f"--netchange-file {prefix}.netchange" if scenario.network_change_at_s > 0 else ""
     out_wav = work_dir / f"{run_id}_piccolo.wav"
     meta_s_path = work_dir / f"{run_id}_piccolo_s.json"
@@ -492,6 +494,21 @@ def run_piccolo_once(
     if not meta_r.get("media_capable") or not meta_s.get("media_capable"):
         raise RuntimeError(f"Piccolo media_capable=false (sender={meta_s.get('media_capable')}, recv={meta_r.get('media_capable')})")
 
+    recv_transport = meta_r.get("transport")
+    send_transport = meta_s.get("transport")
+    if scenario.udp_blocked:
+        if send_transport != "quic":
+            raise RuntimeError(f"Expected quic on loopback for Piccolo sender, got {send_transport}")
+        if recv_transport not in ("tcp", "ws"):
+            raise RuntimeError(f"Expected tcp/ws on udp_blocked for Piccolo receiver, got {recv_transport}")
+    else:
+        for role, tr in (("sender", send_transport), ("receiver", recv_transport)):
+            if tr != "quic":
+                raise RuntimeError(f"Expected quic on {scenario.name} for Piccolo {role}, got {tr}")
+    if scenario.network_change_at_s > 0:
+        if int(meta_r.get("handover_count", 0) or 0) == 0:
+            raise RuntimeError("Piccolo reported zero handovers during network_change scenario")
+
     sfu_session = status_box["sfu_session"]
     qst1_after = status_box["qst1_after"]
     if qst1_after is None:
@@ -546,7 +563,7 @@ def run_piccolo_once(
         "stack": "piccolo",
         "scenario": scenario.name,
         "rep": rep,
-        "transport": meta_r.get("transport") or meta_s.get("transport"),
+        "transport": meta_r.get("transport"),
         "sender_transport": meta_s.get("transport"),
         "codec": meta_s.get("codec"),
         "join_ms": round(float(meta_r.get("join_ms", 0.0)), 1),
@@ -597,6 +614,8 @@ def run_webrtc_once(
     ready_r = work_dir / f"{run_id}_webrtc_r.ready"
     go = work_dir / f"{run_id}_webrtc.go"
     nc_file = work_dir / f"{run_id}_webrtc.netchange"
+    for p in (ready_s, ready_r, go, nc_file):
+        p.unlink(missing_ok=True)
     nc_flag = f"--netchange-file {prefix}.netchange" if scenario.network_change_at_s > 0 else ""
     out_wav = work_dir / f"{run_id}_webrtc.wav"
     meta_s_path = work_dir / f"{run_id}_webrtc_s.json"
@@ -756,6 +775,13 @@ def run_webrtc_once(
     transport = f"{pair.get('localCandidateType', '?')}/{proto}"
     if scenario.udp_blocked and transport != "relay/tcp":
         raise RuntimeError(f"Expected relay/tcp on udp_blocked, got {transport}")
+    if not scenario.udp_blocked and proto != "udp":
+        raise RuntimeError(f"Expected udp transport on {scenario.name}, got {transport}")
+    if scenario.network_change_at_s > 0:
+        if meta_r.get("ice_restart_error"):
+            raise RuntimeError(f"WebRTC ICE restart failed: {meta_r['ice_restart_error']}")
+        if int(meta_r.get("ice_restart_count", 0) or 0) == 0:
+            raise RuntimeError("WebRTC reported zero ICE restarts during network_change scenario")
 
     ev_end = blackout_info.get("blackout_end_unix_ms") or netchange_info.get("event_end_unix_ms")
     ev_flag = f"--event-end-unix-ms {ev_end}" if ev_end is not None else ""
@@ -809,6 +835,38 @@ def fmt_med_range(vals: list[float], digits: int = 2) -> str:
     if len(clean) == 1:
         return f"{med:.{digits}f}"
     return f"{med:.{digits}f} ({min(clean):.{digits}f}..{max(clean):.{digits}f})"
+
+
+RECOVERY_TIMEOUT_MS = 5000.0
+
+
+def recovery_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    raw = [r["score"].get("recovery_ms", r["score"].get("blackout_recovery_ms")) for r in rows]
+    total = len(raw)
+    recovered = [float(v) for v in raw if v is not None]
+    censored = [float(v) if v is not None else RECOVERY_TIMEOUT_MS for v in raw]
+    return {
+        "recovered": len(recovered),
+        "total": total,
+        "recovery_rate": round(len(recovered) / total, 3) if total else None,
+        "censored_median_ms": round(float(statistics.median(censored)), 0) if censored else None,
+        "censored_min_ms": round(min(censored), 0) if censored else None,
+        "censored_max_ms": round(max(censored), 0) if censored else None,
+    }
+
+
+def fmt_recovery(rows: list[dict[str, Any]], is_event: bool) -> str:
+    if not is_event or not rows:
+        return "n/a"
+    s = recovery_summary(rows)
+    med = s["censored_median_ms"]
+    lo = s["censored_min_ms"]
+    hi = s["censored_max_ms"]
+    med_prefix = ">=" if s["recovered"] <= s["total"] // 2 else ""
+    hi_prefix = ">=" if s["recovered"] < s["total"] else ""
+    if s["total"] == 1:
+        return f"{s['recovered']}/{s['total']} ({med_prefix}{med:.0f})"
+    return f"{s['recovered']}/{s['total']} ({med_prefix}{med:.0f} {lo:.0f}..{hi_prefix}{hi:.0f})"
 
 
 def fmt_med(vals: list[float], digits: int = 2) -> str:
@@ -934,6 +992,8 @@ def render_markdown(
             disc_med = int(statistics.median([r.get("disconnect_count", 0) for r in rows]))
             rec_med = int(statistics.median([r.get("reconnect_count", 0) for r in rows]))
             ho_med = int(statistics.median([r.get("handover_count", r.get("ice_restart_count", 0)) for r in rows]))
+            sc = SCENARIOS.get(sname)
+            is_event = bool(sc and (sc.blackout_dur_s > 0 or sc.network_change_at_s > 0))
             lines.append(
                 f"| `{sname}` | `{stack}` | `{','.join(transports)}` | "
                 f"{fmt_med_range([r.get('join_ms') for r in rows], 1)} | "
@@ -942,7 +1002,7 @@ def render_markdown(
                 f"{fmt_med_range([r.get('buffer_ms') for r in rows], 1)} | "
                 f"{fmt_med_range([r.get('conceal_pct') for r in rows], 2)} | "
                 f"{fmt_med_range([r['score'].get('max_gap_ms') for r in rows], 0)} | "
-                f"{fmt_med_range([r['score'].get('recovery_ms', r['score'].get('blackout_recovery_ms')) for r in rows], 0)} | "
+                f"{fmt_recovery(rows, is_event)} | "
                 f"{disc_med} / {rec_med} / {ho_med} | "
                 f"{fmt_med_range([r.get('wire_rx_kbps') for r in rows], 1)} |"
             )
@@ -988,7 +1048,7 @@ def render_markdown(
         "- **Stacks:** Real native Piccolo (`crates/media-android::host::Host`, `media-signal`, `media-base` NetEQ, `libopus 1.6.1`, periodic RTCP RR, `QST1`) through `examples/showcase/sfu -no-aria` vs real headless Chromium (`libwebrtc` NetEQ, Opus, `setCodecPreferences` favoring native `audio/red` before `audio/opus`, trickle ICE, DTLS-SRTP, stock `coturn` TURN-TCP provisioned on all scenarios).",
         f"- **Observed codec config:** Piccolo `{', '.join(pic_codecs) or 'n/a'}`; WebRTC `{', '.join(rtc_codecs) or 'n/a'}`.",
         "- **Topology & impairments:** Sender-colocated SFU and `coturn` keep both stacks on one impaired egress `tc netem` queue per direction on `eth0`. Both `blackout_2s` (full `eth0` DROP inside one container exec) and `network_change` (OS IP replacement plus cellular qdisc plus simultaneous `network_changed()` / trickle `restartIce()`) trigger at `7.5 s` inside active speech.",
-        "- **Metrics:** Continuous-time WB-PESQ (legacy ITU-T P.862.2), global and utterance-aligned ESTOI, continuous-time waveform Dropout % and Max Gap ms (20 ms window, 10 ms hop, never bridging reference silence), sustained recovery ms to `-35 dBFS` (2 disjoint consecutive 20 ms windows), and receiver `eth0` RX wire kbps. Audio Integrity & Artifacts evaluates each aligned sentence span independently (no splice artifacts) with `max_abs_diff`, amplitude-invariant AR(6) LPC residual click detection (`lpc_clicks`), second-difference impulse clicks (`d2_clicks`), active-speech exact-zero runs (`>= 20` samples where reference is non-zero), chirp-excluded alignment-immune active coverage % (`> -45 dBFS`), clipped samples (`|x| >= 0.99`), 5th-percentile silence noise floor dBFS, median 4-16 kHz relative spectral tilt dB (skipping dropped silent frames), and Piccolo `render_short_reads`. Native `Buffer ms` (Piccolo instantaneous occupancy vs WebRTC cumulative residence) and native `PLC/Conc %` (Piccolo decoder-active PLC vs WebRTC audible concealment) are diagnostics only.",
+        "- **Metrics:** Continuous-time WB-PESQ (legacy ITU-T P.862.2), global and utterance-aligned ESTOI, continuous-time waveform Dropout % and Max Gap ms (20 ms window, 10 ms hop, never bridging reference silence), sustained recovery ms to `-35 dBFS` (two consecutive 20 ms windows with combined speech NCC >= 0.25 within 1000 ms of global alignment), and receiver `eth0` RX wire kbps. Audio Integrity & Artifacts evaluates each aligned sentence span independently (no splice artifacts) with `max_abs_diff`, amplitude-invariant AR(6) LPC residual click detection (`lpc_clicks`), second-difference impulse clicks (`d2_clicks`), active-speech exact-zero runs (`>= 20` samples where reference is non-zero), chirp-excluded alignment-immune active coverage % (`> -45 dBFS`), clipped samples (`|x| >= 0.99`), 5th-percentile silence noise floor dBFS, median 4-16 kHz relative spectral tilt dB (skipping dropped silent frames), and Piccolo `render_short_reads`. Native `Buffer ms` (Piccolo instantaneous occupancy vs WebRTC cumulative residence) and native `PLC/Conc %` (Piccolo decoder-active PLC vs WebRTC audible concealment) are diagnostics only.",
     ])
     if manifest:
         lines.extend([
@@ -1025,13 +1085,13 @@ def main() -> None:
 
     repo_root = Path(__file__).resolve().parents[2]
     bench_dir = Path(__file__).resolve().parent
-    git_sha = run(["git", "-C", str(repo_root), "rev-parse", "HEAD"], check=False).stdout.strip()
-    git_dirty = bool(run(["git", "-C", str(repo_root), "status", "--porcelain"], check=False).stdout.strip())
+    git_sha = run(["git", "-C", str(repo_root), "rev-parse", "HEAD"]).stdout.strip()
+    git_dirty = bool(run(["git", "-C", str(repo_root), "status", "--porcelain"]).stdout.strip())
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.out_dir) if args.out_dir else bench_dir / "out" / ts
     out_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(out_dir, 0o777)
+    os.chmod(out_dir, 0o755)
 
     if not args.no_build:
         print(f"[build] Building Docker image {IMAGE}...")

@@ -72,7 +72,9 @@ class MockLink implements TransportLink {
     return true;
   }
 
-  sendRTCP(): boolean {
+  readonly sentRTCP: Uint8Array[] = [];
+  sendRTCP(packet: Uint8Array): boolean {
+    this.sentRTCP.push(packet.slice());
     return !this.closed;
   }
 
@@ -1094,7 +1096,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.equal((closedPeer as unknown as { statsTimer: unknown }).statsTimer, undefined);
   });
 
-  it("couples RED depth with recommendedBitrateBps and onTargetBitrate in PiccoloPeer", async () => {
+  it("couples RED depth with recommendedBitrateBps and onTargetBitrate in PiccoloPeer", async (t) => {
     const links: MockLink[] = [];
     const connector: Connector = {
       async connect(): Promise<TransportLink> {
@@ -1158,8 +1160,22 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.ok(blocks && blocks.length === 2);
     assert.deepEqual(blocks[0]!.payload, new Uint8Array([0xf8, 1, 2]));
     assert.deepEqual(blocks[1]!.payload, new Uint8Array([0xf8, 3, 4]));
+    let now = 1000;
+    t.mock.method(performance, "now", () => now);
     await peer.publishAudio({ ssrc: 0x3333_4445 });
     assert.equal(peer.recommendedBitrateBps, 32_000);
+    dv.setUint32(8, 0x3333_4445);
+    rr[12] = 0;
+    for (const delay of [20, 400]) {
+      peer.sendAudioFrame(Uint8Array.of(0xf8, 1));
+      const sr = links[0]!.sentRTCP.at(-1)!;
+      assert.equal(sr[1], 200);
+      rr.set(sr.subarray(10, 14), 24);
+      now += delay;
+      links[0]!.onRTCP?.(rr);
+      now += 500;
+    }
+    assert.equal(peer.recommendedBitrateBps, 20_000);
     await peer.leave();
   });
 
@@ -1239,7 +1255,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     await peer.leave();
   });
 
-  it("deduplicates repeated NACKs per sequence via RtxHistory.markNacked in PiccoloPeer", async () => {
+  it("deduplicates repeated NACKs per sequence via RtxHistory.markNacked in PiccoloPeer", async (t) => {
     const links: MockLink[] = [];
     const connector: Connector = {
       async connect(): Promise<TransportLink> {
@@ -1273,6 +1289,8 @@ describe("PiccoloClient & PiccoloPeer", () => {
       audioSsrc: 0x5555_6666,
       audioBitrateBps: 32_000,
     });
+    let now = 5_000;
+    t.mock.method(performance, "now", () => now);
     await peer.join();
     await peer.publishAudio();
 
@@ -1283,13 +1301,13 @@ describe("PiccoloClient & PiccoloPeer", () => {
     links[0]!.onRTCP?.(encodeNackCompound(0x9999, 0x5555_6666, [(seq1 + 50) & 0xffff]));
     assert.equal(peer.recommendedBitrateBps, 32_000);
 
-    // Repeating NACK for the same seq must stay at RED depth 1 (24000 bps) while still sending RTX.
+    // Repeating NACK for the same seq stays at RED depth 1 (24000 bps) and enforces >=40ms RTX cooldown.
     const nack1 = encodeNackCompound(0x9999, 0x5555_6666, [seq1]);
     for (let i = 0; i < 4; i++) {
       links[0]!.onRTCP?.(nack1);
     }
     assert.equal(peer.recommendedBitrateBps, 24_000);
-    assert.equal(links[0]!.sentRTP.length, 5);
+    assert.equal(links[0]!.sentRTP.length, 2);
     const rtxPkt = parseRtpPacket(links[0]!.sentRTP[1]!);
     assert.equal(rtxPkt.payloadType, RTX_PAYLOAD_TYPE);
     assert.equal(rtxPkt.ssrc, peer.audioRtxSsrc);
@@ -1297,6 +1315,11 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.ok(unwrapped);
     assert.equal(unwrapped.origSeq, seq1);
     assert.deepEqual(unwrapped.payload, new Uint8Array([0xf8, 0x11]));
+
+    // After 40ms cooldown expires, RTX may resend once.
+    now += 40;
+    links[0]!.onRTCP?.(nack1);
+    assert.equal(links[0]!.sentRTP.length, 3);
 
     // NACKing a second distinct seq escalates RED to depth 2 (20000 bps).
     assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x22])), true);
@@ -1371,6 +1394,106 @@ describe("PiccoloClient & PiccoloPeer", () => {
       });
       assert.equal(peer.isMuted, true);
       assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x44])), false);
+    } finally {
+      await peer.leave();
+    }
+  });
+
+  it("suppresses repeated 1-byte DTX frames, ignores outage gaps, defers bad RTCP, and rotates QST1 tracks", async () => {
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const link = new MockLink(TransportKind.Quic);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-peer-parity",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 1,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const peer = new PiccoloPeer({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      statsIntervalMs: 0,
+      audioSsrc: 0x7777_8888,
+      audioBitrateBps: 32_000,
+    });
+    try {
+      await peer.join();
+      await peer.publishAudio();
+
+      // First 1-byte DTX frame sends; repeated 1-byte DTX frame is suppressed and advances timestamp.
+      assert.equal(peer.sendAudioFrame(Uint8Array.of(0xf8)), true);
+      assert.equal(peer.sendAudioFrame(Uint8Array.of(0xf8)), false);
+      assert.equal(links[0]!.sentRTP.length, 1);
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0xaa, 0xbb])), true);
+      const afterDtx = parseRtpPacket(links[0]!.sentRTP[1]!);
+      assert.equal(afterDtx.marker, true);
+      assert.equal(afterDtx.timestamp, 960 * 2);
+
+      // Malformed compound (valid RR with loss + bad trailing SDES) must NOT mutate RED/BWE.
+      const badCompound = new Uint8Array(36);
+      const bdv = new DataView(badCompound.buffer);
+      badCompound[0] = 0x81;
+      badCompound[1] = 201;
+      bdv.setUint16(2, 7, false);
+      bdv.setUint32(4, 0x9999, false);
+      bdv.setUint32(8, 0x7777_8888, false);
+      badCompound[12] = 40;
+      // Malformed trailing sub-packet (version 0).
+      badCompound[32] = 0x00;
+      badCompound[33] = 202;
+      links[0]!.onRTCP?.(badCompound);
+      assert.equal(peer.recommendedBitrateBps, 32_000);
+
+      // Valid RR baseline followed by cumulative_lost jump >= 64 (outage_gap) must NOT escalate RED.
+      const rr = new Uint8Array(32);
+      const dv = new DataView(rr.buffer);
+      rr[0] = 0x81;
+      rr[1] = 201;
+      dv.setUint16(2, 7, false);
+      dv.setUint32(4, 0x9999, false);
+      dv.setUint32(8, 0x7777_8888, false);
+      rr[12] = 0;
+      rr[15] = 0;
+      links[0]!.onRTCP?.(rr);
+      rr[12] = 120;
+      rr[15] = 70;
+      links[0]!.onRTCP?.(rr);
+      assert.equal(peer.recommendedBitrateBps, 32_000);
+
+      // QST1 report selection rotates across >16 active tracks so track 17+ are reported.
+      for (let id = 1; id <= 20; id++) {
+        peer.recordRxStats({
+          trackId: id,
+          sourceEpoch: 1,
+          playedMs: 100,
+          concealedMs: 0,
+          underruns: 0,
+          bufferMs: 40,
+          packetsLost: 0,
+          packetsRecovered: 0,
+        });
+      }
+      const r1 = peer.sendStatsNow(false);
+      const r2 = peer.sendStatsNow(false);
+      const seen = new Set([...r1.tracks, ...r2.tracks].map((tr) => tr.trackId));
+      assert.equal(seen.size, 20);
     } finally {
       await peer.leave();
     }

@@ -227,14 +227,14 @@ func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *qu
 		switch b[0] {
 		case piccolo.FramePublish:
 			pub := &piccolopb.Publish{}
-			if proto.Unmarshal(b[1:], pub) != nil {
+			if proto.Unmarshal(b[1:], pub) != nil || len(pub.Tracks) > maxTracks || !validTrackLimits(pub.Tracks) {
 				invalid()
 				return
 			}
 			h.handlePublish(sess, ac, pub)
 		case piccolo.FrameSubscribe:
 			sub := &piccolopb.Subscribe{}
-			if proto.Unmarshal(b[1:], sub) != nil {
+			if proto.Unmarshal(b[1:], sub) != nil || len(sub.Subscriptions) > maxSubscriptions {
 				invalid()
 				return
 			}

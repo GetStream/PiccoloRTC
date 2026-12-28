@@ -24,8 +24,13 @@ if [[ ! -f "$STATICLIB" ]]; then
     echo "error: expected staticlib at $STATICLIB" >&2
     exit 1
 fi
-OPUSLIB="$(find "$SAN_TARGET/release/build" -path '*/media-codec-opus-*/out/libopus.a' -type f -print0 | xargs -0 ls -t | head -n 1)"
-if [[ -z "$OPUSLIB" || ! -f "$OPUSLIB" ]]; then
+OPUSLIB=""
+for lib in "$SAN_TARGET"/release/build/media-codec-opus-*/out/libopus.a; do
+    if [[ -f "$lib" && ( -z "$OPUSLIB" || "$lib" -nt "$OPUSLIB" ) ]]; then
+        OPUSLIB="$lib"
+    fi
+done
+if [[ -z "$OPUSLIB" ]]; then
     echo "error: expected plain libopus.a under $SAN_TARGET/release/build/media-codec-opus-*" >&2
     exit 1
 fi

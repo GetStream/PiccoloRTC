@@ -464,12 +464,47 @@ final class AudioEngineTests: XCTestCase {
             audio.redEnabled = red
             audio.rtxEnabled = rtx
             audio.isQUICTransport = isQUIC
-            audio.onRTP = { sink.append($0) }
+            audio.onRTP = { sink.append($0); return true }
             audio.syncTxConfig(preserveClock: false)
         }
     }
 
     // MARK: - Opus Encode/Decode Roundtrip, PLC, LBRR FEC, and DTX
+
+    func testUnavailableTransportCountsUplinkDrop() throws {
+        let client = try PiccoloClient()
+        let tx = AudioEngine()
+        configureTx(tx, ssrc: 42, red: false, rtx: false, sink: PacketSink())
+        tx.workQueue.sync {
+            tx.mediaClient = client
+            tx.onRTP = { client.sendRTP($0) == .accepted }
+            fillSine(&tx.encodeScratch, frameIndex: 0)
+            tx.encodeFrame()
+        }
+        tx.flushStatsSnapshot()
+        XCTAssertEqual(tx.qst1Snapshot().1.uplinkDrops, 1)
+    }
+
+    func testCapturePauseAdvancesTimestampWithoutSendingSilence() throws {
+        let tx = AudioEngine()
+        let sink = PacketSink()
+        let clock = TestClock(1000)
+        configureTx(tx, ssrc: 42, red: false, rtx: false, sink: sink)
+        tx.workQueue.sync {
+            tx.nowMsProvider = { clock.get() }
+            for (index, time) in [1000, 1200, 1220].enumerated() {
+                clock.set(UInt64(time))
+                fillSine(&tx.encodeScratch, frameIndex: index)
+                tx.encodeFrame()
+            }
+        }
+        let packets = sink.all().compactMap(parseRTP)
+        XCTAssertEqual(packets.count, 3)
+        guard packets.count == 3 else { return }
+        XCTAssertEqual(packets[1].ts &- packets[0].ts, 9600)
+        XCTAssertEqual(packets[1].seq &- packets[0].seq, 1)
+        XCTAssertEqual(packets[2].ts &- packets[1].ts, 960)
+    }
 
     func testOpusEncodeDecodeRoundtrip() throws {
         let tx = AudioEngine()
@@ -841,9 +876,12 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(osn, expectedSeq1.seq)
         XCTAssertEqual(Data(parsedRTX.payload.dropFirst(2)), expectedSeq1.payload)
 
-        // Duplicate NACK for the same seq must still retransmit, but must NOT bump RED to depth 2.
+        // Duplicate NACK for the same seq inside the 40ms cooldown is suppressed,
+        // and once the cooldown elapses it retransmits without bumping RED to depth 2.
         sink.clear()
         tx.workQueue.sync { tx.handleInboundRTCP(nack1, nowMs: 1_100) }
+        XCTAssertEqual(sink.all().count, 0)
+        tx.workQueue.sync { tx.handleInboundRTCP(nack1, nowMs: 1_130) }
         XCTAssertEqual(sink.all().count, 1)
         sink.clear()
         tx.workQueue.sync {
@@ -907,7 +945,7 @@ final class AudioEngineTests: XCTestCase {
         singleRx.workQueue.sync {
             singleRx.nowMsProvider = { singleClock.get() }
             singleRx.isQUICTransport = { true }
-            singleRx.sendRTCP = { singleSink.append($0) }
+            singleRx.sendRTCP = { singleSink.append($0); return true }
 
             singleRx.handleInboundRTP(makeInbound(ssrc: ssrc, data: makeRTPBytes(seq: 0, ts: 0, ssrc: ssrc, payload: frames[0])))
             singleClock.set(1_020)
@@ -941,7 +979,7 @@ final class AudioEngineTests: XCTestCase {
         burstRx.workQueue.sync {
             burstRx.nowMsProvider = { burstClock.get() }
             burstRx.isQUICTransport = { true }
-            burstRx.sendRTCP = { burstSink.append($0) }
+            burstRx.sendRTCP = { burstSink.append($0); return true }
 
             burstRx.handleInboundRTP(makeInbound(ssrc: ssrc, data: makeRTPBytes(seq: 0, ts: 0, ssrc: ssrc, payload: frames[0])))
             burstRx.handleInboundRTP(makeInbound(ssrc: ssrc, data: makeRTPBytes(seq: 26, ts: 26 * Self.frameTS, ssrc: ssrc, payload: frames[1])))
@@ -968,7 +1006,7 @@ final class AudioEngineTests: XCTestCase {
         let badREDSink = PacketSink()
         badREDRx.workQueue.sync {
             badREDRx.isQUICTransport = { true }
-            badREDRx.sendRTCP = { badREDSink.append($0) }
+            badREDRx.sendRTCP = { badREDSink.append($0); return true }
             badREDRx.handleInboundRTP(makeInbound(ssrc: ssrc, data: makeRTPBytes(seq: 0, ts: 0, ssrc: ssrc, payload: frames[0])))
             let badPayload: [UInt8] = [0x80 | 111, 0x0F, 0x01, 0xF4, 111, 0xAA]
             badREDRx.handleInboundRTP(makeInbound(
@@ -998,7 +1036,7 @@ final class AudioEngineTests: XCTestCase {
         configureTx(tx, ssrc: ssrc, red: false, rtx: false, dtx: false, sink: txRTPSink)
         tx.workQueue.sync {
             tx.nowMsProvider = { txClock.get() }
-            tx.sendRTCP = { txRTCPSink.append($0) }
+            tx.sendRTCP = { txRTCPSink.append($0); return true }
             for f in 0..<3 {
                 txClock.set(1_000 + UInt64(f * 20))
                 fillSine(&tx.encodeScratch, frameIndex: f)
@@ -1013,7 +1051,7 @@ final class AudioEngineTests: XCTestCase {
 
         rx.workQueue.sync {
             rx.nowMsProvider = { rxClock.get() }
-            rx.sendRTCP = { rxRTCPSink.append($0) }
+            rx.sendRTCP = { rxRTCPSink.append($0); return true }
             for pkt in txRTPSink.all() {
                 rx.handleInboundRTP(makeInbound(ssrc: ssrc, data: pkt))
             }
@@ -1444,10 +1482,79 @@ final class AudioEngineTests: XCTestCase {
                 preserveReceivers: true,
                 reconfigureSession: false,
                 captureEnabled: false,
-                onRTP: { _ in }
+                onRTP: { _ in true }
             )
         }
         audio.flushStatsSnapshot()
         XCTAssertEqual(audio.qst1Snapshot().0.map(\.trackID), [7])
+    }
+
+    func testPreserveReceiversRestartRetainsReceiverGenForQueuedPackets() throws {
+        let audio = AudioEngine()
+        audio.managesAudioSession = false
+        defer { audio.stop() }
+
+        var genBefore: UInt64 = 0
+        var genAfter: UInt64 = 0
+        audio.workQueue.sync {
+            #if os(iOS)
+            audio.startEngine = { _ in }
+            #endif
+            try? audio.startLocked(
+                ssrc: 0x1122_3344,
+                payloadType: AudioEngine.defaultPayloadType,
+                preserveClock: false,
+                preserveReceivers: false,
+                reconfigureSession: false,
+                captureEnabled: false,
+                onRTP: { _ in true }
+            )
+            genBefore = audio.receiverGen
+            #if os(iOS)
+            audio.restartLocked(reconfigureSession: false)
+            #else
+            audio.stopLocked(deactivateSession: false, preserveReceivers: true)
+            try? audio.startLocked(
+                ssrc: 0x1122_3344,
+                payloadType: AudioEngine.defaultPayloadType,
+                preserveClock: true,
+                preserveReceivers: true,
+                reconfigureSession: false,
+                captureEnabled: false,
+                onRTP: { _ in true }
+            )
+            #endif
+            genAfter = audio.receiverGen
+        }
+        XCTAssertEqual(genAfter, genBefore, "preserveReceivers restart must not invalidate queued RTP/RTCP packets")
+    }
+
+    func testOnRTPClosureNotBypassedWhenMediaClientIsSet() throws {
+        let client = try PiccoloClient()
+        let tx = AudioEngine()
+        let sink = PacketSink()
+        configureTx(tx, ssrc: 99, red: false, rtx: false, sink: sink)
+        tx.workQueue.sync {
+            tx.mediaClient = client
+            fillSine(&tx.encodeScratch, frameIndex: 0)
+            tx.encodeFrame()
+        }
+        XCTAssertEqual(sink.all().count, 1, "onRTP closure must still receive packets when mediaClient is set")
+    }
+
+    func testMixAndQueuePlayoutFrameDoesNotRenderWhenRingFull() throws {
+        let rx = AudioEngine()
+        defer { rx.stop() }
+        rx.workQueue.sync {
+            let cap = rx.playoutRing.capacity
+            let zeros = [Float](repeating: 0, count: cap)
+            zeros.withUnsafeBufferPointer { ptr in
+                XCTAssertEqual(rx.playoutRing.write(from: ptr.baseAddress!, count: cap), cap)
+            }
+            XCTAssertEqual(rx.playoutRing.freeSpace(), 0)
+            rx.mixAndQueuePlayoutFrame()
+            XCTAssertEqual(rx.playoutRing.available(), cap)
+            XCTAssertEqual(rx.playoutRing.takeOverflowCount(), 0)
+        }
     }
 }

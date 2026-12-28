@@ -1,3 +1,4 @@
+import { parseRtcpCompound, reportOffsets, type ParsedRtcpNack } from "./rtcp.ts";
 import { PiccoloError } from "./errors.ts";
 import type { RtpPacket } from "./types.ts";
 
@@ -326,10 +327,38 @@ export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null
   return out;
 }
 
+function opusPacketDuration48k(payload: Uint8Array): number | undefined {
+  if (payload.length === 0) return undefined;
+  const toc = payload[0]!;
+  const cfg = toc >>> 3;
+  let frameSamples: number;
+  if (cfg < 12) {
+    const sizes = [480, 960, 1920, 2880];
+    frameSamples = sizes[cfg & 3]!;
+  } else if (cfg < 16) {
+    frameSamples = (cfg & 1) === 0 ? 480 : 960;
+  } else {
+    const sizes = [120, 240, 480, 960];
+    frameSamples = sizes[cfg & 3]!;
+  }
+  const code = toc & 3;
+  let frames: number;
+  if (code === 0) {
+    frames = 1;
+  } else if (code === 1 || code === 2) {
+    frames = 2;
+  } else {
+    if (payload.length < 2) return undefined;
+    frames = payload[1]! & 0x3f;
+    if (frames === 0 || frames > 48) return undefined;
+  }
+  return frameSamples * frames;
+}
+
 /**
  * Unpack an RFC 2198 RED packet (0..3 redundant blocks), returning blocks
  * oldest-first. When `expectedPt` is provided and non-zero, every block must
- * match `expectedPt & 0x7f`. Returns `null` on malformed input.
+ * match `expectedPt & 0x7f`. Returns `null` on malformed or overlapping input.
  */
 export function unpackRedPacket(pkt: Uint8Array, expectedPt?: number): RedBlock[] | null {
   if (pkt.length <= MIN_RTP_HEADER || pkt.length > MAX_RTP_DATAGRAM) {
@@ -379,16 +408,29 @@ export function unpackRedPacket(pkt: Uint8Array, expectedPt?: number): RedBlock[
   }
   const out: RedBlock[] = [];
   let at = headerEnd;
+  let prevOffset = Infinity;
   for (let i = 0; i < n; i++) {
     const h = view.getUint32(4 * i, false);
     const size = h & 0x3ff;
     const offset = (h >>> 10) & 0x3fff;
+    const nextOffset = i + 1 < n ? (view.getUint32(4 * (i + 1), false) >>> 10) & 0x3fff : 0;
     const blockPt = body[4 * i]! & 0x7f;
+    const payload = body.subarray(at, at + size);
+    if (offset === 0 || offset >= prevOffset || offset <= nextOffset) {
+      return null;
+    }
+    if (blockPt !== 0 && blockPt !== 8) {
+      const dur = opusPacketDuration48k(payload);
+      if (dur === undefined || dur > offset - nextOffset) {
+        return null;
+      }
+    }
+    prevOffset = offset;
     out.push({
       seq: (parsed.sequenceNumber - (n - i)) & 0xffff,
       ts: (parsed.timestamp - offset) >>> 0,
       pt: blockPt,
-      payload: body.subarray(at, at + size),
+      payload,
       isRecovered: true,
     });
     at += size;
@@ -483,10 +525,7 @@ export function unwrapRtxPacket(
   };
 }
 
-export interface ParsedNack {
-  readonly mediaSsrc: number;
-  readonly seq: number;
-}
+export type ParsedNack = ParsedRtcpNack;
 
 /**
  * Encode a compound RTCP packet `[empty RR][RFC 4585 Generic NACK PT=205 FMT=1]`.
@@ -552,86 +591,12 @@ export function encodeNackCompound(
 
 /** Parse all RFC 4585 Generic NACK entries (PT=205, FMT=1) from a compound RTCP packet. */
 export function parseNacks(compound: Uint8Array): ParsedNack[] {
-  const out: ParsedNack[] = [];
-  const view = new DataView(compound.buffer, compound.byteOffset, compound.byteLength);
-  let off = 0;
-  while (off + 4 <= compound.length) {
-    const b0 = compound[off]!;
-    if (b0 >>> 6 !== 2) {
-      return [];
-    }
-    const hasPadding = (b0 & 0x20) !== 0;
-    const fmt = b0 & 0x1f;
-    const pt = compound[off + 1]!;
-    const lenWords = view.getUint16(off + 2, false);
-    const lenBytes = (lenWords + 1) * 4;
-    if (off + lenBytes > compound.length) {
-      return [];
-    }
-    let payloadEnd = lenBytes;
-    if (hasPadding) {
-      // RFC 3550 §6.4.1: padding is only allowed on the final sub-packet.
-      if (off + lenBytes !== compound.length || lenBytes <= 4) {
-        return [];
-      }
-      const pad = compound[off + lenBytes - 1]!;
-      if (pad < 1 || pad > lenBytes - 4) {
-        return [];
-      }
-      payloadEnd = lenBytes - pad;
-    }
-    if (pt === 205 && fmt === 1 && payloadEnd >= 16 && (payloadEnd - 12) % 4 === 0) {
-      const mediaSsrc = view.getUint32(off + 8, false);
-      for (let fci = off + 12; fci + 4 <= off + payloadEnd; fci += 4) {
-        const pid = view.getUint16(fci, false);
-        const blp = view.getUint16(fci + 2, false);
-        out.push({ mediaSsrc, seq: pid });
-        for (let bit = 0; bit < 16; bit++) {
-          if ((blp & (1 << bit)) !== 0) {
-            out.push({ mediaSsrc, seq: (pid + bit + 1) & 0xffff });
-          }
-        }
-      }
-    }
-    off += lenBytes;
-  }
-  return off === compound.length ? out : [];
+  return parseRtcpCompound(compound)?.nacks ?? [];
 }
 
 /** Parse RFC 3550 RR/SR `fraction_lost` values (0..255) matching `mediaSsrc`. */
 export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number): number[] {
-  const out: number[] = [];
-  const target = mediaSsrc >>> 0;
-  const view = new DataView(compound.buffer, compound.byteOffset, compound.byteLength);
-  let off = 0;
-  while (off + 4 <= compound.length) {
-    const b0 = compound[off]!;
-    if (b0 >>> 6 !== 2) return [];
-    const hasPadding = (b0 & 0x20) !== 0;
-    const rc = b0 & 0x1f;
-    const pt = compound[off + 1]!;
-    const lenBytes = (view.getUint16(off + 2, false) + 1) * 4;
-    if (off + lenBytes > compound.length) return [];
-    let payloadEnd = lenBytes;
-    if (hasPadding) {
-      if (off + lenBytes !== compound.length || lenBytes <= 4) return [];
-      const pad = compound[off + lenBytes - 1]!;
-      if (pad < 1 || pad > lenBytes - 4) return [];
-      payloadEnd = lenBytes - pad;
-    }
-    if ((pt === 200 || pt === 201) && rc > 0) {
-      const rbStart = off + (pt === 200 ? 28 : 8);
-      if (rbStart + rc * 24 > off + payloadEnd) return [];
-      for (let i = 0; i < rc; i++) {
-        const rb = rbStart + i * 24;
-        if (view.getUint32(rb, false) === target) {
-          out.push(compound[rb + 4]!);
-        }
-      }
-    }
-    off += lenBytes;
-  }
-  return off === compound.length ? out : [];
+  return reportOffsets(compound, mediaSsrc).map((rb) => compound[rb + 4]!);
 }
 
 /**
@@ -759,11 +724,12 @@ export class BitrateController {
   private baseBitrateBps: number;
   private maxWireBps: number;
   private _wireBudgetBps: number;
+  private smoothedRttMs = 0;
   private minRttMs: number | undefined;
   private minRttAtMs = 0;
   private lastQDelayMs = 0;
-  private lastBackoffMs = 0;
-  private lastProbeMs = 0;
+  private lastBackoffMs: number | undefined;
+  private lastProbeMs: number | undefined;
   private congestedUntilMs = 0;
 
   constructor(baseBitrateBps = BitrateController.DEFAULT_OPUS_BPS) {
@@ -796,16 +762,20 @@ export class BitrateController {
   }
 
   onPathChanged(): void {
-    this.lastBackoffMs = 0;
-    this.lastProbeMs = 0;
+    this.lastBackoffMs = undefined;
+    this.lastProbeMs = undefined;
     this.minRttMs = undefined;
     this.minRttAtMs = 0;
     this.lastQDelayMs = 0;
     this.congestedUntilMs = 0;
   }
 
-  onRtt(rttMs: number, nowMs: number): void {
-    if (rttMs <= 0) return;
+  onRtt(sampleMs: number, nowMs: number, fractionLost = 0): boolean {
+    if (!Number.isFinite(sampleMs) || sampleMs <= 0) return false;
+    const rttMs = this.minRttMs === undefined
+      ? sampleMs
+      : Math.floor((2 * this.smoothedRttMs + sampleMs + 1) / 3);
+    this.smoothedRttMs = rttMs;
     if (
       this.minRttMs === undefined ||
       rttMs <= this.minRttMs ||
@@ -814,48 +784,49 @@ export class BitrateController {
       this.minRttMs = rttMs;
       this.minRttAtMs = nowMs;
     }
-    this.lastQDelayMs = Math.max(0, rttMs - this.minRttMs);
+    this.lastQDelayMs = Math.max(0, Math.min(sampleMs, rttMs) - this.minRttMs);
     if (
       this.lastQDelayMs >= BitrateController.QUEUE_HIGH_MS &&
-      (this.lastBackoffMs === 0 ||
+      (this.lastBackoffMs === undefined ||
         nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS)
     ) {
+      const budget = this.lastQDelayMs >= 2 * BitrateController.QUEUE_HIGH_MS || nowMs < this.congestedUntilMs
+        ? Math.min(this._wireBudgetBps, this.baseBitrateBps + BitrateController.OVERHEAD_BPS)
+        : this._wireBudgetBps;
+      const num = fractionLost >= 13 ? 2 : 3;
+      const den = fractionLost >= 13 ? 3 : 4;
       this._wireBudgetBps = Math.max(
         BitrateController.MIN_WIRE_BPS,
-        Math.floor((this._wireBudgetBps * 3) / 4),
+        Math.floor((budget * num) / den),
       );
       this.lastBackoffMs = nowMs;
       this.congestedUntilMs = Math.max(
         this.congestedUntilMs,
         nowMs + BitrateController.CONGESTION_HOLD_MS,
       );
+      return true;
     }
+    return false;
   }
 
   onFeedback(fractionLost: number, rttMs: number | undefined, nowMs: number): void {
-    if (rttMs !== undefined && rttMs > 0) {
-      this.onRtt(rttMs, nowMs);
-    }
-    if (this.lastQDelayMs >= 40 && fractionLost >= 13) {
-      const num = fractionLost >= 38 ? 2 : 3;
-      const den = fractionLost >= 38 ? 3 : 4;
-      this._wireBudgetBps = Math.max(
-        BitrateController.MIN_WIRE_BPS,
-        Math.floor((this._wireBudgetBps * num) / den),
-      );
-      this.lastBackoffMs = nowMs;
-      this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 4_000);
-    } else if (fractionLost >= 64) {
+    const backedOff =
+      rttMs !== undefined && rttMs > 0 ? this.onRtt(rttMs, nowMs, fractionLost) : false;
+    const canBackoff =
+      this.lastBackoffMs === undefined ||
+      nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS;
+    if (!backedOff && canBackoff && fractionLost >= 64) {
       this._wireBudgetBps = Math.max(
         BitrateController.MIN_WIRE_BPS,
         Math.floor((this._wireBudgetBps * 7) / 8),
       );
+      this.lastBackoffMs = nowMs;
       this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 2_500);
     } else if (
       fractionLost <= 5 &&
       this.lastQDelayMs < BitrateController.QUEUE_LOW_MS &&
       nowMs >= this.congestedUntilMs &&
-      (this.lastProbeMs === 0 || nowMs - this.lastProbeMs >= BitrateController.PROBE_STEP_MS)
+      (this.lastProbeMs === undefined || nowMs - this.lastProbeMs >= BitrateController.PROBE_STEP_MS)
     ) {
       this._wireBudgetBps = Math.min(
         this.maxWireBps,
@@ -896,6 +867,7 @@ export interface RtxHistoryEntry {
   readonly marker: boolean;
   readonly payload: Uint8Array;
   nacked?: boolean;
+  lastRtxSentMs?: number;
 }
 
 /** Bounded 64-slot ring buffer storing plain primary Opus packets for RFC 4588 RTX. */

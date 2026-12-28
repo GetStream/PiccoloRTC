@@ -106,8 +106,66 @@ describe("CallStateStore & policy", () => {
     assert.equal(rtx?.isRtx, true);
     const red = store.resolveSSRCMedia(0x1111_1111, 63);
     assert.equal(red?.isRed, true);
-    const pcmu = store.resolveSSRCMedia(0x1111_1111, 0);
-    assert.equal(pcmu?.codec, CodecId.Pcmu);
+    // Unregistered PT 0 on an Opus-only track must not resolve as PCMU.
+    assert.equal(store.resolveSSRCMedia(0x1111_1111, 0), undefined);
+  });
+
+  it("replaces full participant records and rejects unknown patches", () => {
+    const store = new CallStateStore();
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 1,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [
+          {
+            participantId: 10,
+            backstage: false,
+            userId: "alice",
+            sessionId: "sfu:sess-10",
+            metadata: { roles: ["host"] },
+            tracks: [{ trackId: 1, trackType: TrackType.Audio, encodings: [], layers: [] }],
+          },
+        ],
+      }).outcome,
+      "committed",
+    );
+    // Full record omitting tracks and metadata must clear stale values.
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 2,
+        isSnapshot: false,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 10, backstage: false, userId: "alice", sessionId: "sfu:sess-10" }],
+      }).outcome,
+      "committed",
+    );
+    assert.equal(store.participantById(10)?.tracks, undefined);
+    assert.equal(store.participantById(10)?.metadata, undefined);
+
+    // Patch for an unknown participantId must trigger resync_needed instead of inserting a ghost.
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 3,
+        isSnapshot: false,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 999, backstage: false, userId: "", sessionId: "" }],
+      }).outcome,
+      "resync_needed",
+    );
+    assert.equal(store.participantById(999), undefined);
   });
 
   it("preserves late-publisher sessionId subscription intents across epochs", () => {
@@ -434,6 +492,11 @@ describe("CallStateStore & policy", () => {
     const rebound = tracker.reconcileAfterCommit(store, false);
     assert.ok(rebound);
     assert.equal(rebound[0]?.trackId, 2);
+
+    store.applyAttachedSession(2, "self", 1);
+    assert.deepEqual(tracker.resolveForSubscribe(store), [
+      { sessionId: "sess-a", trackType: TrackType.Video, trackId: 1 },
+    ]);
   });
 
   it("preserves new-epoch inboundTracks arriving between chunk 0 and chunk 1", () => {
@@ -498,5 +561,81 @@ describe("CallStateStore & policy", () => {
     ]);
     assert.equal(store.resolveSSRC(0x2007)?.receiverId, 7);
     assert.equal(store.resolveSSRC(0x1001), undefined);
+  });
+
+  it("rejects partial update after removal without mutating live state", () => {
+    const store = new CallStateStore();
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 1,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 1, backstage: false, userId: "alice", sessionId: "sa" }],
+      }).outcome,
+      "committed",
+    );
+    const bad = store.apply({
+      epoch: 1,
+      version: 2,
+      isSnapshot: false,
+      chunkIndex: 0,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [1],
+      participants: [{ participantId: 1, backstage: true, userId: "", sessionId: "" }],
+    });
+    assert.equal(bad.outcome, "resync_needed");
+    assert.equal(store.version, 1);
+    assert.equal(store.participantById(1)?.userId, "alice");
+    assert.equal(store.participantBySession("sa")?.participantId, 1);
+  });
+
+  it("reports each removal once across chunked deltas and deduplicates upserts", () => {
+    const store = new CallStateStore();
+    const alice = { participantId: 1, backstage: false, userId: "alice", sessionId: "sa" };
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 1,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [alice],
+      }).outcome,
+      "committed",
+    );
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 2,
+        isSnapshot: false,
+        chunkIndex: 0,
+        moreChunks: true,
+        truncated: false,
+        removedParticipantIds: [1],
+        participants: [alice],
+      }).outcome,
+      "incomplete",
+    );
+    const done = store.apply({
+      epoch: 1,
+      version: 2,
+      isSnapshot: false,
+      chunkIndex: 1,
+      moreChunks: false,
+      truncated: false,
+      removedParticipantIds: [1],
+      participants: [],
+    });
+    assert.equal(done.outcome, "committed");
+    assert.deepEqual(done.delta.upserted, []);
+    assert.deepEqual(done.delta.removed, [1]);
+    assert.equal(store.snapshot().participants.length, 0);
   });
 });

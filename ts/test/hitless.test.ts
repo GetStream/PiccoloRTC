@@ -529,6 +529,38 @@ test("cross-host Migrate Unauthorized refuses fresh JWT fallback without allowMi
   await cli.leave();
 });
 
+test("rejecting allowMigrate refuses fresh JWT fallback on cross-host reconnect", async () => {
+  const linkA = new MockMediaLink(true);
+  const linkB = new MockMediaLink(true);
+  let tokenCalls = 0;
+  const links: Record<string, MockMediaLink> = {
+    "wss://sfu-a.example/signal/v2": linkA,
+    "wss://sfu-b.example/signal/v2": linkB,
+  };
+  const cli = new PiccoloClient({
+    url: "wss://sfu-a.example/signal/v2",
+    callCid: "default:jwt-policy-reject",
+    allowCrossHostMigrate: true,
+    allowMigrate: (target) => target === "wss://sfu-b.example/signal/v2",
+    tokens: () => {
+      tokenCalls++;
+      return "fresh-secret-jwt";
+    },
+    connector: {
+      connect: async (url) => {
+        const l = links[url];
+        if (!l) throw new Error(`unexpected ${url}`);
+        return l;
+      },
+    },
+  });
+  const allowed = (cli as unknown as { allowFreshJwt: (u: string) => boolean }).allowFreshJwt;
+  assert.equal(allowed.call(cli, "wss://sfu-b.example/signal/v2"), true);
+  assert.equal(allowed.call(cli, "wss://untrusted.example/signal/v2"), false);
+  await cli.leave();
+  assert.equal(tokenCalls, 0);
+});
+
 test("draining Close(REPLACED) immediately retires draining link and participantId collision isolates seqDedup", async () => {
   const linkA = new MockMediaLink(true);
   const linkB = new MockMediaLink(true);

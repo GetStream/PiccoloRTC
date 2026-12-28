@@ -48,6 +48,7 @@ fn drain_cmds(h: *mut QASignal) -> Vec<(QASignalCommand, Vec<u8>)> {
     let mut out = Vec::new();
     loop {
         let mut cmd = empty_cmd();
+        // SAFETY: The handle is live and the command slot is writable.
         let k = unsafe { qa_signal_poll_command(h, &mut cmd) };
         if k == QA_SIGNAL_CMD_NONE {
             break;
@@ -55,6 +56,7 @@ fn drain_cmds(h: *mut QASignal) -> Vec<(QASignalCommand, Vec<u8>)> {
         let data = if cmd.data.is_null() || cmd.len == 0 {
             Vec::new()
         } else {
+            // SAFETY: Command bytes remain live until the next poll.
             unsafe { std::slice::from_raw_parts(cmd.data, cmd.len).to_vec() }
         };
         cmd.data = ptr::null();
@@ -67,11 +69,13 @@ fn drain_events(h: *mut QASignal) -> Vec<String> {
     let mut out = Vec::new();
     let mut buf = vec![0i8; 8192];
     loop {
+        // SAFETY: The test lends a writable event buffer or probes with null.
         let n = unsafe { qa_signal_poll_event(h, buf.as_mut_ptr(), buf.len()) };
         if n == 0 {
             break;
         }
         assert!(n < buf.len(), "event exceeded buffer: {n}");
+        // SAFETY: A successful poll wrote a terminator within this buffer.
         let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
             .to_str()
             .unwrap()
@@ -97,16 +101,19 @@ fn feed_event_chunked(h: *mut QASignal, link_id: u32, ev: &SfuEvent, chunk: usiz
     let mut frame = Vec::new();
     media_signal::wire::write_varint_frame_into(&payload, &mut frame).unwrap();
     for part in frame.chunks(chunk) {
+        // SAFETY: The input chunk stays live until the call returns.
         unsafe { qa_signal_on_stream_bytes(h, link_id, part.as_ptr(), part.len(), now_ms) };
     }
 }
 
 fn new_and_join_quic(url: &str, token: &[u8], now_ms: u64) -> (*mut QASignal, u32) {
     let cfg = default_cfg(1); // QUIC
+                              // SAFETY: Config storage lives through this call.
     let h = unsafe { qa_signal_new(&cfg) };
     assert!(!h.is_null());
     let u = CString::new(url).unwrap();
     let cid = CString::new("default:call-1").unwrap();
+    // SAFETY: The test owns the handle and keeps join arguments live through the call.
     let rc = unsafe {
         qa_signal_join(
             h,
@@ -125,6 +132,7 @@ fn new_and_join_quic(url: &str, token: &[u8], now_ms: u64) -> (*mut QASignal, u3
         .find(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL)
         .unwrap();
     let link_id = dial.0.link_id;
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, link_id, now_ms + 5) };
     let _ = drain_cmds(h);
     (h, link_id)
@@ -220,13 +228,17 @@ fn make_audio_snapshot(epoch: u32, version: u32, ssrc: u32, rtx_ssrc: u32) -> Sf
 #[test]
 fn abi_null_e2ee_and_struct_size_safety() {
     assert_eq!(qa_signal_abi_version(), 2);
+    // SAFETY: These entry points accept null pointers.
     assert!(unsafe { qa_signal_new(ptr::null()) }.is_null());
     let mut bad = default_cfg(0);
     bad.struct_size -= 1;
+    // SAFETY: The config storage and any codec array live through this call.
     assert!(unsafe { qa_signal_new(&bad) }.is_null());
     let mut e2ee = default_cfg(0);
     e2ee.e2ee = true;
+    // SAFETY: The config storage and any codec array live through this call.
     assert!(unsafe { qa_signal_new(&e2ee) }.is_null());
+    // SAFETY: These entry points accept null pointers.
     unsafe {
         qa_signal_free(ptr::null_mut());
         assert_eq!(qa_signal_state(ptr::null()), 5);
@@ -252,10 +264,12 @@ fn abi_null_e2ee_and_struct_size_safety() {
 #[test]
 fn token_broker_req_id_and_stale_rejection() {
     let cfg = default_cfg(1);
+    // SAFETY: The config storage and any codec array live through this call.
     let h = unsafe { qa_signal_new(&cfg) };
     let u = CString::new("sfu.example.com:4433").unwrap();
     let cid = CString::new("default:tok").unwrap();
     assert_eq!(
+        // SAFETY: The test owns the handle and keeps join arguments live through the call.
         unsafe { qa_signal_join(h, u.as_ptr(), cid.as_ptr(), ptr::null(), 0, ptr::null(), 0) },
         0
     );
@@ -269,13 +283,17 @@ fn token_broker_req_id_and_stale_rejection() {
 
     // Stale/wrong req_id must be ignored.
     let jwt = b"jwt-fresh";
+    // SAFETY: Token storage remains live through the call.
     assert!(!unsafe { qa_signal_supply_token(h, req_id + 99, jwt.as_ptr(), jwt.len(), 10) });
+    // SAFETY: The test owns the live handle for this call.
     assert!(!unsafe { qa_signal_fail_token(h, req_id + 99, 10) });
 
     // Matching req_id triggers Dial.
+    // SAFETY: Token storage remains live through the call.
     assert!(unsafe { qa_signal_supply_token(h, req_id, jwt.as_ptr(), jwt.len(), 20) });
     let cmds2 = drain_cmds(h);
     assert!(cmds2.iter().any(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL));
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }
 
@@ -305,7 +323,10 @@ fn attached_event_media_route_and_zero_copy_datagram() {
     assert!(att.contains("\"url\":\"sfu.example.com:4433\""), "{att}");
     assert!(att.contains("\"transport\":\"quic\""), "{att}");
     assert!(att.contains("\"media_capable\":true"), "{att}");
+    assert!(att.contains("\"can_publish_audio\":true"), "{att}");
+    // SAFETY: The test owns the live handle for this call.
     assert!(unsafe { qa_signal_media_capable(h) });
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_transport(h) }, 1);
 
     // Snapshot preserves joined_at_offset_seconds and encodes non-UTF8 custom as base64.
@@ -318,6 +339,7 @@ fn attached_event_media_route_and_zero_copy_datagram() {
 
     // resolve_ssrc_media classifies Opus primary, RTX, and RED accurately.
     let mut route = QASignalTrackRoute::default();
+    // SAFETY: `route` is aligned and writable for the call.
     assert!(unsafe { qa_signal_resolve_ssrc_media(h, 0x1001, 111, &mut route) });
     assert_eq!(route.participant_id, 2);
     assert_eq!(route.track_id, 7);
@@ -328,14 +350,17 @@ fn attached_event_media_route_and_zero_copy_datagram() {
     assert!(!route.is_rtx);
     assert!(!route.is_red);
 
+    // SAFETY: `route` is aligned and writable for the call.
     assert!(unsafe { qa_signal_resolve_ssrc_media(h, 0x1001, 63, &mut route) });
     assert!(route.is_red);
 
+    // SAFETY: `route` is aligned and writable for the call.
     assert!(unsafe { qa_signal_resolve_ssrc_media(h, 0x1002, 112, &mut route) });
     assert!(route.is_rtx);
 
     // Zero-copy classify_datagram borrows directly from caller buffer.
     let mut rtp = [0u8; 32];
+    // SAFETY: The arrays are live and invalid capacities are rejected before use.
     let rtp_len = unsafe {
         qa_signal_pack_rtp(
             111,
@@ -364,6 +389,7 @@ fn attached_event_media_route_and_zero_copy_datagram() {
         payload: ptr::null(),
         payload_len: 0,
     };
+    // SAFETY: The datagram and result storage remain live throughout classification.
     let kind = unsafe { qa_signal_classify_datagram(h, link_id, dg.as_ptr(), dg.len(), &mut res) };
     assert_eq!(kind, QA_SIGNAL_DG_RTP);
     assert!(res.has_route);
@@ -389,6 +415,7 @@ fn attached_event_media_route_and_zero_copy_datagram() {
     let mut ce_dg = Vec::new();
     encode_flow_into(FLOW_EPHEMERAL, &ce_payload, &mut ce_dg).unwrap();
     let k2 =
+        // SAFETY: The datagram and result storage remain live throughout classification.
         unsafe { qa_signal_classify_datagram(h, link_id, ce_dg.as_ptr(), ce_dg.len(), &mut res) };
     assert_eq!(k2, QA_SIGNAL_DG_CUSTOM_EVENT);
     let cmds = drain_cmds(h);
@@ -399,17 +426,20 @@ fn attached_event_media_route_and_zero_copy_datagram() {
     assert_eq!(dec.data, b"{}");
     assert!(drain_events(h).is_empty());
 
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }
 
 #[test]
 fn ws_unframed_message_path() {
     let cfg = default_cfg(3); // WS
+                              // SAFETY: Config storage lives through this call.
     let h = unsafe { qa_signal_new(&cfg) };
     let u = CString::new("wss://sfu.example.com/signal/v2").unwrap();
     let cid = CString::new("default:ws").unwrap();
     let tok = b"jwt-ws";
     assert_eq!(
+        // SAFETY: The test owns the handle and keeps join arguments live through the call.
         unsafe {
             qa_signal_join(
                 h,
@@ -430,6 +460,7 @@ fn ws_unframed_message_path() {
         .unwrap()
         .0
         .link_id;
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, link_id, 5) };
     let _ = drain_cmds(h);
 
@@ -437,6 +468,7 @@ fn ws_unframed_message_path() {
     make_attached("s-ws", 1, 0, 0, 0)
         .encode_frame_into(&mut raw_att)
         .unwrap();
+    // SAFETY: The message storage stays live for the call.
     unsafe { qa_signal_on_ws_message(h, link_id, raw_att.as_ptr(), raw_att.len(), 10) };
     let events = drain_events(h);
     let att = events
@@ -445,11 +477,15 @@ fn ws_unframed_message_path() {
         .unwrap();
     assert!(att.contains("\"transport\":\"ws\""), "{att}");
     assert!(att.contains("\"media_capable\":true"), "{att}");
+    assert!(att.contains("\"can_publish_audio\":true"), "{att}");
+    // SAFETY: The test owns the live handle for this call.
     assert!(unsafe { qa_signal_media_capable(h) });
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_link_id(h) }, link_id);
 
     // Outbound WS media emits raw [flow_id][payload] (no varint length prefix).
     let mut rtp = [0u8; 32];
+    // SAFETY: The arrays are live and invalid capacities are rejected before use.
     let rtp_len = unsafe {
         qa_signal_pack_rtp(
             111,
@@ -463,6 +499,7 @@ fn ws_unframed_message_path() {
             rtp.len(),
         )
     };
+    // SAFETY: The packet storage stays live through the call.
     assert!(unsafe { qa_signal_send_rtp(h, rtp.as_ptr(), rtp_len) });
     let ws_cmds = drain_cmds(h);
     let ws_media = ws_cmds
@@ -479,33 +516,41 @@ fn ws_unframed_message_path() {
     // Reserved flow IDs (0x04..0x07) are ignored safely.
     for reserved in 0x04u8..=0x07u8 {
         let frame = [reserved, 0xaa, 0xbb, 0xcc];
+        // SAFETY: The message storage stays live for the call.
         unsafe { qa_signal_on_ws_message(h, link_id, frame.as_ptr(), frame.len(), 12) };
         let mut out_link = 0u32;
         let mut buf = [0u8; 1500];
         assert_eq!(
+            // SAFETY: The test supplies writable outputs or a null probe.
             unsafe { qa_signal_poll_tunneled_media(h, &mut out_link, buf.as_mut_ptr(), buf.len()) },
             0
         );
     }
 
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }
 
 fn feed_ws_media_and_verify(h: *mut QASignal, link_id: u32, raw_media: &[u8]) {
+    // SAFETY: The message storage stays live for the call.
     unsafe { qa_signal_on_ws_message(h, link_id, raw_media.as_ptr(), raw_media.len(), 11) };
     let mut out_link = core::mem::MaybeUninit::<u32>::uninit();
     let mut buf = [0u8; 1500];
+    // SAFETY: The test supplies writable outputs or a null probe.
     let n = unsafe {
         qa_signal_poll_tunneled_media(h, out_link.as_mut_ptr(), buf.as_mut_ptr(), buf.len())
     };
     assert_eq!(n, raw_media.len());
+    // SAFETY: The preceding ABI call initialized this output.
     assert_eq!(unsafe { out_link.assume_init() }, link_id);
     assert_eq!(&buf[..n], raw_media);
 
     let mut res = core::mem::MaybeUninit::<QASignalDatagramResult>::uninit();
     let kind =
+        // SAFETY: The datagram and result storage remain live throughout classification.
         unsafe { qa_signal_classify_datagram(h, link_id, buf.as_ptr(), n, res.as_mut_ptr()) };
     assert_eq!(kind, QA_SIGNAL_DG_RTP);
+    // SAFETY: The preceding ABI call initialized this output.
     let res = unsafe { res.assume_init() };
     assert_eq!(res.ssrc, 0x2002);
     assert_eq!(res.payload_type, 111);
@@ -515,11 +560,13 @@ fn feed_ws_media_and_verify(h: *mut QASignal, link_id: u32, raw_media: &[u8]) {
 #[test]
 fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
     let cfg = default_cfg(2); // TCP
+                              // SAFETY: Config storage lives through this call.
     let h = unsafe { qa_signal_new(&cfg) };
     let u = CString::new("sfu.example.com:4433").unwrap();
     let cid = CString::new("default:tcp").unwrap();
     let tok = b"jwt-tcp";
     assert_eq!(
+        // SAFETY: The test owns the handle and keeps join arguments live through the call.
         unsafe {
             qa_signal_join(
                 h,
@@ -540,6 +587,7 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
         .unwrap()
         .0
         .link_id;
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, link_id, 5) };
     let _ = drain_cmds(h);
 
@@ -551,12 +599,17 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
         .unwrap();
     assert!(att.contains("\"transport\":\"tcp\""), "{att}");
     assert!(att.contains("\"media_capable\":true"), "{att}");
+    assert!(att.contains("\"can_publish_audio\":true"), "{att}");
+    // SAFETY: The test owns the live handle for this call.
     assert!(unsafe { qa_signal_media_capable(h) });
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_transport(h) }, 2);
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_link_id(h) }, link_id);
 
     // Outbound TCP RTP emits varint-length-prefixed [FLOW_RTP][rtp].
     let mut rtp = [0u8; 32];
+    // SAFETY: The arrays are live and invalid capacities are rejected before use.
     let rtp_len = unsafe {
         qa_signal_pack_rtp(
             111,
@@ -570,6 +623,7 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
             rtp.len(),
         )
     };
+    // SAFETY: The packet storage stays live through the call.
     assert!(unsafe { qa_signal_send_rtp(h, rtp.as_ptr(), rtp_len) });
     let tcp_cmds = drain_cmds(h);
     let tcp_media = tcp_cmds
@@ -586,52 +640,49 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
 
     // Inbound TCP tunneled RTP fed chunk-by-chunk pops via poll_tunneled_media and classifies.
     for part in tcp_media.1.chunks(3) {
+        // SAFETY: The input chunk stays live until the call returns.
         unsafe { qa_signal_on_stream_bytes(h, link_id, part.as_ptr(), part.len(), 11) };
     }
     let mut out_link = core::mem::MaybeUninit::<u32>::uninit();
     let mut buf = [0u8; 1500];
+    // SAFETY: The test supplies writable outputs or a null probe.
     let n = unsafe {
         qa_signal_poll_tunneled_media(h, out_link.as_mut_ptr(), buf.as_mut_ptr(), buf.len())
     };
     assert_eq!(n, 1 + rtp_len);
+    // SAFETY: The preceding ABI call initialized this output.
     assert_eq!(unsafe { out_link.assume_init() }, link_id);
     assert_eq!(&buf[..n], &tcp_media.1[hdr_len..]);
 
     let mut res = core::mem::MaybeUninit::<QASignalDatagramResult>::uninit();
     let kind =
+        // SAFETY: The datagram and result storage remain live throughout classification.
         unsafe { qa_signal_classify_datagram(h, link_id, buf.as_ptr(), n, res.as_mut_ptr()) };
     assert_eq!(kind, QA_SIGNAL_DG_RTP);
+    // SAFETY: The preceding ABI call initialized this output.
     let res = unsafe { res.assume_init() };
     assert_eq!(res.ssrc, 0x3003);
     assert_eq!(res.payload_type, 111);
 
-    // Reserved flow IDs (0x04..0x07) over TCP are ignored safely.
-    for reserved in 0x04u8..=0x07u8 {
-        let mut framed = Vec::new();
-        media_signal::wire::write_varint_frame_into(&[reserved, 0xde, 0xad], &mut framed).unwrap();
-        unsafe { qa_signal_on_stream_bytes(h, link_id, framed.as_ptr(), framed.len(), 12) };
-        let mut ol = 0u32;
-        assert_eq!(
-            unsafe { qa_signal_poll_tunneled_media(h, &mut ol, buf.as_mut_ptr(), buf.len()) },
-            0
-        );
-    }
-
     // Small buffer returns required length without consuming the frame or touching out_link_id.
+    // SAFETY: The input chunk stays live until the call returns.
     unsafe { qa_signal_on_stream_bytes(h, link_id, tcp_media.1.as_ptr(), tcp_media.1.len(), 13) };
     let mut tiny = [0u8; 4];
     let mut ol = 99u32;
     assert_eq!(
+        // SAFETY: The test supplies writable outputs or a null probe.
         unsafe { qa_signal_poll_tunneled_media(h, &mut ol, tiny.as_mut_ptr(), tiny.len()) },
         1 + rtp_len
     );
     assert_eq!(ol, 99);
     assert_eq!(
+        // SAFETY: The test supplies writable outputs or a null probe.
         unsafe { qa_signal_poll_tunneled_media(h, &mut ol, core::ptr::null_mut(), 0) },
         1 + rtp_len
     );
     assert_eq!(ol, 99);
     assert_eq!(
+        // SAFETY: The test supplies writable outputs or a null probe.
         unsafe { qa_signal_poll_tunneled_media(h, &mut ol, buf.as_mut_ptr(), buf.len()) },
         1 + rtp_len
     );
@@ -642,6 +693,7 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
     sr[0] = 0x80;
     sr[1] = 200;
     sr[3] = 6;
+    // SAFETY: The packet storage stays live through the call.
     assert!(unsafe { qa_signal_send_rtcp(h, sr.as_ptr(), sr.len()) });
     let rtcp_cmds = drain_cmds(h);
     let rtcp_frame = rtcp_cmds
@@ -654,6 +706,27 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
     assert_eq!(rtcp_len as usize, 1 + sr.len());
     assert_eq!(rtcp_frame.1[rtcp_hdr], FLOW_RTCP as u8);
 
+    // Reserved tunneled flow IDs (0x04..=0x07) over TCP are silently ignored without closing.
+    let _ = drain_events(h);
+    let _ = drain_cmds(h);
+    let mut framed = Vec::new();
+    media_signal::wire::write_varint_frame_into(&[0x04, 0xde, 0xad], &mut framed).unwrap();
+    // SAFETY: The input chunk stays live until the call returns.
+    unsafe { qa_signal_on_stream_bytes(h, link_id, framed.as_ptr(), framed.len(), 14) };
+    let mut ol = 0u32;
+    assert_eq!(
+        // SAFETY: The test supplies writable outputs or a null probe.
+        unsafe { qa_signal_poll_tunneled_media(h, &mut ol, buf.as_mut_ptr(), buf.len()) },
+        0
+    );
+    assert!(!drain_events(h)
+        .iter()
+        .any(|e| e.contains("event_decode_failed")));
+    assert!(!drain_cmds(h)
+        .iter()
+        .any(|(c, _)| c.kind == QA_SIGNAL_CMD_CLOSE_LINK));
+
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }
 
@@ -667,6 +740,7 @@ fn regression_fixes_via_shared_engine() {
         .iter()
         .any(|e| e.contains("\"type\":\"state_snapshot\"")
             && e.contains("\"epoch\":1,\"version\":4")));
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 
     // 2. Source Close(REPLACED) during handover keeps candidate alive and attaches cleanly.
@@ -674,6 +748,7 @@ fn regression_fixes_via_shared_engine() {
     feed_event_chunked(h, link_id, &make_attached("s1", 1, 0, 0, 0), 32, 10);
     let _ = drain_events(h);
     let _ = drain_cmds(h);
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_network_changed(h, 20) };
     let cmds = drain_cmds(h);
     let cand_id = cmds
@@ -682,6 +757,7 @@ fn regression_fixes_via_shared_engine() {
         .unwrap()
         .0
         .link_id;
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, cand_id, 25) };
     let _ = drain_cmds(h);
     feed_event_chunked(
@@ -693,18 +769,23 @@ fn regression_fixes_via_shared_engine() {
         32,
         30,
     );
+    // SAFETY: The test owns the live handle for this call.
     assert_ne!(unsafe { qa_signal_state(h) }, 5);
     feed_event_chunked(h, cand_id, &make_attached("s1", 1, 0, 0, 0), 32, 35);
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_state(h) }, 2); // Attached
+                                                  // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 
     // 3. Reconnect without snapshot sends Resume(0, 0).
     let (h, link_id) = new_and_join_quic("sfu.example.com:4433", b"jwt-1", 0);
     feed_event_chunked(h, link_id, &make_attached("s1", 1, 0, 0, 0), 32, 10);
     let _ = drain_cmds(h);
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_failed(h, link_id, CloseCode::Unavailable.to_u32(), 20) };
     let mut cmds = drain_cmds(h);
     if !cmds.iter().any(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL) {
+        // SAFETY: The test owns the live handle for this call.
         unsafe { qa_signal_tick(h, 100) };
         cmds = drain_cmds(h);
     }
@@ -714,6 +795,7 @@ fn regression_fixes_via_shared_engine() {
         .unwrap()
         .0
         .link_id;
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, link2, 105) };
     let cmds2 = drain_cmds(h);
     let send = cmds2
@@ -729,6 +811,7 @@ fn regression_fixes_via_shared_engine() {
     } else {
         panic!("expected Attach");
     }
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 
     // 4. State gap triggers replacement dial rather than Attach on established link.
@@ -750,6 +833,7 @@ fn regression_fixes_via_shared_engine() {
         .iter()
         .any(|(c, _)| c.kind == QA_SIGNAL_CMD_CLOSE_LINK));
     assert!(gap_cmds.iter().any(|(c, _)| c.kind == QA_SIGNAL_CMD_DIAL));
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 
     // 5. Migrate triggers candidate dial; Migrate to ws:// rejected.
@@ -769,6 +853,7 @@ fn regression_fixes_via_shared_engine() {
         15,
     );
     assert!(drain_cmds(h).is_empty());
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }
 
@@ -777,6 +862,7 @@ fn media_framing_rejects_bad_rtp_and_rtcp() {
     let mut out = [0u8; 64];
     // Reject PT > 127.
     assert_eq!(
+        // SAFETY: The arrays are live and invalid capacities are rejected before use.
         unsafe {
             qa_signal_pack_rtp(
                 128,
@@ -797,8 +883,10 @@ fn media_framing_rejects_bad_rtp_and_rtcp() {
     sr[0] = 0x80;
     sr[1] = 200; // SR
     sr[3] = 6; // (6+1)*4 = 28 bytes
+               // SAFETY: The test lends a live packet for validation.
     assert!(unsafe { qa_signal_validate_rtcp(sr.as_ptr(), sr.len()) });
     sr[1] = 96; // RTP PT, not RTCP
+                // SAFETY: The test lends a live packet for validation.
     assert!(!unsafe { qa_signal_validate_rtcp(sr.as_ptr(), sr.len()) });
 }
 
@@ -811,11 +899,13 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
     let mut both_cfg = default_cfg(1);
     both_cfg.wants_state_snapshots = true;
     both_cfg.wants_state_deltas = true;
+    // SAFETY: The config storage and any codec array live through this call.
     let h = unsafe { qa_signal_new(&both_cfg) };
     let u = CString::new("sfu.example.com:4433").unwrap();
     let cid = CString::new("default:both").unwrap();
     let tok = b"jwt-both";
     assert_eq!(
+        // SAFETY: The test owns the handle and keeps join arguments live through the call.
         unsafe {
             qa_signal_join(
                 h,
@@ -836,7 +926,9 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
         .unwrap()
         .0
         .link_id;
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_link_id(h) }, 0);
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, primary_id, 5) };
     let _ = drain_cmds(h);
     feed_event_chunked(
@@ -846,6 +938,7 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
         32,
         10,
     );
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_link_id(h) }, primary_id);
 
     // Initial snapshot commit: single state_snapshot with "participants".
@@ -882,6 +975,7 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
     );
 
     // 2. active_link_id stays on the primary link during handover even after candidate connects.
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_network_changed(h, 20) };
     let ho_cmds = drain_cmds(h);
     let cand_id = ho_cmds
@@ -891,20 +985,27 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
         .0
         .link_id;
     assert_ne!(cand_id, primary_id);
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h, cand_id, 25) };
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_active_link_id(h) }, primary_id);
 
     // 3. Uninitialized C out-params work cleanly without forming &mut over uninit memory.
     let mut uninit_route = MaybeUninit::<QASignalTrackRoute>::uninit();
+    // SAFETY: `route` is aligned and writable for the call.
     let _ = unsafe { qa_signal_resolve_ssrc(h, 0x4001, uninit_route.as_mut_ptr()) };
     let mut uninit_mroute = MaybeUninit::<QASignalTrackRoute>::uninit();
+    // SAFETY: `route` is aligned and writable for the call.
     let _ = unsafe { qa_signal_resolve_ssrc_media(h, 0x4001, 111, uninit_mroute.as_mut_ptr()) };
     let mut uninit_cmd = MaybeUninit::<QASignalCommand>::uninit();
+    // SAFETY: The handle is live and the command slot is writable.
     let kind = unsafe { qa_signal_poll_command(h, uninit_cmd.as_mut_ptr()) };
+    // SAFETY: The preceding ABI call initialized this output.
     let cmd = unsafe { uninit_cmd.assume_init() };
     assert_eq!(cmd.kind, kind);
     let mut uninit_dg = MaybeUninit::<QASignalDatagramResult>::uninit();
     let sample_dg = [0u8; 1];
+    // SAFETY: The datagram and result storage remain live throughout classification.
     let dg_kind = unsafe {
         qa_signal_classify_datagram(
             h,
@@ -914,16 +1015,20 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
             uninit_dg.as_mut_ptr(),
         )
     };
+    // SAFETY: The preceding ABI call initialized this output.
     let dg = unsafe { uninit_dg.assume_init() };
     assert_eq!(dg.kind, dg_kind);
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 
     // 4. Snapshot-shaped delta (deltas only) uses "participants" instead of "upserted".
     let mut delta_only = default_cfg(1);
     delta_only.wants_state_snapshots = false;
     delta_only.wants_state_deltas = true;
+    // SAFETY: The config storage and any codec array live through this call.
     let h2 = unsafe { qa_signal_new(&delta_only) };
     assert_eq!(
+        // SAFETY: The test owns the handle and keeps join arguments live through the call.
         unsafe {
             qa_signal_join(
                 h2,
@@ -944,6 +1049,7 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
         .unwrap()
         .0
         .link_id;
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_on_link_connected(h2, link2, 5) };
     let _ = drain_cmds(h2);
     feed_event_chunked(h2, link2, &make_attached("s-d", 1, 1, 0x5001, 0), 32, 10);
@@ -955,6 +1061,7 @@ fn active_link_id_snapshots_and_deltas_and_uninit_out_params() {
         .unwrap();
     assert!(snap_d.contains("\"participants\":["), "{snap_d}");
     assert!(!snap_d.contains("\"upserted\""), "{snap_d}");
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h2) };
 }
 
@@ -963,28 +1070,35 @@ fn custom_event_reliable_and_unreliable_all_transports() {
     // Null handle / args / unattached rejection.
     let valid_name = CString::new("ping").unwrap();
     assert_eq!(
+        // SAFETY: The event name and data are null or owned by the test for the call.
         unsafe { qa_signal_send_event(ptr::null_mut(), valid_name.as_ptr(), ptr::null(), 0, true) },
         -1
     );
     let cfg_unjoined = default_cfg(1);
+    // SAFETY: The config storage and any codec array live through this call.
     let hunj = unsafe { qa_signal_new(&cfg_unjoined) };
     assert_eq!(
+        // SAFETY: The event name and data are null or owned by the test for the call.
         unsafe { qa_signal_send_event(hunj, ptr::null(), ptr::null(), 0, true) },
         -1
     );
     assert_eq!(
+        // SAFETY: The event name and data are null or owned by the test for the call.
         unsafe { qa_signal_send_event(hunj, valid_name.as_ptr(), ptr::null(), 4, true) },
         -1
     );
     assert_eq!(
+        // SAFETY: The event name and data are null or owned by the test for the call.
         unsafe { qa_signal_send_event(hunj, valid_name.as_ptr(), ptr::null(), 0, true) },
         -2
     );
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(hunj) };
 
     // Test modes: 1 = QUIC, 2 = TCP, 3 = WS
     for mode in [1u32, 2u32, 3u32] {
         let cfg = default_cfg(mode);
+        // SAFETY: The config storage and any codec array live through this call.
         let h = unsafe { qa_signal_new(&cfg) };
         assert!(!h.is_null());
         let url = if mode == 3 {
@@ -996,6 +1110,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         let cid = CString::new("default:custom-ev").unwrap();
         let tok = b"jwt-ev";
         assert_eq!(
+            // SAFETY: The test owns the handle and keeps join arguments live through the call.
             unsafe {
                 qa_signal_join(
                     h,
@@ -1016,6 +1131,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
             .unwrap()
             .0
             .link_id;
+        // SAFETY: The test owns the live handle for this call.
         unsafe { qa_signal_on_link_connected(h, link_id, 5) };
         let _ = drain_cmds(h);
 
@@ -1023,6 +1139,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         if mode == 3 {
             let mut raw = Vec::new();
             attached.encode_frame_into(&mut raw).unwrap();
+            // SAFETY: The message storage stays live for the call.
             unsafe { qa_signal_on_ws_message(h, link_id, raw.as_ptr(), raw.len(), 10) };
         } else {
             feed_event_chunked(h, link_id, &attached, 32, 10);
@@ -1037,22 +1154,27 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         let too_big_rel = vec![0xAAu8; media_signal::proto::MAX_CUSTOM_EVENT_DATA + 1];
         let too_big_unrel = vec![0xBBu8; 1101];
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe { qa_signal_send_event(h, empty.as_ptr(), b"x".as_ptr(), 1, true) },
             -1
         );
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe { qa_signal_send_event(h, empty.as_ptr(), b"x".as_ptr(), 1, false) },
             -1
         );
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe { qa_signal_send_event(h, long_name.as_ptr(), b"x".as_ptr(), 1, true) },
             -1
         );
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe { qa_signal_send_event(h, long_name.as_ptr(), b"x".as_ptr(), 1, false) },
             -1
         );
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe {
                 qa_signal_send_event(
                     h,
@@ -1065,6 +1187,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
             -1
         );
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe {
                 qa_signal_send_event(h, ok_name.as_ptr(), too_big_unrel.as_ptr(), 1101, false)
             },
@@ -1075,10 +1198,12 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         let max_name = CString::new("a".repeat(64)).unwrap();
         let rel_payload = vec![0x00u8, 0xff, 0x10, b'"', b'\\'];
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe { qa_signal_send_event(h, max_name.as_ptr(), ptr::null(), 0, true) },
             QA_SIGNAL_OK
         );
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe {
                 qa_signal_send_event(
                     h,
@@ -1094,6 +1219,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         // Outbound unreliable (max 1100 bytes).
         let unrel_payload = vec![0x42u8; 1100];
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe {
                 qa_signal_send_event(
                     h,
@@ -1204,6 +1330,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         if mode == 3 {
             let mut raw = Vec::new();
             in_rel_ev.encode_frame_into(&mut raw).unwrap();
+            // SAFETY: The message storage stays live for the call.
             unsafe { qa_signal_on_ws_message(h, link_id, raw.as_ptr(), raw.len(), 20) };
         } else {
             feed_event_chunked(h, link_id, &in_rel_ev, 16, 20);
@@ -1248,6 +1375,7 @@ fn custom_event_reliable_and_unreliable_all_transports() {
             payload: ptr::null(),
             payload_len: 0,
         };
+        // SAFETY: The datagram and result storage remain live throughout classification.
         let kind = unsafe {
             qa_signal_classify_datagram(h, link_id, eph_dg.as_ptr(), eph_dg.len(), &mut dg_out)
         };
@@ -1264,13 +1392,16 @@ fn custom_event_reliable_and_unreliable_all_transports() {
         assert!(drain_events(h).is_empty(), "mode={mode}");
 
         // Closed handle rejects with -3.
+        // SAFETY: The test owns the live handle for this call.
         unsafe { qa_signal_leave(h, 30) };
         let _ = drain_cmds(h);
         let _ = drain_events(h);
         assert_eq!(
+            // SAFETY: The event name and data are null or owned by the test for the call.
             unsafe { qa_signal_send_event(h, ok_name.as_ptr(), b"x".as_ptr(), 1, true) },
             -3
         );
+        // SAFETY: The test releases its handle once after the last use.
         unsafe { qa_signal_free(h) };
     }
 }
@@ -1294,6 +1425,7 @@ fn network_path_and_viability_reach_the_engine() {
     let attached = make_attached("s1", 1, 0, 0, 0);
 
     // Null handles and arguments are ignored.
+    // SAFETY: The optional network strings remain live through the call.
     unsafe {
         qa_signal_network_path(ptr::null_mut(), true, wifi.as_ptr(), null, 0);
         qa_signal_on_link_viability(ptr::null_mut(), 1, false, 0);
@@ -1303,15 +1435,19 @@ fn network_path_and_viability_reach_the_engine() {
     let (h, link) = new_and_join_quic("sfu.example.com:4433", b"jwt", 0);
     feed_event_chunked(h, link, &attached, 32, 10);
     let _ = drain_cmds(h);
+    // SAFETY: The optional network strings remain live through the call.
     unsafe {
         qa_signal_network_path(h, true, wifi.as_ptr(), addrs.as_ptr(), 1_000);
         qa_signal_network_path(h, true, wifi.as_ptr(), addrs.as_ptr(), 1_001);
     }
     assert!(dialed(h).is_empty());
+    // SAFETY: The optional network strings remain live through the call.
     unsafe { qa_signal_network_path(h, true, wifi.as_ptr(), fewer.as_ptr(), 1_002) };
     assert_eq!(dialed(h).len(), 1);
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_state(h) }, 3, "handover");
     // Invalid text reads as unknown, never as undefined behavior.
+    // SAFETY: The optional network strings remain live through the call.
     unsafe {
         qa_signal_network_path(h, true, bad_utf8.as_ptr(), bad_utf8.as_ptr(), 1_003);
         qa_signal_network_path(h, false, null, null, 1_004);
@@ -1322,25 +1458,34 @@ fn network_path_and_viability_reach_the_engine() {
     let (h, link) = new_and_join_quic("sfu.example.com:4433", b"jwt", 0);
     feed_event_chunked(h, link, &attached, 32, 10);
     let _ = drain_cmds(h);
+    // SAFETY: The test owns the live handle for this call.
     unsafe {
         qa_signal_on_link_viability(h, 9_999, false, 10_000);
         qa_signal_tick(h, 20_000);
     }
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_state(h) }, 2, "attached");
+    // SAFETY: The test owns the live handle for this call.
     unsafe {
         qa_signal_on_link_viability(h, link, false, 20_000);
         qa_signal_tick(h, 24_999);
     }
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_state(h) }, 2, "attached");
+    // SAFETY: The test owns the live handle for this call.
     unsafe { qa_signal_tick(h, 25_000) };
+    // SAFETY: The test owns the live handle for this call.
     assert_eq!(unsafe { qa_signal_state(h) }, 4, "reconnecting");
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 
     // A path reported before the join is its baseline.
     let cfg = default_cfg(1); // QUIC
+                              // SAFETY: Config storage lives through this call.
     let h = unsafe { qa_signal_new(&cfg) };
     let url = CString::new("sfu.example.com:4433").unwrap();
     let cid = CString::new("default:1").unwrap();
+    // SAFETY: The optional network strings remain live through the call.
     unsafe {
         qa_signal_network_path(h, true, wifi.as_ptr(), null, 0);
         qa_signal_on_link_viability(h, 1, false, 0);
@@ -1350,12 +1495,15 @@ fn network_path_and_viability_reach_the_engine() {
         );
     }
     assert_eq!(dialed(h).len(), 1);
+    // SAFETY: The optional network strings remain live through the call.
     unsafe {
         qa_signal_network_path(h, true, wifi.as_ptr(), null, 500);
         qa_signal_tick(h, 500);
     }
     assert!(dialed(h).is_empty(), "same network as before the join");
+    // SAFETY: The optional network strings remain live through the call.
     unsafe { qa_signal_network_path(h, true, cell.as_ptr(), null, 501) };
     assert_eq!(dialed(h).len(), 1);
+    // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }

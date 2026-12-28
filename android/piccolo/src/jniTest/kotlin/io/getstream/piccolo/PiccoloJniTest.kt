@@ -331,6 +331,25 @@ object PiccoloJniTest {
             checkTrue(!client.mediaCapable, "stale attached event must never flip mediaCapable")
         }
 
+        test("critical_event_overflow_keeps_latest_events") {
+            val client = newClient()
+            try {
+                val received = mutableListOf<String>()
+                client.listener = PiccoloClient.Listener { if (it is CallEvent.StateChanged) received += it.to }
+                val h = client.currentHandleForTest()
+                val gen = client.currentLifecycleGenForTest()
+                repeat(257) {
+                    client.dispatchEvent(h, gen, """{"type":"state_changed","from":"a","to":"$it"}""")
+                }
+                Looper.getMainLooper().drainAll()
+                checkEq(256, received.size, "critical events respect the main thread queue limit")
+                checkEq("1", received.first(), "oldest event evicted")
+                checkEq("256", received.last(), "latest event delivered")
+            } finally {
+                client.close()
+            }
+        }
+
         // 8. Listener exception recovery: remaining queued events still drain.
         test("listener_exception_recovery_drains_remaining_events") {
             val received = mutableListOf<String>()
@@ -637,6 +656,7 @@ object PiccoloJniTest {
 
         // 14. Audio-start failure surfaces CallEvent.Error("audio_start_failed", ...) and fails joinAsync().
         test("audio_start_failure_and_device_audio_error_forwarding") {
+            val cm = FakeConnectivityManager()
             val failingDriver = object : PiccoloAudioDriver {
                 override var inputMuted = false
                 override var outputMuted = false
@@ -650,9 +670,10 @@ object PiccoloJniTest {
                     url = "wss://sfu.example:4433",
                     callCid = "default:audio-fail",
                     auth = PiccoloAuth.token("tok"),
-                    watchNetwork = false,
+                    watchNetwork = true,
                     audio = PiccoloAudioConfig(driverFactory = { failingDriver }),
                 ),
+                cm.context,
             )
             try {
                 val callErrors = mutableListOf<CallEvent.Error>()
@@ -666,6 +687,7 @@ object PiccoloJniTest {
                 checkEq("audio driver failed to start", callErrors[0].message, "audio_start_failed message")
                 checkEq(callErrors, directErrors, "onError received audio_start_failed")
                 checkTrue(future.isCompletedExceptionally, "joinAsync fails on audio_start_failed")
+                checkTrue(cm.callbacks.isEmpty(), "failed audio startup must not start network monitoring")
 
                 unsubErr()
             } finally {

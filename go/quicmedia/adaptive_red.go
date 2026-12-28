@@ -77,10 +77,6 @@ func (a *AdaptiveRED) OnReceiverReport(fractionLost uint8, nowMs uint64) {
 	a.raiseTo(target, nowMs)
 }
 
-func (a *AdaptiveRED) OnUplinkDrop(nowMs uint64) {
-	a.OnNACK(1, nowMs)
-}
-
 func (a *AdaptiveRED) Depth(nowMs uint64) uint8 {
 	a.expire(nowMs)
 	var d uint8

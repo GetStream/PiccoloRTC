@@ -1,7 +1,7 @@
 //! Signal v2 (`stream.video.sfu.signal.v2`) Android host powered by [`media_signal::Client`].
 //!
 //! Reuses `media_signal` directly for Tokio + Quinn + Rustls + WebSocket + Happy Eyeballs +
-//! make-before-break migration + 1-RTT `Attach.subscribe` + media Flows 0–3 (QUIC datagrams
+//! make-before-break migration + 1-RTT `Attach.subscribe` + media Flows 0..3 (QUIC datagrams
 //! or TLS/TCP & WSS tunneling) + `QST1` stats. Adds lock-free `rtrb` 48 kHz mono float PCM rings,
 //! plain `libopus` 20 ms encode/decode (neural features stay off), RFC 3550 RTP packetization/
 //! playout via `media_base`, periodic `QST1` reporting on Flow 2, and a poll-only JSON event queue
@@ -13,7 +13,6 @@
 //! resume tokens, secrets, or PCM audio.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -172,6 +171,7 @@ use queues::*;
 
 /// The host-thread end of a blocking control call; see [`Host::request`].
 struct CtlRequest {
+    _permit: tokio::sync::OwnedSemaphorePermit,
     reply: std_mpsc::SyncSender<Result<(), HostError>>,
     cancelled: Arc<AtomicBool>,
     cancel: Arc<Notify>,
@@ -226,14 +226,11 @@ enum Ctl {
         req: CtlRequest,
     },
     Mute(bool),
-    SetParticipantMuted(String, bool),
+    EvictMuted(String),
     SetSoftwareAec {
         enabled: bool,
         delay_ms: i32,
     },
-    TerminalE2ee,
-    RemoteClosed,
-    Leave,
 }
 
 struct DoneSignal {
@@ -321,7 +318,9 @@ fn run_host_runtime<F: FnOnce(&tokio::runtime::Runtime)>(
 /// RTP packetization/playout, periodic QST1 stats, and a poll-only JSON event queue.
 pub struct Host {
     client: SigClient,
-    ctl: mpsc::UnboundedSender<Ctl>,
+    ctl: mpsc::Sender<Ctl>,
+    shutdown: Arc<Notify>,
+    requests: Arc<tokio::sync::Semaphore>,
     events: Arc<EventQueue>,
     tokens: Arc<TokenBroker>,
     media_blocked: Arc<AtomicBool>,
@@ -329,14 +328,16 @@ pub struct Host {
     muted_participants: Arc<Mutex<HashSet<String>>>,
     has_muted_participants: Arc<AtomicBool>,
     has_snapshot: Arc<AtomicBool>,
-    capture: Mutex<rtrb::Producer<f32>>,
+    capture: Endpoint<rtrb::Producer<f32>>,
     capture_notify: Arc<Notify>,
     capture_dropped_samples: Arc<AtomicU64>,
-    render: Mutex<rtrb::Consumer<f32>>,
+    render: Endpoint<rtrb::Consumer<f32>>,
     render_notify: Arc<Notify>,
     thread: Mutex<Option<JoinHandle<()>>>,
     done: Arc<DoneSignal>,
     left: AtomicBool,
+    overflow_once: AtomicBool,
+    closed_once: Arc<AtomicBool>,
     call_cid: String,
     unified_session_id: String,
     codecs: Vec<CodecId>,
@@ -344,6 +345,32 @@ pub struct Host {
     local_rtx_ssrc: u32,
     #[cfg(test)]
     active_pub_ssrc: Arc<AtomicU32>,
+}
+
+fn enqueue_ctl(
+    ctl: &mpsc::Sender<Ctl>,
+    overflow_once: &AtomicBool,
+    closed_once: &AtomicBool,
+    events: &EventQueue,
+    shutdown: &Notify,
+    command: Ctl,
+) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = ctl.try_send(command) {
+        if !overflow_once.swap(true, Ordering::AcqRel) {
+            events.push_reliable(
+                EventPriority::Critical,
+                json!({"type":"error","code":"control_overflow","message":"control queue full"})
+                    .to_string(),
+            );
+            if !closed_once.swap(true, Ordering::AcqRel) {
+                events.push_reliable(
+                    EventPriority::Critical,
+                    json!({"type":"closed","code":"control_overflow"}).to_string(),
+                );
+            }
+            shutdown.notify_one();
+        }
+    }
 }
 
 impl Host {
@@ -400,10 +427,11 @@ impl Host {
         let closed_once = Arc::new(AtomicBool::new(false));
         let done = DoneSignal::new();
 
-        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (ctl_tx, ctl_rx) = mpsc::channel(256);
+        let shutdown = Arc::new(Notify::new());
         let listener = Arc::new(HostListener {
             events: Arc::clone(&events),
-            ctl: ctl_tx.clone(),
+            shutdown: shutdown.clone(),
             media_blocked: Arc::clone(&media_blocked),
             transport_is_quic: Arc::clone(&transport_is_quic),
             inbound_dirty: Arc::clone(&inbound_dirty),
@@ -412,7 +440,7 @@ impl Host {
             last_epoch: AtomicU32::new(0),
             last_generation: AtomicU32::new(0),
             last_session: Mutex::new(String::new()),
-            closed_once: AtomicBool::new(false),
+            closed_once: Arc::clone(&closed_once),
         });
         let codecs = if cfg.publish_audio {
             vec![CodecId::Opus]
@@ -475,9 +503,11 @@ impl Host {
         let publish_audio = cfg.publish_audio;
         let pub_red = cfg.red;
         let pub_rtx = cfg.rtx;
+        let shutdown_loop = shutdown.clone();
         let ctl_for_loop = ctl_tx.clone();
         let cap_notify_loop = Arc::clone(&capture_notify);
         let ren_notify_loop = Arc::clone(&render_notify);
+        let closed_once_loop = Arc::clone(&closed_once);
         let thread = std::thread::Builder::new()
             .name("piccolo-host".into())
             .spawn(move || {
@@ -487,7 +517,7 @@ impl Host {
                     rtp_q: Arc::clone(&rtp_q),
                     rtcp_q: Arc::clone(&rtcp_q),
                     done: Arc::clone(&done_sig),
-                    thread_panic_closed: Arc::clone(&closed_once),
+                    thread_panic_closed: Arc::clone(&closed_once_loop),
                 };
                 let res = run_host_runtime(rt, RT_SHUTDOWN_TIMEOUT, |rt| {
                     rt.block_on(host_loop(
@@ -498,6 +528,7 @@ impl Host {
                         publish_audio,
                         pub_red,
                         pub_rtx,
+                        shutdown_loop,
                         ctl_for_loop,
                         ctl_rx,
                         rtp_q,
@@ -509,7 +540,7 @@ impl Host {
                         ren_notify_loop,
                     ));
                 });
-                if res.is_err() && !closed_once.swap(true, Ordering::AcqRel) {
+                if res.is_err() && !closed_once_loop.swap(true, Ordering::AcqRel) {
                     ev_q.push_reliable(
                         EventPriority::Critical,
                         json!({
@@ -533,6 +564,8 @@ impl Host {
         Ok(Self {
             client,
             ctl: ctl_tx,
+            shutdown,
+            requests: Arc::new(tokio::sync::Semaphore::new(64)),
             events,
             tokens,
             media_blocked,
@@ -540,14 +573,16 @@ impl Host {
             muted_participants,
             has_muted_participants,
             has_snapshot,
-            capture: Mutex::new(cap_tx),
+            capture: Endpoint::new(cap_tx),
             capture_notify,
             capture_dropped_samples,
-            render: Mutex::new(ren_rx),
+            render: Endpoint::new(ren_rx),
             render_notify,
             thread: Mutex::new(Some(thread)),
             done,
             left: AtomicBool::new(false),
+            overflow_once: AtomicBool::new(false),
+            closed_once,
             call_cid: cfg.call_cid,
             unified_session_id: cfg.unified_session_id,
             codecs,
@@ -565,9 +600,21 @@ impl Host {
         !self.media_blocked.load(Ordering::Acquire) && self.client.media_capable()
     }
 
+    // A lost mute or join would leave the caller and host in different states.
+    fn enqueue(&self, command: Ctl) {
+        enqueue_ctl(
+            &self.ctl,
+            &self.overflow_once,
+            &self.closed_once,
+            &self.events,
+            &self.shutdown,
+            command,
+        );
+    }
+
     /// Start connecting (`Attach(Join)`). Non-blocking; observe progress via [`Self::poll_event`].
     pub fn join(&self) {
-        let _ = self.ctl.send(Ctl::Join);
+        self.enqueue(Ctl::Join);
     }
 
     /// Supply a fresh join JWT in response to a `token_required` event carrying `request_id`.
@@ -632,18 +679,27 @@ impl Host {
         timeout: Duration,
         ctl: impl FnOnce(CtlRequest) -> Ctl,
     ) -> Result<(), HostError> {
+        let permit = self
+            .requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| HostError::State("too many pending requests".into()))?;
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(Notify::new());
         let (reply, rx) = std_mpsc::sync_channel(1);
         let closed = || HostError::State("host closed".into());
         self.ctl
-            .send(ctl(CtlRequest {
+            .try_send(ctl(CtlRequest {
+                _permit: permit,
                 reply,
                 cancelled: Arc::clone(&cancelled),
                 cancel: Arc::clone(&cancel),
                 deadline: Instant::now() + timeout,
             }))
-            .map_err(|_| closed())?;
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Closed(_) => closed(),
+                mpsc::error::TrySendError::Full(_) => HostError::State("control queue full".into()),
+            })?;
         match rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
@@ -690,12 +746,12 @@ impl Host {
     /// Mute or unmute uplink audio encoding (advances RTP timeline without sending silence).
     pub fn set_muted(&self, muted: bool) {
         self.capture_muted.store(muted, Ordering::Release);
-        let _ = self.ctl.send(Ctl::Mute(muted));
+        self.enqueue(Ctl::Mute(muted));
     }
 
     /// Enable or disable the built-in pure-Rust SIMD AEC3 fallback with a stream delay hint in ms.
     pub fn set_software_aec(&self, enabled: bool, delay_ms: i32) {
-        let _ = self.ctl.send(Ctl::SetSoftwareAec { enabled, delay_ms });
+        self.enqueue(Ctl::SetSoftwareAec { enabled, delay_ms });
     }
 
     /// Locally mute or unmute a remote participant by `session_id`.
@@ -705,43 +761,42 @@ impl Host {
         if session_id.is_empty() {
             return;
         }
-        update_muted_set(
+        let updated = update_muted_set(
             &self.muted_participants,
             &self.has_muted_participants,
             session_id,
             muted,
         );
-        let _ = self
-            .ctl
-            .send(Ctl::SetParticipantMuted(session_id.to_owned(), muted));
+        if muted && updated {
+            self.enqueue(Ctl::EvictMuted(session_id.to_owned()));
+        }
     }
 
     /// Push 48 kHz mono float capture PCM. Returns samples taken (drops excess when full).
     pub fn push_capture(&self, pcm: &[f32]) -> usize {
-        let (written, ready) = {
-            let Ok(mut p) = self.capture.lock() else {
-                self.note_capture_dropped_samples(pcm.len() as u64);
-                return 0;
-            };
-            let muted = self.capture_muted.load(Ordering::Acquire);
-            let n = pcm.len().min(p.slots());
-            let written = if let Ok(mut c) = p.write_chunk(n) {
-                let (a, b) = c.as_mut_slices();
-                if muted {
-                    a.fill(0.0);
-                    b.fill(0.0);
+        let (written, ready) = self
+            .capture
+            .try_with(|p| {
+                let muted = self.capture_muted.load(Ordering::Acquire);
+                let n = pcm.len().min(p.slots());
+                let written = if let Ok(mut c) = p.write_chunk(n) {
+                    let (a, b) = c.as_mut_slices();
+                    if muted {
+                        a.fill(0.0);
+                        b.fill(0.0);
+                    } else {
+                        a.copy_from_slice(&pcm[..a.len()]);
+                        b.copy_from_slice(&pcm[a.len()..n]);
+                    }
+                    c.commit_all();
+                    n
                 } else {
-                    a.copy_from_slice(&pcm[..a.len()]);
-                    b.copy_from_slice(&pcm[a.len()..n]);
-                }
-                c.commit_all();
-                n
-            } else {
-                0
-            };
-            let ready = written > 0 && RING - p.slots() >= FRAME_SAMPLES;
-            (written, ready)
-        };
+                    0
+                };
+                let ready = written > 0 && RING - p.slots() >= FRAME_SAMPLES;
+                (written, ready)
+            })
+            .unwrap_or_default();
         if ready {
             self.capture_notify.notify_one();
         }
@@ -831,7 +886,7 @@ impl Host {
     pub fn leave(&self) {
         if !self.left.swap(true, Ordering::AcqRel) {
             self.tokens.close();
-            let _ = self.ctl.send(Ctl::Leave);
+            self.shutdown.notify_one();
         }
         self.done.wait();
         let t = self.thread.lock().ok().and_then(|mut t| t.take());
@@ -894,7 +949,6 @@ fn drain_capture(
     client: &SigClient,
     capture: &mut rtrb::Consumer<f32>,
     frame: &mut [f32],
-    last_capture_ms: &mut Option<u64>,
     t: u64,
 ) {
     // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
@@ -903,31 +957,13 @@ fn drain_capture(
         if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
             c.commit_all();
             audio.capture_drops = audio.capture_drops.saturating_add(1);
-            audio.packetizer.skip_frame();
             dropped_backlog_frames = dropped_backlog_frames.saturating_add(1);
         } else {
             break;
         }
     }
-    // RFC 3550 §5.1 capture-pause timestamp continuity: advance the RTP
-    // timestamp across pauses >= 60 ms so receiver delay estimators do not
-    // treat local mic stalls / startup waits as network jitter spikes.
-    if !audio.publish_audio {
-        *last_capture_ms = None;
-    } else if client.media_capable() && capture.slots() >= FRAME_SAMPLES {
-        if let Some(prev_ms) = *last_capture_ms {
-            let buffered_ms =
-                ((capture.slots() / FRAME_SAMPLES) as u64 + dropped_backlog_frames) * FRAME_MS;
-            let missing_ms = t.saturating_sub(prev_ms).saturating_sub(buffered_ms);
-            if missing_ms >= 60 {
-                let skipped = (missing_ms / FRAME_MS).min(500);
-                for _ in 0..skipped {
-                    audio.packetizer.skip_frame();
-                }
-                audio.clear_red_history();
-                audio.clear_dtx_silence();
-            }
-        }
+    if dropped_backlog_frames > 0 {
+        audio.skip_frames(dropped_backlog_frames);
     }
     // Bound capture processing per wake to avoid burst sends and loop starvation.
     let mut sent_this_tick = 0usize;
@@ -938,21 +974,19 @@ fn drain_capture(
             frame[a.len()..].copy_from_slice(b);
             c.commit_all();
         }
-        audio.capture_frame(frame, client, t);
+        let frame_ms = t.saturating_sub((capture.slots() / FRAME_SAMPLES) as u64 * FRAME_MS);
+        audio.capture_frame(frame, client, frame_ms);
         sent_this_tick += 1;
-    }
-    if sent_this_tick > 0 {
-        *last_capture_ms = Some(t);
     }
 }
 
 fn pull_render_from_ring(
-    render: &Mutex<rtrb::Consumer<f32>>,
+    render: &Endpoint<rtrb::Consumer<f32>>,
     render_notify: &Notify,
     out: &mut [f32],
 ) -> usize {
-    let (n, low) = match render.lock() {
-        Ok(mut c) => {
+    let (n, low) = render
+        .try_with(|c| {
             let n = out.len().min(c.slots());
             if let Ok(r) = c.read_chunk(n) {
                 let (a, b) = r.as_slices();
@@ -961,9 +995,8 @@ fn pull_render_from_ring(
                 r.commit_all();
             }
             (n, c.slots() <= RENDER_AHEAD)
-        }
-        Err(_) => (0, false),
-    };
+        })
+        .unwrap_or_default();
     if low {
         render_notify.notify_one();
     }
@@ -994,8 +1027,9 @@ async fn host_loop(
     publish_audio: bool,
     pub_red: bool,
     pub_rtx: bool,
-    ctl_tx: mpsc::UnboundedSender<Ctl>,
-    mut ctl: mpsc::UnboundedReceiver<Ctl>,
+    shutdown: Arc<Notify>,
+    ctl_tx: mpsc::Sender<Ctl>,
+    mut ctl: mpsc::Receiver<Ctl>,
     rtp_q: Arc<InboundRtpQueue>,
     rtcp_q: Arc<InboundRtcpQueue>,
     inbound_dirty: Arc<AtomicBool>,
@@ -1009,7 +1043,6 @@ async fn host_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut frame = vec![0f32; FRAME_SAMPLES];
-    let mut last_capture_ms: Option<u64> = None;
     let mut joined = false;
     let mut explicit_publish = false;
     let mut published_tracks: Option<Vec<Track>> = None;
@@ -1033,11 +1066,9 @@ async fn host_loop(
         }
     });
     let mut join_task: Option<tokio::task::JoinHandle<Result<(), SignalError>>> = None;
-    let mut leaving = false;
-    let mut e2ee_fatal = false;
 
     loop {
-        if leaving || rtp_q.is_closed() {
+        if rtp_q.is_closed() {
             break;
         }
         let rtp_notified = rtp_q.notify.notified();
@@ -1045,6 +1076,7 @@ async fn host_loop(
         let render_notified = render_notify.notified();
         tokio::select! {
             biased;
+            _ = shutdown.notified() => break,
             c = ctl.recv() => match c {
                 Some(Ctl::Join) => {
                     if !joined {
@@ -1106,20 +1138,18 @@ async fn host_loop(
                     } else {
                         let c2 = client.clone();
                         let ctl2 = ctl_tx.clone();
+                        let shutdown2 = Arc::clone(&shutdown);
+                        let latest_pub_seq2 = Arc::clone(&latest_pub_seq);
                         tokio::spawn(async move {
                             if req.expired() {
                                 return;
                             }
-                            let pub_started = Arc::new(AtomicBool::new(false));
-                            let started_flag = Arc::clone(&pub_started);
-                            let pub_fut = std::future::poll_fn({
-                                let mut fut = Box::pin(c2.publish(tracks.clone()));
-                                move |cx| {
-                                    started_flag.store(true, Ordering::Release);
-                                    fut.as_mut().poll(cx)
-                                }
-                            });
-                            let outcome = req.run(pub_fut).await;
+                            let mut pub_started = false;
+                            let outcome = req.run(async {
+                                pub_started = true;
+                                latest_pub_seq2.fetch_max(seq, Ordering::AcqRel);
+                                c2.publish(tracks.clone()).await
+                            }).await;
                             // SigClient::publish commits desired tracks synchronously before its
                             // first `.await`, so keep encoder/SSRC aligned for reconnect even when
                             // the write failed or timed out, unless the client closed.
@@ -1127,12 +1157,17 @@ async fn host_loop(
                                 Some(Ok(())) => true,
                                 Some(Err(e)) => !matches!(e, SignalError::ClientClosed),
                                 None => {
-                                    pub_started.load(Ordering::Acquire)
+                                    pub_started
                                         && c2.state() != ClientState::Closed
                                 }
                             };
                             if committed {
-                                let _ = ctl2.send(Ctl::PublishCommitted { seq, tracks });
+                                tokio::select! {
+                                    _ = ctl2.send(Ctl::PublishCommitted { seq, tracks }) => {}
+                                    _ = shutdown2.notified() => {
+                                        shutdown2.notify_one();
+                                    }
+                                }
                             }
                             req.finish_run("publish", outcome);
                         });
@@ -1220,21 +1255,13 @@ async fn host_loop(
                         }
                     }
                 }
-                Some(Ctl::SetParticipantMuted(session_id, muted)) => {
-                    if muted {
-                        audio.evict_muted_session(&session_id);
-                    }
+                Some(Ctl::EvictMuted(session_id)) => {
+                    audio.evict_muted_session(&session_id);
                 }
                 Some(Ctl::SetSoftwareAec { enabled, delay_ms }) => {
                     audio.set_software_aec(enabled, delay_ms);
                 }
-                Some(Ctl::TerminalE2ee) => {
-                    e2ee_fatal = true;
-                    leaving = true;
-                }
-                Some(Ctl::RemoteClosed) | Some(Ctl::Leave) | None => {
-                    leaving = true;
-                }
+                None => break,
             },
             res = async {
                 match join_task.as_mut() {
@@ -1247,15 +1274,14 @@ async fn host_loop(
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => {
                         if client.state() == ClientState::Closed {
-                            leaving = true;
+                            break;
                         }
                     }
                 }
             }
             _ = render_notified, if joined => {
                 if client.state() == ClientState::Closed {
-                    leaving = true;
-                    continue;
+                    break;
                 }
                 let t = now_ms();
                 drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
@@ -1263,13 +1289,12 @@ async fn host_loop(
             }
             _ = tick.tick(), if joined => {
                 if client.state() == ClientState::Closed {
-                    leaving = true;
-                    continue;
+                    break;
                 }
                 let t = now_ms();
                 drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
                 if ctl.is_empty() {
-                    drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                    drain_capture(&mut audio, &client, &mut capture, &mut frame, t);
                 } else {
                     capture_notify.notify_one();
                 }
@@ -1282,12 +1307,11 @@ async fn host_loop(
             }
             _ = capture_notified, if joined => {
                 if client.state() == ClientState::Closed {
-                    leaving = true;
-                    continue;
+                    break;
                 }
                 let t = now_ms();
                 if ctl.is_empty() {
-                    drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                    drain_capture(&mut audio, &client, &mut capture, &mut frame, t);
                 } else {
                     capture_notify.notify_one();
                 }
@@ -1300,7 +1324,7 @@ async fn host_loop(
     if let Some(t) = join_task.take() {
         t.abort();
     }
-    let final_stats = if e2ee_fatal {
+    let final_stats = if audio.media_blocked.load(Ordering::Acquire) {
         None
     } else {
         audio.final_stats()
