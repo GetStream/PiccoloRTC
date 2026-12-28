@@ -187,6 +187,7 @@ def analyze_suite(
     files: dict[str, Any] = {}
     comparisons: dict[str, Any] = {}
     transports: dict[str, Any] = {}
+    quic_ref_aligned: np.ndarray | None = None
 
     for sc in summary["scenarios"]:
         name = sc["scenario"]
@@ -206,6 +207,7 @@ def analyze_suite(
                 "xcorr_to_clean": round(corr, 4),
             }
             if name == "transport_quic":
+                quic_ref_aligned = ref_aligned
                 pb = sc["peer_b"]
                 m0_s = (pb.get("mute_started_ms") or 4000.0) / 1000.0
                 m1_s = (pb.get("mute_ended_ms") or 5500.0) / 1000.0
@@ -221,6 +223,26 @@ def analyze_suite(
             spans = detect_sentence_spans(ref_src, 0, ref_src.size, SR)
             if not spans:
                 spans = [(0, min(ref_src.size, x.size))]
+            if exclude_spans:
+                # Subtract excluded recording intervals (e.g. mute window) in reference
+                # coordinates so speech outside the mute window is still evaluated.
+                trimmed: list[tuple[int, int]] = []
+                for s_start, s_end in spans:
+                    pieces = [(s_start, s_end)]
+                    for a, b in exclude_spans:
+                        ra, rb = a - global_lag, b - global_lag
+                        next_pieces: list[tuple[int, int]] = []
+                        for p0, p1 in pieces:
+                            if rb <= p0 or ra >= p1:
+                                next_pieces.append((p0, p1))
+                            else:
+                                if p0 < ra:
+                                    next_pieces.append((p0, ra))
+                                if rb < p1:
+                                    next_pieces.append((rb, p1))
+                        pieces = next_pieces
+                    trimmed.extend(pieces)
+                spans = trimmed
             span_pad = int(0.15 * SR)
             ref_parts: list[np.ndarray] = []
             deg_parts: list[np.ndarray] = []
@@ -230,8 +252,6 @@ def analyze_suite(
                 if r_seg.size < int(0.25 * SR):
                     continue
                 est = s_start + global_lag
-                if exclude_spans and any(est < b and est + r_seg.size > a for a, b in exclude_spans):
-                    continue
                 w_lo = max(0, est - span_pad)
                 w_hi = min(x.size, est + r_seg.size + span_pad)
                 if w_hi - w_lo >= r_seg.size:
@@ -301,7 +321,24 @@ def analyze_suite(
     if "double_talk_barge_in" in files and "peer_b_clean_ref" in files:
         x_dt = read_wav_f64(wav_dir / "double_talk_barge_in.wav")
         x_cl = read_wav_f64(wav_dir / "peer_b_clean_ref.wav")
-        comparisons["double_talk"] = compute_double_talk_metrics(x_dt, x_cl, clean_ref, near_start_s=2.5, sr=SR)
+        # Derive far-end lag from an unimpaired run (AEC off or clean handover) because
+        # double_talk_barge_in suppresses far-end echo by ~45-90 dB.
+        far_lag_samples: int | None = None
+        for ref_name in ("feedback_aec_off_g70", "feedback_aec_off_g88", "transport_quic_handover"):
+            ref_wav = wav_dir / f"{ref_name}.wav"
+            if ref_name in files and ref_wav.exists():
+                lag, corr, _ = align_signed_lag(clean_ref, read_wav_f64(ref_wav), max_lag_s=0.6, sr=SR)
+                if corr >= 0.30:
+                    far_lag_samples = lag
+                    break
+        comparisons["double_talk"] = compute_double_talk_metrics(
+            x_dt,
+            x_cl,
+            clean_ref,
+            near_start_s=2.5,
+            sr=SR,
+            far_lag_samples=far_lag_samples,
+        )
 
     # Mute/unmute event check on transport_quic.
     if "transport_quic" in files and "transport_quic" in by_name:
@@ -313,14 +350,16 @@ def analyze_suite(
         mute_b = min(x_q.size, int((m0_s + 0.08 + 0.25) * SR))
         unmute_a = max(0, int((m1_s + 0.08 - 0.25) * SR))
         unmute_b = min(x_q.size, int((m1_s + 0.08 + 0.25) * SR))
+        mute_ref = quic_ref_aligned[mute_a:mute_b] if quic_ref_aligned is not None else None
+        unmute_ref = quic_ref_aligned[unmute_a:unmute_b] if quic_ref_aligned is not None else None
         comparisons["mute_event"] = {
             "mute_trigger_s": round(m0_s, 3),
             "unmute_trigger_s": round(m1_s, 3),
             "mute_mid_rms_dbfs": round(rms_db(x_q[int((m0_s + 0.4) * SR) : int((m1_s - 0.2) * SR)]), 2),
             "mute_edge_max_diff": max_diff_around(x_q, m0_s + 0.08, 0.25),
             "unmute_edge_max_diff": max_diff_around(x_q, m1_s + 0.08, 0.25),
-            "mute_edge_d2_clicks": detect_clicks_lpc(x_q[mute_a:mute_b], sr=SR)["d2_clicks"],
-            "unmute_edge_d2_clicks": detect_clicks_lpc(x_q[unmute_a:unmute_b], sr=SR)["d2_clicks"],
+            "mute_edge_d2_clicks": detect_clicks_lpc(x_q[mute_a:mute_b], sr=SR, ref_aligned=mute_ref)["d2_clicks"],
+            "unmute_edge_d2_clicks": detect_clicks_lpc(x_q[unmute_a:unmute_b], sr=SR, ref_aligned=unmute_ref)["d2_clicks"],
         }
 
     # Sender and receiver mid-word handover checks on transport_quic_handover.
@@ -483,8 +522,10 @@ def evaluate_gates(report: dict[str, Any]) -> list[dict[str, Any]]:
         )
         gate(
             "double_talk:near_end_level",
-            -6.0 <= dt["dt_near_level_diff_db"] <= 2.0,
-            f"dt_diff={dt['dt_near_level_diff_db']} dB",
+            dt.get("dt_frames", 0) > 0
+            and dt.get("clean_align_corr", 0.0) >= 0.30
+            and -6.0 <= dt["dt_near_level_diff_db"] <= 2.0,
+            f"dt_diff={dt['dt_near_level_diff_db']} dB (frames={dt.get('dt_frames')}, corr={dt.get('clean_align_corr')})",
         )
         gate(
             "double_talk:envelope_xcorr",
@@ -492,10 +533,11 @@ def evaluate_gates(report: dict[str, Any]) -> list[dict[str, Any]]:
             f"xcorr={dt['dt_envelope_xcorr_10ms']} lag={dt['dt_envelope_lag_ms']} ms",
         )
         far_res = dt.get("far_only_residual_rms_dbfs")
+        far_frames = dt.get("far_only_frames", 0)
         gate(
             "double_talk:far_only_residual",
-            far_res is None or far_res <= -48.0,
-            f"far_only_rms={far_res} dBFS (frames={dt.get('far_only_frames')})",
+            far_frames > 0 and far_res is not None and far_res <= -48.0,
+            f"far_only_rms={far_res} dBFS (frames={far_frames})",
         )
 
     return gates

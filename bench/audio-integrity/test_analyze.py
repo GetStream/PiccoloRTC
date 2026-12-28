@@ -61,6 +61,16 @@ class AnalyzeTest(unittest.TestCase):
         imp[30_000] = 0.85
         self.assertGreaterEqual(detect_clicks_lpc(imp, ref_aligned=base)["d2_clicks"], 1)
 
+    def test_quiet_frame_click_near_smooth_loud_vowel_is_not_suppressed(self) -> None:
+        t = np.arange(SR, dtype=np.float64) / SR
+        # Smooth loud vowel in ref (0.4 amp) vs quiet signal (0.04 amp) with a sharp click
+        # that would exceed raw comparison if smooth-vowel RMS alone suppressed it.
+        ref = 0.4 * np.sin(2.0 * np.pi * 200.0 * t)
+        deg = 0.04 * np.sin(2.0 * np.pi * 200.0 * t)
+        deg[24_000] += 0.08
+        clk = detect_clicks_lpc(deg, ref_aligned=ref)
+        self.assertGreaterEqual(clk["lpc_clicks"], 1)
+
     def test_envelope_xcorr_tracks_signed_lag(self) -> None:
         t = np.arange(5 * SR, dtype=np.float64) / SR
         env = (np.sin(2.0 * np.pi * 2.5 * t) > -0.1).astype(np.float64)

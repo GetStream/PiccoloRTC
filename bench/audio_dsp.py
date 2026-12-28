@@ -344,8 +344,9 @@ def detect_clicks_lpc(
             suppressed = False
             # Compare using identical frame_20 window lengths so clean self-reference
             # always matches exactly, checking offsets within +/-ref_win for small jitter.
-            # When comparing a quiet frame edge right before a loud onset, raw residual
-            # peak comparison prevents an 8x RMS jump in the reference from masking it.
+            # At delta == 0, allow raw residual peak suppression only when the reference
+            # frame itself is an energetic onset/transient so a quiet click near a smooth
+            # loud vowel is never masked.
             for delta in (0, -ref_win // 2, ref_win // 2, -ref_win, ref_win):
                 r_lo = start + delta
                 r_hi = r_lo + frame_20
@@ -360,7 +361,13 @@ def detect_clicks_lpc(
                     continue
                 r_peak = float(np.max(np.abs(r_res)))
                 r_peak_norm = r_peak / r_rms
-                if r_peak_norm >= 0.5 * d_peak_norm or r_peak >= 0.5 * d_peak:
+                raw_onset_match = (
+                    delta == 0
+                    and r_rms > 2.0 * seg_rms
+                    and r_peak_norm >= 0.20
+                    and r_peak >= 0.5 * d_peak
+                )
+                if r_peak_norm >= 0.5 * d_peak_norm or raw_onset_match:
                     suppressed = True
                     break
             if suppressed:
@@ -598,12 +605,19 @@ def compute_aec_metrics(
             active_res.append(float(on_fr[i]))
 
     # Convergence: first active frame starting 5 consecutive active frames with ERLE >= 25 dB.
+    # Reset on sustained silence gaps (>= 10 inactive frames = 200 ms) so separate utterances
+    # do not bridge a convergence run.
     convergence_ms: float | None = None
     run = 0
     run_start = 0
+    inactive_run = 0
     for i in range(0, min(off_fr.size, c1)):
         if off_fr[i] <= -35.0:
+            inactive_run += 1
+            if inactive_run >= 10:
+                run = 0
             continue
+        inactive_run = 0
         erle_i = float(off_fr[i] - on_fr[i])
         if erle_i >= 25.0:
             if run == 0:
@@ -673,12 +687,28 @@ def compute_double_talk_metrics(
     far_ref: np.ndarray,
     near_start_s: float = 2.5,
     sr: int = SR,
+    far_lag_samples: int | None = None,
 ) -> dict[str, Any]:
     """Three-mask double-talk analysis separating far&near, far-only, and near-only frames."""
     n = min(x_dt.size, x_cl.size)
     dt = x_dt[:n].astype(np.float64)
     cl = x_cl[:n].astype(np.float64)
-    _, _, far_aligned = align_signed_lag(far_ref, dt, max_lag_s=0.6, sr=sr)
+    if far_lag_samples is None:
+        far_lag, far_corr, far_aligned = align_signed_lag(far_ref, dt, max_lag_s=0.6, sr=sr)
+        far_align_corr: float | None = round(far_corr, 4)
+    else:
+        far_lag = int(far_lag_samples)
+        far_align_corr = None
+        far_aligned = np.zeros(dt.size, dtype=np.float64)
+        if far_lag >= 0:
+            if far_lag < dt.size:
+                take = min(far_ref.size, dt.size - far_lag)
+                far_aligned[far_lag : far_lag + take] = far_ref[:take]
+        else:
+            src_start = -far_lag
+            if src_start < far_ref.size:
+                take = min(far_ref.size - src_start, dt.size)
+                far_aligned[:take] = far_ref[src_start : src_start + take]
 
     st_end = max(int(0.8 * sr) + 1, int((near_start_s - 0.1) * sr))
     st_rms = rms_db(dt[int(0.8 * sr) : st_end])
@@ -702,7 +732,13 @@ def compute_double_talk_metrics(
     far_mask = far_fr > -35.0
     near_mask = cl_fr > -35.0
     dt_mask = far_mask & near_mask
-    far_only_mask = far_mask & ~near_mask
+    # Dilate near_mask by one 20 ms frame on each side so normal cross-run jitter/phase
+    # offsets (~10 ms) do not classify trailing/leading near-end edges as far-end residual.
+    near_guard = near_mask.copy()
+    if near_guard.size > 1:
+        near_guard[1:] |= near_mask[:-1]
+        near_guard[:-1] |= near_mask[1:]
+    far_only_mask = far_mask & ~near_guard
     near_only_mask = ~far_mask & near_mask
 
     def mask_rms_db(arr_db: np.ndarray, mask: np.ndarray) -> float | None:
@@ -742,6 +778,8 @@ def compute_double_talk_metrics(
         "near_only_level_diff_db": near_only_diff,
         "clean_align_lag_ms": round(cl_lag * 1000.0 / sr, 2),
         "clean_align_corr": round(cl_corr, 4),
+        "far_align_lag_ms": round(far_lag * 1000.0 / sr, 2),
+        "far_align_corr": far_align_corr,
         "dt_frames": int(np.sum(dt_mask)),
         "far_only_frames": int(np.sum(far_only_mask)),
         "near_only_frames": int(np.sum(near_only_mask)),

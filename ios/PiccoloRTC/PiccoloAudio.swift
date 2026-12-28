@@ -751,14 +751,13 @@ public final class AudioEngine: @unchecked Sendable {
 
             let inRing = self.captureRing
             let isInterleaved = hwFormat.isInterleaved
-            let channels = max(1, Int(hwFormat.channelCount))
             let sink = AVAudioSinkNode { _, frameCount, audioBufferList -> OSStatus in
                 let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
                 guard !abl.isEmpty, let src = abl[0].mData?.assumingMemoryBound(to: Float.self) else {
                     return noErr
                 }
                 let maxFloats = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
-                let stride = isInterleaved ? channels : 1
+                let stride = isInterleaved ? max(1, Int(abl[0].mNumberChannels)) : 1
                 let n = min(Int(frameCount), maxFloats / stride)
                 guard n > 0 else { return noErr }
                 _ = inRing.write(from: src, count: n, stride: stride)

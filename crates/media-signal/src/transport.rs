@@ -644,6 +644,7 @@ impl TunnelMediaQueue {
         if self.stopped.load(Ordering::Acquire) {
             return Err(SignalError::Unavailable("tunnel media stopped".into()));
         }
+        let rtp_enqueued_at = (flow == FLOW_RTP).then(tokio::time::Instant::now);
         {
             let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
             if self.stopped.load(Ordering::Acquire) {
@@ -660,7 +661,10 @@ impl TunnelMediaQueue {
                 }
             }
             match flow {
-                FLOW_RTP => q.rtp.push_back((tokio::time::Instant::now(), frame)),
+                FLOW_RTP => q.rtp.push_back((
+                    rtp_enqueued_at.unwrap_or_else(tokio::time::Instant::now),
+                    frame,
+                )),
                 FLOW_EPHEMERAL => q.ephemeral.push_back(frame),
                 _ => q.ctrl.push_back((flow, frame)),
             }
@@ -1391,8 +1395,9 @@ async fn dial_tcp_one(sock_addr: SocketAddr) -> Result<TcpStream, SignalError> {
 }
 
 /// Fail a TCP connection whose path died silently: active unacknowledged writes time out
-/// in about 5 s on Linux/Android (`TCP_USER_TIMEOUT`), and idle links fail in about 15 s
-/// via keepalive probes (5 s idle, 5 s interval, 2 retries).
+/// in about 5 s on Linux/Android (`TCP_USER_TIMEOUT`), and idle links fail in about 10 s
+/// on Linux/Android (where `TCP_USER_TIMEOUT` caps unanswered keepalive probes after the
+/// 5 s idle timer) or about 15 s on macOS/iOS (5 s idle, 5 s interval, 2 retries).
 fn detect_dead_peer(tcp: &TcpStream) -> std::io::Result<()> {
     let sock = socket2::SockRef::from(tcp);
     sock.set_tcp_keepalive(
@@ -1401,9 +1406,8 @@ fn detect_dead_peer(tcp: &TcpStream) -> std::io::Result<()> {
             .with_interval(Duration::from_secs(5))
             .with_retries(2),
     )?;
-    // Keepalive probes are not sent while data is unacknowledged; TCP_USER_TIMEOUT only
-    // fires when actively transmitted bytes stay unacknowledged for 5 s, leaving idle
-    // links governed by the 15 s keepalive window above.
+    // On Linux/Android, TCP_USER_TIMEOUT fires both for unacknowledged writes (~5 s) and
+    // for unanswered keepalive probes (~10 s total including the 5 s idle period).
     #[cfg(any(target_os = "android", target_os = "linux"))]
     sock.set_tcp_user_timeout(Some(Duration::from_secs(5)))?;
     Ok(())

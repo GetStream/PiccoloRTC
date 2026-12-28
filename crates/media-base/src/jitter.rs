@@ -1096,11 +1096,8 @@ mod tests {
         let mut jb = catchup();
         run(&mut jb, &arr, 37);
         assert!(jb.level_ms() >= 260, "level {}", jb.level_ms());
-        assert!(
-            jb.excess_ms() >= 300u32.saturating_sub(jb.cfg.max_delay_ms + 40),
-            "excess {}",
-            jb.excess_ms()
-        );
+        assert_eq!(jb.excess_ms(), jb.level_ms().saturating_sub(jb.target_ms));
+        assert!(jb.excess_ms() >= 60, "excess {}", jb.excess_ms());
 
         // Without catch-up the stall is concealed ahead, then dropped (late or resync).
         let mut jb = JitterBuffer::new(JitterConfig::default());
