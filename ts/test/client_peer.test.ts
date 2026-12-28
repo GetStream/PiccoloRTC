@@ -1334,14 +1334,26 @@ describe("PiccoloClient & PiccoloPeer", () => {
     const peer = new PiccoloPeer({ url: "sfu.test:443", callCid: "c", connector, tokens: () => "t", statsIntervalMs: 0 });
     await peer.join();
     try {
-      await peer.publishAudio();
+      const pub = await peer.publishAudio();
       await peer.setMuted(true);
       assert.equal(peer.isMuted, true);
 
+      const baseOpt = {
+        trackId: pub.trackId,
+        trackType: TrackType.Audio,
+        codec: CodecId.Opus,
+        maxBitrateBps: 0,
+        maxWidth: 0,
+        maxHeight: 0,
+        maxFps: 0,
+        layers: [],
+        audioBitrates: [],
+        degradationPreference: 0,
+      };
       links[0]!.pushServerEvent({
         type: "session_update",
         sessionUpdate: {
-          publishOptions: [{ trackId: peer.publishedTrack?.trackId ?? 1, trackType: TrackType.Audio, paused: false, layers: [], audioBitrates: [] }],
+          publishOptions: [{ ...baseOpt, paused: false }],
           remoteMutes: [],
         },
       });
@@ -1353,7 +1365,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
       links[0]!.pushServerEvent({
         type: "session_update",
         sessionUpdate: {
-          publishOptions: [{ trackId: peer.publishedTrack?.trackId ?? 1, trackType: TrackType.Audio, paused: true, layers: [], audioBitrates: [] }],
+          publishOptions: [{ ...baseOpt, paused: true }],
           remoteMutes: [],
         },
       });
