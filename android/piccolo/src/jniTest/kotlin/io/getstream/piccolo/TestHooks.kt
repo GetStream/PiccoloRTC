@@ -23,6 +23,14 @@ internal val PiccoloCall.subscribeCountForTest: Int
     get() = privateField<Number>("subGen").toInt()
 
 internal fun PiccoloCall.awaitSubscriptionsForTest() {
+    val subLock = privateField<Any>("subLock")
     val executor = privateField<ExecutorService>("subExecutor")
-    if (!executor.isShutdown) runCatching { executor.submit {}.get(2, TimeUnit.SECONDS) }
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+    while (System.nanoTime() < deadline) {
+        val idle = synchronized(subLock) {
+            executor.isShutdown || privateField<Any?>("pendingSubscribedTargets") == null
+        }
+        if (idle) return
+        Thread.sleep(1)
+    }
 }

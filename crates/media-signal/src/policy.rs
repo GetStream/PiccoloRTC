@@ -416,9 +416,9 @@ impl SubscriptionTracker {
                 && !resync
                 && !sub.session_id.is_empty()
                 && resolved_pid != 0
-                && !store
+                && store
                     .participant(resolved_pid)
-                    .is_some_and(|p| p.session_id == sub.session_id);
+                    .is_none_or(|p| p.session_id != sub.session_id);
             if pid_session_conflict && !in_cross_epoch_gap {
                 resolved_pid = 0;
                 if track_type != TrackType::Unspecified {
