@@ -250,7 +250,7 @@ def analyze_suite(
             # so adaptive jitter/TSM adjustments mid-utterance stay aligned to the reference.
             win_samples = int(0.75 * SR)
             min_tail = int(0.35 * SR)
-            gap_pad = int(0.02 * SR)
+            min_gap = int(0.005 * SR)
             span_pad = int(0.15 * SR)
             cur_lag = global_lag
             ref_parts: list[np.ndarray] = []
@@ -297,17 +297,17 @@ def analyze_suite(
                     avail = min(r_seg.size, x.size - d_start)
                     if avail < int(0.25 * SR):
                         continue
-                    # Bridge any forward gap when cur_lag increases mid-sentence, capping at
-                    # d_start so no sample at/after d_start is paired with stale prev_lag.
-                    if prev_deg_end is not None and d_start > prev_deg_end:
-                        g_lo = max(0, prev_deg_end - gap_pad)
+                    # Bridge any uncovered forward gap >= 5 ms when cur_lag increases
+                    # mid-sentence, without overlapping already-scored samples in prev_deg.
+                    if prev_deg_end is not None and d_start - prev_deg_end >= min_gap:
+                        g_lo = max(0, prev_deg_end)
                         g_hi = min(x.size, d_start)
                         r_lo = g_lo - prev_lag
                         if r_lo < 0:
                             g_lo += -r_lo
                             r_lo = 0
                         g_len = min(g_hi - g_lo, ref_src.size - r_lo)
-                        if g_len >= int(0.02 * SR):
+                        if g_len >= min_gap:
                             ref_parts.append(ref_src[r_lo : r_lo + g_len])
                             deg_parts.append(x[g_lo : g_lo + g_len])
                             deg_starts.append(g_lo)

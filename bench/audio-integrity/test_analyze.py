@@ -204,7 +204,7 @@ class AnalyzeTest(unittest.TestCase):
             self.assertGreater(spans[0][1], n)
             write_wav(d / "clean.wav", speech)
 
-            # Shift mid-utterance at t=2.0 s by a non-cycle-aligned +18.2 ms (873 samples)
+            # Shift mid-utterance at t=2.0 s by +18.2 ms (873 samples, ~4 cycles at 220 Hz)
             # using a WSOLA overlap-add crossfade: starts at speech[split_ref] and exits at
             # speech[split_ref - shift + fade], matching both half1 and half2 continuously.
             base_lag = int(0.06 * SR)
