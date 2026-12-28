@@ -88,8 +88,8 @@ fn check(ret: c_int) -> Result<c_int> {
 /// Whether an Opus packet carries in-band FEC (LBRR) for the frame before it
 /// (`opus_packet_has_lbrr`, libopus 1.5+). False for malformed packets.
 pub fn packet_has_lbrr(packet: &[u8]) -> bool {
-    // SAFETY: packet holds packet.len() bytes.
     !packet.is_empty()
+        // SAFETY: The checked length fits the borrowed packet.
         && unsafe {
             ffi::opus_packet_has_lbrr(packet.as_ptr(), packet.len().min(i32::MAX as usize) as i32)
         } > 0
@@ -100,7 +100,7 @@ pub fn packet_has_lbrr(packet: &[u8]) -> bool {
 /// frames; the receiver should treat the interval as silence (comfort noise),
 /// not as loss, and must not equate DTX with privacy mute.
 pub fn is_dtx_packet(packet: &[u8]) -> bool {
-    packet.len() <= 2
+    matches!(packet.len(), 1 | 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -486,6 +486,15 @@ pub struct Decoder {
 // SAFETY: see `Encoder`.
 unsafe impl Send for Decoder {}
 
+fn validate_frame_len(samples: usize) -> Result<()> {
+    if samples == 0 || samples % 120 != 0 || samples > 5760 {
+        return Err(Error::InvalidArgument(
+            "frame length must be a non-zero multiple of 120 samples, at most 5760",
+        ));
+    }
+    Ok(())
+}
+
 impl Decoder {
     /// Highest decoder complexity without Deep PLC (4 keeps OSCE BWE legal).
     const CLASSIC_PLC_COMPLEXITY: i32 = 4;
@@ -593,11 +602,7 @@ impl Decoder {
     /// of 2.5 ms = 120 samples; normally 960). Uses Deep PLC when enabled in
     /// [`DecoderFeatures`], classic PLC otherwise.
     pub fn conceal(&mut self, out: &mut [f32]) -> Result<usize> {
-        if out.is_empty() || out.len() % 120 != 0 || out.len() > 5760 {
-            return Err(Error::InvalidArgument(
-                "conceal length must be a non-zero multiple of 120 samples, ≤ 5760",
-            ));
-        }
+        validate_frame_len(out.len())?;
         self.set_complexity(self.features.conceal_complexity())?;
         // SAFETY: NULL data requests PLC; out holds out.len() floats.
         let n = unsafe {
@@ -621,11 +626,7 @@ impl Decoder {
         if !packet_has_lbrr(next) {
             return Err(Error::InvalidArgument("packet carries no in-band FEC"));
         }
-        if out.is_empty() || out.len() % 120 != 0 || out.len() > 5760 {
-            return Err(Error::InvalidArgument(
-                "frame length must be a non-zero multiple of 120 samples, ≤ 5760",
-            ));
-        }
+        validate_frame_len(out.len())?;
         self.set_complexity(self.features.decode_complexity())?;
         // SAFETY: next holds next.len() bytes; out holds out.len() floats (mono).
         let n = unsafe {
@@ -659,11 +660,7 @@ impl Decoder {
         offset_samples: u32,
         out: &mut [f32],
     ) -> Result<usize> {
-        if out.is_empty() || out.len() % 120 != 0 || out.len() > 5760 {
-            return Err(Error::InvalidArgument(
-                "frame length must be a non-zero multiple of 120 samples, ≤ 5760",
-            ));
-        }
+        validate_frame_len(out.len())?;
         let info = dred.info.ok_or(Error::DredUnavailable)?;
         if !info.covers(offset_samples, out.len() as u32) {
             return Err(Error::DredUnavailable);
@@ -935,6 +932,11 @@ pub fn capabilities() -> &'static Capabilities {
 #[cfg(all(test, not(feature = "neural")))]
 mod plain_tests {
     use super::*;
+
+    #[test]
+    fn empty_packet_is_not_dtx() {
+        assert!(!is_dtx_packet(&[]));
+    }
 
     #[test]
     fn plain_round_trip() {

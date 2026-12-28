@@ -17,6 +17,8 @@ pub enum SeqUpdate {
     Reordered(u64),
     /// Large jump; treated as invalid until a second sequential packet confirms a restart.
     BadJump,
+    /// Confirmed source sequence restart; new extended sequence number.
+    Restart(u64),
 }
 
 /// RFC 3550 A.1 source sequence state, extended with 64-bit sequence numbers.
@@ -25,7 +27,7 @@ pub struct SourceStats {
     max_seq: u16,
     cycles: u64,
     base_seq: u64,
-    bad_seq: u32,
+    bad_seq: Option<u16>,
     probation: u32,
     pub received: u64,
     expected_prior: u64,
@@ -39,11 +41,11 @@ pub struct SourceStats {
 
 impl SourceStats {
     pub fn new(seq: u16) -> Self {
-        let mut s = SourceStats {
+        Self {
             max_seq: seq.wrapping_sub(1),
             cycles: 0,
             base_seq: 0,
-            bad_seq: RTP_SEQ_MOD + 1,
+            bad_seq: None,
             probation: MIN_SEQUENTIAL,
             received: 0,
             expected_prior: 0,
@@ -52,17 +54,13 @@ impl SourceStats {
             transit: None,
             last_sr_middle: 0,
             last_sr_arrival_ms: None,
-        };
-        s.init(seq);
-        s.probation = MIN_SEQUENTIAL;
-        s.max_seq = seq.wrapping_sub(1);
-        s
+        }
     }
 
     fn init(&mut self, seq: u16) {
         self.base_seq = seq as u64;
         self.max_seq = seq;
-        self.bad_seq = RTP_SEQ_MOD + 1;
+        self.bad_seq = None;
         self.cycles = 0;
         self.received = 0;
         self.received_prior = 0;
@@ -102,22 +100,26 @@ impl SourceStats {
                 self.max_seq = seq;
             }
             return SeqUpdate::Probation;
-        } else if udelta < MAX_DROPOUT {
+        }
+        let restart = self.bad_seq.take() == Some(seq);
+        if udelta == 0 || udelta as u32 > RTP_SEQ_MOD - MAX_MISORDER as u32 {
+            self.received += 1;
+            return SeqUpdate::Reordered(self.extend(seq));
+        }
+        if udelta < MAX_DROPOUT {
             if seq < self.max_seq {
                 self.cycles += RTP_SEQ_MOD as u64;
             }
             self.max_seq = seq;
-        } else if udelta as u32 <= RTP_SEQ_MOD - MAX_MISORDER as u32 {
-            if seq as u32 == self.bad_seq {
-                // Two sequential packets after a jump: assume the source restarted.
-                self.init(seq);
-            } else {
-                self.bad_seq = (seq as u32 + 1) & (RTP_SEQ_MOD - 1);
-                return SeqUpdate::BadJump;
-            }
-        } else {
+        } else if restart {
+            self.init(seq);
+            self.transit = None;
+            self.jitter_q4 = 0;
             self.received += 1;
-            return SeqUpdate::Reordered(self.extend(seq));
+            return SeqUpdate::Restart(self.extended_max());
+        } else {
+            self.bad_seq = Some(seq.wrapping_add(1));
+            return SeqUpdate::BadJump;
         }
         self.received += 1;
         SeqUpdate::Valid(self.extended_max())
@@ -139,6 +141,9 @@ impl SourceStats {
     }
 
     pub fn expected(&self) -> u64 {
+        if self.probation > 0 {
+            return 0;
+        }
         self.extended_max().saturating_sub(self.base_seq) + 1
     }
 
@@ -160,7 +165,7 @@ impl SourceStats {
             ((lost_interval << 8) / expected_interval as i64).min(255) as u8
         };
         let dlsr = match self.last_sr_arrival_ms {
-            Some(t) => (((now_ms.saturating_sub(t)) << 16) / 1000) as u32,
+            Some(t) => (crate::rtcp::ntp_from_monotonic_ms(now_ms.saturating_sub(t)) >> 16) as u32,
             None => 0,
         };
         ReportBlock {
@@ -170,11 +175,7 @@ impl SourceStats {
             extended_highest_seq: self.extended_max() as u32,
             jitter: self.jitter(),
             last_sr: self.last_sr_middle,
-            delay_since_last_sr: if self.last_sr_arrival_ms.is_some() {
-                dlsr
-            } else {
-                0
-            },
+            delay_since_last_sr: dlsr,
         }
     }
 }
@@ -225,7 +226,7 @@ mod tests {
         s.update_seq(100);
         valid(&mut s, 101);
         assert_eq!(s.update_seq(40000), SeqUpdate::BadJump);
-        valid(&mut s, 40001);
+        assert_eq!(s.update_seq(40001), SeqUpdate::Restart(40001));
         valid(&mut s, 40002);
     }
 
@@ -248,5 +249,42 @@ mod tests {
         assert_eq!(s.jitter(), 0);
         s.update_jitter(0, (i32::MAX as u32).wrapping_sub(1599));
         assert_eq!(s.jitter(), 100);
+    }
+
+    #[test]
+    fn duplicate_highest_is_reordered() {
+        let mut s = SourceStats::new(1);
+        s.update_seq(1);
+        valid(&mut s, 2);
+        assert_eq!(s.update_seq(2), SeqUpdate::Reordered(2));
+        assert_eq!(s.cumulative_lost(), -1);
+    }
+
+    #[test]
+    fn restart_requires_consecutive_packets() {
+        let mut s = SourceStats::new(1);
+        s.update_seq(1);
+        valid(&mut s, 2);
+        assert_eq!(s.update_seq(40000), SeqUpdate::BadJump);
+        valid(&mut s, 3);
+        assert_eq!(s.update_seq(40001), SeqUpdate::BadJump);
+    }
+
+    #[test]
+    fn probation_reports_no_loss() {
+        let mut s = SourceStats::new(0);
+        assert_eq!(s.report_block(1, 0).cumulative_lost, 0);
+        s.update_seq(0);
+        assert_eq!(s.report_block(1, 1).fraction_lost, 0);
+    }
+
+    #[test]
+    fn delay_preserves_compact_time_after_large_clock_jump() {
+        let mut s = SourceStats::new(1);
+        s.last_sr_arrival_ms = Some(0);
+        assert_eq!(
+            s.report_block(1, u64::MAX).delay_since_last_sr,
+            ((u64::MAX as u128 * 65536) / 1000) as u32
+        );
     }
 }

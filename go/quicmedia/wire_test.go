@@ -578,3 +578,87 @@ func TestPackREDMultiIntoCapRejectsZeroRedundancy(t *testing.T) {
 	require.False(t, ok)
 	require.Nil(t, pkt)
 }
+
+func TestParseCompoundStripsValidatedPaddingAndRejectsInvalid(t *testing.T) {
+	// Port of Rust crates/media-rtp/src/rtcp.rs padded-NACK vector:
+	// Leading empty RR (8 bytes) + 20-byte padded Generic NACK (P=1, FMT=1, PT=205,
+	// pid=100, blp=0x0001 -> seq 101, 4 bytes padding [0x00, 0x00, 0x00, 0x04]).
+	pkt := []byte{
+		0x80, 201, 0, 1, 0, 0, 0, 1, // RR sender=1
+		0xa1, 205, 0, 4, // P=1, FMT=1, PT=205, length=4 words (20 bytes total)
+		0, 0, 0, 7, // sender SSRC
+		0, 0, 0, 77, // media SSRC
+		0, 100, 0, 1, // pid=100, blp=1 -> seq 101
+		0, 0, 0, 4, // 4-byte padding
+	}
+	orig := append([]byte(nil), pkt...)
+	parsed, err := ParseCompound(pkt)
+	require.NoError(t, err)
+	require.Equal(t, orig, pkt, "ParseCompound must not mutate caller buffer")
+	require.Len(t, parsed, 2)
+	nack, ok := parsed[1].(*rtcp.TransportLayerNack)
+	require.True(t, ok)
+	require.Equal(t, uint32(77), nack.MediaSSRC)
+	var seqs []uint16
+	for _, pair := range nack.Nacks {
+		pair.Range(func(seq uint16) bool {
+			seqs = append(seqs, seq)
+			return true
+		})
+	}
+	require.Equal(t, []uint16{100, 101}, seqs)
+
+	// Invalid padding: pad=0, unaligned pad=2, pad > body, padding on non-final packet.
+	badPadZero := append([]byte(nil), pkt...)
+	badPadZero[len(badPadZero)-1] = 0
+	_, err = ParseCompound(badPadZero)
+	require.Error(t, err)
+
+	badPadAlign := append([]byte(nil), pkt...)
+	badPadAlign[len(badPadAlign)-1] = 2
+	_, err = ParseCompound(badPadAlign)
+	require.Error(t, err)
+
+	badPadHuge := append([]byte(nil), pkt...)
+	badPadHuge[len(badPadHuge)-1] = 20
+	_, err = ParseCompound(badPadHuge)
+	require.Error(t, err)
+
+	nonLast := append(append([]byte(nil), pkt...), 0x80, 201, 0, 1, 0, 0, 0, 2)
+	_, err = ParseCompound(nonLast)
+	require.Error(t, err)
+
+	// Bad version, truncated body, and NACK shorter than 12 bytes after stripping padding.
+	badVer := append([]byte(nil), pkt...)
+	badVer[8] = 0x61
+	_, err = ParseCompound(badVer)
+	require.Error(t, err)
+
+	_, err = ParseCompound(pkt[:len(pkt)-2])
+	require.Error(t, err)
+
+	shortNack := []byte{
+		0x80, 201, 0, 1, 0, 0, 0, 1,
+		0xa1, 205, 0, 3,
+		0, 0, 0, 7,
+		0, 0, 0, 77,
+		0, 0, 0, 4, // leaves 8-byte NACK body (< 12)
+	}
+	_, err = ParseCompound(shortNack)
+	require.Error(t, err)
+}
+
+func TestRTXHistoryLookupForRTXCooldown(t *testing.T) {
+	var h RTXHistory
+	h.Store(10, 9600, false, []byte{1, 2, 3})
+	_, _, payload, ok := h.LookupForRTX(10, 0, 40)
+	require.True(t, ok)
+	require.Equal(t, []byte{1, 2, 3}, payload)
+
+	_, _, _, ok = h.LookupForRTX(10, 39, 40)
+	require.False(t, ok)
+
+	_, _, payload, ok = h.LookupForRTX(10, 40, 40)
+	require.True(t, ok)
+	require.Equal(t, []byte{1, 2, 3}, payload)
+}

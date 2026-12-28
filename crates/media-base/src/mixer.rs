@@ -23,7 +23,7 @@ impl Mixer {
     }
 
     pub fn begin(&mut self) {
-        self.acc.iter_mut().for_each(|s| *s = 0.0);
+        self.acc.fill(0.0);
     }
 
     pub fn add(&mut self, src: &[f32], gain: f32) {

@@ -35,8 +35,8 @@ final class PiccoloTransportManager: @unchecked Sendable {
     var onWSMessage: ((UInt32, Data) -> Void)?
     var onDatagram: ((UInt32, Data) -> Void)?
     var onDatagramError: ((UInt32, PiccoloError) -> Void)?
-    /// Default path: whether it is usable, and the interfaces it uses.
-    var onPath: ((Bool, String) -> Void)?
+    /// Default path: availability, interface names and known IP addresses.
+    var onPath: ((Bool, String, String?) -> Void)?
     /// Whether the OS can currently move data on a link.
     var onViability: ((UInt32, Bool) -> Void)?
     var onBetterPath: (() -> Void)?
@@ -118,16 +118,40 @@ final class PiccoloTransportManager: @unchecked Sendable {
     func startPathMonitor() {
         guard monitor == nil else { return }
         let m = NWPathMonitor()
-        m.pathUpdateHandler = { [weak self] path in
+        monitor = m
+        m.pathUpdateHandler = { [weak self, weak m] path in
+            guard let self, let m, self.monitor === m else { return }
+            guard path.status == .satisfied else {
+                self.onPath?(false, "", nil)
+                return
+            }
             let interfaces = path.availableInterfaces
                 .filter { path.usesInterfaceType($0.type) }
                 .map(\.name)
                 .sorted()
-                .joined(separator: ",")
-            self?.onPath?(path.status == .satisfied, interfaces)
+            self.onPath?(true, interfaces.joined(separator: ","), Self.addresses(for: interfaces))
         }
         m.start(queue: queue)
-        monitor = m
+    }
+
+    private static func addresses(for interfaces: [String]) -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return nil }
+        defer { freeifaddrs(head) }
+        var addresses = [String]()
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        var cursor: UnsafeMutablePointer<ifaddrs>? = head
+        while let entry = cursor?.pointee {
+            cursor = entry.ifa_next
+            guard let addr = entry.ifa_addr,
+                  let ifaName = entry.ifa_name,
+                  addr.pointee.sa_family == AF_INET || addr.pointee.sa_family == AF_INET6,
+                  interfaces.contains(String(cString: ifaName)) else { continue }
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(NI_MAXHOST),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            addresses.append(String(cString: host))
+        }
+        return addresses.sorted().joined(separator: ",")
     }
 
     func stopPathMonitor() {

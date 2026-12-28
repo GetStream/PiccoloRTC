@@ -12,8 +12,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/GetStream/PiccoloRTC/go/piccolo"
 )
 
 // devCA holds an ephemeral self-signed TLS 1.3 CA and a leaf cert for localhost plus any LAN listen IPs.
@@ -88,12 +86,8 @@ func newDevCA(extraHosts ...string) (*devCA, error) {
 }
 
 func (c *devCA) CADER() []byte { return slices.Clone(c.caDER) }
-func (c *devCA) QUICTLSConfig() *tls.Config {
-	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: []string{piccolo.ALPN}}
-}
-
-func (c *devCA) TCPTLSConfig() *tls.Config {
-	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: []string{piccolo.ALPN, "http/1.1"}}
+func (c *devCA) ServerTLSConfig(protocols ...string) *tls.Config {
+	return &tls.Config{Certificates: []tls.Certificate{c.serverCert}, MinVersion: tls.VersionTLS13, NextProtos: protocols}
 }
 
 func (c *devCA) ClientTLSConfig(serverName string) *tls.Config {

@@ -23,7 +23,8 @@ else
   echo "error: java not found (set JAVA_HOME or install a JDK)" >&2
   exit 1
 fi
-export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
+JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
+export JAVA_HOME
 export PATH="$JAVA_HOME/bin:$PATH"
 
 # Locate standalone Kotlin compiler (prefer KOTLINC, then PATH, then Gradle's cached compiler jar).
@@ -38,7 +39,7 @@ else
   COMPILER_JAR="$(find "$HOME/.gradle/wrapper/dists" -name 'kotlin-compiler-embeddable-*.jar' 2>/dev/null | sort -V | tail -n 1 || true)"
   if [ -n "$COMPILER_JAR" ]; then
     GRADLE_KOTLIN_LIB="$(dirname "$COMPILER_JAR")"
-    STDLIB_JAR="$(find "$GRADLE_KOTLIN_LIB" -maxdepth 1 -name 'kotlin-stdlib-*.jar' | head -n 1)"
+    STDLIB_JAR="$(find "$GRADLE_KOTLIN_LIB" -maxdepth 1 -name 'kotlin-stdlib-*.jar' -print -quit)"
     KOTLINC_CMD=("$JAVA_BIN" -cp "$GRADLE_KOTLIN_LIB/*" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler)
     COMPILE_FLAGS=(-no-stdlib -cp "$STDLIB_JAR" -jvm-target 17 -d)
     RUNTIME_CP=":$STDLIB_JAR"

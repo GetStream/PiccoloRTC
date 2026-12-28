@@ -176,7 +176,7 @@ export class CallStateStore {
     if (!epochChanged && this.hasSnapshot && cs.isSnapshot && cs.version < this.version) {
       return { outcome: "incomplete", epochChanged };
     }
-    if (!this.pending) {
+    if (!this.pending || (cs.isSnapshot && cs.chunkIndex === 0)) {
       if (cs.chunkIndex !== 0) {
         this.markNeedsResync();
         return { outcome: "resync_needed", epochChanged };
@@ -197,21 +197,8 @@ export class CallStateStore {
       this.pending.isSnapshot !== cs.isSnapshot ||
       this.pending.nextChunkIndex !== cs.chunkIndex
     ) {
-      if (cs.isSnapshot && cs.chunkIndex === 0) {
-        this.pending = {
-          epoch: cs.epoch,
-          epochChanged,
-          version: cs.version,
-          isSnapshot: true,
-          truncated: cs.truncated,
-          nextChunkIndex: 0,
-          bytes: 0,
-          chunks: [],
-        };
-      } else {
-        this.markNeedsResync();
-        return { outcome: "resync_needed", epochChanged };
-      }
+      this.markNeedsResync();
+      return { outcome: "resync_needed", epochChanged };
     }
 
     const est = estimateCallStateBytes(cs);
@@ -237,9 +224,60 @@ export class CallStateStore {
 
   private commit(seq: PendingSeq): ApplyResult {
     const epochChanged = seq.epochChanged;
-    const upserted: ParticipantView[] = [];
-    const removed: number[] = [];
+    const reset = epochChanged || seq.isSnapshot;
+    const stagedUpserts = new Map<number, ParticipantView>();
+    const stagedDeletes = new Set<number>();
+    const removedSet = new Set<number>();
+    let total = reset ? 0 : this.total;
+    let anonymous = reset ? 0 : this.anonymous;
+    let pins = reset ? [] : this.pins;
     let pinsChanged = false;
+    let nextSize = reset ? 0 : this.byId.size;
+
+    const getCurrent = (pid: number): ParticipantView | undefined => {
+      if (stagedUpserts.has(pid)) return stagedUpserts.get(pid);
+      if (stagedDeletes.has(pid) || reset) return undefined;
+      return this.byId.get(pid);
+    };
+
+    for (const chunk of seq.chunks) {
+      if (chunk.participantCount) {
+        total = chunk.participantCount.total;
+        anonymous = chunk.participantCount.anonymous;
+      }
+      if (chunk.pins !== undefined) {
+        pins = chunk.pins.slice();
+        pinsChanged = true;
+      }
+      for (const pid of chunk.removedParticipantIds) {
+        const existedInLive = !reset && this.byId.has(pid);
+        if (stagedUpserts.delete(pid)) {
+          nextSize--;
+        } else if (!reset && !stagedDeletes.has(pid) && existedInLive) {
+          nextSize--;
+        }
+        if (existedInLive) {
+          removedSet.add(pid);
+        }
+        stagedDeletes.add(pid);
+      }
+      for (const p of chunk.participants) {
+        const existing = getCurrent(p.participantId);
+        if (!existing && !p.userId) {
+          this.markNeedsResync();
+          return { outcome: "resync_needed", epochChanged };
+        }
+        const merged = this.mergeParticipantView(existing, p);
+        if (!existing) nextSize++;
+        stagedDeletes.delete(merged.participantId);
+        stagedUpserts.set(merged.participantId, merged);
+      }
+    }
+
+    if (nextSize > MAX_TRACKED_PARTICIPANTS) {
+      this.markNeedsResync();
+      return { outcome: "resync_needed", epochChanged };
+    }
 
     if (epochChanged) {
       this.clearCallState();
@@ -261,44 +299,41 @@ export class CallStateStore {
       this.needsResync = false;
     }
 
-    for (const chunk of seq.chunks) {
-      if (chunk.participantCount) {
-        this.total = chunk.participantCount.total;
-        this.anonymous = chunk.participantCount.anonymous;
-      }
-      if (chunk.pins !== undefined) {
-        this.pins = chunk.pins.slice();
-        pinsChanged = true;
-      }
-      for (const pid of chunk.removedParticipantIds) {
+    this.total = total;
+    this.anonymous = anonymous;
+    this.pins = pins;
+
+    if (!reset) {
+      for (const pid of stagedDeletes) {
         const prev = this.byId.get(pid);
         if (prev) {
           this.byId.delete(pid);
           if (prev.sessionId && this.bySession.get(prev.sessionId) === pid) {
             this.bySession.delete(prev.sessionId);
           }
-          removed.push(pid);
         }
-      }
-      for (const p of chunk.participants) {
-        const merged = this.mergeParticipant(p);
-        if (!merged) {
-          this.markNeedsResync();
-          return { outcome: "resync_needed", epochChanged };
-        }
-        upserted.push(merged);
       }
     }
 
-    if (this.byId.size > MAX_TRACKED_PARTICIPANTS) {
-      this.markNeedsResync();
-      return { outcome: "resync_needed", epochChanged };
+    for (const view of stagedUpserts.values()) {
+      const prev = this.byId.get(view.participantId);
+      if (prev?.sessionId && prev.sessionId !== view.sessionId) {
+        if (this.bySession.get(prev.sessionId) === view.participantId) {
+          this.bySession.delete(prev.sessionId);
+        }
+      }
+      this.byId.set(view.participantId, view);
+      if (view.sessionId) {
+        this.bySession.set(view.sessionId, view.participantId);
+      }
     }
 
     this.version = seq.version;
     this.epoch = seq.epoch;
     this.rebuildSsrcIndex();
 
+    const upserted = [...stagedUpserts.values()];
+    const removed = [...removedSet].filter((pid) => stagedDeletes.has(pid));
     const snapshot = this.snapshot();
     const delta: CallStateDelta = {
       epoch: this.epoch,
@@ -315,18 +350,9 @@ export class CallStateStore {
     return { outcome: "committed", epochChanged, delta, snapshot };
   }
 
-  private mergeParticipant(p: Participant): ParticipantView | undefined {
-    const existing = this.byId.get(p.participantId);
-    if (!existing && !p.userId) {
-      return undefined;
-    }
-    if (existing?.sessionId && existing.sessionId !== p.sessionId) {
-      if (this.bySession.get(existing.sessionId) === p.participantId) {
-        this.bySession.delete(existing.sessionId);
-      }
-    }
+  private mergeParticipantView(existing: ParticipantView | undefined, p: Participant): ParticipantView {
     const isFull = p.userId !== "";
-    const view: ParticipantView = {
+    return {
       participantId: p.participantId,
       backstage: p.backstage,
       userId: p.userId || existing?.userId || "",
@@ -334,11 +360,6 @@ export class CallStateStore {
       tracks: isFull ? p.tracks : p.tracks !== undefined ? p.tracks : existing?.tracks,
       metadata: isFull ? p.metadata : p.metadata !== undefined ? p.metadata : existing?.metadata,
     };
-    this.byId.set(view.participantId, view);
-    if (view.sessionId) {
-      this.bySession.set(view.sessionId, view.participantId);
-    }
-    return view;
   }
 
   applyInboundTracks(epoch: number, upd: InboundTracks): void {

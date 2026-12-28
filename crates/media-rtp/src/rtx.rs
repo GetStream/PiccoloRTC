@@ -3,7 +3,7 @@
 //!
 //! `#![no_std]` + `alloc`, zero-allocation hot path, Miri-clean.
 
-use crate::rtp::{RtpHeader, RtpPacket, RTP_FIXED_HEADER_LEN, RTP_VERSION};
+use crate::rtp::{RawRtp, RtpHeader, RtpPacket, RTP_FIXED_HEADER_LEN, RTP_VERSION};
 use alloc::vec::Vec;
 
 /// Maximum number of primary RTP frames retained for RFC 4588 retransmission.
@@ -120,10 +120,6 @@ impl AdaptiveRed {
         self.raise_to(target, now_ms);
     }
 
-    pub fn on_uplink_drop(&mut self, now_ms: u64) {
-        self.on_nack(1, now_ms);
-    }
-
     pub fn depth(&mut self, now_ms: u64) -> u8 {
         self.expire(now_ms);
         let mut d = 0u8;
@@ -208,17 +204,27 @@ pub fn pack_rtx_into(
     Some(total)
 }
 
+fn raw_header(raw: RawRtp<'_>) -> RtpHeader {
+    RtpHeader {
+        marker: raw.marker,
+        payload_type: raw.payload_type,
+        sequence: raw.sequence,
+        timestamp: raw.timestamp,
+        ssrc: raw.ssrc,
+        csrcs: Vec::new(),
+        extensions: Vec::new(),
+    }
+}
+
 /// Parse an RFC 4588 RTX packet into `(rtp_header, original_seq_num, original_payload)`.
 ///
-/// Reuses [`RtpPacket::parse`] so CSRCs, RFC 8285 extensions, and RTP padding are handled
-/// cleanly. Requires `payload.len() >= 2` (for the 16-bit big-endian OSN).
+/// Uses [`RtpPacket::parse_raw`] so CSRCs, RFC 8285 extensions, and RTP padding are validated
+/// without heap allocations (`header.csrcs` and `header.extensions` are left empty).
+/// Requires `payload.len() >= 2` (for the 16-bit big-endian OSN).
 pub fn unwrap_rtx(pkt: &[u8]) -> Option<(RtpHeader, u16, &[u8])> {
-    let parsed = RtpPacket::parse(pkt).ok()?;
-    if parsed.payload.len() < 2 {
-        return None;
-    }
-    let osn = u16::from_be_bytes([parsed.payload[0], parsed.payload[1]]);
-    Some((parsed.header, osn, &parsed.payload[2..]))
+    let parsed = RtpPacket::parse_raw(pkt).ok()?;
+    let (osn, payload) = parsed.payload.split_first_chunk::<2>()?;
+    Some((raw_header(parsed), u16::from_be_bytes(*osn), payload))
 }
 
 /// Serialize an RFC 2198 RED packet carrying up to `RED_MAX_REDUNDANT_BLOCKS`
@@ -301,11 +307,8 @@ pub fn pack_red_multi_into(
 /// and also populates `redundant` with the most recent redundant block (`n-1`).
 /// Rejects truncated packets, >3 redundant blocks, or empty block payloads.
 pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
-    let parsed = RtpPacket::parse(pkt).ok()?;
+    let parsed = RtpPacket::parse_raw(pkt).ok()?;
     let body = parsed.payload;
-    if body.is_empty() {
-        return None;
-    }
 
     let mut hdrs = [(0u8, 0u16, 0usize); RED_MAX_REDUNDANT_BLOCKS];
     let mut red_count = 0usize;
@@ -322,12 +325,7 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
         if red_count >= RED_MAX_REDUNDANT_BLOCKS {
             return None;
         }
-        if hdr_pos + 4 > body.len() {
-            return None;
-        }
-        let b1 = body[hdr_pos + 1];
-        let b2 = body[hdr_pos + 2];
-        let b3 = body[hdr_pos + 3];
+        let &[_, b1, b2, b3] = body.get(hdr_pos..)?.first_chunk()?;
         let pt = b0 & 0x7f;
         let ts_offset = ((b1 as u16) << 6) | ((b2 as u16) >> 2);
         let block_len = (((b2 as usize) & 0x03) << 8) | (b3 as usize);
@@ -353,9 +351,7 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
             payload: &body[data_pos..end],
         };
         redundant_blocks[i] = Some(blk);
-        if i + 1 == red_count {
-            redundant = Some(blk);
-        }
+        redundant = Some(blk);
         data_pos = end;
     }
 
@@ -365,7 +361,7 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
     }
 
     Some(RedBlocks {
-        header: parsed.header,
+        header: raw_header(parsed),
         redundant,
         redundant_blocks,
         redundant_count: red_count,
@@ -479,12 +475,7 @@ impl RtxHistory {
             return None;
         }
         slot.last_rtx_ms = Some(now_ms);
-        Some(RtxFrame {
-            seq: slot.seq,
-            timestamp: slot.timestamp,
-            marker: slot.marker,
-            payload: &slot.payload,
-        })
+        self.get(seq)
     }
 
     /// Drop all stored frames (e.g. on primary SSRC change).
@@ -598,10 +589,9 @@ impl NackTracker {
     /// Mark a sequence number as received/recovered (e.g. via RTX or RED) without
     /// advancing the primary high-water mark.
     pub fn mark_received(&mut self, seq: u16) {
-        for entry in &mut self.missing {
-            if entry.active && entry.seq == seq {
-                entry.active = false;
-            }
+        let entry = &mut self.missing[seq as usize % NACK_WINDOW_CAP];
+        if entry.seq == seq {
+            entry.active = false;
         }
     }
 
@@ -694,9 +684,6 @@ impl NackTracker {
     }
 
     fn insert_missing(&mut self, seq: u16, now_ms: u64) {
-        if self.missing.iter().any(|e| e.active && e.seq == seq) {
-            return;
-        }
         let slot = (seq as usize) % NACK_WINDOW_CAP;
         self.missing[slot] = MissingEntry {
             active: true,
@@ -761,7 +748,13 @@ mod tests {
         wire.extend_from_slice(&[0x00, 0x00, 0x03]);
 
         let (parsed, osn, orig) = unwrap_rtx(&wire).unwrap();
-        assert_eq!(parsed, hdr);
+        assert_eq!(parsed.marker, hdr.marker);
+        assert_eq!(parsed.payload_type, hdr.payload_type);
+        assert_eq!(parsed.sequence, hdr.sequence);
+        assert_eq!(parsed.timestamp, hdr.timestamp);
+        assert_eq!(parsed.ssrc, hdr.ssrc);
+        assert!(parsed.csrcs.is_empty());
+        assert!(parsed.extensions.is_empty());
         assert_eq!(osn, 300);
         assert_eq!(orig, b"opus!");
     }
@@ -1300,9 +1293,8 @@ mod tests {
         ar.reset();
         assert_eq!(ar.depth(91_000), 0);
 
-        // Uplink drop escalates like a single NACK.
-        ar.on_uplink_drop(95_000);
-        assert_eq!(ar.depth(95_000), 1);
+        // Local drops do not drive AdaptiveRed; depth stays 0 after reset.
+        assert_eq!(ar.depth(95_000), 0);
 
         // An earlier RR must not leave window_start_ms = 0 for the first NACK.
         ar.reset();

@@ -54,6 +54,10 @@ fn get(h: jlong) -> Option<Arc<Host>> {
     registry().read().ok()?.get(&h).cloned()
 }
 
+fn audio_host(h: jlong) -> Option<Arc<Host>> {
+    registry().read().ok()?.get(&h).cloned()
+}
+
 fn guard<T>(dflt: T, f: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(dflt)
 }
@@ -229,6 +233,10 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
         } else {
             env.convert_byte_array(&ca_pem)?
         };
+        {
+            let hosts = registry().read().map_err(|_| anyhow::anyhow!("registry"))?;
+            anyhow::ensure!(hosts.len() < 256, "too many active hosts");
+        }
         let host = Host::new(HostConfig {
             url,
             call_cid,
@@ -244,10 +252,11 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
             allow_cross_host_migrate: allow_cross_host_migrate == JNI_TRUE,
         })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        registry()
+        let mut hosts = registry()
             .write()
-            .map_err(|_| anyhow::anyhow!("registry"))?
-            .insert(id, Arc::new(host));
+            .map_err(|_| anyhow::anyhow!("registry"))?;
+        anyhow::ensure!(hosts.len() < 256, "too many active hosts");
+        hosts.insert(id, Arc::new(host));
         Ok(id)
     })
 }
@@ -479,7 +488,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCapture<
             );
             return 0;
         }
-        let Some(c) = get(h) else { return 0 };
+        let Some(c) = audio_host(h) else { return 0 };
         let total = n as usize;
         let mut buf = [0f32; AUDIO_CHUNK];
         let mut offset = 0usize;
@@ -540,7 +549,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
             );
             return 0;
         }
-        let client = get(h);
+        let client = audio_host(h);
         let total = n as usize;
         let mut buf = [0f32; AUDIO_CHUNK];
         let mut offset = 0usize;
@@ -631,7 +640,7 @@ fn direct_buffer_f32_ptr(
     }
     let count = n as usize;
     let needed = count.checked_mul(std::mem::size_of::<f32>());
-    if needed.is_none_or(|b| b > cap as usize) {
+    if needed.is_none_or(|b| b > isize::MAX as usize || b as u64 > cap as u64) {
         throw_if_clear(
             env,
             "java/lang/IndexOutOfBoundsException",
@@ -658,12 +667,11 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCaptureD
         let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n) else {
             return 0;
         };
-        let Some(c) = get(h) else { return 0 };
+        let Some(c) = audio_host(h) else { return 0 };
         let samples: &[f32] = if count == 0 {
             &[]
         } else {
-            // SAFETY: `direct_buffer_f32_ptr` validated `ptr` is non-null, 4-byte aligned,
-            // and covers at least `count * 4` bytes of readable direct ByteBuffer memory.
+            // SAFETY: The validated buffer is aligned and readable for count floats.
             unsafe { std::slice::from_raw_parts(ptr.cast_const(), count) }
         };
         c.push_capture(samples) as jint
@@ -686,11 +694,10 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRenderDi
         let samples: &mut [f32] = if count == 0 {
             &mut []
         } else {
-            // SAFETY: `direct_buffer_f32_ptr` validated `ptr` is non-null, 4-byte aligned,
-            // and covers at least `count * 4` bytes; caller provides exclusive write access.
+            // SAFETY: The caller grants exclusive access to count validated, aligned floats.
             unsafe { std::slice::from_raw_parts_mut(ptr, count) }
         };
-        let Some(c) = get(h) else {
+        let Some(c) = audio_host(h) else {
             samples.fill(0.0);
             return 0;
         };

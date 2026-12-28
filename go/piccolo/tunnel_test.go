@@ -802,3 +802,64 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 		require.Equal(t, 1, ephN)
 	})
 }
+
+func TestTunnelSerializesFinalStatsBeforeCloseWhenWriterBlocked(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, mc := WrapMediaTunnel(context.Background(), inner)
+	defer func() { _ = fc.Close() }()
+
+	// Occupy the tunnel writer with an earlier signaling frame.
+	earlyDone := make(chan error, 1)
+	go func() {
+		earlyDone <- fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	// Queue QST1 FINAL while the writer is already blocked.
+	require.NoError(t, mc.SendStats(quicmedia.StatsReport{Seq: 1, Final: true}))
+
+	// Queue FrameClientClose right after; it must wait behind FINAL.
+	closeFrame, err := MarshalTypedFrame(FrameClientClose, &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_LEAVE})
+	require.NoError(t, err)
+	closeDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		closeDone <- fc.WriteFrame(ctx, closeFrame)
+	}()
+
+	// Release the blocked writer and verify wire order: Publish, FINAL, Close.
+	close(inner.releaseWrite)
+	require.NoError(t, <-earlyDone)
+	require.NoError(t, <-closeDone)
+
+	inner.mu.Lock()
+	defer inner.mu.Unlock()
+	require.Len(t, inner.written, 3)
+	require.Equal(t, byte(FramePublish), inner.written[0][0])
+	require.Equal(t, byte(quicmedia.FlowStats), inner.written[1][0])
+	require.NotZero(t, inner.written[1][1]&quicmedia.StatsFlagFinal)
+	require.Equal(t, byte(FrameClientClose), inner.written[2][0])
+}
+
+func TestTunnelFlushFinalStatsRespectsDeadlineWhenStalled(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, mc := WrapMediaTunnel(context.Background(), inner)
+	defer func() {
+		close(inner.releaseWrite)
+		_ = fc.Close()
+	}()
+
+	go func() {
+		_ = fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	require.NoError(t, mc.SendStats(quicmedia.StatsReport{Seq: 1, Final: true}))
+
+	fl := fc.(interface{ flushFinalStats(context.Context) error })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := fl.flushFinalStats(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

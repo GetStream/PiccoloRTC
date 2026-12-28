@@ -35,7 +35,7 @@ export function putQuicVarint(value: number | bigint, dst: number[]): void {
 
 /** RFC 9000 §16 QUIC variable-length integer decoding. */
 export function getQuicVarint(buf: Uint8Array, offset = 0): { value: bigint; consumed: number } {
-  if (offset >= buf.length) {
+  if (!Number.isInteger(offset) || offset < 0 || offset >= buf.length) {
     throw new PiccoloError("protocol", "truncated QUIC varint");
   }
   const first = buf[offset]!;
@@ -60,8 +60,8 @@ export function quicVarintLen(value: number | bigint): number {
 
 /** Encode a `QST1` audio-only stats frame matching Rust `media-protocol` and Go `quicmedia`. */
 export function encodeStatsReport(report: StatsReport): Uint8Array {
-  if (!Number.isInteger(report.seq) || report.seq <= 0) {
-    throw new PiccoloError("invalid_argument", "QST1 seq must be > 0");
+  if (!Number.isSafeInteger(report.seq) || report.seq <= 0) {
+    throw new PiccoloError("invalid_argument", "QST1 seq must be a safe integer > 0");
   }
   if (report.tracks.length > MAX_STATS_TRACKS) {
     throw new PiccoloError("invalid_argument", `QST1 track count exceeds ${MAX_STATS_TRACKS}`);
@@ -117,7 +117,7 @@ export function encodeStatsReport(report: StatsReport): Uint8Array {
 
 /** Decode and strictly validate a `QST1` frame, skipping unknown extension TLVs. */
 export function decodeStatsReport(raw: Uint8Array): StatsReport {
-  if (raw.length < 2 || raw.length > MAX_STATS_FRAME) {
+  if (raw.length < 3 || raw.length > MAX_STATS_FRAME) {
     throw new PiccoloError("protocol", `invalid QST1 frame length ${raw.length}`);
   }
   const verFlags = raw[0]!;
@@ -135,8 +135,8 @@ export function decodeStatsReport(raw: Uint8Array): StatsReport {
   let off = 1;
   const seqRead = getQuicVarint(raw, off);
   off += seqRead.consumed;
-  if (seqRead.value === 0n) {
-    throw new PiccoloError("protocol", "QST1 seq must be > 0");
+  if (seqRead.value === 0n || seqRead.value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new PiccoloError("protocol", "QST1 seq out of safe integer range");
   }
   if (off >= raw.length) {
     throw new PiccoloError("protocol", "truncated QST1 track count");

@@ -6,8 +6,7 @@ import org.json.JSONObject
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 /** Typed Signal v2 connection lifecycle state. */
@@ -412,7 +411,13 @@ class PiccoloAudioController internal constructor(
     }
 
     fun setParticipantMuted(sessionId: String, muted: Boolean) {
-        val changed = if (muted) mutedParticipants.add(sessionId) else mutedParticipants.remove(sessionId)
+        if (sessionId.isEmpty()) return
+        val changed = synchronized(mutedParticipants) {
+            check(!muted || sessionId in mutedParticipants || mutedParticipants.size < 10_000) {
+                "too many muted participants"
+            }
+            if (muted) mutedParticipants.add(sessionId) else mutedParticipants.remove(sessionId)
+        }
         client.setParticipantMuted(sessionId, muted)
         if (changed) {
             onParticipantMuteChanged?.invoke()
@@ -514,14 +519,12 @@ class PiccoloCall @JvmOverloads constructor(
     private val stateListeners = CopyOnWriteArrayList<(ConnectionState, ConnectionState) -> Unit>()
     private val fullStateListeners = CopyOnWriteArrayList<(PiccoloCallState) -> Unit>()
     private val errorListeners = CopyOnWriteArrayList<(CallEvent.Error) -> Unit>()
-    private val pendingJoins = CopyOnWriteArrayList<CompletableFuture<CallEvent.Attached>>()
+    private val pendingJoins = mutableListOf<CompletableFuture<CallEvent.Attached>>()
     private val eventHandlers = HashMap<String, CopyOnWriteArrayList<(ByteArray) -> Unit>>()
     private val eventLock = Any()
     private val subLock = Any()
     private val subGen = AtomicLong(0L)
-    private val subExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "piccolo-subscribe").apply { isDaemon = true }
-    }
+    private val subExecutor = latestTaskExecutor("piccolo-subscribe")
     private var pendingSubscribedTargets: List<SubscriptionTarget>? = null
 
     @Volatile var connection: ConnectionState = ConnectionState.IDLE
@@ -586,6 +589,7 @@ class PiccoloCall @JvmOverloads constructor(
     fun join() {
         if (!audio.start()) {
             emitError(CallEvent.Error("audio_start_failed", "audio driver failed to start", ""))
+            return
         }
         watcher?.start()
         client.join()
@@ -593,7 +597,10 @@ class PiccoloCall @JvmOverloads constructor(
 
     fun joinAsync(): CompletableFuture<CallEvent.Attached> {
         val future = CompletableFuture<CallEvent.Attached>()
-        pendingJoins += future
+        synchronized(pendingJoins) {
+            check(pendingJoins.size < 512) { "too many pending joins" }
+            pendingJoins += future
+        }
         join()
         return future
     }
@@ -647,6 +654,7 @@ class PiccoloCall @JvmOverloads constructor(
 
     fun onEvent(name: String, handler: (ByteArray) -> Unit): () -> Unit {
         synchronized(eventLock) {
+            check(name in eventHandlers || eventHandlers.size < 1024) { "too many event names" }
             eventHandlers.getOrPut(name) { CopyOnWriteArrayList() } += handler
         }
         return {
@@ -671,8 +679,8 @@ class PiccoloCall @JvmOverloads constructor(
         synchronized(subLock) {
             subGen.incrementAndGet()
             pendingSubscribedTargets = null
+            subExecutor.shutdownNow()
         }
-        subExecutor.shutdownNow()
         watcher?.stop()
         audio.stop()
         client.close()
@@ -686,18 +694,12 @@ class PiccoloCall @JvmOverloads constructor(
         callListeners.forEach { it(ev) }
     }
 
-    private fun completePendingJoins(ev: CallEvent.Attached) {
-        val snapshot = ArrayList(pendingJoins)
-        if (snapshot.isEmpty()) return
-        pendingJoins.removeAll(snapshot.toSet())
-        snapshot.forEach { it.complete(ev) }
+    private fun takePendingJoins() = synchronized(pendingJoins) {
+        pendingJoins.toList().also { pendingJoins.clear() }
     }
 
     private fun failPendingJoins(cause: Throwable) {
-        val snapshot = ArrayList(pendingJoins)
-        if (snapshot.isEmpty()) return
-        pendingJoins.removeAll(snapshot.toSet())
-        snapshot.forEach { it.completeExceptionally(cause) }
+        takePendingJoins().forEach { it.completeExceptionally(cause) }
     }
 
     private fun notifyState() {
@@ -728,41 +730,40 @@ class PiccoloCall @JvmOverloads constructor(
     private fun reconcileSubscriptions() {
         if (config.autoSubscribe == AutoSubscribePolicy.None) return
         if (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER) return
-        val (targets, gen) = synchronized(subLock) {
+        synchronized(subLock) {
             if (subExecutor.isShutdown) return
             val desired = computeDesiredSubscriptions()
             val baseline = pendingSubscribedTargets ?: lastSubscribedTargets
             if (desired == baseline) return
             if (desired.isEmpty() && baseline == null) return
             pendingSubscribedTargets = desired
-            desired to subGen.incrementAndGet()
-        }
-        runCatching {
-            subExecutor.execute {
-                if (subGen.get() != gen || (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER)) {
+            val gen = subGen.incrementAndGet()
+            try {
+                subExecutor.execute {
+                    if (subGen.get() != gen || (connection != ConnectionState.ATTACHED && connection != ConnectionState.HANDOVER)) {
+                        synchronized(subLock) {
+                            if (subGen.get() == gen) pendingSubscribedTargets = null
+                        }
+                        return@execute
+                    }
+                    val ok = runCatching { client.subscribe(desired) }
+                        .onFailure { err ->
+                            if (subGen.get() != gen) return@onFailure
+                            val ev = CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", "")
+                            errorListeners.forEach { it(ev) }
+                            callListeners.forEach { it(ev) }
+                        }
+                        .isSuccess
                     synchronized(subLock) {
-                        if (subGen.get() == gen) pendingSubscribedTargets = null
-                    }
-                    return@execute
-                }
-                val ok = runCatching { client.subscribe(targets) }
-                    .onFailure { err ->
-                        if (subGen.get() != gen) return@onFailure
-                        val ev = CallEvent.Error("subscribe_failed", err.message ?: "subscribe failed", "")
-                        errorListeners.forEach { it(ev) }
-                        callListeners.forEach { it(ev) }
-                    }
-                    .isSuccess
-                synchronized(subLock) {
-                    if (subGen.get() != gen) return@synchronized
-                    pendingSubscribedTargets = null
-                    if (ok) {
-                        lastSubscribedTargets = targets
+                        if (subGen.get() == gen) {
+                            pendingSubscribedTargets = null
+                            if (ok) {
+                                lastSubscribedTargets = desired
+                            }
+                        }
                     }
                 }
-            }
-        }.onFailure {
-            synchronized(subLock) {
+            } catch (_: RejectedExecutionException) {
                 if (subGen.get() == gen) pendingSubscribedTargets = null
             }
         }
@@ -792,7 +793,7 @@ class PiccoloCall @JvmOverloads constructor(
                 transport = TransportKind.parseOrNull(ev.transport)
                 if (prev != ConnectionState.ATTACHED) stateListeners.forEach { it(prev, ConnectionState.ATTACHED) }
                 notifyState()
-                completePendingJoins(ev)
+                takePendingJoins().forEach { it.complete(ev) }
                 if (participants.isNotEmpty()) reconcileSubscriptions()
             }
             is CallEvent.StateUpdated -> {
@@ -826,8 +827,8 @@ class PiccoloCall @JvmOverloads constructor(
                     subGen.incrementAndGet()
                     pendingSubscribedTargets = null
                     lastSubscribedTargets = null
+                    subExecutor.shutdownNow()
                 }
-                subExecutor.shutdownNow()
                 watcher?.stop()
                 audio.resetOnClosed(notify = false)
                 if (prev != ConnectionState.CLOSED) stateListeners.forEach { it(prev, ConnectionState.CLOSED) }
@@ -836,8 +837,8 @@ class PiccoloCall @JvmOverloads constructor(
                 failPendingJoins(IllegalStateException("call closed before attach: ${ev.code}"))
             }
             is CallEvent.Error -> {
-                failPendingJoins(IllegalStateException("${ev.code}: ${ev.message}"))
-                errorListeners.forEach { it(ev) }
+                emitError(ev)
+                return
             }
         }
         callListeners.forEach { it(ev) }

@@ -468,16 +468,20 @@ func (c *Conn) SendDatagram(frame []byte) error {
 		return ErrTooLong
 	}
 	if !c.SendEphemeral(frame) {
-		select {
-		case <-c.doneCh:
-			return context.Canceled
-		case <-c.ctx.Done():
-			return c.ctx.Err()
-		default:
-			return ErrQueueFull
-		}
+		return c.enqueueError()
 	}
 	return nil
+}
+
+func (c *Conn) enqueueError() error {
+	select {
+	case <-c.doneCh:
+		return context.Canceled
+	case <-c.ctx.Done():
+		return c.ctx.Err()
+	default:
+		return ErrQueueFull
+	}
 }
 
 // ErrQueueFull is returned by Conn.SendDatagram, and by SendStats in tunnel mode,
@@ -504,14 +508,7 @@ func (c *Conn) SendStats(r StatsReport) error {
 	}
 	if c.tunnelSend != nil {
 		if !c.tunnelSend(frame) {
-			select {
-			case <-c.doneCh:
-				return context.Canceled
-			case <-c.ctx.Done():
-				return c.ctx.Err()
-			default:
-				return ErrQueueFull
-			}
+			return c.enqueueError()
 		}
 		return nil
 	}
@@ -520,14 +517,7 @@ func (c *Conn) SendStats(r StatsReport) error {
 	}
 	if !r.Final {
 		if !c.enqueue(FlowStats, frame[1:]) {
-			select {
-			case <-c.doneCh:
-				return context.Canceled
-			case <-c.ctx.Done():
-				return c.ctx.Err()
-			default:
-				return ErrQueueFull
-			}
+			return c.enqueueError()
 		}
 		return nil
 	}
@@ -677,9 +667,35 @@ func (c *Conn) writeLoop() {
 				return
 			default:
 			}
+			// Check the head before acquiring statsMu so unrelated RTP, RTCP,
+			// and Ephemeral sends never wait on or hold statsMu.
 			c.outMu.Lock()
 			if c.outCount == 0 {
 				c.outMu.Unlock()
+				break
+			}
+			headFlow := c.flows[c.outHead]
+			if headFlow != FlowStats {
+				idx := c.outHead
+				c.outHead = (c.outHead + 1) % outQueueCap
+				c.outCount--
+				flow := headFlow
+				enq := c.enqueuedAt[idx]
+				n := copy(frame[:], c.slots[idx][:c.lens[idx]])
+				c.outMu.Unlock()
+				if flow != FlowRTP || time.Since(enq) <= maxQueuedRTPAge {
+					c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
+				}
+				continue
+			}
+			c.outMu.Unlock()
+			// Serialize FlowStats dequeue/send with SendStats(Final) so a
+			// periodic report cannot land after its final report.
+			c.statsMu.Lock()
+			c.outMu.Lock()
+			if c.outCount == 0 {
+				c.outMu.Unlock()
+				c.statsMu.Unlock()
 				break
 			}
 			idx := c.outHead
@@ -689,16 +705,15 @@ func (c *Conn) writeLoop() {
 			enq := c.enqueuedAt[idx]
 			n := copy(frame[:], c.slots[idx][:c.lens[idx]])
 			c.outMu.Unlock()
-			if flow == FlowRTP && time.Since(enq) > maxQueuedRTPAge {
-				continue
-			}
 			if flow == FlowStats {
-				c.statsMu.Lock()
 				c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
 				c.statsMu.Unlock()
 				continue
 			}
-			c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
+			c.statsMu.Unlock()
+			if flow != FlowRTP || time.Since(enq) <= maxQueuedRTPAge {
+				c.recordDatagramErr(c.qc.SendDatagram(frame[:n]))
+			}
 		}
 	}
 }

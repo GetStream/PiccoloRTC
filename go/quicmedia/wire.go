@@ -388,13 +388,15 @@ func UnpackRTXInto(dst, pkt []byte, primarySSRC uint32, primaryPT uint8) ([]byte
 const rtxHistorySize = 64
 
 type rtxEntry struct {
-	occupied bool
-	nacked   bool
-	seq      uint16
-	ts       uint32
-	marker   bool
-	length   int
-	payload  [MaxRTPDatagram]byte
+	occupied  bool
+	nacked    bool
+	hasRTX    bool
+	lastRTXMs uint64
+	seq       uint16
+	ts        uint32
+	marker    bool
+	length    int
+	payload   [MaxRTPDatagram]byte
 }
 
 // RTXHistory is a fixed 64-slot ring buffer storing plain primary RTP payloads
@@ -411,6 +413,8 @@ func (h *RTXHistory) Store(seq uint16, ts uint32, marker bool, payload []byte) {
 	e := &h.slots[seq&(rtxHistorySize-1)]
 	e.occupied = true
 	e.nacked = false
+	e.hasRTX = false
+	e.lastRTXMs = 0
 	e.seq = seq
 	e.ts = ts
 	e.marker = marker
@@ -437,11 +441,28 @@ func (h *RTXHistory) Lookup(seq uint16) (ts uint32, marker bool, payload []byte,
 	return e.ts, e.marker, e.payload[:e.length], true
 }
 
+// LookupForRTX returns the cached primary payload for seq when present and not
+// retransmitted within cooldownMs of nowMs, recording nowMs when allowed.
+func (h *RTXHistory) LookupForRTX(seq uint16, nowMs, cooldownMs uint64) (ts uint32, marker bool, payload []byte, ok bool) {
+	e := &h.slots[seq&(rtxHistorySize-1)]
+	if !e.occupied || e.seq != seq {
+		return 0, false, nil, false
+	}
+	if e.hasRTX && nowMs >= e.lastRTXMs && nowMs-e.lastRTXMs < cooldownMs {
+		return 0, false, nil, false
+	}
+	e.hasRTX = true
+	e.lastRTXMs = nowMs
+	return e.ts, e.marker, e.payload[:e.length], true
+}
+
 // Reset clears all stored entries.
 func (h *RTXHistory) Reset() {
 	for i := range h.slots {
 		h.slots[i].occupied = false
 		h.slots[i].nacked = false
+		h.slots[i].hasRTX = false
+		h.slots[i].lastRTXMs = 0
 	}
 }
 
@@ -471,7 +492,6 @@ type nackSlot struct {
 type NackTracker struct {
 	initialized bool
 	maxSeq      uint16
-	bitmap      uint64
 	slots       [DefaultNackWindow]nackSlot
 	lastSent    time.Time
 	minInterval time.Duration
@@ -509,21 +529,14 @@ func (t *NackTracker) RecordInto(dst []uint16, seq uint16, now time.Time) []uint
 // Record updates gap-tracking state for a received primary sequence number
 // without emitting NACKs.
 func (t *NackTracker) Record(seq uint16) {
-	if !t.initialized {
+	diff := int16(seq - t.maxSeq)
+	if !t.initialized || diff > 3000 || diff < -3000 {
+		t.Reset()
 		t.initialized = true
 		t.maxSeq = seq
-		t.bitmap = 1
 		return
 	}
-	diff := int16(seq - t.maxSeq)
 	if diff > 0 {
-		if diff > 3000 {
-			t.Reset()
-			t.initialized = true
-			t.maxSeq = seq
-			t.bitmap = 1
-			return
-		}
 		if diff > 1 {
 			missing := min(uint16(diff-1), DefaultNackWindow)
 			start := seq - missing
@@ -535,12 +548,6 @@ func (t *NackTracker) Record(seq uint16) {
 				}
 			}
 		}
-		shift := uint16(diff)
-		if shift >= 64 {
-			t.bitmap = 1
-		} else {
-			t.bitmap = (t.bitmap << shift) | 1
-		}
 		t.maxSeq = seq
 		for i := range t.slots {
 			if t.slots[i].active && uint16(t.maxSeq-t.slots[i].seq) > DefaultNackWindow {
@@ -548,17 +555,6 @@ func (t *NackTracker) Record(seq uint16) {
 			}
 		}
 	} else {
-		ago := uint16(-diff)
-		if ago > 3000 {
-			t.Reset()
-			t.initialized = true
-			t.maxSeq = seq
-			t.bitmap = 1
-			return
-		}
-		if ago < 64 {
-			t.bitmap |= uint64(1) << ago
-		}
 		t.MarkReceived(seq)
 	}
 }
@@ -574,47 +570,28 @@ func (t *NackTracker) CollectInto(dst []uint16, now time.Time) []uint16 {
 		return dst
 	}
 	perSeq := t.seqRetryInterval()
-	var idxs [DefaultNackWindow]int
-	n := 0
-	for i := range t.slots {
-		slot := &t.slots[i]
-		if !slot.active {
-			continue
-		}
-		if !slot.lastSent.IsZero() && now.Sub(slot.lastSent) < perSeq {
-			continue
-		}
-		idxs[n] = i
-		n++
-	}
-	if n == 0 {
-		return dst
-	}
-	// Sort eligible slots oldest-first using wrap-safe signed 16-bit sequence delta.
-	for i := 1; i < n; i++ {
-		cur := idxs[i]
-		curSeq := t.slots[cur].seq
-		j := i - 1
-		for j >= 0 && int16(curSeq-t.slots[idxs[j]].seq) < 0 {
-			idxs[j+1] = idxs[j]
-			j--
-		}
-		idxs[j+1] = cur
-	}
-	if n > DefaultNackMaxPerBurst {
-		n = DefaultNackMaxPerBurst
-	}
+	// Walk the ring oldest first, including across sequence wrap.
 	maxR := t.retriesLimit()
-	for i := range n {
-		slot := &t.slots[idxs[i]]
+	start := len(dst)
+	for age := uint16(DefaultNackWindow); age > 0; age-- {
+		seq := t.maxSeq - age
+		slot := &t.slots[seq&(DefaultNackWindow-1)]
+		if !slot.active || slot.seq != seq || (!slot.lastSent.IsZero() && now.Sub(slot.lastSent) < perSeq) {
+			continue
+		}
 		dst = append(dst, slot.seq)
 		slot.lastSent = now
 		slot.retries++
 		if slot.retries >= maxR {
 			slot.active = false
 		}
+		if len(dst)-start == DefaultNackMaxPerBurst {
+			break
+		}
 	}
-	t.lastSent = now
+	if len(dst) > start {
+		t.lastSent = now
+	}
 	return dst
 }
 
@@ -623,15 +600,6 @@ func (t *NackTracker) MarkReceived(seq uint16) {
 	slot := &t.slots[seq&(DefaultNackWindow-1)]
 	if slot.active && slot.seq == seq {
 		slot.active = false
-	}
-	if !t.initialized {
-		return
-	}
-	diff := int16(seq - t.maxSeq)
-	if diff <= 0 {
-		if ago := uint16(-diff); ago < 64 {
-			t.bitmap |= uint64(1) << ago
-		}
 	}
 }
 
@@ -828,9 +796,63 @@ func RTPPayload(pkt []byte) ([]byte, bool) {
 	return pkt[off:end], true
 }
 
-// ParseCompound unmarshals compound RTCP and enforces that it starts with SR or RR.
+// ParseCompound validates RFC 3550 compound RTCP framing (version 2, exact
+// sub-packet lengths, leading SR or RR, and aligned padding only on the final
+// sub-packet), strips terminal padding before calling rtcp.Unmarshal, and
+// returns the decoded packets.
 func ParseCompound(b []byte) ([]rtcp.Packet, error) {
-	pkts, err := rtcp.Unmarshal(b)
+	if len(b) == 0 {
+		return nil, errors.New("quicmedia: invalid compound RTCP: empty")
+	}
+	var unpadded []byte
+	rem := b
+	for len(rem) > 0 {
+		if len(rem) < 4 {
+			return nil, errors.New("quicmedia: invalid compound RTCP: truncated header")
+		}
+		b0, pt := rem[0], rem[1]
+		if b0>>6 != 2 {
+			return nil, errors.New("quicmedia: invalid compound RTCP: bad version")
+		}
+		if len(rem) == len(b) && pt != 200 && pt != 201 {
+			return nil, errors.New("quicmedia: compound RTCP must start with SR or RR")
+		}
+		count := b0 & 0x1f
+		bodyLen := 4 * int(binary.BigEndian.Uint16(rem[2:4]))
+		if 4+bodyLen > len(rem) {
+			return nil, errors.New("quicmedia: invalid compound RTCP: truncated body")
+		}
+		body := rem[4 : 4+bodyLen]
+		next := rem[4+bodyLen:]
+		if b0&0x20 != 0 {
+			if len(next) != 0 {
+				return nil, errors.New("quicmedia: invalid compound RTCP: padding on non-final packet")
+			}
+			if len(body) == 0 {
+				return nil, errors.New("quicmedia: invalid compound RTCP: empty padded body")
+			}
+			pad := int(body[len(body)-1])
+			if pad == 0 || pad%4 != 0 || pad > len(body) {
+				return nil, errors.New("quicmedia: invalid compound RTCP: bad padding length")
+			}
+			body = body[:len(body)-pad]
+			unpaddedLen := len(b) - pad
+			unpadded = make([]byte, unpaddedLen)
+			copy(unpadded, b[:unpaddedLen])
+			hdrOff := len(b) - len(rem)
+			unpadded[hdrOff] &^= 0x20
+			binary.BigEndian.PutUint16(unpadded[hdrOff+2:hdrOff+4], uint16(len(body)/4))
+		}
+		if pt == 205 && count == 1 && len(body) < 12 {
+			return nil, errors.New("quicmedia: invalid compound RTCP: short nack")
+		}
+		rem = next
+	}
+	raw := b
+	if unpadded != nil {
+		raw = unpadded
+	}
+	pkts, err := rtcp.Unmarshal(raw)
 	if err != nil || len(pkts) == 0 {
 		return nil, fmt.Errorf("quicmedia: invalid compound RTCP: %w", err)
 	}

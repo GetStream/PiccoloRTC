@@ -344,13 +344,8 @@ export class PiccoloAudioController {
         // Record primary seq first, then mark redundant blocks received before emitting NACKs,
         // so single/double-frame drops already recovered by RED never emit wasted RTX requests.
         const primaryBlock = blocks.find((b) => !b.isRecovered);
-        let tracker: NackTracker | undefined;
-        if (this.peer.client.usesDatagrams && ssrc !== 0) {
-          tracker = this.getOrCreateNackTracker(ssrc);
-          if (primaryBlock) {
-            // Advance maxSeq without emitting NACK yet by marking recovered blocks first via helper.
-            this.recordRedNack(tracker, ssrc, primaryBlock.seq, blocks);
-          }
+        if (this.peer.client.usesDatagrams && ssrc !== 0 && primaryBlock) {
+          this.recordRedNack(this.getOrCreateNackTracker(ssrc), ssrc, primaryBlock.seq, blocks);
         }
         for (const block of blocks) {
           if (!this.allowRxSeq(logicalKey, block.seq)) {
@@ -843,6 +838,15 @@ export class PiccoloAudioController {
     this._rxPackets++;
     const ssrc = primarySsrc >>> 0;
     if (sid) {
+      if (this.ssrcToSession.has(ssrc)) {
+        this.ssrcToSession.delete(ssrc);
+      } else if (this.ssrcToSession.size >= 256) {
+        const oldest = this.ssrcToSession.keys().next().value;
+        if (oldest !== undefined) {
+          this.ssrcToSession.delete(oldest);
+          this.nackTrackers.delete(oldest);
+        }
+      }
       this.ssrcToSession.set(ssrc, sid);
     }
     const trackId = frame.route.receiverId || ssrc || frame.route.trackId || 1;
@@ -851,8 +855,13 @@ export class PiccoloAudioController {
       if (this.rxTrackStats.size >= 64) {
         const oldest = this.rxTrackStats.keys().next().value;
         if (oldest !== undefined) {
+          const prev = this.rxTrackStats.get(oldest);
           this.rxTrackStats.delete(oldest);
           this.peer.removeRxStats(oldest);
+          if (prev && prev.ssrc !== ssrc) {
+            this.ssrcToSession.delete(prev.ssrc);
+            this.nackTrackers.delete(prev.ssrc);
+          }
         }
       }
       st = {
@@ -869,6 +878,10 @@ export class PiccoloAudioController {
       this.rxTrackStats.set(trackId, st);
     } else if (sid && !st.sessionId) {
       st.sessionId = sid;
+    }
+    if (st.ssrc !== 0 && st.ssrc !== ssrc) {
+      this.ssrcToSession.delete(st.ssrc);
+      this.nackTrackers.delete(st.ssrc);
     }
     st.ssrc = ssrc;
     const seq = frame.packet.sequenceNumber & 0xffff;
@@ -969,19 +982,16 @@ export class PiccoloAudioController {
         this.peer.markSeqRecovered(ssrc, b.seq);
       }
     }
-    const missing = tracker.collect();
-    if (missing.length === 0) return;
-    const compound = encodeNackCompound(this.peer.audioSsrc, ssrc, missing);
-    if (compound.length > 0) {
-      this.peer.client.sendRTCP(compound);
-    }
+    this.sendNack(ssrc, tracker.collect());
   }
 
   private trackInboundGap(primarySsrc: number, seq: number): void {
     const ssrc = primarySsrc >>> 0;
     if (ssrc === 0) return;
-    const tracker = this.getOrCreateNackTracker(ssrc);
-    const missing = tracker.record(seq);
+    this.sendNack(ssrc, this.getOrCreateNackTracker(ssrc).record(seq));
+  }
+
+  private sendNack(ssrc: number, missing: number[]): void {
     if (missing.length === 0) return;
     const compound = encodeNackCompound(this.peer.audioSsrc, ssrc, missing);
     if (compound.length > 0) {

@@ -28,7 +28,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
         private var _started = false
         private var _muted = false
         private var _outputMuted = false
-        private var _onRTP: (@Sendable (Data) -> Void)?
+        private var _onRTP: (@Sendable (Data) -> Bool)?
         private var _ssrc: UInt32 = 0
 
         var currentRoute: AudioRoute { .speaker }
@@ -58,7 +58,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
             rtxPayloadType: UInt8,
             rtxSSRC: UInt32,
             isQUIC: @escaping @Sendable () -> Bool,
-            sendRTCP: @escaping @Sendable (Data) -> Void
+            sendRTCP: @escaping @Sendable (Data) -> Bool
         ) {
             lock.withLock {
                 _red = red
@@ -67,7 +67,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
             }
         }
 
-        func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
+        func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {
             lock.withLock {
                 _ssrc = ssrc
                 _onRTP = onRTP
@@ -112,7 +112,7 @@ final class PiccoloLiveSFUTests: XCTestCase {
             for (i, b) in payload.enumerated() {
                 buf[12 + i] = b
             }
-            cb(buf)
+            _ = cb(buf)
         }
     }
 
@@ -179,9 +179,17 @@ final class PiccoloLiveSFUTests: XCTestCase {
 
             let sid = call.state.sessionID
             await call.leave()
-            try await Task.sleep(nanoseconds: 700_000_000)
-            let remaining = try await status().sessions.map(\.session_id)
-            XCTAssertFalse(remaining.contains(sid), "LEAVE never reached the SFU")
+            let deadline = Date().addingTimeInterval(5)
+            var removed = false
+            while Date() < deadline {
+                let remaining = try await status().sessions.map(\.session_id)
+                if !remaining.contains(sid) {
+                    removed = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            XCTAssertTrue(removed, "LEAVE never reached the SFU")
         }
     }
 
@@ -236,22 +244,22 @@ final class PiccoloLiveSFUTests: XCTestCase {
                 client.engineQueue.sync { body(client.core.transport) }
             }
             // Only the paths reported below count.
-            signal { $0.stopPathMonitor(); $0.onPath?(true, "en0") }
+            signal { $0.stopPathMonitor(); $0.onPath?(true, "en0", nil) }
 
             let disruptions: [(String, () async throws -> Void)] = [
                 ("server drops the link", { try await post("drop", ["session_id": sid]) }),
-                ("Wi-Fi to cellular", { signal { $0.onPath?(true, "pdp_ip0") } }),
+                ("Wi-Fi to cellular", { signal { $0.onPath?(true, "pdp_ip0", nil) } }),
                 ("offline, then back", {
-                    signal { $0.onPath?(false, "") }
+                    signal { $0.onPath?(false, "", nil) }
                     try await Task.sleep(nanoseconds: 500_000_000)
-                    signal { $0.onPath?(true, "pdp_ip0") }
+                    signal { $0.onPath?(true, "pdp_ip0", nil) }
                 }),
                 ("app foregrounded", { call.networkChanged() }),
                 ("dropped while offline", {
-                    signal { $0.onPath?(false, "") }
+                    signal { $0.onPath?(false, "", nil) }
                     try await post("drop", ["session_id": sid])
                     try await Task.sleep(nanoseconds: 1_000_000_000)
-                    signal { $0.onPath?(true, "en0") }
+                    signal { $0.onPath?(true, "en0", nil) }
                 }),
             ]
             for (name, disrupt) in disruptions {

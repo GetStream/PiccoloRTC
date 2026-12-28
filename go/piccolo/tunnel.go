@@ -38,18 +38,19 @@ type tunnelWriteReq struct {
 }
 
 type tunnelConn struct {
-	inner       ReliableConn
-	mc          *quicmedia.Conn
-	ctx         context.Context
-	cancel      context.CancelFunc
-	sigCh       chan tunnelWriteReq
-	mediaMu     sync.Mutex
-	mediaBuf    [tunnelMediaQueueCap]tunnelMediaItem
-	mediaHead   int
-	mediaCount  int
-	mediaNotify chan struct{}
-	stopCh      chan struct{}
-	doneCh      chan struct{}
+	inner        ReliableConn
+	mc           *quicmedia.Conn
+	ctx          context.Context
+	cancel       context.CancelFunc
+	sigCh        chan tunnelWriteReq
+	mediaMu      sync.Mutex
+	mediaBuf     [tunnelMediaQueueCap]tunnelMediaItem
+	mediaHead    int
+	mediaCount   int
+	pendingFinal *[]byte
+	mediaNotify  chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
 
 	closeOnce      sync.Once
 	innerCloseOnce sync.Once
@@ -147,19 +148,43 @@ func (t *tunnelConn) WriteFrame(ctx context.Context, frame []byte) error {
 	case <-t.doneCh:
 		return ErrClosed
 	}
-	// Once handed off over the unbuffered sigCh, wait for writer completion or
-	// tunnel close so caller-owned frame buffers are never reused mid-write.
-	select {
-	case err := <-req.done:
+	// The unbuffered handoff guarantees writeSig will reply before the writer exits.
+	// Keep the caller's frame alive until the write completes.
+	return <-req.done
+}
+
+func isFinalStatsFrame(frame []byte) bool {
+	return len(frame) >= 2 &&
+		frame[0] == quicmedia.FlowStats &&
+		frame[1]>>4 == quicmedia.StatsVersion &&
+		frame[1]&quicmedia.StatsFlagFinal != 0
+}
+
+func (t *tunnelConn) flushFinalStats(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
-	case <-t.doneCh:
-		select {
-		case err := <-req.done:
-			return err
-		default:
-			return ErrClosed
-		}
 	}
+	select {
+	case <-t.stopCh:
+		return ErrClosed
+	case <-t.doneCh:
+		return ErrClosed
+	default:
+	}
+	req := tunnelWriteReq{
+		ctx:  ctx,
+		done: make(chan error, 1),
+	}
+	select {
+	case t.sigCh <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.stopCh:
+		return ErrClosed
+	case <-t.doneCh:
+		return ErrClosed
+	}
+	return <-req.done
 }
 
 func (t *tunnelConn) enqueueMedia(frame []byte) bool {
@@ -180,6 +205,7 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 		t.mediaMu.Unlock()
 		return false
 	}
+	final := isFinalStatsFrame(frame)
 	var idx int
 	if t.mediaCount < tunnelMediaQueueCap {
 		idx = (t.mediaHead + t.mediaCount) % tunnelMediaQueueCap
@@ -196,8 +222,23 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 			}
 		}
 		if victim < 0 {
+			if !final {
+				t.mediaMu.Unlock()
+				return false
+			}
+			// Keep a single reserved slot for FINAL even when mediaBuf is full of control frames.
+			bp := tunnelBufPool.Get().(*[]byte)
+			*bp = append((*bp)[:0], frame...)
+			if t.pendingFinal != nil {
+				t.putBuf(t.pendingFinal)
+			}
+			t.pendingFinal = bp
 			t.mediaMu.Unlock()
-			return false
+			select {
+			case t.mediaNotify <- struct{}{}:
+			default:
+			}
+			return true
 		}
 		t.putBuf(t.mediaBuf[victim].bp)
 		tail := (t.mediaHead + t.mediaCount - 1) % tunnelMediaQueueCap
@@ -223,19 +264,75 @@ func (t *tunnelConn) popMedia() (tunnelMediaItem, bool) {
 	t.mediaMu.Lock()
 	defer t.mediaMu.Unlock()
 	if t.mediaCount == 0 {
-		return tunnelMediaItem{}, false
+		if t.pendingFinal == nil {
+			return tunnelMediaItem{}, false
+		}
+		bp := t.pendingFinal
+		t.pendingFinal = nil
+		return tunnelMediaItem{bp: bp}, true
 	}
 	item := t.mediaBuf[t.mediaHead]
 	t.mediaBuf[t.mediaHead] = tunnelMediaItem{}
 	t.mediaHead = (t.mediaHead + 1) % tunnelMediaQueueCap
 	t.mediaCount--
-	if t.mediaCount > 0 {
+	if t.mediaCount > 0 || t.pendingFinal != nil {
 		select {
 		case t.mediaNotify <- struct{}{}:
 		default:
 		}
 	}
 	return item, true
+}
+
+func (t *tunnelConn) popPendingFlowStats() []*[]byte {
+	t.mediaMu.Lock()
+	defer t.mediaMu.Unlock()
+	var out []*[]byte
+	if t.mediaCount > 0 {
+		writeOff := 0
+		for off := 0; off < t.mediaCount; off++ {
+			pos := (t.mediaHead + off) % tunnelMediaQueueCap
+			item := t.mediaBuf[pos]
+			if len(*item.bp) > 0 && (*item.bp)[0] == quicmedia.FlowStats {
+				out = append(out, item.bp)
+				t.mediaBuf[pos] = tunnelMediaItem{}
+				continue
+			}
+			dst := (t.mediaHead + writeOff) % tunnelMediaQueueCap
+			if dst != pos {
+				t.mediaBuf[dst] = item
+				t.mediaBuf[pos] = tunnelMediaItem{}
+			}
+			writeOff++
+		}
+		t.mediaCount = writeOff
+	}
+	if t.pendingFinal != nil {
+		out = append(out, t.pendingFinal)
+		t.pendingFinal = nil
+	}
+	return out
+}
+
+func (t *tunnelConn) flushFlowStats(ctx context.Context) error {
+	pending := t.popPendingFlowStats()
+	for i, bp := range pending {
+		if err := ctx.Err(); err != nil {
+			for _, rem := range pending[i:] {
+				t.putBuf(rem)
+			}
+			return err
+		}
+		err := t.inner.WriteFrame(ctx, *bp)
+		t.putBuf(bp)
+		if err != nil {
+			for _, rem := range pending[i+1:] {
+				t.putBuf(rem)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *tunnelConn) putBuf(bp *[]byte) {
@@ -254,6 +351,10 @@ func (t *tunnelConn) drainMedia() {
 		t.mediaCount--
 		t.putBuf(item.bp)
 	}
+	if t.pendingFinal != nil {
+		t.putBuf(t.pendingFinal)
+		t.pendingFinal = nil
+	}
 	t.mediaMu.Unlock()
 }
 
@@ -262,6 +363,17 @@ func (t *tunnelConn) writeSig(req tunnelWriteReq) error {
 		req.done <- err
 		return nil
 	}
+	if req.frame == nil {
+		err := t.flushFlowStats(req.ctx)
+		req.done <- err
+		return err
+	}
+	if len(req.frame) > 0 && req.frame[0] == FrameClientClose {
+		if err := t.flushFlowStats(req.ctx); err != nil {
+			req.done <- err
+			return err
+		}
+	}
 	err := t.inner.WriteFrame(req.ctx, req.frame)
 	req.done <- err
 	return err
@@ -269,13 +381,11 @@ func (t *tunnelConn) writeSig(req tunnelWriteReq) error {
 
 func (t *tunnelConn) writeMedia(item tunnelMediaItem) error {
 	frame := *item.bp
+	defer t.putBuf(item.bp)
 	if len(frame) > 0 && frame[0] == quicmedia.FlowRTP && time.Since(item.enqueuedAt) > tunnelMaxRTPAge {
-		t.putBuf(item.bp)
 		return nil
 	}
-	err := t.inner.WriteFrame(t.ctx, frame)
-	t.putBuf(item.bp)
-	return err
+	return t.inner.WriteFrame(t.ctx, frame)
 }
 
 func (t *tunnelConn) closeInner() error {

@@ -322,7 +322,7 @@ def detect_clicks_lpc(
     for start in range(0, n - frame_20 + 1, hop):
         seg = x[start : start + frame_20]
         seg_rms = float(np.sqrt(np.mean(seg * seg)))
-        if seg_rms < 0.003:  # skip near-silence below -50 dBFS
+        if np.max(np.abs(seg)) < 0.002:
             continue
         res = _ar_residual(seg, order)
         if res is None:
@@ -342,32 +342,28 @@ def detect_clicks_lpc(
             d_peak = float(abs_res[peak_local])
             d_peak_norm = d_peak / seg_rms
             suppressed = False
-            # Compare using identical frame_20 window lengths so clean self-reference
-            # always matches exactly, checking offsets within +/-ref_win for small jitter.
-            # At delta == 0, allow raw residual peak suppression only when the reference
-            # frame itself is an energetic onset/transient so a quiet click near a smooth
-            # loud vowel is never masked.
+            # Compare at the local gain for aligned audio. A weak, unrelated
+            # transient in a neighboring frame must not mask a new click.
+            source = ref[start : start + frame_20]
+            gain = float(np.clip(np.dot(source, seg) / max(np.dot(source, source), 1e-12), 0.25, 4.0))
             for delta in (0, -ref_win // 2, ref_win // 2, -ref_win, ref_win):
                 r_lo = start + delta
                 r_hi = r_lo + frame_20
                 if r_lo < 0 or r_hi > n:
                     continue
                 r_seg = ref[r_lo:r_hi]
+                if np.max(np.abs(r_seg)) < 0.002:
+                    continue
                 r_rms = float(np.sqrt(np.mean(r_seg * r_seg)))
-                if r_rms <= 1e-4:
+                if r_rms <= 1e-12:
                     continue
                 r_res = _ar_residual(r_seg, order)
                 if r_res is None:
                     continue
                 r_peak = float(np.max(np.abs(r_res)))
                 r_peak_norm = r_peak / r_rms
-                raw_onset_match = (
-                    delta == 0
-                    and r_rms > 1.5 * seg_rms
-                    and r_peak_norm >= 0.50
-                    and r_peak >= 0.5 * d_peak
-                )
-                if r_peak_norm >= 0.5 * d_peak_norm or raw_onset_match:
+                aligned_peak = abs(r_res[peak_local]) * gain if delta == 0 else 0.0
+                if r_peak_norm >= 0.5 * d_peak_norm and max(r_peak, aligned_peak) >= 0.5 * d_peak:
                     suppressed = True
                     break
             if suppressed:
@@ -383,8 +379,13 @@ def detect_clicks_lpc(
         if _in_spans(pos, exclude_spans):
             continue
         if ref is not None:
-            d2_r = np.abs(np.diff(ref[max(0, pos - ref_win) : min(n, pos + ref_win + 2)], n=2))
-            if d2_r.size > 0 and float(np.max(d2_r)) >= 0.6 * float(d2[pos - 1]):
+            window = slice(max(0, pos - ref_win), min(n, pos + ref_win + 2))
+            source = ref[window]
+            observed = x[window]
+            gain = float(np.clip(np.dot(source, observed) / max(np.dot(source, source), 1e-12), 0.25, 4.0))
+            d2_r = np.abs(np.diff(source, n=2))
+            aligned_peak = gain * d2_r[pos - window.start - 1]
+            if max(float(np.max(d2_r)), aligned_peak) >= 0.6 * float(d2[pos - 1]):
                 continue
         d2_pos.append(pos)
 

@@ -4,7 +4,6 @@ import {
   MAX_LAYERS_PER_TRACK,
   MAX_SUBSCRIPTIONS,
   MAX_TRACKS_PER_LIST,
-  TrackType,
   WS_PATH,
   type Track,
   type TrackSubscription,
@@ -174,7 +173,7 @@ export class SubscriptionTracker {
 
   /** Resolve intents for `Attach.subscribe`, emitting `participantId: 0` when `sessionId` is present. */
   resolveForAttach(store: CallStateStore): TrackSubscription[] | undefined {
-    if (!this.hasSent && this.intents.length === 0) return undefined;
+    if (!this.isSet) return undefined;
     return this.resolveList(store).map((sub) => {
       if (sub.sessionId) {
         return { ...sub, participantId: 0 };
@@ -185,7 +184,7 @@ export class SubscriptionTracker {
 
   /** Resolve intents for mid-call `Subscribe`, stripping `sessionId`/`trackType` from resolved entries. */
   resolveForSubscribe(store: CallStateStore): TrackSubscription[] | undefined {
-    if (!this.hasSent && this.intents.length === 0) return undefined;
+    if (!this.isSet) return undefined;
     return this.resolveList(store).map((sub) => {
       if (sub.participantId) {
         const { sessionId: _sid, trackType: _tt, ...rest } = sub;
@@ -234,22 +233,17 @@ export class SubscriptionTracker {
     const out: TrackSubscription[] = [];
     for (const s of this.intents) {
       const next: TrackSubscription = { ...s };
+      const participant = s.sessionId
+        ? store.participantBySession(s.sessionId)
+        : s.participantId ? store.participantById(s.participantId) : undefined;
       if (s.sessionId) {
-        const p = store.participantBySession(s.sessionId);
-        if (p) {
-          next.participantId = p.participantId;
-          if (s.trackType && s.trackType !== TrackType.Unspecified && p.tracks) {
-            const matched = p.tracks.find((tr) => tr.trackType === s.trackType);
-            if (matched) next.trackId = matched.trackId;
-          }
-        }
-      } else if (s.participantId && s.trackType && s.trackType !== TrackType.Unspecified) {
-        const p = store.participantById(s.participantId);
-        if (p?.tracks) {
-          const exact = s.trackId ? p.tracks.find((tr) => tr.trackId === s.trackId) : undefined;
-          const matched = exact ?? p.tracks.find((tr) => tr.trackType === s.trackType);
-          if (matched) next.trackId = matched.trackId;
-        }
+        if (participant) next.participantId = participant.participantId;
+        else delete next.participantId;
+      }
+      if (s.trackType && participant?.tracks) {
+        const exact = participant.tracks.find((tr) => tr.trackId === s.trackId && tr.trackType === s.trackType);
+        const matched = exact ?? participant.tracks.find((tr) => tr.trackType === s.trackType);
+        if (matched) next.trackId = matched.trackId;
       }
       out.push(next);
     }

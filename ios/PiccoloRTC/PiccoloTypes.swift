@@ -562,6 +562,31 @@ public struct AttachedInfo: Sendable, Equatable {
     public let url: String
     public let transport: TransportKind
     public let mediaCapable: Bool
+    let hasInitialPublishGrant: Bool
+
+    init(
+        sessionID: String,
+        selfParticipantID: UInt32,
+        epoch: UInt32,
+        startedAtUnix: UInt32,
+        e2eeEnabled: Bool,
+        generation: UInt32,
+        url: String,
+        transport: TransportKind,
+        mediaCapable: Bool,
+        hasInitialPublishGrant: Bool = false
+    ) {
+        self.sessionID = sessionID
+        self.selfParticipantID = selfParticipantID
+        self.epoch = epoch
+        self.startedAtUnix = startedAtUnix
+        self.e2eeEnabled = e2eeEnabled
+        self.generation = generation
+        self.url = url
+        self.transport = transport
+        self.mediaCapable = mediaCapable
+        self.hasInitialPublishGrant = hasInitialPublishGrant
+    }
 }
 
 public struct TrackEncoding: Sendable, Equatable {
@@ -683,7 +708,7 @@ public enum CallEvent: Sendable, Equatable {
         let nameEnd = bytes.index(nameStart, offsetBy: nameLen)
         let nameBytes = bytes[nameStart..<nameEnd]
         guard !nameBytes.contains(0),
-              let name = String(data: Data(nameBytes), encoding: .utf8) else {
+              let name = String(bytes: nameBytes, encoding: .utf8) else {
             return nil
         }
         let data = nameEnd < bytes.endIndex ? Data(bytes[nameEnd...]) : Data()
@@ -713,7 +738,8 @@ public enum CallEvent: Sendable, Equatable {
                 generation: uint32(obj["generation"]),
                 url: obj["url"] as? String ?? "",
                 transport: transport,
-                mediaCapable: obj["media_capable"] as? Bool ?? transport.mediaCapable
+                mediaCapable: obj["media_capable"] as? Bool ?? transport.mediaCapable,
+                hasInitialPublishGrant: obj["can_publish_audio"] as? Bool ?? false
             ))]
         case "state_snapshot":
             return [.callState(parseCallState(obj))]
@@ -751,73 +777,81 @@ public enum CallEvent: Sendable, Equatable {
 
     private static func parseCallState(_ obj: [String: Any]) -> CallState {
         let pins = (obj["pins"] as? [NSNumber])?.map(\.uint32Value) ?? []
-        let rawParts = obj["participants"] as? [[String: Any]] ?? []
         var parts: [Participant] = []
-        parts.reserveCapacity(rawParts.count)
-        for p in rawParts {
-            let rawTracks = p["tracks"] as? [[String: Any]] ?? []
-            var tracks: [Track] = []
-            tracks.reserveCapacity(rawTracks.count)
-            for t in rawTracks {
-                let rawEncs = t["encodings"] as? [[String: Any]] ?? []
-                let encs = rawEncs.map { e in
-                    TrackEncoding(
-                        codec: CodecId(rawValue: uint32(e["codec"])) ?? .unspecified,
-                        payloadType: uint32(e["payload_type"]),
-                        rtxPayloadType: uint32(e["rtx_payload_type"]),
-                        redPayloadType: uint32(e["red_payload_type"]),
-                        clockRate: uint32(e["clock_rate"]),
-                        channels: uint32(e["channels"]),
-                        dtx: e["dtx"] as? Bool ?? false,
-                        fmtp: e["fmtp"] as? String
+        if let rawParts = obj["participants"] as? [[String: Any]] {
+            parts.reserveCapacity(rawParts.count)
+            for p in rawParts {
+                var tracks: [Track] = []
+                if let rawTracks = p["tracks"] as? [[String: Any]] {
+                    tracks.reserveCapacity(rawTracks.count)
+                    for t in rawTracks {
+                        var encs: [TrackEncoding] = []
+                        if let rawEncs = t["encodings"] as? [[String: Any]] {
+                            encs.reserveCapacity(rawEncs.count)
+                            for e in rawEncs {
+                                encs.append(TrackEncoding(
+                                    codec: CodecId(rawValue: uint32(e["codec"])) ?? .unspecified,
+                                    payloadType: uint32(e["payload_type"]),
+                                    rtxPayloadType: uint32(e["rtx_payload_type"]),
+                                    redPayloadType: uint32(e["red_payload_type"]),
+                                    clockRate: uint32(e["clock_rate"]),
+                                    channels: uint32(e["channels"]),
+                                    dtx: e["dtx"] as? Bool ?? false,
+                                    fmtp: e["fmtp"] as? String
+                                ))
+                            }
+                        }
+                        var layers: [TrackLayer] = []
+                        if let rawLayers = t["layers"] as? [[String: Any]] {
+                            layers.reserveCapacity(rawLayers.count)
+                            for l in rawLayers {
+                                layers.append(TrackLayer(
+                                    ssrc: uint32(l["ssrc"]),
+                                    rtxSSRC: uint32(l["rtx_ssrc"]),
+                                    rid: l["rid"] as? String,
+                                    width: uint32(l["width"]),
+                                    height: uint32(l["height"]),
+                                    fps: uint32(l["fps"]),
+                                    maxBitrateBps: uint32(l["max_bitrate_bps"]),
+                                    inactive: l["inactive"] as? Bool ?? false
+                                ))
+                            }
+                        }
+                        tracks.append(Track(
+                            trackID: uint32(t["track_id"]),
+                            trackType: TrackType(rawValue: uint32(t["track_type"])) ?? .unspecified,
+                            muted: t["muted"] as? Bool ?? false,
+                            paused: t["paused"] as? Bool ?? false,
+                            encodings: encs,
+                            layers: layers
+                        ))
+                    }
+                }
+                var md: ParticipantMetadata?
+                if let m = p["metadata"] as? [String: Any] {
+                    var customData: Data?
+                    if let customStr = m["custom"] as? String {
+                        customData = customStr.data(using: .utf8)
+                    } else if let b64 = m["custom_b64"] as? String {
+                        customData = Data(base64Encoded: b64)
+                    }
+                    md = ParticipantMetadata(
+                        name: m["name"] as? String ?? "",
+                        image: m["image"] as? String ?? "",
+                        roles: m["roles"] as? [String] ?? [],
+                        joinedAtOffsetSeconds: uint32(m["joined_at_offset_seconds"]),
+                        custom: customData
                     )
                 }
-                let rawLayers = t["layers"] as? [[String: Any]] ?? []
-                let layers = rawLayers.map { l in
-                    TrackLayer(
-                        ssrc: uint32(l["ssrc"]),
-                        rtxSSRC: uint32(l["rtx_ssrc"]),
-                        rid: l["rid"] as? String,
-                        width: uint32(l["width"]),
-                        height: uint32(l["height"]),
-                        fps: uint32(l["fps"]),
-                        maxBitrateBps: uint32(l["max_bitrate_bps"]),
-                        inactive: l["inactive"] as? Bool ?? false
-                    )
-                }
-                tracks.append(Track(
-                    trackID: uint32(t["track_id"]),
-                    trackType: TrackType(rawValue: uint32(t["track_type"])) ?? .unspecified,
-                    muted: t["muted"] as? Bool ?? false,
-                    paused: t["paused"] as? Bool ?? false,
-                    encodings: encs,
-                    layers: layers
+                parts.append(Participant(
+                    participantID: uint32(p["participant_id"]),
+                    backstage: p["backstage"] as? Bool ?? false,
+                    userID: p["user_id"] as? String ?? "",
+                    sessionID: p["session_id"] as? String ?? "",
+                    tracks: tracks,
+                    metadata: md
                 ))
             }
-            var md: ParticipantMetadata?
-            if let m = p["metadata"] as? [String: Any] {
-                var customData: Data?
-                if let customStr = m["custom"] as? String {
-                    customData = customStr.data(using: .utf8)
-                } else if let b64 = m["custom_b64"] as? String {
-                    customData = Data(base64Encoded: b64)
-                }
-                md = ParticipantMetadata(
-                    name: m["name"] as? String ?? "",
-                    image: m["image"] as? String ?? "",
-                    roles: m["roles"] as? [String] ?? [],
-                    joinedAtOffsetSeconds: uint32(m["joined_at_offset_seconds"]),
-                    custom: customData
-                )
-            }
-            parts.append(Participant(
-                participantID: uint32(p["participant_id"]),
-                backstage: p["backstage"] as? Bool ?? false,
-                userID: p["user_id"] as? String ?? "",
-                sessionID: p["session_id"] as? String ?? "",
-                tracks: tracks,
-                metadata: md
-            ))
         }
         return CallState(
             epoch: uint32(obj["epoch"]),

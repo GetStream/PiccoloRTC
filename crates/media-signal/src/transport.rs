@@ -50,8 +50,8 @@ const MAX_WS_CONTROL_PER_WINDOW: usize = 16;
 const WS_CONTROL_WINDOW: Duration = Duration::from_secs(1);
 const RX_CHUNK_SIZE: usize = 8192;
 const MAX_RETAINED_BUF: usize = 16 * 1024;
-const STATS_BUCKET_CAP: u32 = 4;
-const STATS_REFILL_INTERVAL: Duration = Duration::from_millis(1000);
+const STATS_BUCKET_CAP: u64 = 4;
+const STATS_REFILL_INTERVAL: Duration = Duration::from_secs(1);
 const TUNNEL_MEDIA_QUEUE_CAP: usize = 64;
 const TUNNEL_MAX_RTP_AGE: Duration = Duration::from_millis(250);
 const TUNNEL_SIG_QUEUE_CAP: usize = 64;
@@ -69,7 +69,7 @@ fn is_valid_rtcp_header(pkt: &[u8]) -> bool {
 
 struct StatsGate {
     last_seq: Option<u64>,
-    tokens: u32,
+    tokens: u64,
     last_refill: tokio::time::Instant,
     final_seen: bool,
 }
@@ -91,10 +91,15 @@ impl StatsGate {
         if !is_final || self.final_seen {
             let now = tokio::time::Instant::now();
             let elapsed = now.saturating_duration_since(self.last_refill);
-            let add = (elapsed.as_millis() / STATS_REFILL_INTERVAL.as_millis()) as u32;
-            if add > 0 {
-                self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
-                self.last_refill = now;
+            let interval_ms = STATS_REFILL_INTERVAL.as_millis();
+            if let Some(add_u128) = elapsed.as_millis().checked_div(interval_ms) {
+                if add_u128 > 0 {
+                    let add = add_u128.min(u64::MAX as u128) as u64;
+                    self.tokens = self.tokens.saturating_add(add).min(STATS_BUCKET_CAP);
+                    let advance_ms =
+                        add_u128.saturating_mul(interval_ms).min(u64::MAX as u128) as u64;
+                    self.last_refill += Duration::from_millis(advance_ms);
+                }
             }
             if self.tokens == 0 {
                 return false;
@@ -1597,7 +1602,7 @@ impl<R: AsyncRead + Unpin + Send> ReliableReader for VarintAsyncReader<R> {
                 }
                 match self.rd.read(&mut self.scratch).await {
                     Ok(0) => return Err(SignalError::Eof),
-                    Ok(n) => self.framer.push(&self.scratch[..n]),
+                    Ok(n) => self.framer.try_push(&self.scratch[..n])?,
                     Err(e) => return Err(SignalError::Transport(e.to_string())),
                 }
             }
@@ -1804,6 +1809,18 @@ impl ReliableWriter for WsWriter {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn stats_refill_preserves_partial_intervals() {
+        let mut gate = StatsGate::new();
+        for seq in 1..=4 {
+            assert!(gate.allow(seq, false));
+        }
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        assert!(gate.allow(5, false));
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(gate.allow(6, false));
+    }
+
     #[test]
     fn interleave_addrs_alternates_and_caps() {
         let a = |s: &str| s.parse::<SocketAddr>().unwrap();
@@ -1995,7 +2012,7 @@ mod tests {
     fn stats_gate_allows_only_one_final_bypass_and_uses_1s_refill() {
         assert_eq!(STATS_REFILL_INTERVAL, Duration::from_millis(1000));
         let mut gate = StatsGate::new();
-        for seq in 1..=STATS_BUCKET_CAP as u64 {
+        for seq in 1..=STATS_BUCKET_CAP {
             assert!(gate.allow(seq, false));
         }
         assert!(!gate.allow(5, false));

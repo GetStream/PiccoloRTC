@@ -592,13 +592,12 @@ def evaluate_gates(report: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def git_manifest(speech_wav: str | Path) -> dict[str, Any]:
-    sha = "unknown"
-    dirty = None
+    git = ["git", "-C", str(Path(__file__).resolve().parents[2])]
     try:
-        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], text=True).strip())
-    except Exception:
-        pass
+        sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        dirty = bool(subprocess.check_output([*git, "status", "--porcelain"], text=True).strip())
+    except (OSError, subprocess.CalledProcessError):
+        sha, dirty = "unknown", None
     h = hashlib.sha256()
     with open(speech_wav, "rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):

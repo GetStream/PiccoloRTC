@@ -23,10 +23,10 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
         rtxPayloadType: UInt8,
         rtxSSRC: UInt32,
         isQUIC: @escaping @Sendable () -> Bool,
-        sendRTCP: @escaping @Sendable (Data) -> Void
+        sendRTCP: @escaping @Sendable (Data) -> Bool
     )
-    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws
-    func start(ssrc: UInt32, payloadType: UInt8, captureEnabled: Bool, onRTP: @escaping @Sendable (Data) -> Void) throws
+    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws
+    func start(ssrc: UInt32, payloadType: UInt8, captureEnabled: Bool, onRTP: @escaping @Sendable (Data) -> Bool) throws
     func stop()
     func enqueueInboundRTP(_ pkt: InboundRTPPacket)
     func handleInboundRTCP(_ data: Data)
@@ -52,7 +52,7 @@ public extension PiccoloAudioAdapter {
         rtxPayloadType: UInt8,
         rtxSSRC: UInt32,
         isQUIC: @escaping @Sendable () -> Bool,
-        sendRTCP: @escaping @Sendable (Data) -> Void
+        sendRTCP: @escaping @Sendable (Data) -> Bool
     ) {}
     func handleInboundRTCP(_ data: Data) {}
     func dropReceiver(sessionID: String) {}
@@ -65,7 +65,7 @@ public extension PiccoloAudioAdapter {
         ssrc: UInt32,
         payloadType: UInt8,
         captureEnabled: Bool,
-        onRTP: @escaping @Sendable (Data) -> Void
+        onRTP: @escaping @Sendable (Data) -> Bool
     ) throws {
         try start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
     }
@@ -99,7 +99,7 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
         rtxPayloadType: UInt8,
         rtxSSRC: UInt32,
         isQUIC: @escaping @Sendable () -> Bool,
-        sendRTCP: @escaping @Sendable (Data) -> Void
+        sendRTCP: @escaping @Sendable (Data) -> Bool
     ) {
         engine.configureRedundancy(
             red: red,
@@ -111,14 +111,14 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
             sendRTCP: sendRTCP
         )
     }
-    public func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
+    public func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {
         try engine.start(ssrc: ssrc, payloadType: payloadType, onRTP: onRTP)
     }
     public func start(
         ssrc: UInt32,
         payloadType: UInt8,
         captureEnabled: Bool,
-        onRTP: @escaping @Sendable (Data) -> Void
+        onRTP: @escaping @Sendable (Data) -> Bool
     ) throws {
         try engine.start(ssrc: ssrc, payloadType: payloadType, captureEnabled: captureEnabled, onRTP: onRTP)
     }
@@ -300,6 +300,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         adapter.setMuted(true)
         adapter.setOutputMuted(config.startOutputMuted)
         configureAdapterRedundancy(rtxSSRC: self._localRTXSSRC)
+        (adapter as? DefaultAudioAdapter)?.engine.mediaClient = client
         (adapter as? DefaultAudioAdapter)?.engine.onEngineFailure = { [weak self] error in
             self?.handleEngineFailure(error)
         }
@@ -314,11 +315,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
             rtxPayloadType: AudioEngine.defaultRTXPayloadType,
             rtxSSRC: rtxSSRC,
             isQUIC: { [weak cli] in cli?.cachedIsQUIC() ?? false },
-            sendRTCP: { [weak cli] data in _ = cli?.sendRTCP(data) }
+            sendRTCP: { [weak cli] data in cli?.sendRTCP(data) == .accepted }
         )
-        (adapter as? DefaultAudioAdapter)?.engine.maxDatagramSizeProvider = { [weak cli] in
-            cli?.cachedMaxMediaDatagramSize() ?? 0
-        }
     }
 
     func handleEngineFailure(_ error: Error) {
@@ -581,7 +579,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 ssrc: ssrc,
                 payloadType: config.payloadType,
                 captureEnabled: false
-            ) { _ = cli.sendRTP($0) }
+            ) { cli.sendRTP($0) == .accepted }
             adapter.setMuted(true)
             let stale = withLock { () -> Bool in
                 if _lifecycleEpoch != epoch { return true }
@@ -628,7 +626,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                     ssrc: ssrc,
                     payloadType: config.payloadType,
                     captureEnabled: true
-                ) { _ = cli.sendRTP($0) }
+                ) { cli.sendRTP($0) == .accepted }
                 let (stale, currentMuted, currentAllowed) = withLock { () -> (Bool, Bool, Bool) in
                     if _lifecycleEpoch != epoch { return (true, true, false) }
                     _isRunning = true
@@ -682,6 +680,102 @@ private final class SendableDecoder: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         return try? decoder.decode(type, from: data)
+    }
+}
+
+final class PrioritizedEventBridge: @unchecked Sendable {
+    private var lock = os_unfair_lock()
+    private var critical: [CallEvent] = []
+    private var criticalHead = 0
+    private var droppable: [CallEvent] = []
+    private var droppableHead = 0
+    private var finished = false
+    private var waiter: CheckedContinuation<CallEvent?, Never>?
+    private let maxDroppable = 256
+    private let maxCritical = 256
+
+    private static func isCritical(_ ev: CallEvent) -> Bool {
+        switch ev {
+        case .attached, .grantsChanged, .remoteMuted, .closed:
+            return true
+        case .stateChanged, .callState, .customEvent, .error:
+            return false
+        }
+    }
+
+    func yield(_ ev: CallEvent) {
+        var resume: (CheckedContinuation<CallEvent?, Never>, CallEvent)?
+        os_unfair_lock_lock(&lock)
+        if finished {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        if let w = waiter {
+            waiter = nil
+            resume = (w, ev)
+        } else if Self.isCritical(ev) {
+            if critical.count - criticalHead >= maxCritical {
+                criticalHead += 1
+            }
+            critical.append(ev)
+            if criticalHead >= maxCritical / 2 {
+                critical.removeFirst(criticalHead)
+                criticalHead = 0
+            }
+        } else {
+            if droppable.count - droppableHead >= maxDroppable {
+                droppableHead += 1
+            }
+            droppable.append(ev)
+            if droppableHead >= maxDroppable / 2 {
+                droppable.removeFirst(droppableHead)
+                droppableHead = 0
+            }
+        }
+        os_unfair_lock_unlock(&lock)
+        if let (w, e) = resume { w.resume(returning: e) }
+    }
+
+    func finish() {
+        var resume: CheckedContinuation<CallEvent?, Never>?
+        os_unfair_lock_lock(&lock)
+        finished = true
+        if let w = waiter {
+            waiter = nil
+            resume = w
+        }
+        os_unfair_lock_unlock(&lock)
+        resume?.resume(returning: nil)
+    }
+
+    func next() async -> CallEvent? {
+        await withCheckedContinuation { cont in
+            var immediate: CallEvent??
+            os_unfair_lock_lock(&lock)
+            if criticalHead < critical.count {
+                let ev = critical[criticalHead]
+                criticalHead += 1
+                if criticalHead == critical.count {
+                    critical.removeAll(keepingCapacity: true)
+                    criticalHead = 0
+                }
+                immediate = .some(ev)
+            } else if droppableHead < droppable.count {
+                let ev = droppable[droppableHead]
+                droppableHead += 1
+                if droppableHead == droppable.count {
+                    droppable.removeAll(keepingCapacity: true)
+                    droppableHead = 0
+                }
+                immediate = .some(ev)
+            } else if finished {
+                immediate = .some(nil)
+            } else {
+                waiter = cont
+            }
+            os_unfair_lock_unlock(&lock)
+            if let val = immediate { cont.resume(returning: val) }
+        }
     }
 }
 
@@ -800,6 +894,8 @@ public final class PiccoloCall: @unchecked Sendable {
     private var lock = os_unfair_lock()
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
+    private var leaveTask: Task<Void, Never>?
+    private let eventBridge = PrioritizedEventBridge()
     private var customHandlers: [String: [EventHandlerEntry]] = [:]
     private var stateHandlers: [StateHandlerEntry] = []
     private var _sessionID = ""
@@ -826,7 +922,13 @@ public final class PiccoloCall: @unchecked Sendable {
 
         let auth = config.auth
         let ref = WeakCallBox()
+        let bridge = self.eventBridge
+        // Consuming or cancelling client.events must not stop call orchestration.
         let cbs = ClientCallbacks(
+            onEvent: { event in
+                bridge.yield(event)
+                if case .closed = event { bridge.finish() }
+            },
             onInboundRTP: { [audio] pkt in
                 if let call = ref.get() {
                     call.handleInboundRTP(pkt)
@@ -849,6 +951,7 @@ public final class PiccoloCall: @unchecked Sendable {
             }
         )
         let client = try PiccoloClient(options: config.options, callbacks: cbs)
+        client.core.onTerminal = { [bridge] in bridge.finish() }
         self.client = client
         self.audio = PiccoloAudioController(
             client: client,
@@ -866,10 +969,11 @@ public final class PiccoloCall: @unchecked Sendable {
         (audio as? DefaultAudioAdapter)?.engine.onRouteChange = {
             ref.get()?.notifyStateChange()
         }
-        startEventBridge()
+        startEventBridge(bridge)
     }
 
     deinit {
+        eventBridge.finish()
         eventTask?.cancel()
         cancelStatsTask()
         audio.stopAndReset()
@@ -947,28 +1051,47 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     public func leave() async {
-        let (shouldSendFinal, taskToCancel) = withLock { () -> (Bool, Task<Void, Never>?) in
-            let t = statsTask
-            statsTask = nil
-            if _isLeaving { return (false, t) }
+        enum LeaveAction {
+            case wait(Task<Void, Never>)
+            case noop
+            case run(Task<Void, Never>)
+        }
+        let action: LeaveAction = withLock {
+            if let existing = leaveTask { return .wait(existing) }
+            if _isLeaving { return .noop }
             _isLeaving = true
-            return (true, t)
-        }
-        taskToCancel?.cancel()
-        if shouldSendFinal {
-            let seq = withLock { () -> UInt64 in
-                _qst1Seq &+= 1
-                return _qst1Seq
+            let periodic = statsTask
+            statsTask = nil
+            let task = Task { [weak self] in
+                periodic?.cancel()
+                await periodic?.value
+                guard let self else { return }
+                let seq = self.withLock { () -> UInt64 in
+                    self._qst1Seq &+= 1
+                    return self._qst1Seq
+                }
+                self.audio.adapter.flushStatsSnapshot()
+                let (tracks, health) = self.audio.adapter.qst1Snapshot()
+                let statsResult = self.client.sendStats(seq: seq, isFinal: true, tracks: tracks, health: health)
+                if case let .dropped(err) = statsResult {
+                    self.continuation.yield(.error(code: err.eventCode, message: err.eventMessage))
+                }
+                self.audio.stopAndReset()
+                self.watcher?.stop()
+                await self.client.leave()
+                self.clearSessionState()
+                self.notifyStateChange()
+                self.withLock { self.leaveTask = nil }
             }
-            audio.adapter.flushStatsSnapshot()
-            let (tracks, health) = audio.adapter.qst1Snapshot()
-            _ = client.sendStats(seq: seq, isFinal: true, tracks: tracks, health: health)
+            leaveTask = task
+            return .run(task)
         }
-        audio.stopAndReset()
-        watcher?.stop()
-        await client.leave()
-        clearSessionState()
-        notifyStateChange()
+        switch action {
+        case let .wait(t), let .run(t):
+            await t.value
+        case .noop:
+            break
+        }
     }
 
     public func networkChanged() {
@@ -1059,15 +1182,15 @@ public final class PiccoloCall: @unchecked Sendable {
         return body()
     }
 
-    private func startEventBridge() {
-        let stream = client.events
+    private func startEventBridge(_ bridge: PrioritizedEventBridge) {
         eventTask = Task { [weak self] in
-            for await ev in stream {
+            while let ev = await bridge.next() {
                 guard let self else { break }
                 await self.handle(ev)
                 self.continuation.yield(ev)
             }
             self?.continuation.finish()
+            self?.stateContinuation.finish()
         }
     }
 
@@ -1106,7 +1229,10 @@ public final class PiccoloCall: @unchecked Sendable {
                 _transport = info.transport
             }
             notifyStateChange()
-            audio.beginStartup(allowPermissionPrompt: false)
+            // Defer engine startup to the immediately following .grantsChanged when attach already grants publish.
+            if !info.hasInitialPublishGrant {
+                audio.beginStartup(allowPermissionPrompt: false)
+            }
         case let .callState(cs):
             let sessionMap = Dictionary(
                 cs.participants.compactMap { p -> (UInt32, String)? in

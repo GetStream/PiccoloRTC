@@ -92,7 +92,9 @@ docs/design/         Wire protocol spec (signal-v2.md)
 
 ## Build and test
 
-Matches all 6 jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+See the [WebRTC comparison](bench/webrtc-compare/README.md) and [audio integrity checks](bench/audio-integrity/README.md) for audio benchmarks.
+
+Local checks for the six jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
 ```sh
 ./.agents/skills/rust/scripts/verify-rust.sh fast

@@ -6725,3 +6725,58 @@ async fn migrate_policy_rejecting_active_target_refuses_fresh_jwt_on_reconnect()
     );
     client.leave(None).await.unwrap();
 }
+
+#[tokio::test]
+async fn migrate_policy_returning_false_on_same_host_refuses_fresh_jwt() {
+    let conn = Arc::new(ScriptedConnector::new());
+    let mut sfu_a = conn.push_link("sfu-a:443");
+    let mut sfu_a_retry = conn.push_link("sfu-a:443");
+    let tokens = Arc::new(FixedTokens::new("jwt"));
+    let listener = Arc::new(RecordingListener::default());
+    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-same-host-deny", conn.clone());
+    cfg.tokens = Some(tokens.clone());
+    cfg.listener = Some(listener.clone());
+    cfg.reconnect_backoff = Duration::from_millis(10);
+    // Explicit false must override same_host() fallback.
+    cfg.migrate_policy = Some(Arc::new(|_| false));
+    let client = Client::new(cfg);
+
+    let join_task = tokio::spawn({
+        let c = client.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        sfu_a.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    sfu_a.send_event(&SfuEvent::Attached(Attached {
+        session_id: "sess-a".into(),
+        resume_token: b"r-a".to_vec(),
+        self_participant_id: 1,
+        epoch: 1,
+        ..Default::default()
+    }));
+    join_task.await.unwrap().unwrap();
+    let calls_before = tokens.calls.load(Ordering::Acquire);
+
+    sfu_a.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::ResumeExpired,
+    }));
+    let req = tokio::time::timeout(Duration::from_secs(2), sfu_a_retry.req_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match req {
+        SfuRequest::Attach(att) => match att.mode {
+            Some(AttachMode::Resume(r)) => assert_eq!(r.token, b"r-a"),
+            other => panic!("expected resume attach mode, got {other:?}"),
+        },
+        other => panic!("expected resume attach, got {other:?}"),
+    }
+    assert_eq!(
+        tokens.calls.load(Ordering::Acquire),
+        calls_before,
+        "must not fetch a fresh JWT when migrate_policy explicitly returns false"
+    );
+    client.leave(None).await.unwrap();
+}

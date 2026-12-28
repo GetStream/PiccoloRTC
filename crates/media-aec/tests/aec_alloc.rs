@@ -12,6 +12,7 @@ std::thread_local! {
     static TRACK_THIS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// SAFETY: All allocation requests are forwarded unchanged to System.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACKING.load(Ordering::Relaxed)
@@ -19,10 +20,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
         {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: The caller supplies a valid allocation layout.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The caller returns a System allocation with its original layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

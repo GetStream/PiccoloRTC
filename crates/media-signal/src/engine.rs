@@ -14,8 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use media_protocol::framing::{
-    decode_stats_report, encode_stats_report, put_varint, varint_len, AudioHealthStats,
-    TrackRxStats,
+    decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
 };
 
 use crate::connectivity::{
@@ -42,7 +41,8 @@ use crate::state::{
     MAX_PENDING_CHUNKS,
 };
 use crate::wire::{
-    decode_flow, encode_flow_into, encode_uvarint, write_varint_frame_into, VarintFrameReader,
+    decode_flow, encode_flow_into, encode_uvarint, uvarint_len, write_varint_frame_into,
+    VarintFrameReader,
 };
 use crate::{
     action_for_close_code, CloseAction, SignalError, FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP,
@@ -563,9 +563,7 @@ impl SignalEngine {
     }
 
     pub fn media_capable(&self) -> bool {
-        self.primary
-            .as_ref()
-            .is_some_and(|l| l.attached && l.transport.media_capable())
+        self.active_media_link_id().is_some()
     }
 
     pub fn snapshot(&self) -> CallSnapshot {
@@ -1207,75 +1205,39 @@ impl SignalEngine {
         if self.state == ClientState::Closed || payload.is_empty() {
             return;
         }
-        if let Some(l) = self.link_mut(link_id) {
-            l.rx_since_unviable = true;
-        }
-        if payload[0] < 0x08
-            && self
-                .link_ref(link_id)
-                .is_some_and(|l| !l.transport.uses_datagrams())
-        {
-            if self
-                .primary
-                .as_ref()
-                .is_some_and(|p| p.id == link_id && p.attached)
-            {
-                push_tunneled_into(&mut self.inbound_tunneled, link_id, payload);
-            }
-            return;
-        }
-        if payload[0] == FRAME_FRAGMENT {
-            let res = {
-                let Some(link) = self.link_mut(link_id) else {
-                    return;
-                };
-                if link.transport.uses_datagrams() {
-                    Err(("event_decode_failed", "fragment frame not allowed on quic"))
-                } else {
-                    match link.frag_assembler.push(&payload[1..]) {
-                        Ok(None) => Ok(None),
-                        Ok(Some(full)) => {
-                            if full.first() != Some(&FRAME_SERVER_EVENT) {
-                                Err(("event_decode_failed", "invalid fragmented frame type"))
-                            } else {
-                                match decode_custom_event(&full[1..], true) {
-                                    Ok(ev) => Ok(Some(SfuEvent::CustomEvent(ev))),
-                                    Err(_) => Err(("event_decode_failed", "invalid custom event")),
-                                }
-                            }
-                        }
-                        Err(_) => Err(("event_decode_failed", "invalid fragment frame")),
-                    }
-                }
+        let is_attached_media = self
+            .primary
+            .as_ref()
+            .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams());
+        let step = {
+            let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
+                self.primary.as_mut()
+            } else if self.candidate.as_ref().is_some_and(|l| l.id == link_id) {
+                self.candidate.as_mut()
+            } else if self.draining.as_ref().is_some_and(|d| d.link.id == link_id) {
+                self.draining.as_mut().map(|d| &mut d.link)
+            } else {
+                None
             };
-            match res {
-                Ok(Some(ev)) => self.handle_sfu_event(link_id, ev, now_ms),
-                Ok(None) => {}
-                Err((code, msg)) => {
-                    self.push_event(EngineEvent::Error {
-                        code,
-                        message: msg.into(),
-                    });
-                    self.push_cmd(EngineCommand::CloseLink { link_id });
-                    self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
-                }
-            }
-            return;
-        }
-        match SfuEvent::decode(payload) {
-            Ok(Some(SfuEvent::CustomEvent(ev))) if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA => {
-                self.push_event(EngineEvent::Error {
-                    code: "event_decode_failed",
-                    message: "single-frame custom event exceeds 4 KiB".into(),
-                });
-                self.push_cmd(EngineCommand::CloseLink { link_id });
-                self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
-            }
+            let Some(link) = link else {
+                return;
+            };
+            link.rx_since_unviable = true;
+            decode_link_frame(
+                link.transport.uses_datagrams(),
+                is_attached_media,
+                &mut link.frag_assembler,
+                &mut self.inbound_tunneled,
+                link_id,
+                payload,
+            )
+        };
+        match step {
             Ok(Some(ev)) => self.handle_sfu_event(link_id, ev, now_ms),
             Ok(None) => {}
-            Err(e) => {
+            Err((code, e)) => {
                 self.push_event(EngineEvent::Error {
-                    code: "event_decode_failed",
+                    code,
                     message: e.to_string(),
                 });
                 self.push_cmd(EngineCommand::CloseLink { link_id });
@@ -1331,67 +1293,14 @@ impl SignalEngine {
                     return;
                 };
                 match link.reader.next_frame_into(&mut link.rx_buf) {
-                    Ok(true) => {
-                        if !link.transport.uses_datagrams()
-                            && !link.rx_buf.is_empty()
-                            && link.rx_buf[0] < 0x08
-                        {
-                            if is_attached_media {
-                                push_tunneled_into(
-                                    &mut self.inbound_tunneled,
-                                    link_id,
-                                    &link.rx_buf,
-                                );
-                            }
-                            Ok(None)
-                        } else if link.rx_buf.first() == Some(&FRAME_FRAGMENT) {
-                            if link.transport.uses_datagrams() {
-                                Err((
-                                    "event_decode_failed",
-                                    SignalError::Invalid("fragment frame not allowed on quic"),
-                                ))
-                            } else {
-                                match link.frag_assembler.push(&link.rx_buf[1..]) {
-                                    Ok(None) => Ok(None),
-                                    Ok(Some(full)) => {
-                                        if full.first() != Some(&FRAME_SERVER_EVENT) {
-                                            Err((
-                                                "event_decode_failed",
-                                                SignalError::Invalid(
-                                                    "invalid fragmented frame type",
-                                                ),
-                                            ))
-                                        } else {
-                                            match decode_custom_event(&full[1..], true) {
-                                                Ok(ev) => Ok(Some(SfuEvent::CustomEvent(ev))),
-                                                Err(e) => Err(("event_decode_failed", e)),
-                                            }
-                                        }
-                                    }
-                                    Err(_) => Err((
-                                        "event_decode_failed",
-                                        SignalError::Invalid("invalid fragment frame"),
-                                    )),
-                                }
-                            }
-                        } else {
-                            match SfuEvent::decode(&link.rx_buf) {
-                                Ok(Some(SfuEvent::CustomEvent(ev)))
-                                    if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA =>
-                                {
-                                    Err((
-                                        "event_decode_failed",
-                                        SignalError::Invalid(
-                                            "single-frame custom event exceeds 4 KiB",
-                                        ),
-                                    ))
-                                }
-                                Ok(Some(ev)) => Ok(Some(ev)),
-                                Ok(None) => Ok(None),
-                                Err(e) => Err(("event_decode_failed", SignalError::Proto(e))),
-                            }
-                        }
-                    }
+                    Ok(true) => decode_link_frame(
+                        link.transport.uses_datagrams(),
+                        is_attached_media,
+                        &mut link.frag_assembler,
+                        &mut self.inbound_tunneled,
+                        link_id,
+                        &link.rx_buf,
+                    ),
                     Ok(false) => break,
                     Err(e) => Err(("stream_decode_failed", e)),
                 }
@@ -2587,16 +2496,7 @@ impl SignalEngine {
                 link_id,
                 bytes: raw,
             }),
-            TransportKind::Tcp => {
-                let mut bytes = Vec::with_capacity(raw.len() + 10);
-                if write_varint_frame_into(&raw, &mut bytes).is_ok() {
-                    self.push_cmd(EngineCommand::SendStream {
-                        link_id,
-                        transport,
-                        bytes,
-                    });
-                }
-            }
+            TransportKind::Tcp => self.send_payload_on(link_id, transport, &raw),
             TransportKind::Ws => self.push_cmd(EngineCommand::SendStream {
                 link_id,
                 transport,
@@ -2616,7 +2516,7 @@ impl SignalEngine {
         flow: u64,
         payload: &[u8],
     ) -> bool {
-        if !transport.media_capable() || payload.is_empty() {
+        if payload.is_empty() || flow > FLOW_EPHEMERAL {
             return false;
         }
         if !transport.uses_datagrams()
@@ -2625,16 +2525,14 @@ impl SignalEngine {
         {
             return false;
         }
-        let inner_len = varint_len(flow) + payload.len();
+        let inner_len = 1 + payload.len();
         if transport == TransportKind::Tcp {
             if inner_len > MAX_MESSAGE_BYTES {
                 return false;
             }
-            let mut bytes = Vec::with_capacity(leb128_len(inner_len as u64) + inner_len);
+            let mut bytes = Vec::with_capacity(uvarint_len(inner_len as u64) + inner_len);
             encode_uvarint(inner_len as u64, &mut bytes);
-            if put_varint(flow, &mut bytes).is_err() {
-                return false;
-            }
+            bytes.push(flow as u8);
             bytes.extend_from_slice(payload);
             self.push_cmd(EngineCommand::SendStream {
                 link_id,
@@ -2758,13 +2656,65 @@ impl SignalEngine {
     }
 }
 
-fn leb128_len(mut v: u64) -> usize {
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
+fn decode_link_frame(
+    uses_datagrams: bool,
+    is_attached_media: bool,
+    frag_assembler: &mut WireFragmentAssembler,
+    inbound_tunneled: &mut VecDeque<(u32, Vec<u8>)>,
+    link_id: u32,
+    frame: &[u8],
+) -> Result<Option<SfuEvent>, (&'static str, SignalError)> {
+    if !uses_datagrams && !frame.is_empty() && frame[0] < 0x08 {
+        if frame[0] > FLOW_EPHEMERAL as u8 {
+            return Err((
+                "event_decode_failed",
+                SignalError::Invalid("unknown tunneled flow"),
+            ));
+        }
+        if is_attached_media {
+            push_tunneled_into(inbound_tunneled, link_id, frame);
+        }
+        return Ok(None);
     }
-    n
+    if frame.first() == Some(&FRAME_FRAGMENT) {
+        if uses_datagrams {
+            return Err((
+                "event_decode_failed",
+                SignalError::Invalid("fragment frame not allowed on quic"),
+            ));
+        }
+        return match frag_assembler.push(&frame[1..]) {
+            Ok(None) => Ok(None),
+            Ok(Some(full)) => {
+                if full.first() != Some(&FRAME_SERVER_EVENT) {
+                    Err((
+                        "event_decode_failed",
+                        SignalError::Invalid("invalid fragmented frame type"),
+                    ))
+                } else {
+                    match decode_custom_event(&full[1..], true) {
+                        Ok(ev) => Ok(Some(SfuEvent::CustomEvent(ev))),
+                        Err(e) => Err(("event_decode_failed", e)),
+                    }
+                }
+            }
+            Err(_) => Err((
+                "event_decode_failed",
+                SignalError::Invalid("invalid fragment frame"),
+            )),
+        };
+    }
+    match SfuEvent::decode(frame) {
+        Ok(Some(SfuEvent::CustomEvent(ev))) if ev.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA => {
+            Err((
+                "event_decode_failed",
+                SignalError::Invalid("single-frame custom event exceeds 4 KiB"),
+            ))
+        }
+        Ok(Some(ev)) => Ok(Some(ev)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(("event_decode_failed", SignalError::Proto(e))),
+    }
 }
 
 fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame: &[u8]) {
@@ -3775,7 +3725,8 @@ mod tests {
             }
         }
 
-        // Inbound TCP stream: RTP, RTCP, QST1, reserved 0x03..=0x07, oversize RTP, CustomEvent.
+        // Inbound TCP stream: RTP, RTCP, QST1, oversize RTP, CustomEvent.
+        // Unknown flow bytes 0x04..=0x07 are rejected explicitly (see dedicated test).
         let mut stream = Vec::new();
         let mut raw = Vec::new();
         let mut framed = Vec::new();
@@ -3794,9 +3745,6 @@ mod tests {
         raw.push(FLOW_STATS as u8);
         encode_stats_report(7, true, &[], AudioHealthStats::default(), &mut raw).unwrap();
         push_frame(&raw);
-        for rsv in 0x04u8..=0x07 {
-            push_frame(&[rsv, 0xaa, 0xbb]);
-        }
         raw.clear();
         raw.push(FLOW_RTP as u8);
         raw.extend(core::iter::repeat_n(0x80u8, MAX_TUNNEL_MEDIA_FRAME + 1));
@@ -3900,10 +3848,8 @@ mod tests {
             other => panic!("expected raw WS SendStream, got {other:?}"),
         }
 
-        // Inbound WS message-framed: reserved ignored, RTP queued, CustomEvent decoded.
-        for rsv in 0x04u8..=0x07 {
-            ws.on_link_message(w_id, &[rsv, 1, 2], 25);
-        }
+        // Inbound WS message-framed: RTP queued, CustomEvent decoded.
+        // Unknown flow bytes 0x04..=0x07 are rejected explicitly (see dedicated test).
         let mut ws_rtp = vec![FLOW_RTP as u8];
         ws_rtp.extend_from_slice(&rtp_pkt);
         ws.on_link_message(w_id, &ws_rtp, 26);
@@ -4096,10 +4042,6 @@ mod tests {
                 }
                 TransportKind::Tcp => {
                     let mut framed = Vec::new();
-                    for rsv in 0x04u8..=0x07 {
-                        write_varint_frame_into(&[rsv, 1, 2], &mut framed).unwrap();
-                        eng.on_link_stream_bytes(link_id, &framed, 4);
-                    }
                     write_varint_frame_into(&eph_frame, &mut framed).unwrap();
                     eng.on_link_stream_bytes(link_id, &framed, 4);
                     let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
@@ -4110,9 +4052,6 @@ mod tests {
                     assert!(eng.pop_tunneled_datagram().is_none());
                 }
                 TransportKind::Ws => {
-                    for rsv in 0x04u8..=0x07 {
-                        eng.on_link_message(link_id, &[rsv, 1, 2], 4);
-                    }
                     eng.on_link_message(link_id, &eph_frame, 4);
                     let (id0, f0) = eng.pop_tunneled_datagram().unwrap();
                     assert!(matches!(
@@ -4781,5 +4720,78 @@ mod tests {
             delays.len() > 1,
             "distinct seeds must spread reconnect delays"
         );
+    }
+
+    #[test]
+    fn unknown_tunneled_flow_bytes_are_rejected_on_message_and_stream() {
+        for flow in 0x04u8..=0x07 {
+            // Message transport (WebSocket).
+            let mut ws_cfg = test_cfg();
+            ws_cfg.transport_mode = TransportMode::Ws;
+            let mut eng = SignalEngine::new(ws_cfg).unwrap();
+            eng.join(Some(b"tok".to_vec()), 0).unwrap();
+            let link_id = eng
+                .drain_commands()
+                .into_iter()
+                .find_map(|c| match c {
+                    EngineCommand::Dial { link_id, .. } => Some(link_id),
+                    _ => None,
+                })
+                .unwrap();
+            eng.on_link_connected(link_id, 1);
+            let _ = eng.drain_commands();
+            eng.on_link_message(link_id, &[flow, 1, 2, 3], 2);
+            assert!(
+                eng.drain_commands().iter().any(
+                    |c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)
+                ),
+                "flow 0x{flow:02x} must close link on on_link_message"
+            );
+            assert!(
+                eng.drain_events().iter().any(|ev| matches!(
+                    ev,
+                    EngineEvent::Error {
+                        code: "event_decode_failed",
+                        ..
+                    }
+                )),
+                "flow 0x{flow:02x} must emit error on on_link_message"
+            );
+
+            // Stream transport (TCP).
+            let mut tcp_cfg = test_cfg();
+            tcp_cfg.transport_mode = TransportMode::Tcp;
+            let mut eng = SignalEngine::new(tcp_cfg).unwrap();
+            eng.join(Some(b"tok".to_vec()), 0).unwrap();
+            let link_id = eng
+                .drain_commands()
+                .into_iter()
+                .find_map(|c| match c {
+                    EngineCommand::Dial { link_id, .. } => Some(link_id),
+                    _ => None,
+                })
+                .unwrap();
+            eng.on_link_connected(link_id, 1);
+            let _ = eng.drain_commands();
+            let mut framed = Vec::new();
+            write_varint_frame_into(&[flow, 1, 2, 3], &mut framed).unwrap();
+            eng.on_link_stream_bytes(link_id, &framed, 2);
+            assert!(
+                eng.drain_commands().iter().any(
+                    |c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)
+                ),
+                "flow 0x{flow:02x} must close link on on_link_stream_bytes"
+            );
+            assert!(
+                eng.drain_events().iter().any(|ev| matches!(
+                    ev,
+                    EngineEvent::Error {
+                        code: "event_decode_failed",
+                        ..
+                    }
+                )),
+                "flow 0x{flow:02x} must emit error on on_link_stream_bytes"
+            );
+        }
     }
 }

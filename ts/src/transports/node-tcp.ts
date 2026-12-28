@@ -17,6 +17,8 @@ import { encodeVarintFrame, VarintFrameReader } from "../wire.ts";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PING_PONG_PER_SEC = 16;
+const MAX_WS_UPGRADE_HEADER_BYTES = 16 * 1024;
+const MAX_WS_CONTINUATION_FRAMES = 64;
 
 export interface NodeConnectorOptions {
   /** `"auto"` tries TLS/TCP (`ALPN: stream-sfu-v2`) then pinned-CA binary WSS (`/signal/v2`). */
@@ -165,6 +167,7 @@ class WsFrameDecoder {
     }
     const fin = (b0 & 0x80) !== 0;
     const opcode = b0 & 0x0f;
+    if (opcode >= 8 && !fin) throw new PiccoloError("protocol", "fragmented ws control frame");
     const masked = (b1 & 0x80) !== 0;
     if (masked) {
       throw new PiccoloError("protocol", "server ws frame must not be masked");
@@ -330,7 +333,7 @@ export class NodeConnector implements Connector {
       `Sec-WebSocket-Version: 13\r\n\r\n`;
 
     const leftover = await new Promise<Buffer>((resolve, reject) => {
-      let headerBuf = Buffer.alloc(0);
+      let headerBuf: Buffer = Buffer.alloc(0);
       let settled = false;
       const fail = (err: Error): void => {
         if (settled) return;
@@ -340,14 +343,26 @@ export class NodeConnector implements Connector {
         reject(err);
       };
       const onData = (chunk: Buffer): void => {
-        headerBuf = Buffer.concat([headerBuf, chunk]);
-        const idx = headerBuf.indexOf("\r\n\r\n");
-        if (idx < 0) {
-          if (headerBuf.length > 16 * 1024) {
+        if (headerBuf.length + chunk.length > MAX_WS_UPGRADE_HEADER_BYTES) {
+          const tailStart = Math.max(0, headerBuf.length - 3);
+          const scanChunk = Math.max(0, MAX_WS_UPGRADE_HEADER_BYTES - headerBuf.length);
+          const probe = Buffer.concat([
+            headerBuf.subarray(tailStart),
+            chunk.subarray(0, scanChunk),
+          ]);
+          const relIdx = probe.indexOf("\r\n\r\n");
+          if (relIdx < 0 || tailStart + relIdx + 4 > MAX_WS_UPGRADE_HEADER_BYTES) {
             fail(new PiccoloError("protocol", "websocket upgrade header too large"));
+            return;
           }
+        }
+        headerBuf = headerBuf.length === 0 ? chunk : Buffer.concat([headerBuf, chunk]);
+        const idx = headerBuf.indexOf("\r\n\r\n");
+        if ((idx < 0 ? headerBuf.length : idx + 4) > MAX_WS_UPGRADE_HEADER_BYTES) {
+          fail(new PiccoloError("protocol", "websocket upgrade header too large"));
           return;
         }
+        if (idx < 0) return;
         const rawHdr = headerBuf.subarray(0, idx).toString("latin1");
         const rest = headerBuf.subarray(idx + 4);
         const lines = rawHdr.split("\r\n");
@@ -397,6 +412,9 @@ export class NodeConnector implements Connector {
     });
 
     const decoder = new WsFrameDecoder();
+    let partial: Uint8Array | undefined;
+    let used = 0;
+    let fragCount = 0;
     let closed = false;
     let ctrlWindowStart = Date.now();
     let ctrlWindowCount = 0;
@@ -429,9 +447,34 @@ export class NodeConnector implements Connector {
         while (!closed) {
           const f = decoder.next();
           if (!f) break;
-          if (f.opcode === 0x2) {
-            if (!f.fin) throw new PiccoloError("protocol", "fragmented ws frames unsupported");
-            channel.onMessage?.(f.payload);
+          if (f.opcode === 2 || f.opcode === 0) {
+            if ((f.opcode === 0) !== !!partial) {
+              throw new PiccoloError("protocol", "invalid ws continuation sequence");
+            }
+            if (!partial && f.fin) {
+              channel.onMessage?.(f.payload);
+              continue;
+            }
+            if (f.opcode === 0) {
+              fragCount++;
+              if (fragCount > MAX_WS_CONTINUATION_FRAMES) {
+                throw new PiccoloError("protocol", "ws continuation fragment limit exceeded");
+              }
+            } else {
+              fragCount = 0;
+            }
+            partial ??= new Uint8Array(MAX_MESSAGE_BYTES);
+            if (used + f.payload.length > partial.length) {
+              throw new PiccoloError("protocol", "ws message exceeds limit");
+            }
+            partial.set(f.payload, used);
+            used += f.payload.length;
+            if (f.fin) {
+              channel.onMessage?.(partial.slice(0, used));
+              partial = undefined;
+              used = 0;
+              fragCount = 0;
+            }
           } else if (f.opcode === 0x9 || f.opcode === 0xa) {
             const now = Date.now();
             if (now < ctrlWindowStart || now - ctrlWindowStart >= 1_000) {
@@ -448,6 +491,8 @@ export class NodeConnector implements Connector {
             socket.end();
             emitClose();
             return;
+          } else {
+            throw new PiccoloError("protocol", "unsupported ws opcode");
           }
         }
       } catch (err) {

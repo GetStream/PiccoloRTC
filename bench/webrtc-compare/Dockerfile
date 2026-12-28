@@ -1,4 +1,4 @@
-FROM rust:1.92-bookworm AS rust-builder
+FROM rust:1.92.0-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -6,7 +6,7 @@ COPY third_party ./third_party
 COPY bench/webrtc-compare/piccolo-peer ./bench/webrtc-compare/piccolo-peer
 RUN cargo build --release --manifest-path bench/webrtc-compare/piccolo-peer/Cargo.toml
 
-FROM golang:1.27-bookworm AS go-builder
+FROM golang:1.27.4-bookworm AS go-builder
 WORKDIR /src
 COPY go/go.mod go/go.sum ./go/
 COPY examples/showcase/sfu/go.mod examples/showcase/sfu/go.sum ./examples/showcase/sfu/
@@ -17,7 +17,7 @@ COPY go ./go
 COPY examples/showcase/sfu ./examples/showcase/sfu
 RUN cd examples/showcase/sfu && go build -o /out/showcase-sfu .
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:22.24.0-bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     coturn \
@@ -33,7 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir numpy scipy pesq pystoi
+    && /opt/venv/bin/pip install --no-cache-dir numpy==2.4.6 scipy==1.17.1 pesq==0.0.4 pystoi==0.4.1
 ENV PATH="/opt/venv/bin:${PATH}"
 
 WORKDIR /opt/bench

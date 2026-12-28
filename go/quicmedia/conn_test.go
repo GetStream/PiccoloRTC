@@ -635,3 +635,12 @@ func TestNackTrackerTracksFull64SlotWindow(t *testing.T) {
 	require.NotEmpty(t, got)
 	require.Equal(t, uint16(2), got[0], "oldest missing seq at full 64-slot distance must remain tracked")
 }
+
+func TestSendStatsNilQUICReturnsCanceledBeforeQueueError(t *testing.T) {
+	cc := &Conn{
+		ctx:    context.Background(),
+		doneCh: make(chan struct{}),
+	}
+	err := cc.SendStats(StatsReport{Seq: 1, Final: false})
+	require.ErrorIs(t, err, context.Canceled)
+}

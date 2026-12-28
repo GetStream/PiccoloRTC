@@ -1,19 +1,21 @@
+import { parseRtcpCompound, reportRtt } from "./rtcp.ts";
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
 import { newSeqWindow, recordSeq, type SeqWindow } from "./seq-window.ts";
 import { encodeStatsReport } from "./qst1.ts";
 import {
   AdaptiveRed,
   BitrateController,
+  MIN_RTP_HEADER,
   packRedMultiPacket,
   packRtxPacket,
-  parseNacks,
-  parseReceiverReportLoss,
   parseRtpPacket,
   RED_PAYLOAD_TYPE,
   RTX_PAYLOAD_TYPE,
   RtpAudioPacketizer,
   RtxHistory,
 } from "./rtp.ts";
+
+const RTX_COOLDOWN_MS = 40;
 import {
   ClientState,
   CodecId,
@@ -122,6 +124,7 @@ export class PiccoloPeer {
   private _grants: CallGrants | undefined;
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   private statsSeq = 0;
+  private statsTrackCursor = 0;
   private readonly rxStats = new Map<number, TrackRxStats>();
   private health: AudioHealthStats = { maxGlitchMs: 0, uplinkDrops: 0 };
   private readonly seqDedup = new Map<string, SeqWindow>();
@@ -130,6 +133,12 @@ export class PiccoloPeer {
   private _sequenceGaps = 0;
   private _rxPackets = 0;
   private _rxBytes = 0;
+  private lastReportMs = -Infinity;
+  private lastCumulativeLost: number | undefined;
+  private lastSentDtx = false;
+  private dtxSkipped = false;
+  private primaryPackets = 0;
+  private srOctets = 0;
   private _txPackets = 0;
   private _txBytes = 0;
   private lastAttachedSessionId = "";
@@ -279,14 +288,7 @@ export class PiccoloPeer {
   }
 
   async join(): Promise<AttachedInfo> {
-    this.rxStats.clear();
-    this._rxPackets = 0;
-    this._rxBytes = 0;
-    this._txPackets = 0;
-    this._txBytes = 0;
-    this.lastAttachedSessionId = "";
-    this.serverPaused = false;
-    this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
+    this.resetMediaState();
     const info = await this.client.join();
     this.startStatsLoop();
     return info;
@@ -297,10 +299,7 @@ export class PiccoloPeer {
     const pt = options?.payloadType ?? this.defaultPayloadType;
     if (ssrc !== this.packetizer.ssrc || pt !== this.packetizer.payloadType) {
       this.packetizer = new RtpAudioPacketizer({ ssrc, payloadType: pt });
-      this.adaptiveRed.reset();
-      this.bitrateController.reset();
-      this.rtxHistory.clear();
-      this.prevOpus.length = 0;
+      this.resetSender();
     }
     const red = options?.red ?? true;
     const rtx = options?.rtx ?? true;
@@ -355,15 +354,14 @@ export class PiccoloPeer {
   pauseAudioClock(): void {
     this.audioPausedAt ??= performance.now();
     this.prevOpus.length = 0;
+    this.lastSentDtx = false;
+    this.dtxSkipped = false;
   }
 
   async unpublishAudio(): Promise<void> {
     this.pauseAudioClock();
     this.publishedTrack = undefined;
-    this.rtxHistory.clear();
-    this.adaptiveRed.reset();
-    this.bitrateController.reset();
-    this.prevOpus.length = 0;
+    this.resetSender();
     await this.client.publish([]);
   }
 
@@ -383,6 +381,18 @@ export class PiccoloPeer {
   /** Packetize and transmit one encoded Opus frame. Returns `false` when muted or not published. */
   sendAudioFrame(opusPayload: Uint8Array, durationSamples = 960, marker = false): boolean {
     if (this.muted || this.serverPaused || !this.publishedTrack) return false;
+    const isDtx = opusPayload.length === 1;
+    if (isDtx) {
+      this.prevOpus.length = 0;
+      if (this.lastSentDtx) {
+        this.packetizer.skip(durationSamples);
+        this.dtxSkipped = true;
+        return false;
+      }
+      this.lastSentDtx = true;
+    } else {
+      this.lastSentDtx = false;
+    }
     let skipped = false;
     if (this.audioPausedAt !== undefined) {
       const frameMs = (durationSamples * 1000) / this.clockRate;
@@ -395,11 +405,12 @@ export class PiccoloPeer {
     }
     const seq = this.packetizer.nextSequence;
     const ts = this.packetizer.nextTimestamp;
-    const pktMarker = marker || skipped;
+    const pktMarker = marker || skipped || this.dtxSkipped;
+    this.dtxSkipped = false;
     const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, pktMarker);
     this.rtxHistory.store(seq, ts, pktMarker, opusPayload);
 
-    const nowMs = Date.now();
+    const nowMs = Math.floor(performance.now());
     const redEnabledQuic = this.redEnabled && this.client.usesDatagrams;
     const requestedDepth = redEnabledQuic ? this.adaptiveRed.depth(nowMs) : 0;
     const decision = this.bitrateController.evaluate(requestedDepth, nowMs);
@@ -444,7 +455,7 @@ export class PiccoloPeer {
         }
       }
     }
-    if (opusPayload.length > 0) {
+    if (opusPayload.length > 1) {
       const last = this.prevOpus[this.prevOpus.length - 1];
       if (!last || last.seq !== ((seq - 1) & 0xffff)) {
         this.prevOpus.length = 0;
@@ -465,6 +476,20 @@ export class PiccoloPeer {
     if (ok) {
       this._txPackets++;
       this._txBytes += outPkt.byteLength;
+      this.primaryPackets++;
+      this.srOctets += outPkt.byteLength - MIN_RTP_HEADER;
+      if (nowMs - this.lastReportMs >= 500) {
+        this.lastReportMs = nowMs;
+        const sr = new DataView(new ArrayBuffer(28));
+        sr.setUint32(0, 0x80c80006); // RFC 3550 SR, no report blocks.
+        sr.setUint32(4, this.packetizer.ssrc);
+        sr.setUint32(8, Math.floor(nowMs / 1000));
+        sr.setUint32(12, (nowMs % 1000) * 2 ** 32 / 1000);
+        sr.setUint32(16, ts);
+        sr.setUint32(20, this.primaryPackets);
+        sr.setUint32(24, this.srOctets);
+        this.client.sendRTCP(new Uint8Array(sr.buffer));
+      }
     } else {
       // Local send refusal is not evidence of network loss: count drop without escalating RED.
       this.health.uplinkDrops++;
@@ -520,7 +545,18 @@ export class PiccoloPeer {
 
   private buildStatsReport(isFinal: boolean): StatsReport {
     this.statsSeq++;
-    const tracks = [...this.rxStats.values()].slice(0, MAX_STATS_TRACKS);
+    const allTracks = [...this.rxStats.values()];
+    let tracks: TrackRxStats[];
+    if (allTracks.length <= MAX_STATS_TRACKS) {
+      tracks = allTracks;
+    } else {
+      const start = this.statsTrackCursor % allTracks.length;
+      this.statsTrackCursor = (start + MAX_STATS_TRACKS) % allTracks.length;
+      tracks = [];
+      for (let i = 0; i < MAX_STATS_TRACKS; i++) {
+        tracks.push(allTracks[(start + i) % allTracks.length]!);
+      }
+    }
     const health = { ...this.health };
     while (tracks.length > 0) {
       const candidate: StatsReport = {
@@ -566,9 +602,10 @@ export class PiccoloPeer {
 
   /** Recommended Opus encoder bitrate (bps) after RED coupling and congestion control. */
   get recommendedBitrateBps(): number {
+    const nowMs = Math.floor(performance.now());
     return this.bitrateController.evaluate(
-      this.redEnabled && this.client.usesDatagrams ? this.adaptiveRed.depth(Date.now()) : 0,
-      Date.now(),
+      this.redEnabled && this.client.usesDatagrams ? this.adaptiveRed.depth(nowMs) : 0,
+      nowMs,
     ).opusBitrateBps;
   }
 
@@ -605,13 +642,25 @@ export class PiccoloPeer {
     this.client.close();
   }
 
-  private resetMediaState(): void {
-    this.seqDedup.clear();
+  private resetSender(): void {
+    this.lastReportMs = -Infinity;
+    this.lastCumulativeLost = undefined;
+    this.lastSentDtx = false;
+    this.dtxSkipped = false;
+    this.primaryPackets = this.srOctets = 0;
     this.rtxHistory.clear();
     this.adaptiveRed.reset();
     this.bitrateController.reset();
     this.prevOpus.length = 0;
+  }
+
+  private resetMediaState(): void {
+    this.seqDedup.clear();
+    this.resetSender();
     this.rxStats.clear();
+    this.statsTrackCursor = 0;
+    this._duplicatesDropped = 0;
+    this._sequenceGaps = 0;
     this._rxPackets = 0;
     this._rxBytes = 0;
     this._txPackets = 0;
@@ -651,13 +700,30 @@ export class PiccoloPeer {
 
   private handleInboundRtcp(raw: Uint8Array): void {
     if (!this.publishedTrack) return;
-    const nowMs = Date.now();
     const primarySsrc = this.packetizer.ssrc >>> 0;
-    for (const frac of parseReceiverReportLoss(raw, primarySsrc)) {
+    const parsed = parseRtcpCompound(raw, primarySsrc);
+    if (!parsed) return;
+    const nowMs = Math.floor(performance.now());
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    for (const rb of parsed.reports) {
+      const frac = raw[rb + 4]!;
+      const rawLost = (raw[rb + 5]! << 16) | (raw[rb + 6]! << 8) | raw[rb + 7]!;
+      const cumLost = (rawLost & 0x80_0000) !== 0 ? rawLost - 0x100_0000 : rawLost;
+      const outageGap =
+        this.lastCumulativeLost !== undefined &&
+        cumLost - this.lastCumulativeLost >= RtxHistory.SIZE;
+      this.lastCumulativeLost = cumLost;
+      const rttMs = reportRtt(view, rb, nowMs);
+      if (outageGap) {
+        if (rttMs !== undefined && rttMs > 0) {
+          this.bitrateController.onRtt(rttMs, nowMs);
+        }
+        continue;
+      }
       this.adaptiveRed.onReceiverReport(frac, nowMs);
-      this.bitrateController.onFeedback(frac, undefined, nowMs);
+      this.bitrateController.onFeedback(frac, rttMs, nowMs);
     }
-    const nacks = parseNacks(raw);
+    const nacks = parsed.nacks;
     let lostForSelf = 0;
     let uniqueLost = 0;
     for (const n of nacks) {
@@ -671,12 +737,23 @@ export class PiccoloPeer {
     }
     if (!this.rtxEnabled || this.rtxSsrc === 0 || lostForSelf === 0) return;
     const rtxPt = this.rtxPayloadType || RTX_PAYLOAD_TYPE;
+    const seenRtx = new Set<number>();
     let rtxSent = 0;
     for (const n of nacks) {
       if (rtxSent >= 16) break;
       if ((n.mediaSsrc >>> 0) !== primarySsrc) continue;
-      const entry = this.rtxHistory.lookup(n.seq);
+      const seq = n.seq & 0xffff;
+      if (seenRtx.has(seq)) continue;
+      seenRtx.add(seq);
+      const entry = this.rtxHistory.lookup(seq);
       if (!entry) continue;
+      if (
+        entry.lastRtxSentMs !== undefined &&
+        nowMs >= entry.lastRtxSentMs &&
+        nowMs - entry.lastRtxSentMs < RTX_COOLDOWN_MS
+      ) {
+        continue;
+      }
       const rtxPkt = packRtxPacket({
         rtxPt,
         marker: entry.marker,
@@ -689,6 +766,7 @@ export class PiccoloPeer {
       if (!rtxPkt) continue;
       this.rtxSeq = (this.rtxSeq + 1) & 0xffff;
       if (this.client.sendRTP(rtxPkt)) {
+        entry.lastRtxSentMs = nowMs;
         this._txPackets++;
         this._txBytes += rtxPkt.byteLength;
         rtxSent++;

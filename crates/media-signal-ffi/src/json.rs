@@ -66,7 +66,6 @@ impl JsonWriter {
     pub fn str_val(&mut self, v: &str) {
         self.comma();
         self.write_str_raw(v);
-        self.need_comma = true;
     }
 
     pub fn u32_val(&mut self, mut v: u32) {
@@ -82,15 +81,13 @@ impl JsonWriter {
             }
         }
         // SAFETY: `tmp[i..]` contains only ASCII digits `b'0'..=b'9'`.
-        self.buf
-            .push_str(unsafe { core::str::from_utf8_unchecked(&tmp[i..]) });
-        self.need_comma = true;
+        let digits = unsafe { core::str::from_utf8_unchecked(&tmp[i..]) };
+        self.buf.push_str(digits);
     }
 
     pub fn bool_val(&mut self, v: bool) {
         self.comma();
         self.buf.push_str(if v { "true" } else { "false" });
-        self.need_comma = true;
     }
 
     pub fn kv_str(&mut self, k: &str, v: &str) {
@@ -150,7 +147,6 @@ impl JsonWriter {
             }
         }
         self.buf.push('"');
-        self.need_comma = true;
     }
 
     fn write_str_raw(&mut self, s: &str) {
@@ -176,8 +172,8 @@ impl JsonWriter {
                         HEX[(v & 0xf) as usize],
                     ];
                     // SAFETY: `esc` contains only ASCII bytes.
-                    self.buf
-                        .push_str(unsafe { core::str::from_utf8_unchecked(&esc) });
+                    let escape = unsafe { core::str::from_utf8_unchecked(&esc) };
+                    self.buf.push_str(escape);
                 }
                 c => self.buf.push(c),
             }
@@ -210,6 +206,9 @@ pub fn format_attached(att: &AttachedInfo) -> String {
     w.kv_str("transport", att.transport);
     w.kv_bool("media_capable", att.media_capable);
     w.kv_bool("has_session_update", att.session_update.is_some());
+    if let Some(grants) = att.session_update.as_ref().and_then(|u| u.grants.as_ref()) {
+        w.kv_bool("can_publish_audio", grants.can_publish_audio);
+    }
     w.end_obj();
     w.finish()
 }

@@ -55,8 +55,6 @@ pub const fn red_coupled_bitrate_bps(base_bps: u32, red_depth: u8) -> u32 {
     };
     if scaled < MIN_OPUS_BPS {
         MIN_OPUS_BPS
-    } else if scaled > base {
-        base
     } else {
         scaled
     }
@@ -142,6 +140,11 @@ impl BitrateController {
         self.observe_rtt(rtt_ms, 0, now_ms);
     }
 
+    fn can_back_off(&self, now_ms: u64) -> bool {
+        self.last_backoff_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= BACKOFF_COOLDOWN_MS)
+    }
+
     fn observe_rtt(&mut self, sample_ms: u32, fraction_lost: u8, now_ms: u64) -> bool {
         if sample_ms == 0 {
             return false;
@@ -171,11 +174,7 @@ impl BitrateController {
         // A single delayed SR or RR is common on a jittery link. Require
         // sustained queuing and apply at most one cut per feedback interval.
         self.last_q_delay_ms = rtt_ms.min(sample_ms).saturating_sub(min_rtt);
-        if self.last_q_delay_ms >= QUEUE_HIGH_MS
-            && self
-                .last_backoff_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= BACKOFF_COOLDOWN_MS)
-        {
+        if self.last_q_delay_ms >= QUEUE_HIGH_MS && self.can_back_off(now_ms) {
             // A deep or persistent queue must cut the primary rate even
             // when the sender is not using its RED headroom.
             let budget =
@@ -202,15 +201,8 @@ impl BitrateController {
 
     /// Incorporate RTCP Receiver Report `fraction_lost` (0..=255) and optional RTT (ms).
     pub fn on_feedback(&mut self, fraction_lost: u8, rtt_ms: Option<u32>, now_ms: u64) {
-        let backed_off = rtt_ms
-            .filter(|&r| r > 0)
-            .is_some_and(|rtt| self.observe_rtt(rtt, fraction_lost, now_ms));
-        if !backed_off
-            && fraction_lost >= 64
-            && self
-                .last_backoff_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= BACKOFF_COOLDOWN_MS)
-        {
+        let backed_off = rtt_ms.is_some_and(|rtt| self.observe_rtt(rtt, fraction_lost, now_ms));
+        if !backed_off && fraction_lost >= 64 && self.can_back_off(now_ms) {
             self.wire_budget_bps = (self.wire_budget_bps.saturating_mul(7) / 8).max(MIN_WIRE_BPS);
             self.last_backoff_ms = Some(now_ms);
             self.congested_until_ms = self.congested_until_ms.max(now_ms.saturating_add(2_500));

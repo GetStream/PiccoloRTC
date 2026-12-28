@@ -21,6 +21,7 @@ from audio_dsp import (
     analyze_span_artifacts,
     best_ncc_lag as _best_ncc_lag,
     detect_sentence_spans,
+    frame_rms_db,
     read_wav_f64,
     slice_with_pad,
 )
@@ -128,7 +129,8 @@ def align_speech_offset(ref_seg: np.ndarray, deg_window: np.ndarray, sr: int) ->
 
 
 def compute_blackout_recovery_ms(
-    out: np.ndarray, sr: int, recv_start_unix_ms: float | None, blackout_end_unix_ms: float | None
+    out: np.ndarray, sr: int, recv_start_unix_ms: float | None, blackout_end_unix_ms: float | None,
+    ref_speech: np.ndarray, speech_offset: int = 0,
 ) -> float | None:
     if recv_start_unix_ms is None or blackout_end_unix_ms is None:
         return None
@@ -143,12 +145,39 @@ def compute_blackout_recovery_ms(
     # Require two disjoint consecutive 20 ms windows >= threshold (40 ms sustained)
     # so a single impulse can never trigger false recovery.
     limit = min(out.size - 2 * win, start_sample + int(5.0 * sr))
-    for pos in range(start_sample, max(start_sample, limit) + 1, hop):
-        rms1 = float(np.sqrt(np.mean(out[pos : pos + win] ** 2)))
-        if rms1 >= threshold:
-            rms2 = float(np.sqrt(np.mean(out[pos + win : pos + 2 * win] ** 2)))
-            if rms2 >= threshold:
-                return round((pos - start_sample) * 1000.0 / sr, 1)
+    radius = int(0.4 * sr)
+    for pos in range(start_sample, limit + 1, hop):
+        candidate = out[pos : pos + 2 * win]
+        if np.any(np.mean(candidate.reshape(2, win) ** 2, axis=1) < threshold ** 2):
+            continue
+        c64 = candidate.astype(np.float64)
+        c_energy = float(np.dot(c64, c64))
+        c_ac = c64 - float(np.mean(c64))
+        c_var = float(np.dot(c_ac, c_ac))
+        # Reject constant DC or near-flat segments.
+        if c_var <= 1e-8 or c_var < 0.05 * c_energy:
+            continue
+        # Search near the expected speech position to tolerate playout delay changes.
+        center = pos - speech_offset
+        lo = max(0, center - radius)
+        hi = min(ref_speech.size, center + radius + 2 * win)
+        if hi - lo < candidate.size:
+            continue
+        ref_win = ref_speech[lo:hi].astype(np.float64)
+        lag, ncc = _best_ncc_lag(candidate, ref_win)
+        if ncc < 0.25:
+            continue
+        matched = ref_win[lag : lag + candidate.size]
+        m_energy = float(np.dot(matched, matched))
+        if m_energy <= 1e-12 or not (0.1 <= c_energy / m_energy <= 10.0):
+            continue
+        m_ac = matched - float(np.mean(matched))
+        m_var = float(np.dot(m_ac, m_ac))
+        if m_var <= 1e-8 or m_var < 0.05 * m_energy or not (0.1 <= c_var / m_var <= 10.0):
+            continue
+        ncc_ac = float(np.dot(c_ac, m_ac)) / math.sqrt(c_var * m_var)
+        if ncc_ac >= 0.25:
+            return round((pos - start_sample) * 1000.0 / sr, 1)
     return None
 
 
@@ -162,6 +191,14 @@ def psnr_db(ref: np.ndarray, deg: np.ndarray) -> float:
     if mse <= 1e-10:
         return 99.0
     return round(min(99.0, 20.0 * math.log10(1.0 / math.sqrt(mse))), 2)
+
+
+def active_coverage_pct(ref: np.ndarray, out: np.ndarray, sr: int) -> float | None:
+    frame = max(1, int(0.01 * sr))
+    active = np.count_nonzero(frame_rms_db(ref, frame) > -45)
+    if not active or out.size < frame:
+        return None
+    return round(100.0 * np.count_nonzero(frame_rms_db(out, frame) > -45) / active, 1)
 
 
 def analyze_audio_artifacts(
@@ -179,18 +216,7 @@ def analyze_audio_artifacts(
         ref_noise=ref_speech,
         deg_noise=deg_speech,
     )
-    frame_10 = max(1, int(0.01 * sr))
-    cov_thr = 10.0 ** (-45.0 / 20.0)
-    n_r10 = ref_speech.size // frame_10
-    n_d10 = deg_speech.size // frame_10
-    if n_r10 > 0 and n_d10 > 0:
-        r10 = np.sqrt(np.mean(ref_speech[: n_r10 * frame_10].astype(np.float64).reshape(n_r10, frame_10) ** 2, axis=1))
-        d10 = np.sqrt(np.mean(deg_speech[: n_d10 * frame_10].astype(np.float64).reshape(n_d10, frame_10) ** 2, axis=1))
-        r_act = int(np.sum(r10 > cov_thr))
-        d_act = int(np.sum(d10 > cov_thr))
-        art["active_coverage_pct"] = round(100.0 * d_act / r_act, 1) if r_act > 0 else None
-    else:
-        art["active_coverage_pct"] = None
+    art["active_coverage_pct"] = active_coverage_pct(ref_speech, deg_speech, sr)
     return art
 
 
@@ -394,7 +420,7 @@ def score_capture(
         ref_speech, deg_speech_global, sr
     )
     recovery_ms = compute_blackout_recovery_ms(
-        out, sr, recv_start_unix_ms, blackout_end_unix_ms
+        out, sr, recv_start_unix_ms, blackout_end_unix_ms, ref_speech, global_deg_start
     )
     psnr = psnr_db(ref_eval, deg_eval)
     mos_emodel = emodel_mos(latency_ms, conceal_pct)
@@ -408,33 +434,15 @@ def score_capture(
     )
     # Alignment-immune active coverage over the full chirp-excluded output speech window.
     frame_10 = max(1, int(0.01 * sr))
-    cov_thr = 10.0 ** (-45.0 / 20.0)
     out_lo = max(0, speech_start + approx_offset_samples - int(0.4 * sr))
     out_hi = min(out.size, speech_end + approx_offset_samples + int(3.0 * sr))
-    # Exclude the start and end chirp regions in output coordinates when detected.
-    out_cov_mask = np.ones(max(0, out_hi - out_lo), dtype=bool)
-    if start_locked:
-        a = max(0, min(out_cov_mask.size, start_idx - out_lo - frame_10))
-        b = max(0, min(out_cov_mask.size, start_idx + chirp_len - out_lo + frame_10))
-        if b > a:
-            out_cov_mask[a:b] = False
-    if end_locked:
-        a = max(0, min(out_cov_mask.size, end_idx - out_lo - frame_10))
-        b = max(0, min(out_cov_mask.size, end_idx + chirp_len - out_lo + frame_10))
-        if b > a:
-            out_cov_mask[a:b] = False
-    n_r10 = ref_speech.size // frame_10
-    n_o10 = out_cov_mask.size // frame_10
-    if n_r10 > 0 and n_o10 > 0:
-        r10 = np.sqrt(np.mean(ref_speech[: n_r10 * frame_10].reshape(n_r10, frame_10) ** 2, axis=1))
-        o_win = out[out_lo : out_lo + n_o10 * frame_10].astype(np.float64)
-        o_win = np.where(out_cov_mask[: n_o10 * frame_10], o_win, 0.0)
-        o10 = np.sqrt(np.mean(o_win.reshape(n_o10, frame_10) ** 2, axis=1))
-        r_act = int(np.sum(r10 > cov_thr))
-        o_act = int(np.sum(o10 > cov_thr))
-        artifacts["active_coverage_pct"] = round(100.0 * o_act / r_act, 1) if r_act > 0 else None
-    else:
-        artifacts["active_coverage_pct"] = None
+    coverage = out[out_lo:max(out_lo, out_hi)].copy()
+    for locked, idx in ((start_locked, start_idx), (end_locked, end_idx)):
+        if locked:
+            a = max(0, idx - out_lo - frame_10)
+            b = max(0, idx + chirp_len - out_lo + frame_10)
+            coverage[a:b] = 0
+    artifacts["active_coverage_pct"] = active_coverage_pct(ref_speech, coverage, sr)
 
     res = {
         "wb_pesq": pesq_wb_global,

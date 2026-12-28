@@ -23,7 +23,9 @@ import {
   unwrapRtxPacket,
 } from "../src/rtp.ts";
 import { decodeStatsReport, encodeStatsReport, getQuicVarint, putQuicVarint } from "../src/qst1.ts";
+import { parseRtcpCompound, reportRtt } from "../src/rtcp.ts";
 import { MAX_STATS_FRAME, STATS_FLAG_HAS_EXT, STATS_VERSION } from "../src/types.ts";
+import { decodeUvarint, VarintFrameReader } from "../src/wire.ts";
 
 describe("RTP & QST1", () => {
   it("roundtrips RTP headers with CSRC, RFC 8285 extension, and padding", () => {
@@ -99,6 +101,7 @@ describe("RTP & QST1", () => {
       assert.deepEqual(getQuicVarint(Uint8Array.from(buf)), { value: v, consumed: buf.length });
     }
 
+    assert.throws(() => getQuicVarint(Uint8Array.of(1), -1), /truncated/);
     const report = {
       seq: 7,
       isFinal: true,
@@ -441,18 +444,21 @@ describe("RTP & QST1", () => {
     assert.ok(coupled.opusBitrateBps < 32_000 && coupled.opusBitrateBps >= BitrateController.MIN_OPUS_BPS);
     bwe.onRtt(20, 1_500);
     assert.equal(bwe.wireBudgetBps, initialBudget);
-    bwe.onFeedback(20, 80, 2_000);
+    bwe.onFeedback(20, 80, 1_600);
+    assert.equal(bwe.wireBudgetBps, initialBudget);
+    bwe.onFeedback(20, 160, 2_000);
     const firstCut = bwe.wireBudgetBps;
     assert.ok(firstCut < initialBudget);
     // Repeated feedback inside cooldown must not double-cut.
-    bwe.onFeedback(80, 80, 2_100);
+    bwe.onFeedback(80, 160, 2_100);
     assert.equal(bwe.wireBudgetBps, firstCut);
-    bwe.onFeedback(20, 80, 3_500);
+    bwe.onFeedback(20, 160, 3_500);
     assert.ok(bwe.evaluate(3, 3_500).redDepth <= 1);
     const backedOffBudget = bwe.wireBudgetBps;
     bwe.onPathChanged();
     assert.equal(bwe.wireBudgetBps, backedOffBudget);
-    assert.equal(bwe.evaluate(3, 3_500).redDepth, 2);
+    assert.equal(backedOffBudget, 32_000);
+    assert.equal(bwe.evaluate(3, 3_500).redDepth, 0);
     bwe.reset();
     assert.equal(bwe.wireBudgetBps, initialBudget);
     assert.equal(bwe.evaluate(3, 3_500).redDepth, 3);
@@ -470,5 +476,105 @@ describe("RTP & QST1", () => {
     assert.deepEqual(parseReceiverReportLoss(rr, 0xdeadbeef), []);
     rr[0] = 0x82;
     assert.deepEqual(parseReceiverReportLoss(rr, 0x12345678), []);
+  });
+
+  it("handles NTP middle-32 wraparound and rejects malformed RTCP compounds", () => {
+    // 65_536_000 ms wraps compact NTP (2^32 ticks * 1000 / 65536 = 65_536_000 ms).
+    const wrapBase = 65_536_000;
+    const lastSr = Math.floor((wrapBase - 50) * 65536 / 1000) >>> 0;
+    const rrWrap = new Uint8Array(32);
+    const dv = new DataView(rrWrap.buffer);
+    rrWrap[0] = 0x81;
+    rrWrap[1] = 201;
+    dv.setUint16(2, 7, false);
+    dv.setUint32(4, 0x9999, false);
+    dv.setUint32(8, 0x12345678, false);
+    dv.setUint32(24, lastSr, false);
+    dv.setUint32(28, 0, false);
+    assert.ok(parseRtcpCompound(rrWrap, 0x12345678));
+    const rtt = reportRtt(dv, 8, wrapBase + 30);
+    assert.ok(rtt !== undefined && rtt >= 78 && rtt <= 82);
+
+    // Misaligned padding (pad = 2) on final sub-packet must be rejected.
+    const nackBase = encodeNackCompound(0xaaa, 0xbbb, [42]);
+    const badPad = new Uint8Array(nackBase.length + 4);
+    badPad.set(nackBase, 0);
+    badPad[8] = badPad[8]! | 0x20;
+    const badPadView = new DataView(badPad.buffer);
+    badPadView.setUint16(10, badPadView.getUint16(10, false) + 1, false);
+    badPad[badPad.length - 1] = 2;
+    assert.equal(parseRtcpCompound(badPad, 0xbbb), null);
+
+    // Trailing extra word on RR (RC=1 expects 32B, given 36B) must be rejected.
+    const trailingRr = new Uint8Array(36);
+    trailingRr.set(rrWrap, 0);
+    new DataView(trailingRr.buffer).setUint16(2, 8, false);
+    assert.equal(parseRtcpCompound(trailingRr, 0x12345678), null);
+
+    // Trailing extra word on SR (RC=0 expects 28B, given 32B) must be rejected.
+    const trailingSr = new Uint8Array(32);
+    trailingSr[0] = 0x80;
+    trailingSr[1] = 200;
+    new DataView(trailingSr.buffer).setUint16(2, 7, false);
+    assert.equal(parseRtcpCompound(trailingSr, 0x12345678), null);
+
+    // Leading sub-packet must be SR (200), RR (201), or RTPFB (205); SDES alone fails.
+    const sdesOnly = new Uint8Array([0x80, 202, 0, 0]);
+    assert.equal(parseRtcpCompound(sdesOnly), null);
+
+    // Valid RR + valid SDES (1 chunk, empty END item) succeeds.
+    const rrSdesValid = new Uint8Array([
+      0x80, 201, 0, 1, 0, 0, 0, 1,
+      0x81, 202, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0,
+    ]);
+    assert.ok(parseRtcpCompound(rrSdesValid));
+    // Malformed SDES with extra trailing word fails.
+    const rrSdesBad = new Uint8Array([
+      0x80, 201, 0, 1, 0, 0, 0, 1,
+      0x81, 202, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    assert.equal(parseRtcpCompound(rrSdesBad), null);
+  });
+
+  it("rejects overlapping RED redundant blocks, non-minimal varints, and unsafe QST1 seq", () => {
+    // RED redundant block with ts_offset=0 (same ts as primary) must be rejected.
+    const sameTs = packRedPacket({
+      primaryPt: 111,
+      seq: 10,
+      ts: 9600,
+      ssrc: 1,
+      prevTs: 9600,
+      prevPayload: new Uint8Array([0xf8, 1, 2]),
+      currPayload: new Uint8Array([0xf8, 3, 4]),
+    });
+    assert.ok(sameTs);
+    assert.equal(unpackRedPacket(sameTs, 111), null);
+
+    // RED redundant block with 20ms Opus duration (960) and ts_offset=480 (10ms) overlaps.
+    const overlap = packRedPacket({
+      primaryPt: 111,
+      seq: 11,
+      ts: 9600,
+      ssrc: 1,
+      prevTs: 9600 - 480,
+      prevPayload: new Uint8Array([0xf8, 1, 2]),
+      currPayload: new Uint8Array([0xf8, 3, 4]),
+    });
+    assert.ok(overlap);
+    assert.equal(unpackRedPacket(overlap, 111), null);
+
+    // Non-minimal LEB128 varints must be rejected.
+    assert.equal(decodeUvarint(Uint8Array.of(0x80, 0x00)).kind, "overflow");
+    assert.equal(decodeUvarint(Uint8Array.of(0x81, 0x00)).kind, "overflow");
+    const reader = new VarintFrameReader();
+    reader.push(Uint8Array.of(0x81, 0x00, 0x42));
+    assert.throws(() => reader.nextFrame(), /overflow/);
+
+    // Unsafe integer QST1 seq (> Number.MAX_SAFE_INTEGER) must be rejected on encode and decode.
+    assert.throws(() => encodeStatsReport({ seq: Number.MAX_SAFE_INTEGER + 1, tracks: [] }));
+    const unsafe: number[] = [STATS_VERSION << 4];
+    putQuicVarint(BigInt(Number.MAX_SAFE_INTEGER) + 1n, unsafe);
+    unsafe.push(0);
+    assert.throws(() => decodeStatsReport(Uint8Array.from(unsafe)), /safe integer/);
   });
 });

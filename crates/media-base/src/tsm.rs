@@ -17,7 +17,6 @@ pub const MIN_PERIOD: usize = 120;
 /// Longest period searched: 10 ms (100 Hz). A frame needs two of them.
 pub const MAX_PERIOD: usize = 480;
 const DECIM: usize = 4;
-const MAX_FRAME: usize = 2 * MAX_PERIOD * 2; // 40 ms, the most `period` looks at
 /// Default cross-fade length for [`merge`]: 5 ms at 48 kHz.
 pub const MERGE_OVERLAP: usize = 240;
 /// Minimum signed squared correlation to phase-align a recovered frame with concealed audio.
@@ -48,6 +47,29 @@ fn corr_sq(a: &[f32], b: &[f32]) -> f32 {
     num * num.abs() / (ea * eb)
 }
 
+fn decimate(x: &[f32], out: &mut [f32]) {
+    for (v, chunk) in out.iter_mut().zip(x.chunks_exact(DECIM)) {
+        *v = chunk.iter().sum();
+    }
+}
+
+fn first_peak(scores: &[f32], best: f32) -> usize {
+    // Prefer the shortest lag within 10% of the best signed score.
+    let threshold = best - best.abs() * 0.1;
+    let mut k = scores.iter().position(|&v| v >= threshold).unwrap_or(0);
+    while k + 1 < scores.len() && scores[k + 1] > scores[k] {
+        k += 1;
+    }
+    k
+}
+
+fn crossfade(a: &[f32], b: &[f32], out: &mut Vec<f32>) {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let w = (i as f32 + 0.5) / a.len() as f32;
+        out.push(x * (1.0 - w) + y * w);
+    }
+}
+
 /// The pitch period of `x` (samples, 48 kHz) and the signed squared correlation of
 /// its first two periods, or None if `x` is shorter than two longest periods.
 /// Coarse search on a 4x decimated copy, then refined at full rate.
@@ -55,25 +77,16 @@ pub fn period(x: &[f32]) -> Option<(usize, f32)> {
     if x.len() < 2 * MAX_PERIOD {
         return None;
     }
-    let n = x.len().min(MAX_FRAME) / DECIM;
-    let mut d = [0f32; MAX_FRAME / DECIM];
-    for (i, v) in d[..n].iter_mut().enumerate() {
-        *v = x[i * DECIM..(i + 1) * DECIM].iter().sum();
-    }
+    let mut d = [0f32; 2 * MAX_PERIOD / DECIM];
+    decimate(x, &mut d);
     const QS: usize = (MAX_PERIOD - MIN_PERIOD) / DECIM + 1;
     let mut c = [0f32; QS];
     for (k, v) in c.iter_mut().enumerate() {
         let q = MIN_PERIOD / DECIM + k;
         *v = corr_sq(&d[..q], &d[q..2 * q]);
     }
-    // Multiples of the period correlate as well as the period: take the shortest lag
-    // within 10% of the best.
     let best = c.iter().copied().fold(f32::MIN, f32::max);
-    let mut k = c.iter().position(|&v| v >= best * 0.9).unwrap_or(0);
-    while k + 1 < QS && c[k + 1] > c[k] {
-        k += 1; // the peak of that lobe
-    }
-    let best_q = MIN_PERIOD / DECIM + k;
+    let best_q = MIN_PERIOD / DECIM + first_peak(&c, best);
     let lo = (best_q * DECIM).saturating_sub(DECIM - 1).max(MIN_PERIOD);
     let hi = (best_q * DECIM + DECIM - 1).min(MAX_PERIOD);
     let (mut p, mut best) = (lo, f32::MIN);
@@ -102,10 +115,7 @@ pub fn compress(x: &[f32], max_remove: usize, out: &mut Vec<f32>) -> usize {
     }
     // x[..p] fades out while x[p..2p] fades in: the output continues from the sample
     // before x[0] and ends the fade on x[2p - 1], followed by x[2p].
-    for i in 0..p {
-        let w = (i as f32 + 0.5) / p as f32;
-        out.push(x[i] * (1.0 - w) + x[p + i] * w);
-    }
+    crossfade(&x[..p], &x[p..2 * p], out);
     out.extend_from_slice(&x[2 * p..]);
     p
 }
@@ -129,10 +139,7 @@ pub fn expand(x: &[f32], min_insert: usize, out: &mut Vec<f32>) -> usize {
     let k = min_insert.div_ceil(p).max(1);
     out.extend_from_slice(&x[..p]);
     for _ in 0..k {
-        for i in 0..p {
-            let w = (i as f32 + 0.5) / p as f32;
-            out.push(x[p + i] * (1.0 - w) + x[i] * w);
-        }
+        crossfade(&x[p..2 * p], &x[..p], out);
     }
     out.extend_from_slice(&x[p..]);
     k * p
@@ -174,12 +181,8 @@ pub fn merge_with_max_lag(
         let dd_len = (ov + max_lag) / DECIM;
         let mut de = [0f32; MERGE_OVERLAP / DECIM];
         let mut dd = [0f32; (MERGE_OVERLAP + MAX_PERIOD) / DECIM];
-        for (i, v) in de[..ov_d].iter_mut().enumerate() {
-            *v = expanded[i * DECIM..(i + 1) * DECIM].iter().sum();
-        }
-        for (i, v) in dd[..dd_len].iter_mut().enumerate() {
-            *v = decoded[i * DECIM..(i + 1) * DECIM].iter().sum();
-        }
+        decimate(expanded, &mut de[..ov_d]);
+        decimate(decoded, &mut dd[..dd_len]);
         const MAX_Q: usize = MAX_PERIOD / DECIM + 1;
         let max_q = (max_lag / DECIM).min(dd_len.saturating_sub(ov_d));
         let mut c = [0f32; MAX_Q];
@@ -192,13 +195,7 @@ pub fn merge_with_max_lag(
             }
         }
         if best_c >= MERGE_CORR_SQ {
-            let mut k = c[..=max_q]
-                .iter()
-                .position(|&v| v >= best_c * 0.9)
-                .unwrap_or(0);
-            while k < max_q && c[k + 1] > c[k] {
-                k += 1;
-            }
+            let k = first_peak(&c[..=max_q], best_c);
             let lo = (k * DECIM).saturating_sub(DECIM - 1);
             let hi = (k * DECIM + DECIM - 1).min(max_lag);
             let mut refined_best = f32::MIN;
@@ -216,10 +213,7 @@ pub fn merge_with_max_lag(
         }
     }
 
-    for i in 0..ov {
-        let w = (i as f32 + 0.5) / ov as f32;
-        out.push(expanded[i] * (1.0 - w) + decoded[best_lag + i] * w);
-    }
+    crossfade(&expanded[..ov], &decoded[best_lag..], out);
     out.extend_from_slice(&decoded[best_lag + ov..]);
     best_lag
 }
@@ -292,6 +286,16 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         (ups[ups.len() - 1] - ups[0]) as f32 / (ups.len() - 1) as f32
+    }
+
+    #[test]
+    fn regression_negative_correlations_choose_strongest_lobe() {
+        let mut x = [-0.002; 2 * MAX_PERIOD];
+        x[0] = 1.0;
+        x[120..124].fill(-0.0015);
+        let (lag, score) = period(&x).unwrap();
+        assert_eq!(lag, MAX_PERIOD);
+        assert!(score < 0.0);
     }
 
     #[test]

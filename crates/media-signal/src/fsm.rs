@@ -49,28 +49,6 @@ pub fn valid_client_transition(from: ClientState, to: ClientState) -> bool {
     }
 }
 
-fn split_scheme(s: &str) -> Option<(&str, &str)> {
-    let b = s.as_bytes();
-    if b.len() < 3 {
-        return None;
-    }
-    for i in 0..=b.len() - 3 {
-        if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
-            return Some((&s[..i], &s[i + 3..]));
-        }
-    }
-    None
-}
-
-fn split_authority(rest: &str) -> &str {
-    for (i, b) in rest.bytes().enumerate() {
-        if matches!(b, b'/' | b'?' | b'#') {
-            return &rest[..i];
-        }
-    }
-    rest
-}
-
 /// Rejects invalid migrate URLs and blocks downgrades to plaintext `ws://`
 /// unless the client's active URL already uses `ws://`.
 pub fn is_valid_migrate_url(active_url: &str, mig_url: &str) -> bool {
@@ -106,13 +84,13 @@ pub fn parse_connector_target(
     if target.is_empty() {
         return Err(SignalError::Invalid("empty target"));
     }
-    if let Some((scheme, rest)) = split_scheme(target) {
+    if let Some((scheme, rest)) = target.split_once("://") {
         let lower_ws = scheme.eq_ignore_ascii_case("ws");
         let lower_wss = scheme.eq_ignore_ascii_case("wss");
         if !lower_ws && !lower_wss {
             return Err(SignalError::Invalid("unsupported scheme"));
         }
-        let authority = split_authority(rest);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         if authority.is_empty() {
             return Err(SignalError::Invalid("invalid target URL"));
         }

@@ -359,11 +359,16 @@ export class PiccoloClient {
   async subscribe(subscriptions: TrackSubscription[]): Promise<void> {
     this.ensureMutableState();
     this.subs.set(subscriptions);
+    this.subs.captureSessionIds(this.store);
     this.subsRev++;
     const link = this.activeLink;
     if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
       return;
     }
+    await this.sendSubscriptions(link);
+  }
+
+  private async sendSubscriptions(link: TransportLink): Promise<void> {
     const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
     this.subs.markSent(resolved);
     await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
@@ -461,10 +466,18 @@ export class PiccoloClient {
       }
     }
     if (link) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await link.sendFrame(encodeRequest({ type: "close", code: CloseCode.Leave }));
+        await Promise.race([
+          link.sendFrame(encodeRequest({ type: "close", code: CloseCode.Leave })),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 1_000);
+          }),
+        ]);
       } catch {
         // ignore write failure during close
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
       }
     }
     this.finishClosed(CloseCode.Leave);
@@ -822,11 +835,7 @@ export class PiccoloClient {
         .catch(() => {});
     }
     if (this.subsRev > pending.sentSubsRev) {
-      const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
-      this.subs.markSent(resolved);
-      void pending.link
-        .sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }))
-        .catch(() => {});
+      void this.sendSubscriptions(pending.link).catch(() => {});
     }
 
     pending.resolve(info);

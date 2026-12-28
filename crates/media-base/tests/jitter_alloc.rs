@@ -1,7 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use media_base::engine::{RxFrameKind, RxTrack};
+use media_base::engine::{AudioCodec, MediaEngine, RxFrameKind, RxMeta, RxTrack, TxConfig};
 use media_base::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
 use media_base::FRAME_TS;
 
@@ -14,6 +14,7 @@ std::thread_local! {
     static TRACK_THIS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// SAFETY: Allocation and deallocation use System with unchanged arguments.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if TRACKING.load(Ordering::Relaxed)
@@ -21,10 +22,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
         {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: GlobalAlloc requires a valid nonzero layout from the caller.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: The caller returns a live System allocation with its original layout.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -114,4 +117,137 @@ fn steady_state_push_and_pop_do_not_allocate() {
         let _ = track.jitter.pop(2_000);
     });
     assert_eq!(allocs, 0, "burst and duplicate handling allocated");
+}
+
+struct NoopCodec;
+
+impl AudioCodec for NoopCodec {
+    fn encode(&mut self, _pcm: &[f32], _out: &mut [u8]) -> Option<usize> {
+        None
+    }
+    fn open_decoder(&mut self, _id: u32) {}
+    fn close_decoder(&mut self, _id: u32) {}
+    fn reset_decoder(&mut self, _id: u32) {}
+    fn decode(&mut self, _id: u32, _packet: Option<&[u8]>, out: &mut [f32]) -> bool {
+        out.fill(0.0);
+        true
+    }
+    fn decode_fec(&mut self, _id: u32, _next: &[u8], out: &mut [f32]) -> bool {
+        out.fill(0.0);
+        true
+    }
+    fn set_bitrate(&mut self, _bps: i32) {}
+    fn set_loss_hint(&mut self, _pct: u8) {}
+    fn set_dtx(&mut self, _dtx: bool) {}
+}
+
+fn build_rtp_with_csrc_ext(pt: u8, seq: u16, ts: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // V=2, X=1, CC=2
+    out.push(0x92);
+    out.push(pt);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ts.to_be_bytes());
+    out.extend_from_slice(&ssrc.to_be_bytes());
+    out.extend_from_slice(&0x1111_2222u32.to_be_bytes());
+    out.extend_from_slice(&0x3333_4444u32.to_be_bytes());
+    // RFC 8285 one-byte extension: id=1 (1 byte), id=3 (2 bytes), pad=0.
+    out.extend_from_slice(&0xBEDEu16.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&[0x10, 0x80, 0x31, 0xaa, 0xbb, 0x00, 0x00, 0x00]);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn ingest_rtp_with_csrcs_and_extensions_does_not_allocate() {
+    let mut engine = MediaEngine::new(NoopCodec, TxConfig::default());
+    let plain_meta = RxMeta {
+        receiver_id: 1,
+        participant_id: 1,
+        track_id: 1,
+        generation: 1,
+        is_rtx: false,
+        is_red: false,
+        session_key: "",
+    };
+    let red_meta = RxMeta {
+        is_red: true,
+        ..plain_meta
+    };
+    let rtx_meta = RxMeta {
+        is_rtx: true,
+        ..plain_meta
+    };
+    let opus = [0x68u8; 40];
+    // Warm up track creation and buffers before measuring.
+    for seq in 0..4u16 {
+        let pkt = build_rtp_with_csrc_ext(111, seq, u32::from(seq) * 960, 7, &opus);
+        engine.ingest_rtp(
+            &pkt,
+            plain_meta,
+            1,
+            true,
+            Some(20),
+            u64::from(seq) * 20,
+            u64::from(seq) * 20,
+            None,
+            |_| false,
+        );
+    }
+
+    let plain_pkt = build_rtp_with_csrc_ext(111, 4, 4 * 960, 7, &opus);
+    let mut red_body = vec![
+        0x80 | 111,
+        (960 >> 6) as u8,
+        ((960 & 0x3f) as u8) << 2,
+        40,
+        111,
+    ];
+    red_body.extend_from_slice(&opus);
+    red_body.extend_from_slice(&opus);
+    let red_pkt = build_rtp_with_csrc_ext(63, 5, 5 * 960, 7, &red_body);
+    let mut rtx_body = 6u16.to_be_bytes().to_vec();
+    rtx_body.extend_from_slice(&opus);
+    let rtx_pkt = build_rtp_with_csrc_ext(97, 100, 6 * 960, 7, &rtx_body);
+
+    let allocs = measure_allocs(|| {
+        engine.ingest_rtp(
+            &plain_pkt,
+            plain_meta,
+            1,
+            true,
+            Some(20),
+            80,
+            80,
+            None,
+            |_| false,
+        );
+        engine.ingest_rtp(
+            &red_pkt,
+            red_meta,
+            1,
+            true,
+            Some(20),
+            100,
+            100,
+            None,
+            |_| false,
+        );
+        engine.ingest_rtp(
+            &rtx_pkt,
+            rtx_meta,
+            1,
+            true,
+            Some(20),
+            120,
+            120,
+            Some(7),
+            |_| false,
+        );
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state ingest_rtp with CSRCs and extensions allocated {allocs} times"
+    );
 }

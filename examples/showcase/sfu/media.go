@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -15,8 +16,14 @@ import (
 )
 
 type nackKey struct {
+	sub  uint32
 	ssrc uint32
 	seq  uint16
+}
+
+type dedupEntry struct {
+	window   quicmedia.RTPSeqDedup
+	lastSeen uint64
 }
 
 type sessionMediaSink struct {
@@ -25,8 +32,75 @@ type sessionMediaSink struct {
 	connID uint64
 }
 
+// Only a single audio track without a signaled primary can accept an unknown SSRC.
+// Returns (track, isRTX, isUnboundFallback).
+func matchTrack(tracks []*piccolopb.Track, src uint32) (*piccolopb.Track, bool, bool) {
+	if src == 0 {
+		return nil, false, false
+	}
+	for _, tr := range tracks {
+		if tr == nil {
+			continue
+		}
+		for _, l := range tr.Layers {
+			if l != nil && l.Ssrc == src {
+				return tr, false, false
+			}
+		}
+	}
+	for _, tr := range tracks {
+		if tr == nil {
+			continue
+		}
+		for _, l := range tr.Layers {
+			if l != nil && l.RtxSsrc == src {
+				return tr, true, false
+			}
+		}
+	}
+	var fallback *piccolopb.Track
+	unbound := 0
+	for _, tr := range tracks {
+		if tr == nil || !isAudioTrack(tr) {
+			continue
+		}
+		bound := false
+		for _, l := range tr.Layers {
+			if l != nil && l.Ssrc != 0 {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			fallback = tr
+			unbound++
+		}
+	}
+	if unbound != 1 {
+		return nil, false, false
+	}
+	return fallback, false, true
+}
+
+func matchExactPrimaryTrack(tracks []*piccolopb.Track, src uint32) *piccolopb.Track {
+	if src == 0 {
+		return nil
+	}
+	for _, tr := range tracks {
+		if tr == nil {
+			continue
+		}
+		for _, l := range tr.Layers {
+			if l != nil && l.Ssrc == src {
+				return tr
+			}
+		}
+	}
+	return nil
+}
+
 func (s *sessionMediaSink) OnRTP(pkt []byte) {
-	if len(pkt) <= quicmedia.MinRTP {
+	if len(pkt) > quicmedia.MaxRTPDatagram {
 		return
 	}
 	payload, ok := quicmedia.RTPPayload(pkt)
@@ -51,145 +125,111 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 		}
 		return
 	}
-	var trackID uint32
-	isRTX := false
-	isRED := pt == quicmedia.REDPayloadType
-	isOpus := pt == quicmedia.DefaultPayloadType || pt == 111 || isRED
-	for _, tr := range s.sess.tracks {
-		if tr == nil {
-			continue
-		}
-		for _, l := range tr.Layers {
-			if l == nil {
-				continue
-			}
-			if l.RtxSsrc != 0 && l.RtxSsrc == srcSSRC {
-				trackID = tr.TrackId
-				isRTX = true
-				break
-			}
-			if l.Ssrc == srcSSRC {
-				trackID = tr.TrackId
-				for _, enc := range tr.Encodings {
-					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS {
-						if uint8(enc.PayloadType) == pt {
-							isOpus = true
-						}
-						if enc.RedPayloadType != 0 && uint8(enc.RedPayloadType) == pt {
-							isRED = true
-							isOpus = true
-						}
-					}
-				}
-				break
-			}
-		}
-		if trackID != 0 {
-			break
+	tr, isRTX, isUnbound := matchTrack(s.sess.tracks, srcSSRC)
+	if tr == nil || tr.Muted || tr.Paused {
+		h.mu.Unlock()
+		return
+	}
+	if isUnbound && !isRTX && isAudioTrack(tr) {
+		if len(tr.Layers) == 0 {
+			tr.Layers = []*piccolopb.Layer{{Ssrc: srcSSRC}}
+		} else if tr.Layers[0] == nil {
+			tr.Layers[0] = &piccolopb.Layer{Ssrc: srcSSRC}
+		} else {
+			tr.Layers[0].Ssrc = srcSSRC
 		}
 	}
-	if trackID == 0 {
-		for _, tr := range s.sess.tracks {
-			if tr != nil && tr.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO {
-				trackID = tr.TrackId
-				for _, enc := range tr.Encodings {
-					if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS && enc.RedPayloadType != 0 && uint8(enc.RedPayloadType) == pt {
-						isRED = true
-						isOpus = true
-					}
-				}
-				break
+	trackID := tr.TrackId
+	if s.sess.dedup == nil {
+		s.sess.dedup = make(map[uint32]dedupEntry)
+	}
+	entry, known := s.sess.dedup[srcSSRC]
+	if !entry.window.Allow(binary.BigEndian.Uint16(pkt[2:4])) {
+		h.mu.Unlock()
+		h.uplinkDupsDeduped.Add(1)
+		return
+	}
+	const maxDedupSources = 64
+	if !known && len(s.sess.dedup) >= maxDedupSources {
+		var oldestKey uint32
+		var oldestSeen uint64
+		hasOldest := false
+		for key, candidate := range s.sess.dedup {
+			if !hasOldest || candidate.lastSeen < oldestSeen {
+				oldestKey = key
+				oldestSeen = candidate.lastSeen
+				hasOldest = true
 			}
+		}
+		if hasOldest {
+			delete(s.sess.dedup, oldestKey)
+		}
+	}
+	s.sess.dedupSeq++
+	entry.lastSeen = s.sess.dedupSeq
+	s.sess.dedup[srcSSRC] = entry
+	if !isRTX && isAudioTrack(tr) {
+		isRED := pt == quicmedia.REDPayloadType
+		isOpus := pt == quicmedia.DefaultPayloadType || pt == 111
+		for _, enc := range tr.Encodings {
+			if enc != nil && enc.Codec == piccolopb.CodecId_CODEC_ID_OPUS {
+				isOpus = isOpus || (enc.PayloadType != 0 && enc.PayloadType == uint32(pt))
+				isRED = isRED || (enc.RedPayloadType != 0 && enc.RedPayloadType == uint32(pt))
+			}
+		}
+		if isRED {
+			payload = quicmedia.REDPrimaryPayload(payload)
+		}
+		if (isOpus || isRED) && len(payload) > 0 {
+			s.sess.queueMeterLocked(h, payload)
 		}
 	}
 	pubPID := s.sess.participantID
-	var targetArr [8]fwd
+	var targetArr [2 * maxParticipants]fwd
 	targets := targetArr[:0]
-	if trackID != 0 {
-		for _, peer := range h.sessions {
-			if peer.closed || peer.sessionID == s.sess.sessionID {
-				continue
-			}
-			for _, it := range peer.inbound {
-				if it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused {
-					dstSSRC := it.Ssrc
-					if isRTX {
-						if it.RtxSsrc == 0 {
-							break
-						}
-						dstSSRC = it.RtxSsrc
+	for _, peer := range h.sessions {
+		if peer.closed || peer.sessionID == s.sess.sessionID {
+			continue
+		}
+		for _, it := range peer.inbound {
+			if it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused {
+				dstSSRC := it.Ssrc
+				if isRTX {
+					if it.RtxSsrc == 0 {
+						break
 					}
-					if peer.conn != nil && peer.conn.mc != nil {
-						targets = append(targets, fwd{peer.conn.mc, peer, dstSSRC})
-					}
-					if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
-						targets = append(targets, fwd{peer.drainingConn.mc, peer, dstSSRC})
-					}
-					break
+					dstSSRC = it.RtxSsrc
 				}
+				if peer.conn != nil && peer.conn.mc != nil {
+					targets = append(targets, fwd{peer.conn.mc, peer, dstSSRC})
+				}
+				if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
+					targets = append(targets, fwd{peer.drainingConn.mc, peer, dstSSRC})
+				}
+				break
 			}
 		}
 	}
 	h.mu.Unlock()
-
-	if trackID != 0 {
-		seq := binary.BigEndian.Uint16(pkt[2:4])
-		s.sess.dedupMu.Lock()
-		var d *quicmedia.RTPSeqDedup
-		if isRTX {
-			if s.sess.rtxDedup == nil {
-				s.sess.rtxDedup = make(map[uint32]*quicmedia.RTPSeqDedup)
-			}
-			d = s.sess.rtxDedup[srcSSRC]
-			if d == nil {
-				d = &quicmedia.RTPSeqDedup{}
-				s.sess.rtxDedup[srcSSRC] = d
-			}
-		} else {
-			if s.sess.uplinkDedup == nil {
-				s.sess.uplinkDedup = make(map[uint32]*quicmedia.RTPSeqDedup)
-			}
-			d = s.sess.uplinkDedup[trackID]
-			if d == nil {
-				d = &quicmedia.RTPSeqDedup{}
-				s.sess.uplinkDedup[trackID] = d
-			}
-		}
-		allow := d.Allow(seq)
-		s.sess.dedupMu.Unlock()
-		if !allow {
-			h.uplinkDupsDeduped.Add(1)
-			return
-		}
-	}
 	s.sess.txPackets.Add(1)
 	s.sess.txBytes.Add(uint64(len(pkt)))
 	var scratch [quicmedia.MaxRTPDatagram]byte
 	for _, t := range targets {
 		sent := false
-		if t.dstSSRC != 0 && t.dstSSRC != srcSSRC && len(pkt) <= len(scratch) {
+		if t.dstSSRC != 0 && t.dstSSRC != srcSSRC {
 			copy(scratch[:len(pkt)], pkt)
 			binary.BigEndian.PutUint32(scratch[8:12], t.dstSSRC)
 			sent = t.mc.SendRTP(scratch[:len(pkt)])
 		} else {
 			sent = t.mc.SendRTP(pkt)
 		}
-		if sent && t.peer != nil {
+		if sent {
 			t.peer.rxPackets.Add(1)
 			t.peer.rxBytes.Add(uint64(len(pkt)))
 		}
 	}
 	if !isRTX {
 		s.sess.updateUplinkJitter(binary.BigEndian.Uint32(pkt[4:8]), time.Now().UnixNano())
-		if isOpus {
-			meterPayload := payload
-			if isRED {
-				meterPayload = quicmedia.REDPrimaryPayload(payload)
-			}
-			if len(meterPayload) > 0 {
-				s.sess.updateOpusLevel(meterPayload)
-			}
-		}
 	}
 }
 
@@ -291,7 +331,17 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		}
 		return nil, 0
 	}
+	forwardReports := func(sender uint32, reports []rtcp.ReceptionReport) {
+		for _, rb := range reports {
+			pub, pubSSRC := resolvePublisher(rb.SSRC)
+			if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
+				rb.SSRC = pubSSRC
+				rrFwds = append(rrFwds, rrFwd{mc: pub.conn.mc, senderSSRC: sender, block: rb})
+			}
+		}
+	}
 	now := time.Now()
+	const maxNacks = 256
 	const nackCoalesceWindow = 40 * time.Millisecond
 	for _, p := range pkts {
 		switch msg := p.(type) {
@@ -302,10 +352,9 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 			pub, pubSSRC := resolvePublisher(msg.MediaSSRC)
 			if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
 				var seqs []uint16
-				pub.dedupMu.Lock()
 				if pub.nackCoalesce == nil {
 					pub.nackCoalesce = make(map[nackKey]time.Time)
-				} else if len(pub.nackCoalesce) > 128 {
+				} else if len(pub.nackCoalesce) >= maxNacks {
 					for k, ts := range pub.nackCoalesce {
 						if now.Sub(ts) >= nackCoalesceWindow {
 							delete(pub.nackCoalesce, k)
@@ -313,16 +362,21 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 					}
 				}
 				for _, pair := range msg.Nacks {
+					if len(pub.nackCoalesce) >= maxNacks {
+						break
+					}
 					pair.Range(func(seq uint16) bool {
-						k := nackKey{ssrc: pubSSRC, seq: seq}
+						k := nackKey{sub: s.sess.participantID, ssrc: pubSSRC, seq: seq}
 						if last, ok := pub.nackCoalesce[k]; !ok || now.Sub(last) >= nackCoalesceWindow {
+							if !ok && len(pub.nackCoalesce) >= maxNacks {
+								return false
+							}
 							pub.nackCoalesce[k] = now
 							seqs = append(seqs, seq)
 						}
 						return true
 					})
 				}
-				pub.dedupMu.Unlock()
 				if len(seqs) > 0 {
 					fwd := rtcp.TransportLayerNack{
 						SenderSSRC: msg.SenderSSRC,
@@ -336,65 +390,36 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 			if msg == nil {
 				continue
 			}
-			for _, rb := range msg.Reports {
-				pub, pubSSRC := resolvePublisher(rb.SSRC)
-				if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
-					fwdBlock := rb
-					fwdBlock.SSRC = pubSSRC
-					rrFwds = append(rrFwds, rrFwd{mc: pub.conn.mc, senderSSRC: msg.SSRC, block: fwdBlock})
-				}
-			}
+			forwardReports(msg.SSRC, msg.Reports)
 		case *rtcp.SenderReport:
 			if msg == nil {
 				continue
 			}
-			for _, rb := range msg.Reports {
-				pub, pubSSRC := resolvePublisher(rb.SSRC)
-				if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
-					fwdBlock := rb
-					fwdBlock.SSRC = pubSSRC
-					rrFwds = append(rrFwds, rrFwd{mc: pub.conn.mc, senderSSRC: msg.SSRC, block: fwdBlock})
-				}
-			}
-			if msg.SSRC != 0 {
-				var trackID uint32
-				for _, tr := range s.sess.tracks {
-					if tr == nil {
+			forwardReports(msg.SSRC, msg.Reports)
+			tr := matchExactPrimaryTrack(s.sess.tracks, msg.SSRC)
+			if tr != nil {
+				trackID := tr.TrackId
+				pubPID := s.sess.participantID
+				for _, peer := range h.sessions {
+					if peer.closed || peer.sessionID == s.sess.sessionID {
 						continue
 					}
-					for _, l := range tr.Layers {
-						if l != nil && l.Ssrc == msg.SSRC {
-							trackID = tr.TrackId
-							break
-						}
-					}
-					if trackID != 0 {
-						break
-					}
-				}
-				if trackID != 0 {
-					pubPID := s.sess.participantID
-					for _, peer := range h.sessions {
-						if peer.closed || peer.sessionID == s.sess.sessionID {
-							continue
-						}
-						for _, it := range peer.inbound {
-							if it != nil && it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused && it.Ssrc != 0 {
-								sr := rtcp.SenderReport{
-									SSRC:        it.Ssrc,
-									NTPTime:     msg.NTPTime,
-									RTPTime:     msg.RTPTime,
-									PacketCount: msg.PacketCount,
-									OctetCount:  msg.OctetCount,
-								}
-								if peer.conn != nil && peer.conn.mc != nil {
-									srFwds = append(srFwds, srFwd{mc: peer.conn.mc, sr: sr})
-								}
-								if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
-									srFwds = append(srFwds, srFwd{mc: peer.drainingConn.mc, sr: sr})
-								}
-								break
+					for _, it := range peer.inbound {
+						if it != nil && it.ParticipantId == pubPID && it.TrackId == trackID && !it.Paused && it.Ssrc != 0 {
+							sr := rtcp.SenderReport{
+								SSRC:        it.Ssrc,
+								NTPTime:     msg.NTPTime,
+								RTPTime:     msg.RTPTime,
+								PacketCount: msg.PacketCount,
+								OctetCount:  msg.OctetCount,
 							}
+							if peer.conn != nil && peer.conn.mc != nil {
+								srFwds = append(srFwds, srFwd{mc: peer.conn.mc, sr: sr})
+							}
+							if peer.drainingConn != nil && peer.drainingConn != peer.conn && peer.drainingConn.mc != nil {
+								srFwds = append(srFwds, srFwd{mc: peer.drainingConn.mc, sr: sr})
+							}
+							break
 						}
 					}
 				}
@@ -460,26 +485,68 @@ func (s *sessionMediaSink) OnEphemeral(frame []byte) {
 	}
 }
 
-func (s *Session) updateOpusLevel(payload []byte) {
-	s.meterMu.Lock()
-	defer s.meterMu.Unlock()
-	if s.opusDec == nil {
-		dec, err := gopus.NewDecoder(gopus.DefaultDecoderConfig(audioSampleRate, audioChannels))
-		if err != nil {
-			return
-		}
-		s.opusDec, s.pcmBuf = dec, make([]float32, 5760)
+type meterFrame struct {
+	data [quicmedia.MaxRTPDatagram]byte
+	n    int
+}
+
+func (s *Session) queueMeterLocked(h *Hub, payload []byte) {
+	select {
+	case <-h.stopCh:
+		return
+	default:
 	}
-	n, err := s.opusDec.Decode(payload, s.pcmBuf)
-	if err != nil || n <= 0 {
+	if s.meter == nil {
+		ch := make(chan meterFrame, 4)
+		s.meter = ch
+		h.wg.Add(1)
+		go s.runMeter(h, ch)
+	}
+	var frame meterFrame
+	frame.n = copy(frame.data[:], payload)
+	select {
+	case s.meter <- frame:
+	default: // Drop this sample when metering falls behind forwarding.
+	}
+}
+
+func (s *Session) runMeter(h *Hub, ch chan meterFrame) {
+	defer h.wg.Done()
+	dec, err := gopus.NewDecoder(gopus.DefaultDecoderConfig(audioSampleRate, audioChannels))
+	if err != nil {
+		h.mu.Lock()
+		if s.meter == ch {
+			s.meter = nil
+		}
+		h.mu.Unlock()
 		return
 	}
-	var sumSq float64
-	for _, v := range s.pcmBuf[:n] {
-		sumSq += float64(v) * float64(v)
+	var pcm [5760]float32
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case frame, ok := <-ch:
+			if !ok {
+				return
+			}
+			n, err := dec.Decode(frame.data[:frame.n], pcm[:])
+			if err != nil || n <= 0 {
+				continue
+			}
+			var sumSq float64
+			for _, v := range pcm[:n] {
+				sumSq += float64(v) * float64(v)
+			}
+			level := rmsToLevel5Bit(math.Sqrt(sumSq / float64(n)))
+			h.mu.Lock()
+			if !s.closed && !s.muted {
+				s.audioLevel.Store(uint32(level))
+				s.lastAudioNs.Store(time.Now().UnixNano())
+			}
+			h.mu.Unlock()
+		}
 	}
-	s.audioLevel.Store(uint32(rmsToLevel5Bit(math.Sqrt(sumSq / float64(n)))))
-	s.lastAudioNs.Store(time.Now().UnixNano())
 }
 
 func rmsToLevel5Bit(rms float64) uint8 {
@@ -535,12 +602,11 @@ type telePart struct {
 
 func (h *Hub) emitTelemetryTick() {
 	now := time.Now()
-	var expiredDrains []*activeConn
 	h.mu.Lock()
 	for _, s := range h.sessions {
 		if s.conn == nil && !s.detachedAt.IsZero() && now.Sub(s.detachedAt) > resumeTTLSeconds*time.Second {
 			if d := h.removeSessionLocked(s); d != nil {
-				expiredDrains = append(expiredDrains, d)
+				go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
 			}
 			continue
 		}
@@ -548,13 +614,6 @@ func (h *Hub) emitTelemetryTick() {
 		if s.conn != nil && s.conn.transport == "tcp" && !s.lastStatsAt.IsZero() && now.Sub(s.lastStatsAt) > peerTimeout {
 			go s.conn.closeNow()
 		}
-	}
-	if len(h.sessions) == 0 {
-		h.mu.Unlock()
-		for _, d := range expiredDrains {
-			go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-		}
-		return
 	}
 	connQ := qualityTo2Bit(h.qualityOverride)
 	parts := make([]telePart, 0, len(h.sessions))
@@ -576,19 +635,10 @@ func (h *Hub) emitTelemetryTick() {
 	}
 	if len(deliveries) == 0 {
 		h.mu.Unlock()
-		for _, d := range expiredDrains {
-			go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-		}
 		return
 	}
 	slices.SortFunc(parts, func(a, b telePart) int {
-		if a.ParticipantID < b.ParticipantID {
-			return -1
-		}
-		if a.ParticipantID > b.ParticipantID {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.ParticipantID, b.ParticipantID)
 	})
 	// Throttle unchanged or tiny level-only deltas to 1 Hz keepalive instead of 4 Hz chatter.
 	significantChange := domID != h.lastTelemetryDom || len(parts) != len(h.lastTelemetryParts)
@@ -611,9 +661,6 @@ func (h *Hub) emitTelemetryTick() {
 	}
 	if !significantChange && now.Sub(h.lastTelemetryAt) < time.Second {
 		h.mu.Unlock()
-		for _, d := range expiredDrains {
-			go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-		}
 		return
 	}
 	seq := h.telemetrySeq + 1
@@ -621,9 +668,6 @@ func (h *Hub) emitTelemetryTick() {
 		seq = 1
 	}
 	h.mu.Unlock()
-	for _, d := range expiredDrains {
-		go d.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
-	}
 	b, err := json.Marshal(map[string]any{"seq": seq, "dominant_speaker_id": domID, "participants": parts})
 	if err != nil || len(b) > piccolo.MaxUnreliableCustomEventData {
 		return

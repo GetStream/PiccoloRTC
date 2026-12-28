@@ -146,15 +146,13 @@ func WriteVarintFrame(w io.Writer, payload []byte) error {
 	total := n + len(payload)
 
 	bp := varintBufPool.Get().(*[]byte)
-	buf := *bp
-	if cap(buf) < total {
-		buf = make([]byte, total)
-	} else {
-		buf = buf[:total]
-	}
+	buf := reuseOrGrow(*bp, total)
 	copy(buf, hdr[:n])
 	copy(buf[n:], payload)
-	_, err := w.Write(buf)
+	written, err := w.Write(buf)
+	if err == nil && written != total {
+		err = io.ErrShortWrite
+	}
 	if cap(buf) <= maxPooledFrameCap {
 		*bp = buf[:0]
 		varintBufPool.Put(bp)
@@ -169,10 +167,33 @@ func reuseOrGrow(dst []byte, n int) []byte {
 	return make([]byte, n)
 }
 
-// ReadVarintFrame reads one bounded uvarint length-prefixed frame from r into dst[:0],
+func readCanonicalUvarint(r *bufio.Reader) (uint64, error) {
+	var x uint64
+	var s uint
+	for i := range binary.MaxVarintLen64 {
+		b, err := r.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b > 1 {
+				return 0, errors.New("piccolo: varint overflows uint64")
+			}
+			if i > 0 && b == 0 {
+				return 0, errors.New("piccolo: non-minimal varint")
+			}
+			return x | uint64(b)<<s, nil
+		}
+		x |= uint64(b&0x7f) << s
+		s += 7
+	}
+	return 0, errors.New("piccolo: varint overflows uint64")
+}
+
+// ReadVarintFrame reads one bounded canonical uvarint length-prefixed frame from r into dst[:0],
 // reusing dst when its capacity is sufficient.
 func ReadVarintFrame(r *bufio.Reader, dst []byte) ([]byte, error) {
-	n, err := binary.ReadUvarint(r)
+	n, err := readCanonicalUvarint(r)
 	if err != nil {
 		return nil, err
 	}

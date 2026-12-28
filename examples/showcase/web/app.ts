@@ -937,10 +937,16 @@ async function joinCall(): Promise<void> {
     const transit = performance.now() - ts / 48;
     let st = jitterBySsrc.get(ssrc);
     if (!st) {
+      if (jitterBySsrc.size >= 64) {
+        const oldest = jitterBySsrc.keys().next().value;
+        if (oldest !== undefined) jitterBySsrc.delete(oldest);
+      }
       st = { lastSeq: seq, lastTs: ts, lastTransit: transit, jitter: 0 };
       jitterBySsrc.set(ssrc, st);
       return;
     }
+    jitterBySsrc.delete(ssrc);
+    jitterBySsrc.set(ssrc, st);
     let seqDiff = (seq - st.lastSeq) & 0xffff;
     if (seqDiff >= 0x8000) seqDiff -= 0x10000;
     const tsDiff = (ts - st.lastTs) | 0;

@@ -17,14 +17,14 @@ private final class MockAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable {
     func setMuted(_ muted: Bool) { mutedHistory.append(muted) }
     func setDTX(_ enabled: Bool) { dtxHistory.append(enabled) }
     func setOutputMuted(_ muted: Bool) { outputMutedHistory.append(muted) }
-    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {
+    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {
         try start(ssrc: ssrc, payloadType: payloadType, captureEnabled: true, onRTP: onRTP)
     }
     func start(
         ssrc: UInt32,
         payloadType: UInt8,
         captureEnabled: Bool,
-        onRTP: @escaping @Sendable (Data) -> Void
+        onRTP: @escaping @Sendable (Data) -> Bool
     ) throws {
         if let startError { throw startError }
         started = true
@@ -67,7 +67,7 @@ private final class RouteLevelsMockAdapter: PiccoloAudioAdapter, @unchecked Send
         processorSetCount += 1
         lastProcessorIsNil = processor == nil
     }
-    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {}
+    func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {}
     func stop() {}
     func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
     func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
@@ -481,6 +481,27 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertFalse(call.audio.isParticipantMuted(sessionID: "sess-b"))
     }
 
+    func testCancellingClientEventsDoesNotStopCallEvents() async throws {
+        let call = try PiccoloCall(config: .init(auth: .token("jwt")), audio: MockAudioAdapter())
+        let stream = call.client.events
+        let reader = Task { for await _ in stream {} }
+        reader.cancel()
+        await reader.value
+
+        let event = CallEvent.closed(code: .leave, reason: "done")
+        call.client.engineQueue.sync { call.client.core.emitEvent(event) }
+        let received = await nextEvent(from: call.events)
+        XCTAssertEqual(received, event)
+        let finished = expectation(description: "state stream finished")
+        let states = call.states
+        let consumer = Task {
+            for await _ in states {}
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 1)
+        consumer.cancel()
+    }
+
     func testClosedResetsCallStatsPlayedMsAndUnderruns() async throws {
         let call = try PiccoloCall(
             config: .init(
@@ -625,7 +646,7 @@ final class PiccoloCallTests: XCTestCase {
             engine.sendSSRC = 0x1234
             engine.captureEnabled = true
             engine.syncTxConfig(preserveClock: false)
-            engine.onRTP = { _ in probe.recordRTP() }
+            engine.onRTP = { _ in probe.recordRTP(); return true }
             engine.encodeScratch = [Float](repeating: 0.5, count: AudioEngine.frameSamples)
         }
 
@@ -893,11 +914,11 @@ final class PiccoloCallTests: XCTestCase {
                 rtxPayloadType: UInt8,
                 rtxSSRC: UInt32,
                 isQUIC: @escaping @Sendable () -> Bool,
-                sendRTCP: @escaping @Sendable (Data) -> Void
+                sendRTCP: @escaping @Sendable (Data) -> Bool
             ) {
                 calls.append((red, rtx, redPayloadType, rtxPayloadType, rtxSSRC))
             }
-            func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Void) throws {}
+            func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {}
             func stop() {}
             func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
             func handleInboundRTCP(_ data: Data) { receivedRTCP.append(data) }
@@ -1399,5 +1420,71 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertEqual(bufferedStates.count, 32)
         let extraState = await nextState(from: call.states, timeout: 0.05)
         XCTAssertNil(extraState)
+    }
+
+    func testPrioritizedEventBridgePreservesCriticalAcrossBurstAndFinishesOnTerminal() async throws {
+        let bridge = PrioritizedEventBridge()
+        let info = AttachedInfo(
+            sessionID: "s1",
+            selfParticipantID: 1,
+            epoch: 1,
+            startedAtUnix: 0,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "wss://sfu.example",
+            transport: .quic,
+            mediaCapable: true
+        )
+        bridge.yield(.attached(info))
+        for i in 0..<300 {
+            bridge.yield(.customEvent(name: "burst", data: Data("\(i)".utf8)))
+        }
+        bridge.yield(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        bridge.finish()
+
+        var gotAttached = false
+        var gotGrants = false
+        var customCount = 0
+        while let ev = await bridge.next() {
+            switch ev {
+            case .attached: gotAttached = true
+            case .grantsChanged: gotGrants = true
+            case .customEvent: customCount += 1
+            default: break
+            }
+        }
+        XCTAssertTrue(gotAttached, "attached must survive custom event burst")
+        XCTAssertTrue(gotGrants, "grantsChanged must survive custom event burst")
+        XCTAssertEqual(customCount, 256, "droppable queue stays bounded at 256")
+    }
+
+    func testAttachedWithInitialPublishGrantStartsCaptureOnce() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        let parsed = CallEvent.parseEvents(
+            json: #"{"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,"e2ee_enabled":false,"generation":1,"url":"127.0.0.1:4433","transport":"quic","media_capable":true,"has_session_update":true,"can_publish_audio":true}"#
+        )
+        guard case let .attached(info)? = parsed.first else {
+            return XCTFail("expected attached event")
+        }
+        XCTAssertTrue(info.hasInitialPublishGrant)
+
+        await call.handle(.attached(info))
+        XCTAssertFalse(adapter.started, "must wait for initial grantsChanged instead of starting playout-only")
+
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        let deadline = Date().addingTimeInterval(2.0)
+        while adapter.captureEnabledHistory != [true] && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(adapter.captureEnabledHistory, [true], "engine must start once in capture-enabled mode")
     }
 }

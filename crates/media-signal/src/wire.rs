@@ -20,6 +20,10 @@ pub fn encode_uvarint(mut v: u64, dst: &mut Vec<u8>) {
     dst.push(v as u8);
 }
 
+pub(crate) fn uvarint_len(v: u64) -> usize {
+    (64 - v.leading_zeros() as usize).max(1).div_ceil(7)
+}
+
 /// Decoded result of [`decode_uvarint`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UvarintRead {
@@ -35,19 +39,14 @@ pub enum UvarintRead {
 #[inline]
 pub fn decode_uvarint(buf: &[u8]) -> UvarintRead {
     let mut x: u64 = 0;
-    let mut s: u32 = 0;
     for (i, &b) in buf.iter().enumerate() {
-        if i == MAX_UVARINT_LEN {
-            return UvarintRead::Overflow;
-        }
         if i == MAX_UVARINT_LEN - 1 && b > 1 {
             return UvarintRead::Overflow;
         }
+        x |= u64::from(b & 0x7f) << (7 * i);
         if b < 0x80 {
-            return UvarintRead::Complete(x | ((b as u64) << s), i + 1);
+            return UvarintRead::Complete(x, i + 1);
         }
-        x |= ((b & 0x7f) as u64) << s;
-        s += 7;
     }
     UvarintRead::Incomplete
 }
@@ -132,25 +131,23 @@ impl VarintFrameReader {
 
     /// Append newly received stream bytes, rejecting input that would exceed [`MAX_READER_BUF`].
     pub fn try_push(&mut self, data: &[u8]) -> Result<(), SignalError> {
-        if self.pos > 0
-            && (self.pos == self.buf.len()
-                || self.buffered().saturating_add(data.len()) > MAX_READER_BUF
-                || self.pos >= 4096)
-        {
-            self.compact();
-        }
         let total = self.buffered().saturating_add(data.len());
         if total > MAX_READER_BUF {
             return Err(SignalError::InvalidFrameLength(total));
         }
-        self.buf.extend_from_slice(data);
+        self.push(data);
         Ok(())
     }
 
-    /// Append newly received stream bytes.
+    /// Append trusted bytes. Use `try_push` for bounded stream input.
     pub fn push(&mut self, data: &[u8]) {
-        if self.pos > 0 && (self.pos == self.buf.len() || self.pos >= 4096) {
-            self.compact();
+        if self.pos > 0
+            && (self.pos >= 4096
+                || self.buf.len().saturating_add(data.len())
+                    > self.buf.capacity().min(MAX_READER_BUF))
+        {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
         }
         self.buf.extend_from_slice(data);
     }
@@ -169,6 +166,9 @@ impl VarintFrameReader {
             UvarintRead::Overflow => return Err(SignalError::InvalidVarint),
             UvarintRead::Complete(v, n) => (v, n),
         };
+        if hdr_len != uvarint_len(len) {
+            return Err(SignalError::InvalidVarint);
+        }
         if len == 0 || len > self.max as u64 {
             return Err(SignalError::InvalidFrameLength(
                 usize::try_from(len).unwrap_or(usize::MAX),
@@ -194,15 +194,6 @@ impl VarintFrameReader {
         }
         Ok(true)
     }
-
-    fn compact(&mut self) {
-        if self.pos == self.buf.len() {
-            self.buf.clear();
-        } else {
-            self.buf.drain(..self.pos);
-        }
-        self.pos = 0;
-    }
 }
 
 #[cfg(test)]
@@ -213,6 +204,16 @@ mod tests {
         decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
     };
     use media_protocol::WireError;
+
+    #[test]
+    fn rejects_overlong_frame_length() {
+        let mut reader = VarintFrameReader::new();
+        reader.try_push(&[0x81, 0, 42]).unwrap();
+        assert!(matches!(
+            reader.next_frame_into(&mut Vec::new()),
+            Err(SignalError::InvalidVarint)
+        ));
+    }
 
     #[test]
     fn uvarint_boundaries_and_overflow() {

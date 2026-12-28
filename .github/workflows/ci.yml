@@ -126,7 +126,12 @@ jobs:
       - name: Lint and test Go SDK
         working-directory: go
         run: |
-          test -z "$(go run mvdan.cc/gofumpt@v0.12.0 -l .)"
+          unformatted="$(go run mvdan.cc/gofumpt@v0.12.0 -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "gofumpt needed for:"
+            echo "$unformatted"
+            exit 1
+          fi
           go vet ./...
           go test -race -count=1 ./...
       - name: Test showcase SFU

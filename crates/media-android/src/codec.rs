@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use media_base::engine::MAX_RX_TRACKS;
 use media_codec_opus::{Decoder, DecoderFeatures, Encoder, EncoderConfig, OsceMode};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
@@ -54,7 +55,7 @@ impl OpusCodec {
         enc.set_inband_fec(true)?;
         Ok(Self {
             enc,
-            decs: HashMap::new(),
+            decs: HashMap::with_capacity(MAX_RX_TRACKS),
         })
     }
 
@@ -80,6 +81,9 @@ impl Codec for OpusCodec {
     }
 
     fn open(&mut self, track_id: u32) {
+        if self.decs.len() >= MAX_RX_TRACKS && !self.decs.contains_key(&track_id) {
+            return;
+        }
         let f = DecoderFeatures {
             deep_plc: false,
             osce: OsceMode::Off,

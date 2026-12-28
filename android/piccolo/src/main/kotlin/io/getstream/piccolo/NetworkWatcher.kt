@@ -32,13 +32,8 @@ class NetworkWatcher internal constructor(
     @Synchronized
     fun start() {
         if (started) return
+        cm.registerDefaultNetworkCallback(callback)
         started = true
-        try {
-            cm.registerDefaultNetworkCallback(callback)
-        } catch (t: Throwable) {
-            started = false
-            throw t
-        }
     }
 
     @Synchronized

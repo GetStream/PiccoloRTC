@@ -1237,9 +1237,9 @@ describe("PiccoloCall", () => {
     assert.ok(rtxSsrc !== 0 && rtxSsrc !== primarySsrc);
 
     // Clean QUIC link starts at adaptive RED depth 0 (plain Opus PT 111).
-    qAudio.pushTestOpus(new Uint8Array([1, 2, 3]));
-    qAudio.pushTestOpus(new Uint8Array([4, 5, 6]));
-    qAudio.pushTestOpus(new Uint8Array([7, 8, 9]));
+    qAudio.pushTestOpus(new Uint8Array([0xf8, 1, 2, 3]));
+    qAudio.pushTestOpus(new Uint8Array([0xf8, 4, 5, 6]));
+    qAudio.pushTestOpus(new Uint8Array([0xf8, 7, 8, 9]));
     assert.equal(qLink.sentRTP.length, 3);
     assert.equal(parseRtpPacket(qLink.sentRTP[0]!).payloadType, 111);
     assert.equal(parseRtpPacket(qLink.sentRTP[1]!).payloadType, 111);
@@ -1255,26 +1255,26 @@ describe("PiccoloCall", () => {
     const unwrapped = unwrapRtxPacket(qLink.sentRTP[3]!, primarySsrc, 111);
     assert.ok(unwrapped);
     assert.equal(unwrapped.origSeq, 1);
-    assert.deepEqual(unwrapped.payload, new Uint8Array([1, 2, 3]));
+    assert.deepEqual(unwrapped.payload, new Uint8Array([0xf8, 1, 2, 3]));
 
-    qAudio.pushTestOpus(new Uint8Array([10, 11, 12]));
+    qAudio.pushTestOpus(new Uint8Array([0xf8, 10, 11, 12]));
     assert.equal(qAudio.targetBitrate, 24_000);
     const redPkt = parseRtpPacket(qLink.sentRTP[4]!);
     assert.equal(redPkt.payloadType, RED_PAYLOAD_TYPE);
     const blocks = unpackRedPacket(qLink.sentRTP[4]!, 111);
     assert.ok(blocks && blocks.length === 2);
-    assert.deepEqual(blocks[0]!.payload, new Uint8Array([7, 8, 9]));
-    assert.deepEqual(blocks[1]!.payload, new Uint8Array([10, 11, 12]));
+    assert.deepEqual(blocks[0]!.payload, new Uint8Array([0xf8, 7, 8, 9]));
+    assert.deepEqual(blocks[1]!.payload, new Uint8Array([0xf8, 10, 11, 12]));
 
     // Burst NACK (>= 3 unique seqs) escalates adaptive RED to depth 3 (n-3, n-2, n-1, n).
     qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [2, 3, 4]));
-    qAudio.pushTestOpus(new Uint8Array([13, 14, 15]));
+    qAudio.pushTestOpus(new Uint8Array([0xf8, 13, 14, 15]));
     const blocks2 = unpackRedPacket(qLink.sentRTP[qLink.sentRTP.length - 1]!, 111);
     assert.ok(blocks2 && blocks2.length === 4);
-    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([4, 5, 6]));
-    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([7, 8, 9]));
-    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([10, 11, 12]));
-    assert.deepEqual(blocks2[3]!.payload, new Uint8Array([13, 14, 15]));
+    assert.deepEqual(blocks2[0]!.payload, new Uint8Array([0xf8, 4, 5, 6]));
+    assert.deepEqual(blocks2[1]!.payload, new Uint8Array([0xf8, 7, 8, 9]));
+    assert.deepEqual(blocks2[2]!.payload, new Uint8Array([0xf8, 10, 11, 12]));
+    assert.deepEqual(blocks2[3]!.payload, new Uint8Array([0xf8, 13, 14, 15]));
     qCall.close();
 
     // 2. WebSocket fallback skips RED even when red=true, and opt-out disables advertisement.
@@ -2192,4 +2192,29 @@ describe("PiccoloCall", () => {
     assert.equal(dedup.has("sfu-b:sess-old:1:1"), false);
     call.close();
   });
+});
+
+it("plays 60 ms of decoded audio at 44.1 kHz and fades across an underrun", async () => {
+  const adapter = new BrowserAudioAdapter();
+  const audio = adapter as unknown as { ctx: AudioContext; ensureWorklet(): Promise<boolean> };
+  let render!: (out: Float32Array) => void;
+  audio.ctx = { audioWorklet: { async addModule(url: string) {
+    const source = await (await fetch(url)).text();
+    class Processor {
+      port = { onmessage: undefined as unknown as (e: { data: Float32Array }) => void };
+      process(_inputs: unknown[], _outputs: Float32Array[][]) {}
+    }
+    const register = (_name: string, Worklet: typeof Processor) => {
+      const node = new Worklet();
+      node.port.onmessage({ data: new Float32Array(2880).fill(1) });
+      render = (out) => node.process([], [[out]]);
+    };
+    new Function("AudioWorkletProcessor", "registerProcessor", "sampleRate", source)(Processor, register, 44100);
+  } } } as unknown as AudioContext;
+  assert.ok(await audio.ensureWorklet());
+  const samples = new Float32Array(2816);
+  for (let i = 0; i < samples.length; i += 128) render(samples.subarray(i, i + 128));
+  assert.equal(samples[2645], 1);
+  assert.ok(samples[2646]! < 1 && samples[2646]! > 0.95);
+  assert.equal(samples[2710], 0);
 });
