@@ -257,6 +257,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var _isMuted: Bool
     private var _isOutputMuted: Bool
     private var _isEchoCancellationEnabled: Bool
+    private var _hasJoined = false
     private(set) var _isRunning = false
     private var _captureRunning = false
     private var _isPublished = false
@@ -442,6 +443,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
 
     func resetForJoin() {
         let (oldTask, rtxSSRC) = withLock { () -> (Task<Void, Never>?, UInt32) in
+            _hasJoined = true
             _lifecycleEpoch &+= 1
             let t = _startupTask
             _startupTask = nil
@@ -461,8 +463,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
     }
 
+    /// Also restores the configured mic and speaker state, so that the next `join()` doesn't
+    /// inherit a mute or a route from this session. It does so once per session: `leave()` and the
+    /// `.closed` event both end up here, and the second must not undo what the app set in between.
     func stopAndReset() {
-        let oldTask = withLock { () -> Task<Void, Never>? in
+        let (oldTask, restore) = withLock { () -> (Task<Void, Never>?, Bool) in
             _lifecycleEpoch &+= 1
             let t = _startupTask
             _startupTask = nil
@@ -473,10 +478,20 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _playedMs = 0
             _underruns = 0
             _mutedParticipants.removeAll()
-            return t
+            let restore = _hasJoined
+            _hasJoined = false
+            if restore {
+                _isMuted = config.startMuted
+                _isOutputMuted = config.startOutputMuted
+            }
+            return (t, restore)
         }
         oldTask?.cancel()
         adapter.stop()
+        guard restore else { return }
+        adapter.setMuted(true)
+        adapter.setOutputMuted(config.startOutputMuted)
+        (adapter as? DefaultAudioAdapter)?.setRoute(.unknown)
     }
 
     @discardableResult
@@ -713,7 +728,9 @@ public final class PiccoloCall: @unchecked Sendable {
         public var trackID: UInt32
         public var payloadType: UInt8
         public var dtx: Bool
+        /// `join()` starts with the mic on unless this is `true`.
         public var startMuted: Bool
+        /// `join()` starts with the speaker on unless this is `true`.
         public var startOutputMuted: Bool
         public var echoCancellation: Bool
         public var autoPublishWhenGranted: Bool

@@ -162,6 +162,7 @@ public final class AudioEngine: @unchecked Sendable {
     var started = false
     var captureEnabled = true
     var inputTapInstalled = false
+    /// `nil` plays through the loudspeaker unless a headset is connected.
     var preferredRoute: AudioRoute?
     var interrupted = false
     var pendingConfigChange = false
@@ -383,14 +384,14 @@ public final class AudioEngine: @unchecked Sendable {
             switch id {
             case "speaker":
                 self.preferredRoute = .speaker
-                try? session.overrideOutputAudioPort(.speaker)
+                self.applyPreferredRoute(session)
             case "earpiece", nil:
-                self.preferredRoute = .earpiece
-                try? session.overrideOutputAudioPort(.none)
+                self.preferredRoute = id == nil ? nil : .earpiece
+                self.applyPreferredRoute(session)
                 try? session.setPreferredInput(nil)
             case let uid?:
                 self.preferredRoute = nil
-                try? session.overrideOutputAudioPort(.none)
+                self.applyPreferredRoute(session)
                 if let port = session.availableInputs?.first(where: { $0.uid == uid }) {
                     try? session.setPreferredInput(port)
                 }
@@ -405,22 +406,20 @@ public final class AudioEngine: @unchecked Sendable {
         workQueue.async {
             guard self.managesAudioSession else { return }
             let session = AVAudioSession.sharedInstance()
-            self.preferredRoute = route
+            self.preferredRoute = route == .unknown ? nil : route
+            self.applyPreferredRoute(session)
             switch route {
             case .speaker:
-                try? session.overrideOutputAudioPort(.speaker)
+                break
             case .earpiece, .unknown:
-                try? session.overrideOutputAudioPort(.none)
                 try? session.setPreferredInput(nil)
             case .bluetooth:
-                try? session.overrideOutputAudioPort(.none)
                 if let bt = session.availableInputs?.first(where: {
                     $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE
                 }) {
                     try? session.setPreferredInput(bt)
                 }
             case .wired:
-                try? session.overrideOutputAudioPort(.none)
                 if let wired = session.availableInputs?.first(where: {
                     $0.portType == .headsetMic || $0.portType == .usbAudio
                 }) {
@@ -858,16 +857,38 @@ public final class AudioEngine: @unchecked Sendable {
         publishStatsSnapshot(force: true)
     }
 
-    private func configureAudioSession(captureEnabled: Bool = true) throws {
+    #if os(iOS)
+    /// `.voiceChat` alone plays through the earpiece, so every other route asks for the
+    /// loudspeaker, which iOS only uses while no headset is connected.
+    static func categoryOptions(for route: AudioRoute?) -> AVAudioSession.CategoryOptions {
+        #if compiler(>=6.2)
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+        #else
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+        #endif
+        if route != .earpiece { opts.insert(.defaultToSpeaker) }
+        return opts
+    }
+
+    private func applyPreferredRoute(_ session: AVAudioSession) {
+        let opts = Self.categoryOptions(for: preferredRoute)
+        if sessionActivated, session.category == .playAndRecord,
+           session.categoryOptions.contains(.defaultToSpeaker) != opts.contains(.defaultToSpeaker) {
+            try? session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
+        }
+        try? session.overrideOutputAudioPort(preferredRoute == .speaker ? .speaker : .none)
+    }
+    #endif
+
+    func configureAudioSession(captureEnabled: Bool = true) throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         if captureEnabled {
-            #if compiler(>=6.2)
-            let opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
-            #else
-            let opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
-            #endif
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: Self.categoryOptions(for: preferredRoute)
+            )
             if preferredRoute == .speaker {
                 try? session.overrideOutputAudioPort(.speaker)
             }

@@ -152,7 +152,6 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 		CallCID:       "default:call-1",
 		Tokens:        staticToken("tok-1"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return cliFC, cliMC, nil
 		}),
@@ -471,6 +470,7 @@ func TestCallEventsAndFinalStatsOnLeave(t *testing.T) {
 		CallCID:       "default:call-ev",
 		Tokens:        staticToken("tok"),
 		StatsInterval: 40 * time.Millisecond,
+		Audio:         CallAudioConfig{DisablePublish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return cliFC, cliMC, nil
 		}),
@@ -624,7 +624,6 @@ func TestCallSetMutedRollbackOnPublishFailure(t *testing.T) {
 		CallCID:       "default:call-mute-rollback",
 		Tokens:        staticToken("tok"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return cliFC, cliMC, nil
 		}),
@@ -806,7 +805,7 @@ func TestCallSessionUpdateAppliesRemoteMuteAndPause(t *testing.T) {
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return cliFC, cliMC, nil
 		}),
-		Audio: CallAudioConfig{Publish: true, TrackID: 1, SSRC: 0x2222},
+		Audio: CallAudioConfig{TrackID: 1, SSRC: 0x2222},
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -844,7 +843,6 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 		CallCID:       "default:red-rtx-go",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
 		}),
@@ -954,7 +952,7 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 		CallCID:       "default:red-rtx-off",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true, DisableRED: true, DisableRTX: true},
+		Audio:         CallAudioConfig{DisableRED: true, DisableRTX: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC2}, cliMC2, nil
 		}),
@@ -1015,7 +1013,7 @@ func TestCallInboundRTXAndREDAlwaysActiveWhenListenerOnly(t *testing.T) {
 		CallCID:       "default:rx-always-on",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: false, DisableRED: true, DisableRTX: true},
+		Audio:         CallAudioConfig{DisablePublish: true, DisableRED: true, DisableRTX: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
 		}),
@@ -1120,7 +1118,7 @@ func TestCallMutedParticipantDoesNotEmitNACK(t *testing.T) {
 		CallCID:       "default:muted-no-nack",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: false},
+		Audio:         CallAudioConfig{DisablePublish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
 		}),
@@ -1173,7 +1171,7 @@ func TestCallQST1PacketsLostRecoveryAndImmutableSourceEpoch(t *testing.T) {
 		CallCID:       "default:qst1-loss",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: false},
+		Audio:         CallAudioConfig{DisablePublish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
 		}),
@@ -1274,10 +1272,10 @@ func TestCallStateStoreZeroAllocHelpers(t *testing.T) {
 }
 
 func TestCallDisableDTXDefaultAndOptOut(t *testing.T) {
-	cDefault := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", Audio: CallAudioConfig{Publish: true}})
+	cDefault := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2"})
 	require.True(t, cDefault.audioTrack(false).Encodings[0].Dtx, "DTX should default to enabled")
 
-	cDisabled := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", Audio: CallAudioConfig{Publish: true, DisableDTX: true}})
+	cDisabled := NewCall(CallConfig{URL: "wss://sfu.example/signal/v2", Audio: CallAudioConfig{DisableDTX: true}})
 	require.False(t, cDisabled.audioTrack(false).Encodings[0].Dtx, "DisableDTX should disable DTX")
 }
 
@@ -1343,7 +1341,6 @@ func TestCallMutedParticipantSkipsREDNackTracking(t *testing.T) {
 		CallCID:       "default:muted-red-nack",
 		Tokens:        staticToken("jwt"),
 		StatsInterval: -1,
-		Audio:         CallAudioConfig{Publish: true},
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
 			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
 		}),
@@ -1398,4 +1395,58 @@ func TestCallMutedParticipantSkipsREDNackTracking(t *testing.T) {
 		defer srv.mu.Unlock()
 		return len(srv.rtcps) > 0
 	}, 120*time.Millisecond, 10*time.Millisecond, "muted participant must not emit RTCP NACKs for RED")
+}
+
+func TestCallJoinPublishesOnceGranted(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:raise-hand",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, &piccolopb.CallGrants{CanPublishAudio: false})
+	require.NoError(t, <-joinErr, "a listener joins without publishing")
+	defer call.Leave(context.Background())
+	require.False(t, call.State().Audio.Published)
+
+	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{
+		Grants: &piccolopb.CallGrants{CanPublishAudio: true},
+	}})
+	pub := srv.nextReq(t).GetPublish()
+	require.NotNil(t, pub, "the first request after Attach is the Publish that followed the grant")
+	require.False(t, pub.Tracks[0].Muted)
+	require.Eventually(t, func() bool { return call.State().Audio.Published }, 2*time.Second, 5*time.Millisecond)
+	require.True(t, call.Audio.WriteOpus([]byte{1, 2}, 0))
+}
+
+func TestCallDisablePublishIgnoresGrant(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:listen-only",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{DisablePublish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 10, &piccolopb.CallGrants{CanPublishAudio: true})
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+	require.NoError(t, call.Send(ctx, "ping", nil))
+	require.NotNil(t, srv.nextReq(t).GetCustomEvent(), "nothing was published before the ping")
+	require.False(t, call.State().Audio.Published)
 }

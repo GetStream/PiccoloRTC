@@ -89,7 +89,6 @@ func StartAriaPeer(ctx context.Context, entryURL, callCID string, ca *devCA, hub
 		Tokens:          tok,
 		AllowMigrate:    func(string) bool { return true },
 		Audio: piccolo.CallAudioConfig{
-			Publish:     true,
 			TrackID:     ariaAudioTrackID,
 			SSRC:        ariaAudioSSRC,
 			PayloadType: quicmedia.DefaultPayloadType,

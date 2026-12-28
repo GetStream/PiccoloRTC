@@ -64,6 +64,9 @@ class MockAudioAdapter implements AudioAdapter {
   private emitOpus: ((b: Uint8Array) => void) | undefined;
   private emitError: ((msg: string) => void) | undefined;
   failNextMic = false;
+  micStarts = 0;
+  /** Stands in for the browser's permission prompt. */
+  micPrompt: Promise<void> | undefined;
 
   unlock(outputMuted = false): void {
     this.unlocked++;
@@ -108,6 +111,8 @@ class MockAudioAdapter implements AudioAdapter {
     _isMuted: () => boolean,
     onError: (msg: string) => void,
   ): Promise<void> {
+    this.micStarts++;
+    await this.micPrompt;
     if (this.failNextMic) {
       this.failNextMic = false;
       throw new Error("mic denied");
@@ -311,6 +316,7 @@ describe("PiccoloCall", () => {
       statsIntervalMs: 0,
       audio: {
         adapter: audio,
+        mic: false,
         toneSource: () => ({ sampleRate: 48_000, frameSamples: 960, nextFrame: (o) => o.fill(0.1) }),
         onError: (err) => audioErrors.push(err.message),
       },
@@ -470,6 +476,132 @@ describe("PiccoloCall", () => {
 
     call.close();
     assert.equal(audio.closed, true);
+  });
+
+  describe("mic and speaker on join", () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+    const setup = (audioConfig: { mic?: boolean } = {}) => {
+      const link = new FakeLink();
+      const audio = new MockAudioAdapter();
+      const errors: string[] = [];
+      const call = new PiccoloCall({
+        url: "wss://127.0.0.1:14543/signal/v2",
+        callCid: "default:test",
+        connector: { connect: async () => link },
+        auth: "jwt",
+        statsIntervalMs: 0,
+        audio: {
+          adapter: audio,
+          toneSource: () => ({ sampleRate: 48_000, frameSamples: 960, nextFrame: (o) => o.fill(0.1) }),
+          onError: (err) => errors.push(err.message),
+          ...audioConfig,
+        },
+        networkWatcher: () => ({ start: () => {}, stop: () => {} }),
+      });
+      const grant = (canPublishAudio: boolean) =>
+        link.onFrame?.(
+          encodeEvent({
+            type: "session_update",
+            sessionUpdate: {
+              grants: { canPublishAudio, canPublishVideo: false, canScreenshare: false },
+              remoteMutes: [],
+            },
+          }),
+        );
+      return { link, audio, errors, call, grant };
+    };
+
+    it("starts both by default", async () => {
+      const { link, audio, call } = setup();
+      await call.join();
+      await settle();
+      assert.equal(call.audio.micEnabled, true);
+      assert.equal(call.audio.muted, false);
+      assert.equal(call.audio.outputMuted, false);
+      assert.equal(audio.outputMuted, false);
+      audio.pushTestOpus(new Uint8Array([9, 8, 7]));
+      assert.equal(link.sentRTP.length, 1);
+
+      await call.audio.setMic(true);
+      assert.equal(audio.micStarts, 1, "an explicit setMic(true) doesn't restart the mic");
+      call.close();
+    });
+
+    it("keeps the mic off when asked to", async () => {
+      const optedOut = setup({ mic: false });
+      await optedOut.call.join();
+      await settle();
+      assert.equal(optedOut.audio.micStarts, 0);
+      optedOut.call.close();
+
+      const { audio, call, grant } = setup();
+      await call.audio.setMic(false);
+      await call.join();
+      grant(true);
+      await settle();
+      assert.equal(audio.micStarts, 0);
+      call.close();
+    });
+
+    it("follows the publish grant", async () => {
+      const { audio, call, grant } = setup();
+      await call.join();
+      await settle();
+      grant(false);
+      assert.equal(audio.micRunning, false);
+      grant(true);
+      await settle();
+      assert.equal(call.audio.micEnabled, true);
+
+      await call.audio.setMic(false);
+      grant(false);
+      grant(true);
+      await settle();
+      assert.equal(audio.micRunning, false, "a mic the user turned off stays off");
+      call.close();
+    });
+
+    it("joins as a listener when the mic is denied, and asks only once", async () => {
+      const { audio, errors, call, grant } = setup();
+      audio.failNextMic = true;
+      await call.join();
+      await settle();
+      assert.equal(call.connection, "attached");
+      assert.equal(call.audio.micEnabled, false);
+      assert.deepEqual(errors, ["mic denied"]);
+      grant(true);
+      await settle();
+      assert.equal(audio.micStarts, 1);
+      call.close();
+    });
+
+    it("doesn't wait for the permission prompt, and honors changes made meanwhile", async () => {
+      let answer = () => {};
+      const { audio, call } = setup();
+      audio.micPrompt = new Promise((resolve) => (answer = resolve));
+      await call.join();
+      await settle();
+      assert.equal(audio.micStarts, 1);
+      assert.equal(call.audio.micEnabled, false);
+      await call.audio.setMic(false);
+      answer();
+      await settle();
+      assert.equal(call.audio.micEnabled, false);
+      assert.equal(audio.micRunning, false);
+      call.close();
+
+      const tone = setup();
+      tone.audio.micPrompt = new Promise((resolve) => (answer = resolve));
+      await tone.call.join();
+      await settle();
+      await tone.call.audio.setTone(true);
+      answer();
+      await settle();
+      assert.equal(tone.call.audio.micEnabled, false);
+      assert.equal(tone.call.audio.sourceEnabled, true);
+      assert.equal(tone.audio.sourceRunning, true);
+      tone.call.close();
+    });
   });
 
   it("forwards audio capture/encoder errors through call.on('error') alongside audio.onError", async () => {

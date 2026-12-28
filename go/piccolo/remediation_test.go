@@ -436,8 +436,7 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 		URL:    "wss://entry.example/signal/v2",
 		Tokens: staticToken("jwt"),
 		Audio: CallAudioConfig{
-			Publish: true,
-			SSRC:    0x11223344,
+			SSRC: 0x11223344,
 		},
 		StatsInterval: -1,
 		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {

@@ -143,6 +143,8 @@ export type CustomEventPayload = Uint8Array | string | object;
 export interface PiccoloCallAudioConfig {
   /** Audio adapter (browser defaults to `BrowserAudioAdapter` via `createBrowserCall`). */
   adapter?: AudioAdapter;
+  /** Start the microphone on `join()`, or once publishing is granted (default `true`). */
+  mic?: boolean;
   /** Default local output mute state (default `false`). */
   outputMuted?: boolean;
   /** Enable built-in browser echo cancellation (default `true`). */
@@ -213,6 +215,11 @@ export class PiccoloAudioController {
   private readonly onLocalError: ((error: Error) => void) | undefined;
   private readonly onChange: (() => void) | undefined;
   private _micEnabled = false;
+  /** Whether the mic should be on whenever the call is joined and may publish. */
+  private micWanted: boolean;
+  private joined = false;
+  private captureGen = 0;
+  private pendingCapture: { kind: "mic" | "source"; done: Promise<void> } | undefined;
   private _sourceEnabled = false;
   private _outputMuted: boolean;
   private _echoCancellation: boolean;
@@ -265,6 +272,7 @@ export class PiccoloAudioController {
     this.onLocalError = onLocalError;
     this.onChange = onChange;
     this.adapter = config.adapter;
+    this.micWanted = config.mic ?? true;
     this._outputMuted = config.outputMuted ?? false;
     this._echoCancellation = config.echoCancellation ?? true;
     if (config.echoCancellation !== undefined) {
@@ -400,14 +408,16 @@ export class PiccoloAudioController {
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
       if (!g.canPublishAudio) {
         this._published = false;
-        if (this._micEnabled || this._sourceEnabled) {
+        if (this._micEnabled || this._sourceEnabled || this.pendingCapture) {
           this.stopLocalState();
         }
       }
       this.invalidate();
+      this.startWantedMic();
     });
 
     this.unsubClosed = this.peer.on("closed", () => {
+      this.joined = false;
       this.stopLocalState();
       this.invalidate();
     });
@@ -509,7 +519,9 @@ export class PiccoloAudioController {
   }
 
   async setMic(enabled: boolean): Promise<void> {
+    this.micWanted = enabled;
     if (!enabled) {
+      if (this.pendingCapture?.kind === "mic") this.cancelCapture();
       this.adapter?.stopMic();
       const changed = this._micEnabled;
       this._micEnabled = false;
@@ -517,7 +529,30 @@ export class PiccoloAudioController {
       await this.maybeUnpublish();
       return;
     }
+    if (this._micEnabled) return;
+    if (this.pendingCapture?.kind === "mic") return this.pendingCapture.done;
     await this.startCapture("mic", 960);
+  }
+
+  /** Not awaited by `join()`, which would otherwise hang on the browser's permission prompt. */
+  private startWantedMic(): void {
+    if (!this.joined || !this.micWanted || !this.adapter) return;
+    if (this._micEnabled || this._sourceEnabled || this.pendingCapture) return;
+    if (this.peer.grants?.canPublishAudio === false) return;
+    this.startCapture("mic", 960).catch((err: unknown) => {
+      this.micWanted = false; // don't ask again on every grants update
+      this.reportError(err instanceof Error ? err : new Error(String(err)));
+    });
+  }
+
+  private reportError(err: Error): void {
+    this.cfg.onError?.(err);
+    this.onLocalError?.(err);
+  }
+
+  private cancelCapture(): void {
+    this.captureGen++;
+    this.pendingCapture = undefined;
   }
 
   async setMuted(muted: boolean): Promise<void> {
@@ -586,6 +621,7 @@ export class PiccoloAudioController {
 
   async setSource(source: AudioSource | null): Promise<void> {
     if (!source) {
+      if (this.pendingCapture?.kind === "source") this.cancelCapture();
       this.adapter?.stopSource();
       const changed = this._sourceEnabled;
       this._sourceEnabled = false;
@@ -593,10 +629,23 @@ export class PiccoloAudioController {
       await this.maybeUnpublish();
       return;
     }
+    this.micWanted = false;
     await this.startCapture("source", source.frameSamples, source);
   }
 
-  private async startCapture(
+  private startCapture(kind: "mic" | "source", frameSamples: number, source?: AudioSource): Promise<void> {
+    const gen = ++this.captureGen;
+    const done = this.runCapture(gen, kind, frameSamples, source).finally(() => {
+      if (gen === this.captureGen) this.pendingCapture = undefined;
+    });
+    // `runCapture` runs synchronously up to its first `await`, so this is set before it can finish.
+    this.pendingCapture = { kind, done };
+    return done;
+  }
+
+  /** A newer capture, `setMic(false)`, a lost grant or `leave()` bumps `captureGen` and wins. */
+  private async runCapture(
+    gen: number,
     kind: "mic" | "source",
     frameSamples: number,
     source?: AudioSource,
@@ -618,25 +667,27 @@ export class PiccoloAudioController {
       }
     }
     await this.ensurePublished();
+    if (gen !== this.captureGen) return this.unpublishAbandoned();
     const onOpus = (frame: Uint8Array) => {
       this.peer.sendAudioFrame(frame, frameSamples);
     };
     const isMuted = () => this.peer.isMuted;
     const onError = (msg: string) => {
-      const err = new Error(msg);
-      this.cfg.onError?.(err);
-      this.onLocalError?.(err);
+      this.reportError(new Error(msg));
     };
     try {
       if (kind === "mic") {
         await this.adapter.startMic(onOpus, isMuted, onError);
+        if (gen !== this.captureGen) return await this.unpublishAbandoned();
         this._micEnabled = true;
       } else {
         await this.adapter.startSource(source!, onOpus, isMuted, onError);
+        if (gen !== this.captureGen) return await this.unpublishAbandoned();
         this._sourceEnabled = true;
       }
       this.emitChange();
     } catch (err) {
+      if (gen !== this.captureGen) return this.unpublishAbandoned();
       if (kind === "mic") {
         this.adapter.stopMic();
         this._micEnabled = false;
@@ -730,12 +781,20 @@ export class PiccoloAudioController {
   }
 
   /** @internal */
+  onJoined(): void {
+    this.joined = true;
+    this.startWantedMic();
+  }
+
+  /** @internal */
   stopLocal(): void {
+    this.joined = false;
     if (this.stopLocalState()) this.emitChange();
   }
 
   /** @internal */
   dispose(): void {
+    this.joined = false;
     this.clearStatsNotifyTimer();
     this.stopLocalState();
     this.unsubAudioLevels?.();
@@ -782,6 +841,7 @@ export class PiccoloAudioController {
   }
 
   private stopLocalState(): boolean {
+    this.cancelCapture();
     this.clearStatsNotifyTimer();
     this.adapter?.stopMic();
     this.adapter?.stopSource();
@@ -1010,6 +1070,13 @@ export class PiccoloAudioController {
       ...this.cfg.publishOptions,
     });
     this._published = true;
+  }
+
+  private async unpublishAbandoned(): Promise<void> {
+    if (this.pendingCapture || this._micEnabled || this._sourceEnabled) return;
+    this.adapter?.stopMic();
+    this.adapter?.stopSource();
+    await this.maybeUnpublish().catch(() => {});
   }
 
   private async maybeUnpublish(): Promise<void> {
@@ -1312,7 +1379,9 @@ export class PiccoloCall {
       this.watcher.start();
     }
     try {
-      return await this.peer.join();
+      const info = await this.peer.join();
+      this.audio.onJoined();
+      return info;
     } catch (err) {
       this.watcher?.stop();
       this.watcher = undefined;

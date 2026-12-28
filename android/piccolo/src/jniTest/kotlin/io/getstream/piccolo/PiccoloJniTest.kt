@@ -534,7 +534,7 @@ object PiccoloJniTest {
             val mockDriver = object : PiccoloAudioDriver {
                 override var inputMuted = false
                 override var outputMuted = false
-                override var preferredRoute = AudioRoute.SPEAKER
+                override var preferredRoute = AudioRoute.EARPIECE
                 override val levels: AudioLevels? = null
                 override fun start(): Boolean { started++; return true }
                 override fun stop() { stopped++ }
@@ -545,16 +545,14 @@ object PiccoloJniTest {
                     callCid = "default:call-test",
                     auth = jsonAuth,
                     watchNetwork = false,
-                    audio = PiccoloAudioConfig(
-                        startOutputMuted = false,
-                        defaultRoute = AudioRoute.SPEAKER,
-                        driverFactory = { mockDriver },
-                    ),
+                    audio = PiccoloAudioConfig(driverFactory = { mockDriver }),
                 ),
             )
             checkTrue(call.audio.driver === mockDriver, "driver escape hatch")
             checkTrue(mockDriver.inputMuted, "input starts muted until grants enable publishing")
             checkTrue(!call.audio.isOutputMuted && !mockDriver.outputMuted, "output starts unmuted")
+            checkTrue(!call.audio.isMuted, "mic is on by default")
+            checkEq(AudioRoute.SPEAKER, mockDriver.preferredRoute, "loudspeaker is the default route")
             call.audio.setOutputMuted(true)
             checkTrue(call.audio.isOutputMuted && mockDriver.outputMuted, "output mute forwarded")
             call.audio.setRoute(AudioRoute.EARPIECE)
