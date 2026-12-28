@@ -89,8 +89,11 @@ def _measure_handover(
     peer: dict[str, Any],
     fallback_ms: float,
 ) -> dict[str, Any]:
-    nc_ms = peer.get("netchange_actual_ms") or fallback_ms
-    nc_s = nc_ms / 1000.0
+    nc_wall_ms = peer.get("netchange_actual_ms") or fallback_ms
+    nc_wav_ms = peer.get("netchange_wav_ms")
+    if nc_wav_ms is None:
+        nc_wav_ms = nc_wall_ms
+    nc_s = nc_wav_ms / 1000.0
     transitions = peer.get("transitions", [])
     gen2_at = next(
         (
@@ -100,7 +103,7 @@ def _measure_handover(
         ),
         None,
     )
-    handover_ms = round(gen2_at - nc_ms, 1) if gen2_at is not None else None
+    handover_ms = round(gen2_at - nc_wall_ms, 1) if gen2_at is not None else None
     _, global_corr, ref_aligned = align_signed_lag(clean_ref, x, max_lag_s=0.6, sr=SR)
     gap_ms = find_ref_gated_gap_ms(x, ref_aligned, nc_s - 0.1, nc_s + 0.5)
 
@@ -341,6 +344,8 @@ def analyze_suite(
             "b_errors": pb["errors"],
             "a_short_reads": pa["render_short_reads"],
             "b_capture_drops": pb["capture_drops"],
+            "a_stalls": pa.get("os_stall_resets", 0),
+            "b_stalls": pb.get("os_stall_resets", 0),
             "a_participants": pa.get("final_snapshot_participants"),
             "b_participants": pb.get("final_snapshot_participants"),
             "a_join_ms": round(pa["join_ms"], 1),

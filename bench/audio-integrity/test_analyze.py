@@ -14,7 +14,7 @@ _BENCH_ROOT = str(Path(__file__).resolve().parent.parent)
 if _BENCH_ROOT not in sys.path:
     sys.path.insert(0, _BENCH_ROOT)
 
-from analyze import SR, analyze_suite, evaluate_gates
+from analyze import SR, _measure_handover, analyze_suite, evaluate_gates
 from audio_dsp import compute_aec_metrics, compute_double_talk_metrics, detect_clicks_lpc, envelope_xcorr_10ms
 
 
@@ -226,6 +226,23 @@ class AnalyzeTest(unittest.TestCase):
             gates_bad = {g["name"]: g["passed"] for g in evaluate_gates(rep_bad)}
             self.assertGreaterEqual(rep_bad["files"]["transport_wss"]["lpc_clicks"], 1)
             self.assertFalse(gates_bad["transport_wss:clean_waveform"])
+
+    def test_measure_handover_separates_wav_and_wall_clocks(self) -> None:
+        n = 6 * SR
+        t = np.arange(n, dtype=np.float64) / SR
+        ref = 0.22 * (0.4 + 0.6 * np.sin(2.0 * np.pi * 2.5 * t)) * np.sin(2.0 * np.pi * 220.0 * t)
+        lag = int(0.06 * SR)
+        sig = np.concatenate([np.zeros(lag), ref[:-lag]])
+        peer = {
+            "netchange_actual_ms": 2350.0,
+            "netchange_wav_ms": 2000.0,
+            "transitions": [{"event": "attached", "generation": 2, "t_ms": 2362.5}],
+        }
+        res = _measure_handover(sig, ref, peer, fallback_ms=2000.0)
+        self.assertEqual(res["netchange_trigger_s"], 2.0)
+        self.assertEqual(res["handover_ms"], 12.5)
+        self.assertEqual(res["gap_ms"], 0.0)
+        self.assertEqual(res["lag_shift_ms"], 0.0)
 
 
 if __name__ == "__main__":

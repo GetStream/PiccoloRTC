@@ -482,7 +482,7 @@ fn run_peer(
         let now = Instant::now();
         if next_prime > now {
             thread::sleep(next_prime - now);
-        } else if now.duration_since(next_prime) > Duration::from_millis(FRAME_MS * 2) {
+        } else {
             next_prime = now;
         }
         next_prime += Duration::from_millis(FRAME_MS);
@@ -519,6 +519,7 @@ fn run_peer(
     let mut mute_ended_ms: Option<f64> = None;
     let mut netchange_done = false;
     let mut netchange_actual_ms: Option<f64> = None;
+    let mut netchange_wav_ms: Option<f64> = None;
     let mut speech_off = 0usize;
     let mut max_capture_abs = 0.0f32;
     let mut max_render_abs = 0.0f32;
@@ -531,8 +532,10 @@ fn run_peer(
         let now = Instant::now();
         if next_tick > now {
             thread::sleep(next_tick - now);
-        } else if now.duration_since(next_tick) > Duration::from_millis(FRAME_MS * 2) {
-            os_stall_resets += 1;
+        } else {
+            if now.duration_since(next_tick) > Duration::from_millis(FRAME_MS) {
+                os_stall_resets += 1;
+            }
             next_tick = now;
         }
         next_tick += Duration::from_millis(FRAME_MS);
@@ -542,11 +545,11 @@ fn run_peer(
             let should_mute = elapsed_ms >= m0 && elapsed_ms < m1;
             if should_mute && !mute_active {
                 mute_active = true;
-                mute_started_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                mute_started_ms = Some(elapsed_ms as f64);
                 host.set_muted(true);
             } else if !should_mute && mute_active {
                 mute_active = false;
-                mute_ended_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                mute_ended_ms = Some(elapsed_ms as f64);
                 host.set_muted(false);
             }
         }
@@ -555,6 +558,7 @@ fn run_peer(
                 if elapsed_ms >= nc_ms {
                     netchange_done = true;
                     netchange_actual_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    netchange_wav_ms = Some(elapsed_ms as f64);
                     host.network_changed();
                 }
             }
@@ -645,6 +649,7 @@ fn run_peer(
         "mute_started_ms": mute_started_ms,
         "mute_ended_ms": mute_ended_ms,
         "netchange_actual_ms": netchange_actual_ms,
+        "netchange_wav_ms": netchange_wav_ms,
         "events_count": events_count,
         "errors": errors,
         "transitions": transitions,
