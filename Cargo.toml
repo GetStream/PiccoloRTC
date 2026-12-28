@@ -4,6 +4,7 @@ members = [
   "crates/media-protocol",
   "crates/media-rtp",
   "crates/media-base",
+  "crates/media-aec",
   "crates/media-codec-opus",
   "crates/media-signal",
   "crates/media-signal-ffi",
@@ -22,6 +23,7 @@ publish = false
 media-protocol = { path = "crates/media-protocol" }
 media-rtp = { path = "crates/media-rtp" }
 media-base = { path = "crates/media-base" }
+media-aec = { path = "crates/media-aec" }
 media-codec-opus = { path = "crates/media-codec-opus", default-features = false }
 media-signal = { path = "crates/media-signal" }
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }

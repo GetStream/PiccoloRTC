@@ -835,6 +835,11 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         if (h != 0L) NativeBridge.nativeSetMuted(h, muted)
     }
 
+    override fun setSoftwareAec(enabled: Boolean, delayMs: Int) {
+        val h = handle
+        if (h != 0L) NativeBridge.nativeSetSoftwareAec(h, enabled, delayMs)
+    }
+
     /**
      * Locally mute or unmute a remote participant by [sessionId].
      * Drops inbound RTP packets and clears decoder state natively, surviving migration and

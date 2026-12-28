@@ -84,10 +84,18 @@ class DeviceAudio @JvmOverloads constructor(
         get() = _echoCancellation
         set(v) {
             _echoCancellation = v
-            val aec = currentRun?.aec ?: return
-            runCatching {
-                aec.enabled = v
-                aecActive = aec.enabled
+            val run = currentRun ?: return
+            val aec = run.aec
+            if (aec != null) {
+                runCatching {
+                    aec.enabled = v
+                    aecActive = aec.enabled
+                }
+                softwareAecActive = false
+                io.setSoftwareAec(false)
+            } else if (voiceProcessing && run.captureAvailable) {
+                io.setSoftwareAec(v, SOFTWARE_AEC_DELAY_MS)
+                softwareAecActive = v
             }
         }
     var onEvent: ((String, Map<String, Any?>) -> Unit)? = null
@@ -174,6 +182,8 @@ class DeviceAudio @JvmOverloads constructor(
         private set
     var aecActive = false
         private set
+    @Volatile var softwareAecActive = false
+        private set
     var nsActive = false
         private set
     var agcActive = false
@@ -234,6 +244,7 @@ class DeviceAudio @JvmOverloads constructor(
     }
 
     companion object {
+        const val SOFTWARE_AEC_DELAY_MS = 40
         const val RATE = 48_000
         const val BLOCK = 480
         private val EXTERNAL_DEVICE_TYPES = setOf(
@@ -306,7 +317,7 @@ class DeviceAudio @JvmOverloads constructor(
                 run.activeWorkers.incrementAndGet()
                 run.captureThread = Thread({ captureLoop(run, r) }, "piccolo-capture").apply { start() }
             }
-            emit("started", mapOf("capture" to captureAvailable, "aec" to aecActive, "ns" to nsActive, "agc" to agcActive))
+            emit("started", mapOf("capture" to captureAvailable, "aec" to aecActive, "software_aec" to softwareAecActive, "ns" to nsActive, "agc" to agcActive))
             return true
         } catch (e: Exception) {
             rollbackRun(run)
@@ -353,6 +364,8 @@ class DeviceAudio @JvmOverloads constructor(
         }
         captureAvailable = false
         aecActive = false
+        softwareAecActive = false
+        io.setSoftwareAec(false)
         nsActive = false
         agcActive = false
         focusLost = false
@@ -440,6 +453,13 @@ class DeviceAudio @JvmOverloads constructor(
                 it.enabled = _echoCancellation
                 aecActive = it.enabled
             }
+        }
+        if (_echoCancellation && !aecActive) {
+            io.setSoftwareAec(true, SOFTWARE_AEC_DELAY_MS)
+            softwareAecActive = true
+        } else {
+            io.setSoftwareAec(false)
+            softwareAecActive = false
         }
         if (NoiseSuppressor.isAvailable()) {
             NoiseSuppressor.create(session)?.let {

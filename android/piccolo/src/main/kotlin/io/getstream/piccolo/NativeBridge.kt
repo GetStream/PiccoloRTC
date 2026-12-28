@@ -32,6 +32,7 @@ internal object NativeBridge {
     external fun nativeNetworkChanged(h: Long)
     external fun nativeNetworkPath(h: Long, online: Boolean, network: String?, addresses: String?)
     external fun nativeSetMuted(h: Long, muted: Boolean)
+    external fun nativeSetSoftwareAec(h: Long, enabled: Boolean, delayMs: Int)
     external fun nativeSetParticipantMuted(h: Long, sessionId: String, muted: Boolean)
     external fun nativeMediaCapable(h: Long): Boolean
     external fun nativePushCapture(h: Long, pcm: FloatArray, n: Int): Int

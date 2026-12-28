@@ -1268,6 +1268,20 @@ object PiccoloJniTest {
 
                 call.audio.setProcessor(null)
                 checkEq(null, devDriver.deviceAudio.tap, "setProcessor(null) clears DeviceAudio.tap")
+
+                AudioEffectFaults.aecAvailable = false
+                call.audio.setEchoCancellation(true)
+                checkTrue(devDriver.deviceAudio.start(), "DeviceAudio starts with software AEC fallback")
+                checkTrue(!devDriver.deviceAudio.aecActive, "hardware AEC unavailable")
+                checkTrue(devDriver.deviceAudio.softwareAecActive, "software AEC fallback active when hardware AEC unavailable")
+
+                call.audio.setEchoCancellation(false)
+                checkTrue(!devDriver.deviceAudio.softwareAecActive, "software AEC disabled live without restart")
+
+                call.audio.setEchoCancellation(true)
+                checkTrue(devDriver.deviceAudio.softwareAecActive, "software AEC re-enabled live without restart")
+                devDriver.deviceAudio.stop()
+                checkTrue(!devDriver.deviceAudio.softwareAecActive, "software AEC cleared on stop")
             } finally {
                 call.close()
                 AudioEffectFaults.reset()

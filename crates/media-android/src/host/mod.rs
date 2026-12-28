@@ -227,6 +227,10 @@ enum Ctl {
     },
     Mute(bool),
     SetParticipantMuted(String, bool),
+    SetSoftwareAec {
+        enabled: bool,
+        delay_ms: i32,
+    },
     TerminalE2ee,
     RemoteClosed,
     Leave,
@@ -687,6 +691,11 @@ impl Host {
     pub fn set_muted(&self, muted: bool) {
         self.capture_muted.store(muted, Ordering::Release);
         let _ = self.ctl.send(Ctl::Mute(muted));
+    }
+
+    /// Enable or disable the built-in pure-Rust SIMD AEC3 fallback with a stream delay hint in ms.
+    pub fn set_software_aec(&self, enabled: bool, delay_ms: i32) {
+        let _ = self.ctl.send(Ctl::SetSoftwareAec { enabled, delay_ms });
     }
 
     /// Locally mute or unmute a remote participant by `session_id`.
@@ -1207,6 +1216,9 @@ async fn host_loop(
                     if muted {
                         audio.evict_muted_session(&session_id);
                     }
+                }
+                Some(Ctl::SetSoftwareAec { enabled, delay_ms }) => {
+                    audio.set_software_aec(enabled, delay_ms);
                 }
                 Some(Ctl::TerminalE2ee) => {
                     e2ee_fatal = true;
