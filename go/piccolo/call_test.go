@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -1508,8 +1509,20 @@ func TestCallDTXSuppressesRepeatedOneByteFramesAndClearsRED(t *testing.T) {
 	require.True(t, call.Audio.WriteOpus([]byte{0x48, 0x03, 0x04}, 960))
 	call.mu.Lock()
 	require.False(t, call.inDTXSilence)
+	require.False(t, call.nextMarker)
 	require.Equal(t, 1, call.txPrevLen)
 	call.mu.Unlock()
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 3
+	}, 2*time.Second, 5*time.Millisecond)
+	srv.mu.Lock()
+	pkt1, pkt2, pkt3 := srv.rtps[0], srv.rtps[1], srv.rtps[2]
+	srv.mu.Unlock()
+	require.Equal(t, uint8(0), pkt1[1]&0x80)
+	require.Equal(t, uint8(0), pkt2[1]&0x80)
+	require.NotEqual(t, uint8(0), pkt3[1]&0x80)
 }
 
 func TestCallREDSkipsRedundantBlockLongerThanTSOffset(t *testing.T) {
@@ -1572,4 +1585,78 @@ func TestCallREDSkipsRedundantBlockLongerThanTSOffset(t *testing.T) {
 	tracks := call.buildStatsReport(false).Tracks
 	require.Len(t, tracks, 1)
 	require.Zero(t, tracks[0].PacketsRecovered)
+}
+
+func TestReadCanonicalUvarintUnexpectedEOF(t *testing.T) {
+	_, err := ReadVarintFrame(bufio.NewReader(bytes.NewReader([]byte{0x81})), nil)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestCallSourceRestartProbationDoesNotBlackhole(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:restart-probation",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: false},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return quicLabelConn{ReliableConn: cliFC}, cliMC, nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 32, nil)
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	var delivered []uint16
+	var delMu sync.Mutex
+	call.Audio.OnAudio(func(p InboundAudioPacket) {
+		delMu.Lock()
+		delivered = append(delivered, p.Seq)
+		delMu.Unlock()
+	})
+	const bobSSRC uint32 = 0x55667799
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 32, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "bob", SessionId: "s-bob",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: uint32(quicmedia.DefaultPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: bobSSRC}},
+			}}},
+		}},
+	}})
+	require.Eventually(t, func() bool {
+		_, ok := call.Client().ResolveSSRCMedia(bobSSRC, quicmedia.DefaultPayloadType)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	makeRTP := func(seq uint16, ts uint32) []byte {
+		pkt := make([]byte, quicmedia.MinRTP+3)
+		pkt[0], pkt[1] = 0x80, quicmedia.DefaultPayloadType
+		binary.BigEndian.PutUint16(pkt[2:4], seq)
+		binary.BigEndian.PutUint32(pkt[4:8], ts)
+		binary.BigEndian.PutUint32(pkt[8:12], bobSSRC)
+		pkt[12] = 0x48
+		return pkt
+	}
+	call.handleRTP(makeRTP(10, 9600))
+	// A single stray jump of +3001 must be dropped without blackholing seq 11.
+	call.handleRTP(makeRTP(3011, 9600+3001*960))
+	call.handleRTP(makeRTP(11, 10560))
+	// Two consecutive jumped packets confirm a source restart.
+	call.handleRTP(makeRTP(4011, 50000))
+	call.handleRTP(makeRTP(4012, 50960))
+
+	delMu.Lock()
+	require.Equal(t, []uint16{10, 11, 4012}, delivered)
+	delMu.Unlock()
 }

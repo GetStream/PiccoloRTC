@@ -3,7 +3,7 @@
 //!
 //! `#![no_std]` + `alloc`, zero-allocation hot path, Miri-clean.
 
-use crate::rtp::{RawRtp, RtpHeader, RtpPacket, RTP_FIXED_HEADER_LEN, RTP_VERSION};
+use crate::rtp::{RawRtp, RtpPacket, RTP_FIXED_HEADER_LEN, RTP_VERSION};
 use alloc::vec::Vec;
 
 /// Maximum number of primary RTP frames retained for RFC 4588 retransmission.
@@ -145,10 +145,32 @@ pub struct RedBlock<'a> {
     pub payload: &'a [u8],
 }
 
+/// Copyable fixed RTP header fields returned by [`unwrap_rtx`] and [`unpack_red`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpFixedHeader {
+    pub marker: bool,
+    pub payload_type: u8,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+}
+
+impl From<RawRtp<'_>> for RtpFixedHeader {
+    fn from(raw: RawRtp<'_>) -> Self {
+        Self {
+            marker: raw.marker,
+            payload_type: raw.payload_type,
+            sequence: raw.sequence,
+            timestamp: raw.timestamp,
+            ssrc: raw.ssrc,
+        }
+    }
+}
+
 /// Result of parsing an RFC 2198 RED packet via [`unpack_red`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedBlocks<'a> {
-    pub header: RtpHeader,
+    pub header: RtpFixedHeader,
     /// Most recent redundant block (`n-1`), if present.
     pub redundant: Option<RedBlock<'a>>,
     /// All parsed redundant blocks ordered oldest-first (`n-count .. n-1`).
@@ -204,27 +226,18 @@ pub fn pack_rtx_into(
     Some(total)
 }
 
-fn raw_header(raw: RawRtp<'_>) -> RtpHeader {
-    RtpHeader {
-        marker: raw.marker,
-        payload_type: raw.payload_type,
-        sequence: raw.sequence,
-        timestamp: raw.timestamp,
-        ssrc: raw.ssrc,
-        csrcs: Vec::new(),
-        extensions: Vec::new(),
-    }
-}
-
-/// Parse an RFC 4588 RTX packet into `(rtp_header, original_seq_num, original_payload)`.
+/// Parse an RFC 4588 RTX packet into `(fixed_rtp_header, original_seq_num, original_payload)`.
 ///
 /// Uses [`RtpPacket::parse_raw`] so CSRCs, RFC 8285 extensions, and RTP padding are validated
-/// without heap allocations (`header.csrcs` and `header.extensions` are left empty).
-/// Requires `payload.len() >= 2` (for the 16-bit big-endian OSN).
-pub fn unwrap_rtx(pkt: &[u8]) -> Option<(RtpHeader, u16, &[u8])> {
+/// without heap allocations. Requires `payload.len() >= 2` (for the 16-bit big-endian OSN).
+pub fn unwrap_rtx(pkt: &[u8]) -> Option<(RtpFixedHeader, u16, &[u8])> {
     let parsed = RtpPacket::parse_raw(pkt).ok()?;
     let (osn, payload) = parsed.payload.split_first_chunk::<2>()?;
-    Some((raw_header(parsed), u16::from_be_bytes(*osn), payload))
+    Some((
+        RtpFixedHeader::from(parsed),
+        u16::from_be_bytes(*osn),
+        payload,
+    ))
 }
 
 /// Serialize an RFC 2198 RED packet carrying up to `RED_MAX_REDUNDANT_BLOCKS`
@@ -250,14 +263,25 @@ pub fn pack_red_multi_into(
         return None;
     }
     // Keep at most the most recent RED_MAX_REDUNDANT_BLOCKS consecutive frames.
-    let mut start = prev.len().saturating_sub(RED_MAX_REDUNDANT_BLOCKS);
-    // Drop any frame (and everything older than it) that violates RFC 2198 bounds so
-    // the remaining tail stays strictly consecutive immediately before `seq`.
-    for (i, &(pts, payload)) in prev.iter().enumerate().skip(start) {
+    let min_start = prev.len().saturating_sub(RED_MAX_REDUNDANT_BLOCKS);
+    // Walk backward from newest to oldest and drop any frame (plus everything older)
+    // that violates RFC 2198 bounds or strictly decreasing timestamp offsets so
+    // unpack_red never rejects the emitted packet.
+    let mut start = prev.len();
+    let mut next_offset = 0u32;
+    for i in (min_start..prev.len()).rev() {
+        let (pts, payload) = prev[i];
         let offset = ts.wrapping_sub(pts);
-        if payload.is_empty() || payload.len() > RED_MAX_BLOCK_LEN || offset >= RED_MAX_TS_OFFSET {
-            start = i + 1;
+        if payload.is_empty()
+            || payload.len() > RED_MAX_BLOCK_LEN
+            || offset == 0
+            || offset >= RED_MAX_TS_OFFSET
+            || offset <= next_offset
+        {
+            break;
         }
+        start = i;
+        next_offset = offset;
     }
     let mut chosen = &prev[start..];
     let total = loop {
@@ -329,7 +353,8 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
         let pt = b0 & 0x7f;
         let ts_offset = ((b1 as u16) << 6) | ((b2 as u16) >> 2);
         let block_len = (((b2 as usize) & 0x03) << 8) | (b3 as usize);
-        if block_len == 0 {
+        if block_len == 0 || ts_offset == 0 || (red_count > 0 && ts_offset >= hdrs[red_count - 1].1)
+        {
             return None;
         }
         hdrs[red_count] = (pt, ts_offset, block_len);
@@ -361,7 +386,7 @@ pub fn unpack_red(pkt: &[u8]) -> Option<RedBlocks<'_>> {
     }
 
     Some(RedBlocks {
-        header: raw_header(parsed),
+        header: RtpFixedHeader::from(parsed),
         redundant,
         redundant_blocks,
         redundant_count: red_count,
@@ -706,7 +731,7 @@ impl NackTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rtp::{build, Extension};
+    use crate::rtp::{build, Extension, RtpHeader};
     use alloc::vec;
 
     #[test]
@@ -753,8 +778,6 @@ mod tests {
         assert_eq!(parsed.sequence, hdr.sequence);
         assert_eq!(parsed.timestamp, hdr.timestamp);
         assert_eq!(parsed.ssrc, hdr.ssrc);
-        assert!(parsed.csrcs.is_empty());
-        assert!(parsed.extensions.is_empty());
         assert_eq!(osn, 300);
         assert_eq!(orig, b"opus!");
     }
@@ -983,6 +1006,48 @@ mod tests {
         // Zero-length redundant block rejected.
         let zero_len = build(&hdr, None, &[0x80 | 111, 0x0f, 0x00, 0x00, 111, 0x01]);
         assert!(unpack_red(&zero_len).is_none());
+        // Zero timestamp offset rejected on unpack and dropped on pack.
+        let zero_off = build(&hdr, None, &[0x80 | 111, 0x00, 0x00, 0x01, 0xaa, 111, 0x01]);
+        assert!(unpack_red(&zero_off).is_none());
+        // Non-strict-descending timestamp offsets rejected on unpack.
+        let dup_off = build(
+            &hdr,
+            None,
+            &[
+                0x80 | 111,
+                0x0f,
+                0x00,
+                0x01,
+                0x80 | 111,
+                0x0f,
+                0x00,
+                0x01,
+                0xaa,
+                0xbb,
+                111,
+                0x01,
+            ],
+        );
+        assert!(unpack_red(&dup_off).is_none());
+        let asc_off = build(
+            &hdr,
+            None,
+            &[
+                0x80 | 111,
+                0x0f,
+                0x00,
+                0x01,
+                0x80 | 111,
+                0x1e,
+                0x00,
+                0x01,
+                0xaa,
+                0xbb,
+                111,
+                0x01,
+            ],
+        );
+        assert!(unpack_red(&asc_off).is_none());
         // Output buffer too small / empty curr.
         // (a short buffer sheds redundant blocks first, so it must not even fit the primary)
         let mut small = [0u8; 13];
@@ -1159,6 +1224,21 @@ mod tests {
         let blocks = unpack_red(&buf[..n]).unwrap();
         assert_eq!(blocks.redundant_count, 1);
         assert_eq!(blocks.redundant.unwrap().payload, &p1);
+
+        // Zero timestamp offset (same ts as primary) is dropped on pack.
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            13,
+            2880,
+            0xabcd,
+            &[(2880, &p1)],
+            &curr,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(unpack_red(&buf[..n]).unwrap().redundant_count, 0);
     }
 
     #[test]

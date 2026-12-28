@@ -412,7 +412,19 @@ impl SubscriptionTracker {
 
             let mut resolved_pid = sub.participant_id;
             let mut resolved_tid = sub.track_id;
-            if has_snap && !resync && !session_id.is_empty() && resolved_pid == 0 {
+            let pid_session_conflict = has_snap
+                && !resync
+                && !sub.session_id.is_empty()
+                && resolved_pid != 0
+                && !store
+                    .participant(resolved_pid)
+                    .is_some_and(|p| p.session_id == sub.session_id);
+            if pid_session_conflict && !in_cross_epoch_gap {
+                resolved_pid = 0;
+                if track_type != TrackType::Unspecified {
+                    resolved_tid = 0;
+                }
+            } else if has_snap && !resync && !session_id.is_empty() && resolved_pid == 0 {
                 if let Some(p) = store.participant_by_session(&session_id) {
                     let (tid, tt) = resolve_track_on_participant(&p, resolved_tid, track_type);
                     if tid != 0 {
@@ -472,8 +484,9 @@ impl SubscriptionTracker {
         let snapshot_valid = has_snap && !resync && ep != 0;
         let has_unresolved = !subscriptions.is_empty() && wire_subs.len() < subscriptions.len();
         let cross_epoch_defer = in_cross_epoch_gap && !subscriptions.is_empty() && !snapshot_valid;
-        let defer =
-            cross_epoch_defer || (has_unresolved && (wire_subs.is_empty() || !snapshot_valid));
+        let has_active_subs = !self.subs.is_empty() || !store.inbound_tracks_empty();
+        let defer = cross_epoch_defer
+            || (has_unresolved && (!snapshot_valid || (wire_subs.is_empty() && !has_active_subs)));
 
         self.subs = wire_subs;
         self.intents = intents;
@@ -512,7 +525,10 @@ impl SubscriptionTracker {
                 (!i.session_id.is_empty()
                     && (i.sub.participant_id == 0
                         || i.sub.track_id == 0
-                        || i.track_type != TrackType::Unspecified))
+                        || i.track_type != TrackType::Unspecified
+                        || store
+                            .participant_by_session(&i.session_id)
+                            .is_some_and(|p| p.participant_id != i.sub.participant_id)))
                     || (i.sub.participant_id != 0
                         && i.sub.track_id == 0
                         && i.track_type != TrackType::Unspecified)
@@ -564,11 +580,19 @@ impl SubscriptionTracker {
                                 resolved_changed = true;
                             }
                         }
-                    } else if track_type != TrackType::Unspecified {
-                        // Same-epoch camera/track replacement: if the bound track_id disappeared
-                        // from the publisher's TrackList, rebind to the replacement track of the
-                        // same track_type (or park track_id = 0 until republished).
-                        if let Some(p) = store.participant_by_session(&session_id) {
+                    } else if let Some(p) = store.participant_by_session(&session_id) {
+                        if p.participant_id != sub.participant_id {
+                            let (new_tid, new_tt) =
+                                resolve_track_on_participant(&p, sub.track_id, track_type);
+                            sub.participant_id = p.participant_id;
+                            sub.track_id = new_tid;
+                            track_type = new_tt;
+                            changed = true;
+                            resolved_changed = true;
+                        } else if track_type != TrackType::Unspecified {
+                            // Same-epoch camera/track replacement: if the bound track_id disappeared
+                            // from the publisher's TrackList, rebind to the replacement track of the
+                            // same track_type (or park track_id = 0 until republished).
                             if let Some(tracks) = p.tracks.as_ref() {
                                 if !tracks.iter().any(|t| t.track_id == sub.track_id) {
                                     let (new_tid, new_tt) =

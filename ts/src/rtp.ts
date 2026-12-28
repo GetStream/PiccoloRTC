@@ -421,7 +421,7 @@ export function unpackRedPacket(pkt: Uint8Array, expectedPt?: number): RedBlock[
     }
     if (blockPt !== 0 && blockPt !== 8) {
       const dur = opusPacketDuration48k(payload);
-      if (dur !== undefined && dur > offset - nextOffset) {
+      if (dur === undefined || dur > offset - nextOffset) {
         return null;
       }
     }

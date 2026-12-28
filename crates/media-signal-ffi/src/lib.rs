@@ -241,7 +241,16 @@ impl QASignal {
 
     fn push_event(&mut self, formatted: String) {
         if self.event_queue.len() >= MAX_PENDING_EVENTS {
-            self.event_queue.pop_front();
+            const DROP_ORDER: [&str; 3] = [
+                "\"type\":\"state_delta\"",
+                "\"type\":\"state_snapshot\"",
+                "\"type\":\"state_changed\"",
+            ];
+            let victim = DROP_ORDER
+                .iter()
+                .find_map(|tag| self.event_queue.iter().position(|e| e.contains(tag)))
+                .unwrap_or(0);
+            let _ = self.event_queue.remove(victim);
         }
         self.event_queue.push_back(formatted);
     }
@@ -1822,5 +1831,70 @@ mod tests {
             unsafe { qa_signal_subscribe(core::ptr::null_mut(), core::ptr::null(), 257, 0) },
             -1
         );
+    }
+
+    #[test]
+    fn push_event_evicts_state_delta_and_snapshot_before_attached() {
+        let mut sig = QASignal {
+            cfg_template: EngineConfig::default(),
+            eng: None,
+            last_tracks: Vec::new(),
+            pending_subs: None,
+            pending_path: None,
+            cmd_queue: VecDeque::new(),
+            event_queue: VecDeque::new(),
+            last_cmd_buf: Vec::new(),
+        };
+        sig.push_event("{\"type\":\"attached\",\"session_id\":\"s1\"}".into());
+        sig.push_event("{\"type\":\"state_snapshot\",\"epoch\":1}".into());
+        for i in 0..(MAX_PENDING_EVENTS - 2) {
+            sig.push_event(alloc::format!(
+                "{{\"type\":\"state_delta\",\"version\":{i}}}"
+            ));
+        }
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+
+        // Overflow must evict state_delta first, leaving attached and state_snapshot intact.
+        sig.push_event("{\"type\":\"state_changed\",\"to\":\"attached\"}".into());
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"attached\"")));
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+
+        // Drain all state_delta entries by pushing non-evictable events, then confirm
+        // state_snapshot is evicted before attached.
+        for _ in 0..(MAX_PENDING_EVENTS - 3) {
+            sig.push_event("{\"type\":\"closed\",\"code\":0}".into());
+        }
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"attached\"")));
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+        assert!(!sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_delta\"")));
+
+        // One more overflow with no state_delta left must evict state_snapshot, not attached.
+        sig.push_event("{\"type\":\"closed\",\"code\":1}".into());
+        assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"attached\"")));
+        assert!(!sig
+            .event_queue
+            .iter()
+            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
     }
 }

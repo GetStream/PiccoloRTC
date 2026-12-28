@@ -145,7 +145,7 @@ def compute_blackout_recovery_ms(
     # Require two disjoint consecutive 20 ms windows >= threshold (40 ms sustained)
     # so a single impulse can never trigger false recovery.
     limit = min(out.size - 2 * win, start_sample + int(5.0 * sr))
-    radius = int(0.4 * sr)
+    radius = int(1.0 * sr)
     for pos in range(start_sample, limit + 1, hop):
         candidate = out[pos : pos + 2 * win]
         if np.any(np.mean(candidate.reshape(2, win) ** 2, axis=1) < threshold ** 2):
@@ -157,25 +157,37 @@ def compute_blackout_recovery_ms(
         # Reject constant DC or near-flat segments.
         if c_var <= 1e-8 or c_var < 0.05 * c_energy:
             continue
-        # Search near the expected speech position to tolerate playout delay changes.
+        # Search within +/- 1000 ms of the expected speech position to tolerate playout delay changes.
         center = pos - speech_offset
         lo = max(0, center - radius)
         hi = min(ref_speech.size, center + radius + 2 * win)
         if hi - lo < candidate.size:
             continue
         ref_win = ref_speech[lo:hi].astype(np.float64)
-        lag, ncc = _best_ncc_lag(candidate, ref_win)
-        if ncc < 0.25:
-            continue
-        matched = ref_win[lag : lag + candidate.size]
-        m_energy = float(np.dot(matched, matched))
-        if m_energy <= 1e-12 or not (0.1 <= c_energy / m_energy <= 10.0):
-            continue
-        m_ac = matched - float(np.mean(matched))
-        m_var = float(np.dot(m_ac, m_ac))
-        if m_var <= 1e-8 or m_var < 0.05 * m_energy or not (0.1 <= c_var / m_var <= 10.0):
-            continue
-        ncc_ac = float(np.dot(c_ac, m_ac)) / math.sqrt(c_var * m_var)
+        # Compute AC-centered NCC across sliding windows in ref_win.
+        m = c_ac.size
+        csum_r = np.empty(ref_win.size + 1, dtype=np.float64)
+        csum_r[0] = 0.0
+        np.cumsum(ref_win, out=csum_r[1:])
+        win_sum = csum_r[m:] - csum_r[:-m]
+        csum_r2 = np.empty(ref_win.size + 1, dtype=np.float64)
+        csum_r2[0] = 0.0
+        np.cumsum(ref_win * ref_win, out=csum_r2[1:])
+        win_e = np.maximum(csum_r2[m:] - csum_r2[:-m], 0.0)
+        win_var = np.maximum(win_e - (win_sum * win_sum) / m, 0.0)
+        xc_ac = correlate(ref_win, c_ac, mode="valid", method="fft")
+        ncc_arr = xc_ac / (np.sqrt(win_var) * math.sqrt(c_var) + 1e-12)
+        valid = (
+            (win_var > 1e-8)
+            & (win_var >= 0.05 * win_e)
+            & (win_e >= 0.1 * c_energy)
+            & (c_energy >= 0.1 * win_e)
+            & (win_var >= 0.1 * c_var)
+            & (c_var >= 0.1 * win_var)
+        )
+        masked = np.where(valid, ncc_arr, -1.0)
+        lag = int(np.argmax(masked))
+        ncc_ac = float(masked[lag])
         if ncc_ac >= 0.25:
             return round((pos - start_sample) * 1000.0 / sr, 1)
     return None

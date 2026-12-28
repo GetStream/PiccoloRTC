@@ -1888,12 +1888,12 @@ impl PublishOption {
         for (profile, &bps) in self.audio_bitrates.iter().enumerate() {
             if bps != 0 {
                 let p = begin_len_delimited(10, dst);
-                put_u32_field(1, profile as u32, dst);
+                put_enum_field(1, profile as u32, dst);
                 put_u32_field(2, bps, dst);
                 finish_len_delimited(p, dst);
             }
         }
-        put_u32_field(11, self.degradation_preference, dst);
+        put_enum_field(11, self.degradation_preference, dst);
     }
     fn decode_at(buf: &[u8], depth: usize, budget: &mut usize) -> Result<Self, ProtoError> {
         let mut m = Self::default();
@@ -1926,7 +1926,7 @@ impl PublishOption {
                     while !r2.is_empty() {
                         let (af, awt) = r2.read_tag()?;
                         match af {
-                            1 => profile = r2.u32_val(awt)?,
+                            1 => profile = r2.enum_val(awt)?,
                             2 => bps = r2.u32_val(awt)?,
                             _ => r2.skip(af, awt, next)?,
                         }
@@ -1935,7 +1935,7 @@ impl PublishOption {
                         *slot = bps;
                     }
                 }
-                11 => self.degradation_preference = r.u32_val(wt)?,
+                11 => self.degradation_preference = r.enum_val(wt)?,
                 _ => r.skip(f, wt, depth)?,
             }
         }
@@ -3483,5 +3483,31 @@ mod tests {
             let decoded = SfuRequest::decode(&raw).unwrap().unwrap();
             assert!(matches!(decoded, SfuRequest::Attach(a) if a.active_tracks == tracks));
         }
+    }
+
+    #[test]
+    fn publish_option_accepts_sign_extended_negative_enum_values() {
+        let mut ab = Vec::new();
+        put_tag(1, WT_VARINT, &mut ab);
+        put_varint((-1i32) as i64 as u64, &mut ab);
+        put_u32_field(2, 48_000, &mut ab);
+
+        let mut raw = Vec::new();
+        put_tag(10, WT_BYTES, &mut raw);
+        put_varint(ab.len() as u64, &mut raw);
+        raw.extend_from_slice(&ab);
+        put_tag(11, WT_VARINT, &mut raw);
+        put_varint((-2i32) as i64 as u64, &mut raw);
+
+        let mut budget = MAX_DECODED_BYTES_PER_FRAME;
+        let opt = PublishOption::decode_at(&raw, 0, &mut budget).unwrap();
+        assert_eq!(opt.audio_bitrates, [0; 3]);
+        assert_eq!(opt.degradation_preference, (-2i32) as u32);
+
+        let mut encoded = Vec::new();
+        opt.encode_into(&mut encoded);
+        let mut budget2 = MAX_DECODED_BYTES_PER_FRAME;
+        let round = PublishOption::decode_at(&encoded, 0, &mut budget2).unwrap();
+        assert_eq!(round.degradation_preference, (-2i32) as u32);
     }
 }

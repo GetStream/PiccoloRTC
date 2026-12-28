@@ -6730,15 +6730,99 @@ async fn migrate_policy_rejecting_active_target_refuses_fresh_jwt_on_reconnect()
 async fn migrate_policy_returning_false_on_same_host_refuses_fresh_jwt() {
     let conn = Arc::new(ScriptedConnector::new());
     let mut sfu_a = conn.push_link("sfu-a:443");
-    let mut sfu_a_retry = conn.push_link("sfu-a:443");
+    let mut sfu_a_alt = conn.push_link("wss://sfu-a:8443/signal/v2");
+    let mut entry_rejoin = conn.push_link("sfu-a:443");
     let tokens = Arc::new(FixedTokens::new("jwt"));
     let listener = Arc::new(RecordingListener::default());
+    let allow_alt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let allow_alt_cb = allow_alt.clone();
     let mut cfg = ClientConfig::new("sfu-a:443", "default:call-same-host-deny", conn.clone());
     cfg.tokens = Some(tokens.clone());
     cfg.listener = Some(listener.clone());
     cfg.reconnect_backoff = Duration::from_millis(10);
-    // Explicit false must override same_host() fallback.
-    cfg.migrate_policy = Some(Arc::new(|_| false));
+    // Explicit false for a distinct same-host target must override same_host() fallback.
+    cfg.migrate_policy = Some(Arc::new(move |target| {
+        target == "wss://sfu-a:8443/signal/v2" && allow_alt_cb.load(Ordering::Acquire)
+    }));
+    let client = Client::new(cfg);
+
+    let join_task = tokio::spawn({
+        let c = client.clone();
+        async move { c.join().await }
+    });
+    assert!(matches!(
+        sfu_a.req_rx.recv().await.unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    sfu_a.send_event(&SfuEvent::Attached(Attached {
+        session_id: "sess-a".into(),
+        resume_token: b"r-a".to_vec(),
+        self_participant_id: 1,
+        epoch: 1,
+        ..Default::default()
+    }));
+    join_task.await.unwrap().unwrap();
+
+    sfu_a.send_event(&SfuEvent::Migrate(Migrate {
+        url: "wss://sfu-a:8443/signal/v2".into(),
+        resume_token: b"r-mig".to_vec(),
+        deadline_ms: 2000,
+        reason: GoAwayReason::Rebalance,
+    }));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), sfu_a_alt.req_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        SfuRequest::Attach(_)
+    ));
+    sfu_a_alt.send_event(&SfuEvent::Attached(Attached {
+        session_id: "sess-a-alt".into(),
+        resume_token: b"r-alt".to_vec(),
+        self_participant_id: 1,
+        epoch: 2,
+        ..Default::default()
+    }));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while listener.attached.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let calls_before = tokens.calls.load(Ordering::Acquire);
+
+    allow_alt.store(false, Ordering::Release);
+    sfu_a_alt.send_event(&SfuEvent::Close(Close {
+        code: CloseCode::ResumeExpired,
+    }));
+    let req = tokio::time::timeout(Duration::from_secs(2), entry_rejoin.req_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(req, SfuRequest::Attach(_)));
+    assert_eq!(
+        conn.seen_targets(),
+        vec!["sfu-a:443", "wss://sfu-a:8443/signal/v2", "sfu-a:443"],
+        "must fall back to entrypoint rather than sending a fresh JWT to a policy-denied same-host target"
+    );
+    let _ = calls_before;
+    client.leave(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_expired_on_configured_url_allows_fresh_jwt_even_if_policy_rejects_it() {
+    let conn = Arc::new(ScriptedConnector::new());
+    let mut sfu_a = conn.push_link("sfu-a:443");
+    let mut sfu_a_retry = conn.push_link("sfu-a:443");
+    let tokens = Arc::new(FixedTokens::new("jwt"));
+    let listener = Arc::new(RecordingListener::default());
+    let mut cfg = ClientConfig::new("sfu-a:443", "default:call-cfg-url-allow", conn.clone());
+    cfg.tokens = Some(tokens.clone());
+    cfg.listener = Some(listener.clone());
+    cfg.reconnect_backoff = Duration::from_millis(10);
+    // Policy only allows another target, never cfg.url.
+    cfg.migrate_policy = Some(Arc::new(|target| target == "wss://sfu-b:443/signal/v2"));
     let client = Client::new(cfg);
 
     let join_task = tokio::spawn({
@@ -6768,15 +6852,14 @@ async fn migrate_policy_returning_false_on_same_host_refuses_fresh_jwt() {
         .unwrap();
     match req {
         SfuRequest::Attach(att) => match att.mode {
-            Some(AttachMode::Resume(r)) => assert_eq!(r.token, b"r-a"),
-            other => panic!("expected resume attach mode, got {other:?}"),
+            Some(AttachMode::Join(j)) => assert_eq!(j.token, b"jwt-2"),
+            other => panic!("expected fresh join attach mode, got {other:?}"),
         },
-        other => panic!("expected resume attach, got {other:?}"),
+        other => panic!("expected join attach, got {other:?}"),
     }
-    assert_eq!(
-        tokens.calls.load(Ordering::Acquire),
-        calls_before,
-        "must not fetch a fresh JWT when migrate_policy explicitly returns false"
+    assert!(
+        tokens.calls.load(Ordering::Acquire) > calls_before,
+        "must fetch a fresh JWT on ResumeExpired for configured url"
     );
     client.leave(None).await.unwrap();
 }

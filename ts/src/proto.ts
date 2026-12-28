@@ -722,7 +722,7 @@ function readAudioBitrate(buf: Uint8Array, depth: number): AudioBitrate {
   const ab: AudioBitrate = { profile: 0, maxBitrateBps: 0 };
   while (!r.empty) {
     const { field, wt } = r.readTag();
-    if (field === 1) ab.profile = r.u32(wt);
+    if (field === 1) ab.profile = r.enumVal(wt);
     else if (field === 2) ab.maxBitrateBps = r.u32(wt);
     else r.skip(wt);
   }
@@ -766,7 +766,7 @@ function readPublishOption(buf: Uint8Array, depth: number, budget: Budget): Publ
         charge(budget, 16);
         o.audioBitrates.push(readAudioBitrate(r.bytes(wt), next));
         break;
-      case 11: o.degradationPreference = r.u32(wt); break;
+      case 11: o.degradationPreference = r.enumVal(wt); break;
       default: r.skip(wt);
     }
   }

@@ -465,13 +465,14 @@ final class PiccoloTransportManager: @unchecked Sendable {
         completion?(error)
     }
 
-    private static func isTunneledMediaFrame(_ data: Data, transport: TransportKind) -> Bool {
-        guard !data.isEmpty else { return false }
+    private static func tunneledFlowByte(_ data: Data, transport: TransportKind) -> UInt8? {
+        guard !data.isEmpty else { return nil }
         switch transport {
         case .quic:
-            return false
+            return nil
         case .ws:
-            return data[data.startIndex] < 0x08
+            let b = data[data.startIndex]
+            return b < 0x08 ? b : nil
         case .tcp:
             var i = data.startIndex
             var len: UInt64 = 0
@@ -479,18 +480,24 @@ final class PiccoloTransportManager: @unchecked Sendable {
             var consumed = 0
             while i < data.endIndex && consumed < 10 {
                 let b = data[i]
-                if consumed == 9 && b > 1 { return false }
+                if consumed == 9 && b > 1 { return nil }
                 len |= UInt64(b & 0x7f) << shift
                 i = data.index(after: i)
                 consumed += 1
                 if b < 0x80 {
-                    guard len > 0, i < data.endIndex else { return false }
-                    return data[i] < 0x08
+                    if consumed > 1 && b == 0 { return nil }
+                    guard len > 0, i < data.endIndex else { return nil }
+                    let flow = data[i]
+                    return flow < 0x08 ? flow : nil
                 }
                 shift += 7
             }
-            return false
+            return nil
         }
+    }
+
+    private static func isTunneledMediaFrame(_ data: Data, transport: TransportKind) -> Bool {
+        tunneledFlowByte(data, transport: transport) != nil
     }
 
     private static func encodeVarintPrefixed(_ data: Data) -> Data {
@@ -903,9 +910,15 @@ final class PiccoloTransportManager: @unchecked Sendable {
         link.closed = true
         link.datagramWaitingTimer?.cancel()
         link.datagramWaitingTimer = nil
-        let pendingSignals = link.signalHead < link.signalQueue.count
-            ? Array(link.signalQueue[link.signalHead...])
-            : []
+        var pendingSignals: [Data] = []
+        if link.mediaHead < link.mediaQueue.count {
+            for frame in link.mediaQueue[link.mediaHead...] where Self.tunneledFlowByte(frame, transport: link.transport) == 0x02 {
+                pendingSignals.append(frame)
+            }
+        }
+        if link.signalHead < link.signalQueue.count {
+            pendingSignals.append(contentsOf: link.signalQueue[link.signalHead...])
+        }
         link.signalQueue.removeAll()
         link.signalHead = 0
         link.mediaQueue.removeAll()

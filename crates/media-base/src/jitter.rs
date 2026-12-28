@@ -187,7 +187,8 @@ pub struct JitterBuffer {
 }
 
 impl JitterBuffer {
-    pub fn new(cfg: JitterConfig) -> Self {
+    pub fn new(mut cfg: JitterConfig) -> Self {
+        cfg.max_delay_ms = cfg.max_delay_ms.max(cfg.min_delay_ms);
         let target_ms = cfg.start_delay_ms;
         let max_packets = cfg.max_packets;
         JitterBuffer {
@@ -288,7 +289,6 @@ impl JitterBuffer {
         self.target_ms
     }
 
-    /// Frames held so far (always 0 without `tsm`, so the checks fold away).
     fn catchup(&self) -> bool {
         cfg!(feature = "tsm") && self.cfg.catchup
     }
@@ -416,8 +416,9 @@ impl JitterBuffer {
             self.recycle(p.payload);
             return false;
         }
+        let ts = p.timestamp;
         self.enqueue(p);
-        true
+        self.has(ts)
     }
 
     /// Whether a packet with media timestamp `ts` is buffered.
@@ -739,7 +740,12 @@ impl JitterBuffer {
 
     fn take<'a>(&mut self, ts: u64) -> Playout<'a> {
         let p = self.buf.remove(&ts).unwrap();
-        self.next_ts = Some(ts + FRAME_TS);
+        let next_ts = ts + FRAME_TS;
+        let stale = self.buf.index(next_ts).unwrap_or_else(|i| i);
+        if stale > 0 {
+            self.discard(stale);
+        }
+        self.next_ts = Some(next_ts);
         self.last_seq = Some(p.ext_seq);
         if let Some(prev) = self.last_played_ts {
             if ts > prev {

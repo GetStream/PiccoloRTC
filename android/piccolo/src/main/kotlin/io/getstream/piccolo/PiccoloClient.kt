@@ -618,6 +618,9 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             val next = synchronized(pendingEvents) {
                 val item = pendingEvents.removeFirstOrNull()
                 if (item != null) {
+                    if (item.second is CallEvent.Closed) {
+                        criticalOverflowNoticeNeeded = false
+                    }
                     item
                 } else if (criticalOverflowNoticeNeeded) {
                     criticalOverflowNoticeNeeded = false

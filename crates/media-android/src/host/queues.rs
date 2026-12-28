@@ -45,6 +45,13 @@ pub(super) struct EventQueue {
     pub(super) cv: Condvar,
 }
 
+fn is_closed_event(ev: &str) -> bool {
+    serde_json::from_str::<Value>(ev)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "closed"))
+        .unwrap_or(false)
+}
+
 impl EventQueue {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -107,6 +114,10 @@ impl EventQueue {
         let mut g = self.inner.lock().ok()?;
         loop {
             if let Some((_, ev)) = g.reliable.pop_front() {
+                if g.resync_notice_needed && is_closed_event(&ev) {
+                    g.resync_notice_needed = false;
+                    g.critical_dropped = 0;
+                }
                 return Some(ev);
             }
             if g.resync_notice_needed && !g.closed {
@@ -331,7 +342,7 @@ impl Listener for HostListener {
         if info.e2ee_enabled {
             self.media_blocked.store(true, Ordering::Release);
             self.events.push_reliable(
-                EventPriority::Replaceable,
+                EventPriority::Critical,
                 json!({
                     "type": "error",
                     "code": "e2ee_unsupported",

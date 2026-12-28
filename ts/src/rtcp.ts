@@ -5,6 +5,7 @@ export interface ParsedRtcpNack {
 
 export interface ParsedRtcpCompound {
   readonly reports: number[];
+  readonly reportSenders: number[];
   readonly nacks: ParsedRtcpNack[];
 }
 
@@ -18,6 +19,7 @@ export function parseRtcpCompound(
 ): ParsedRtcpCompound | null {
   if (compound.length < 4 || (compound.length & 3) !== 0) return null;
   const reports: number[] = [];
+  const reportSenders: number[] = [];
   const nacks: ParsedRtcpNack[] = [];
   const target = mediaSsrc !== undefined ? mediaSsrc >>> 0 : undefined;
   const view = new DataView(compound.buffer, compound.byteOffset, compound.byteLength);
@@ -47,11 +49,13 @@ export function parseRtcpCompound(
       const expected = (pt === 200 ? 28 : 8) + rc * 24;
       if (payloadEnd !== expected) return null;
       if (target !== undefined) {
+        const senderSsrc = view.getUint32(off + 4, false);
         const rbStart = off + (pt === 200 ? 28 : 8);
         for (let i = 0; i < rc; i++) {
           const rb = rbStart + i * 24;
           if (view.getUint32(rb, false) === target) {
             reports.push(rb);
+            reportSenders.push(senderSsrc);
           }
         }
       }
@@ -94,7 +98,7 @@ export function parseRtcpCompound(
     } else if (pt === 205) {
       if (payloadEnd < 12) return null;
       if (rc === 1) {
-        if (payloadEnd < 16 || ((payloadEnd - 12) & 3) !== 0) return null;
+        if (payloadEnd < 16) return null;
         const nackSsrc = view.getUint32(off + 8, false);
         for (let fci = off + 12; fci + 4 <= off + payloadEnd; fci += 4) {
           const pid = view.getUint16(fci, false);
@@ -110,7 +114,7 @@ export function parseRtcpCompound(
     }
     off += lenBytes;
   }
-  return off === compound.length && !first ? { reports, nacks } : null;
+  return off === compound.length && !first ? { reports, reportSenders, nacks } : null;
 }
 
 /** Return matching report block offsets only after validating the whole compound. */

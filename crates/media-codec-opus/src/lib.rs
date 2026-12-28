@@ -289,6 +289,10 @@ impl Encoder {
                 "DRED duration must be 0..=104 (10 ms units)",
             ));
         }
+        if !BUILD_NEURAL && frames_10ms == 0 {
+            self.cfg.dred_duration_frames = 0;
+            return Ok(());
+        }
         self.ctl_set(ffi::OPUS_SET_DRED_DURATION_REQUEST, frames_10ms as i32)?;
         self.cfg.dred_duration_frames = frames_10ms;
         Ok(())
@@ -553,6 +557,11 @@ impl Decoder {
 
     /// Changes the local neural features at run time (e.g. CPU policy).
     pub fn set_features(&mut self, features: DecoderFeatures) -> Result<()> {
+        if !BUILD_NEURAL && features.osce_bwe {
+            return Err(Error::Opus {
+                code: ffi::OPUS_UNIMPLEMENTED,
+            });
+        }
         self.features = features;
         self.apply_features()
     }
@@ -985,6 +994,7 @@ mod tests {
     #[test]
     fn encoder_reset_reapplies_dred() {
         let mut e = Encoder::new(EncoderConfig {
+            bitrate_bps: 24_000,
             dred_duration_frames: 50,
             expected_loss_pct: 10,
             ..Default::default()

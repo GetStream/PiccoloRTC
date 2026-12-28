@@ -16,51 +16,15 @@ pub struct RtpHeader {
 
 /// Parse an RTP v2 packet header including optional CSRCs, extension header, and padding.
 pub fn parse_rtp(pkt: &[u8]) -> Option<RtpHeader> {
-    if pkt.len() < 12 || (pkt[0] >> 6) != 2 {
-        return None;
-    }
-    let padding = (pkt[0] & 0x20) != 0;
-    let ext = (pkt[0] & 0x10) != 0;
-    let cc = (pkt[0] & 0x0f) as usize;
-    let marker = (pkt[1] & 0x80) != 0;
-    let pt = pkt[1] & 0x7f;
-    let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
-    let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-    let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
-
-    let mut off = 12usize.checked_add(cc.checked_mul(4)?)?;
-    if off > pkt.len() {
-        return None;
-    }
-    if ext {
-        if off + 4 > pkt.len() {
-            return None;
-        }
-        let words = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
-        off = off.checked_add(4)?.checked_add(words.checked_mul(4)?)?;
-        if off > pkt.len() {
-            return None;
-        }
-    }
-    let mut end = pkt.len();
-    if padding {
-        if end == off {
-            return None;
-        }
-        let pad_len = pkt[end - 1] as usize;
-        if pad_len == 0 || pad_len > end - off {
-            return None;
-        }
-        end -= pad_len;
-    }
+    let raw = media_rtp::RtpPacket::parse_raw(pkt).ok()?;
     Some(RtpHeader {
-        pt,
-        marker,
-        seq,
-        ts,
-        ssrc,
-        payload_offset: off,
-        payload_len: end - off,
+        pt: raw.payload_type,
+        marker: raw.marker,
+        seq: raw.sequence,
+        ts: raw.timestamp,
+        ssrc: raw.ssrc,
+        payload_offset: raw.payload_offset,
+        payload_len: raw.payload.len(),
     })
 }
 

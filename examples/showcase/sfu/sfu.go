@@ -155,9 +155,10 @@ type Session struct {
 	lastStatsAt     time.Time
 	closed          bool
 
-	dedup        map[uint32]dedupEntry
-	dedupSeq     uint64
-	nackCoalesce map[nackKey]time.Time
+	dedup               map[uint32]dedupEntry
+	dedupSeq            uint64
+	inferredIngressSSRC map[uint32]uint32
+	nackCoalesce        map[nackKey]time.Time
 	meter        chan meterFrame
 	audioLevel   atomic.Uint32
 	lastAudioNs  atomic.Int64
@@ -248,10 +249,25 @@ func (h *Hub) Close() {
 	})
 }
 
+const maxTrackStringBytes = 256
+
 func validTrackLimits(tracks []*piccolopb.Track) bool {
 	for _, tr := range tracks {
-		if tr != nil && (len(tr.Layers) > maxTrackLayers || len(tr.Encodings) > maxTrackEncodings) {
+		if tr == nil {
+			continue
+		}
+		if len(tr.Layers) > maxTrackLayers || len(tr.Encodings) > maxTrackEncodings {
 			return false
+		}
+		for _, l := range tr.Layers {
+			if l != nil && len(l.Rid) > maxTrackStringBytes {
+				return false
+			}
+		}
+		for _, enc := range tr.Encodings {
+			if enc != nil && len(enc.Fmtp) > maxTrackStringBytes {
+				return false
+			}
 		}
 	}
 	return true
@@ -279,6 +295,7 @@ func (h *Hub) applyAttachUpdatesLocked(sess *Session, att *piccolopb.Attach, for
 		remoteMutes = mutes
 		if forceChanged || !tracksEqual(sess.tracks, accepted) {
 			sess.tracks, changed = accepted, true
+			clear(sess.inferredIngressSSRC)
 		}
 	}
 	if att.Subscribe != nil {
@@ -336,6 +353,7 @@ func (h *Hub) handleJoin(node *SFUNode, ac *activeConn, att *piccolopb.Attach, j
 		roles: roles, custom: custom, joinedAtOffset: joinedOffset,
 		nodeID: node.id, transport: ac.transport, generation: att.Generation,
 		canPublishAudio: !slices.Contains(roles, "listener"), inbound: make(map[uint32]*piccolopb.InboundTrack), conn: ac,
+		lastStatsAt: time.Now(),
 	}
 	sess.resumeToken = h.issueResumeToken(sid)
 	h.sessions[sid] = sess
@@ -387,7 +405,7 @@ func (h *Hub) handleResume(node *SFUNode, ac *activeConn, att *piccolopb.Attach,
 			drainRef.sendCloseAndShutdown(piccolopb.CloseCode_CLOSE_CODE_REPLACED)
 		})
 	}
-	sess.conn, sess.detachedAt, sess.lastStatsAt = ac, time.Time{}, time.Time{}
+	sess.conn, sess.detachedAt, sess.lastStatsAt = ac, time.Time{}, time.Now()
 	sess.nodeID, sess.transport, sess.generation = node.id, ac.transport, att.Generation
 	sess.resumeToken = h.issueResumeToken(sid)
 	tracksChanged, remoteMutes, ver := h.applyAttachUpdatesLocked(sess, att, false)
@@ -432,8 +450,8 @@ func (h *Hub) finishAttachLocked(node *SFUNode, ac *activeConn, sess *Session, g
 			RemoteMutes: remoteMutes, InboundTracks: inboundSnap, ResumeToken: slices.Clone(sess.resumeToken), ResumeTtlSeconds: resumeTTLSeconds,
 		},
 	})
-	if sendSnap {
-		h.sendCallStateSnapshotLocked(ac, node.epoch, ver)
+	if sendSnap && !h.sendCallStateSnapshotLocked(ac, node.epoch, ver) {
+		ac.closeNow()
 	}
 }
 
@@ -470,6 +488,9 @@ func (h *Hub) handlePublish(sess *Session, ac *activeConn, pub *piccolopb.Publis
 	accepted, remoteMutes := h.filterTracksLocked(sess, pub.Tracks)
 	changed := !tracksEqual(sess.tracks, accepted)
 	sess.tracks = accepted
+	if changed {
+		clear(sess.inferredIngressSSRC)
+	}
 	if len(remoteMutes) > 0 || changed {
 		ac.sendEvent(piccolo.FrameSessionUpdate, &piccolopb.SessionUpdate{PublishOptions: mutedPublishOpts(sess.muted), RemoteMutes: remoteMutes})
 	}
@@ -787,8 +808,7 @@ func (h *Hub) buildCallStateChunksLocked(epoch, version uint32) []*piccolopb.Cal
 			cur = newChunk(uint32(len(chunks)))
 		}
 		cur.Participants = append(cur.Participants, p)
-		// Leave headroom for ChunkIndex/MoreChunks varints so encoded size stays <= MaxMessageBytes.
-		if piccolo.TypedFrameSize(cur) > piccolo.MaxMessageBytes-8 && len(cur.Participants) > 1 {
+		if piccolo.TypedFrameSize(cur) > piccolo.MaxMessageBytes && len(cur.Participants) > 1 {
 			cur.Participants = cur.Participants[:len(cur.Participants)-1]
 			chunks = append(chunks, cur)
 			cur = newChunk(uint32(len(chunks)))

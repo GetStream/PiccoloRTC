@@ -55,7 +55,7 @@ fn get(h: jlong) -> Option<Arc<Host>> {
 }
 
 fn audio_host(h: jlong) -> Option<Arc<Host>> {
-    registry().read().ok()?.get(&h).cloned()
+    registry().try_read().ok()?.get(&h).cloned()
 }
 
 fn guard<T>(dflt: T, f: impl FnOnce() -> T) -> T {
@@ -576,10 +576,11 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRender<'
     })
 }
 
-fn direct_buffer_f32_ptr(
-    env: &mut JNIEnv,
-    buf: &JByteBuffer,
+fn direct_buffer_f32_ptr<'l>(
+    env: &mut JNIEnv<'l>,
+    buf: &JByteBuffer<'l>,
     n: jint,
+    writable: bool,
 ) -> Option<(*mut f32, usize)> {
     if env.exception_check().unwrap_or(false) {
         return None;
@@ -651,6 +652,30 @@ fn direct_buffer_f32_ptr(
         );
         return None;
     }
+    if writable {
+        match env
+            .call_method(buf, "isReadOnly", "()Z", &[])
+            .and_then(|v| v.z())
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                throw_if_clear(
+                    env,
+                    "java/lang/IllegalArgumentException",
+                    "direct ByteBuffer must be writable",
+                );
+                return None;
+            }
+            Err(_) => {
+                throw_if_clear(
+                    env,
+                    "java/lang/IllegalStateException",
+                    "failed to query direct ByteBuffer.isReadOnly()",
+                );
+                return None;
+            }
+        }
+    }
     Some((ptr.cast::<f32>(), count))
 }
 
@@ -664,7 +689,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePushCaptureD
     n: jint,
 ) -> jint {
     guard_panic(&mut env, 0, |env| {
-        let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n) else {
+        let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n, false) else {
             return 0;
         };
         let Some(c) = audio_host(h) else { return 0 };
@@ -688,13 +713,13 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePullRenderDi
     n: jint,
 ) -> jint {
     guard_panic(&mut env, 0, |env| {
-        let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n) else {
+        let Some((ptr, count)) = direct_buffer_f32_ptr(env, &buf, n, true) else {
             return 0;
         };
         let samples: &mut [f32] = if count == 0 {
             &mut []
         } else {
-            // SAFETY: The caller grants exclusive access to count validated, aligned floats.
+            // SAFETY: The caller grants exclusive access to count validated, writable, aligned floats.
             unsafe { std::slice::from_raw_parts_mut(ptr, count) }
         };
         let Some(c) = audio_host(h) else {

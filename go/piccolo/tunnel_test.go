@@ -520,7 +520,7 @@ func TestMediaTunnelHandoverQUICToTCPAndBack(t *testing.T) {
 					return
 				}
 				mc := quicmedia.NewConn(qc)
-				fc := NewQUICStreamConn(stream, quicmedia.NewFlowDatagramSender(qc, quicmedia.FlowEphemeral), func() error {
+				fc := NewQUICStreamConn(qc, stream, quicmedia.NewFlowDatagramSender(qc, quicmedia.FlowEphemeral), func() error {
 					mc.Stop()
 					err := qc.CloseWithError(0, "done")
 					mc.Wait()
@@ -862,4 +862,40 @@ func TestTunnelFlushFinalStatsRespectsDeadlineWhenStalled(t *testing.T) {
 	defer cancel()
 	err := fl.flushFinalStats(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestTunnelRejectsEmptyFrameAndPreservesPendingFinalOrder(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, mc := WrapMediaTunnel(context.Background(), inner)
+	tc := fc.(*tunnelConn)
+	defer func() {
+		close(inner.releaseWrite)
+		_ = fc.Close()
+	}()
+
+	require.Error(t, fc.WriteFrame(context.Background(), nil))
+	require.Error(t, fc.WriteFrame(context.Background(), []byte{}))
+
+	// Block the writer so mediaBuf can fill with non-RTP control frames.
+	go func() {
+		_ = fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	for range tunnelMediaQueueCap {
+		require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTCP, 0x80, 0xc9}))
+	}
+	require.NoError(t, mc.SendStats(quicmedia.StatsReport{Seq: 10, Final: true}))
+	// Non-final stats must be ignored while FINAL is pending.
+	require.False(t, tc.enqueueMedia([]byte{quicmedia.FlowStats, quicmedia.StatsVersion << 4, 11}))
+	// A newer FINAL replaces pendingFinal instead of entering mediaBuf ahead of it.
+	require.True(t, mc.SendStats(quicmedia.StatsReport{Seq: 12, Final: true}) == nil)
+
+	pending := tc.popPendingFlowStats()
+	require.Len(t, pending, 1)
+	snap, err := quicmedia.ParseStatsReport((*pending[0])[1:])
+	require.NoError(t, err)
+	require.True(t, snap.Final)
+	require.Equal(t, uint64(12), snap.Seq)
+	tc.putBuf(pending[0])
 }

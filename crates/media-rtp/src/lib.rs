@@ -12,7 +12,8 @@ pub mod rtp;
 pub mod rtx;
 pub mod source;
 
-pub use rtp::{RtpHeader, RtpPacket};
+pub use rtp::{RawRtp, RtpHeader, RtpPacket};
+pub use rtx::RtpFixedHeader;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RtpError {

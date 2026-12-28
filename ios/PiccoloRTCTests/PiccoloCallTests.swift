@@ -1455,7 +1455,23 @@ final class PiccoloCallTests: XCTestCase {
         }
         XCTAssertTrue(gotAttached, "attached must survive custom event burst")
         XCTAssertTrue(gotGrants, "grantsChanged must survive custom event burst")
-        XCTAssertEqual(customCount, 256, "droppable queue stays bounded at 256")
+        XCTAssertEqual(customCount, 254, "single FIFO queue stays bounded at 256 total")
+    }
+
+    func testPrioritizedEventBridgeDeliversErrorBeforeClosedInFIFOOrder() async throws {
+        let bridge = PrioritizedEventBridge()
+        let errEvent = CallEvent.error(code: "media_unavailable", message: "no media capacity")
+        let closedEvent = CallEvent.closed(code: .leave, reason: "done")
+        bridge.yield(errEvent)
+        bridge.yield(closedEvent)
+        bridge.finish()
+
+        let first = await bridge.next()
+        let second = await bridge.next()
+        let third = await bridge.next()
+        XCTAssertEqual(first, errEvent)
+        XCTAssertEqual(second, closedEvent)
+        XCTAssertNil(third)
     }
 
     func testAttachedWithInitialPublishGrantStartsCaptureOnce() async throws {
@@ -1469,6 +1485,8 @@ final class PiccoloCallTests: XCTestCase {
             ),
             audio: adapter
         )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
         let parsed = CallEvent.parseEvents(
             json: #"{"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,"e2ee_enabled":false,"generation":1,"url":"127.0.0.1:4433","transport":"quic","media_capable":true,"has_session_update":true,"can_publish_audio":true}"#
         )
@@ -1486,5 +1504,58 @@ final class PiccoloCallTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertEqual(adapter.captureEnabledHistory, [true], "engine must start once in capture-enabled mode")
+    }
+
+    func testPrioritizedEventBridgeDropsLowerPriorityWhenFullOfHigherPriority() async throws {
+        let bridge = PrioritizedEventBridge()
+        let info = AttachedInfo(
+            sessionID: "s1",
+            selfParticipantID: 1,
+            epoch: 1,
+            startedAtUnix: 0,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "wss://sfu.example",
+            transport: .quic,
+            mediaCapable: true
+        )
+        let grants = CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)
+        let mute = RemoteMute(trackID: 1, reason: 1)
+
+        bridge.yield(.attached(info))
+        bridge.yield(.grantsChanged(grants))
+        bridge.yield(.remoteMuted(mute))
+        for i in 0..<252 {
+            bridge.yield(.error(code: "e", message: "err-\(i)"))
+        }
+        bridge.yield(.closed(code: .leave, reason: "done"))
+        for i in 0..<50 {
+            bridge.yield(.customEvent(name: "burst", data: Data("\(i)".utf8)))
+        }
+        bridge.yield(.stateChanged(from: .attached, to: .closed))
+        bridge.finish()
+
+        var gotAttached = false
+        var gotGrants = false
+        var gotRemoteMuted = false
+        var gotClosed = false
+        var errorCount = 0
+        var droppedTypeCount = 0
+        while let ev = await bridge.next() {
+            switch ev {
+            case .attached: gotAttached = true
+            case .grantsChanged: gotGrants = true
+            case .remoteMuted: gotRemoteMuted = true
+            case .closed: gotClosed = true
+            case .error: errorCount += 1
+            case .customEvent, .callState, .stateChanged: droppedTypeCount += 1
+            }
+        }
+        XCTAssertTrue(gotAttached, "attached must not be evicted by lower-priority events")
+        XCTAssertTrue(gotGrants, "grantsChanged must not be evicted by lower-priority events")
+        XCTAssertTrue(gotRemoteMuted, "remoteMuted must not be evicted by lower-priority events")
+        XCTAssertTrue(gotClosed, "closed must not be evicted by lower-priority events")
+        XCTAssertEqual(errorCount, 252, "error events must not be evicted by lower-priority events")
+        XCTAssertEqual(droppedTypeCount, 0, "lower-priority events must be dropped when queue is full of higher-priority events")
     }
 }

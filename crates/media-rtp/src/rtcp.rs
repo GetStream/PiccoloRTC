@@ -9,6 +9,7 @@ pub const PT_SDES: u8 = 202;
 pub const PT_BYE: u8 = 203;
 pub const PT_APP: u8 = 204;
 pub const PT_RTPFB: u8 = 205;
+pub const PT_PSFB: u8 = 206;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReportBlock {
@@ -104,11 +105,6 @@ impl Report<'_> {
     }
 }
 
-/// Validate the entire compound before delivering feedback, without copying payloads.
-pub fn for_each_report(buf: &[u8], mut visit: impl FnMut(Report<'_>)) -> Result<(), RtpError> {
-    for_each_feedback(buf, &mut visit, |_, _| {})
-}
-
 /// Validate the entire compound once before delivering SR/RR reports and Generic NACKs
 /// in a single dispatch pass.
 pub fn for_each_feedback(
@@ -125,7 +121,7 @@ pub fn for_each_feedback(
                     ssrc: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
                     last_sr: (pt == PT_SR)
                         .then(|| u32::from_be_bytes([body[6], body[7], body[8], body[9]])),
-                    blocks: &body[start..],
+                    blocks: &body[start..start + 24 * count as usize],
                 });
             }
             PT_RTPFB if count == 1 => {
@@ -181,9 +177,15 @@ fn walk_packets(
         if remaining.len() == buf.len()
             && pt != PT_SR
             && pt != PT_RR
-            && !(feedback && pt == PT_RTPFB)
+            && !(feedback && matches!(pt, PT_RTPFB | PT_PSFB))
         {
             return Err(RtpError::Rtcp("compound must start with SR or RR"));
+        }
+        if matches!(pt, PT_RTPFB | PT_PSFB) && body.len() < 8 {
+            return Err(RtpError::Rtcp("feedback length"));
+        }
+        if pt == PT_PSFB && count == 1 && body.len() != 8 {
+            return Err(RtpError::Rtcp("pli length"));
         }
         if pt == PT_RTPFB && count == 1 && body.len() < 12 {
             return Err(RtpError::Rtcp("nack length"));
@@ -209,7 +211,7 @@ fn parse_one(
     let n = count as usize;
     let packet = match pt {
         PT_SR => {
-            if body.len() != 24 + 24 * n {
+            if body.len() < 24 + 24 * n {
                 return Err(RtpError::Rtcp("sr length"));
             }
             if out.is_none() {
@@ -221,7 +223,7 @@ fn parse_one(
                 rtp_timestamp: w(3),
                 packet_count: w(4),
                 octet_count: w(5),
-                reports: body[24..]
+                reports: body[24..24 + 24 * n]
                     .as_chunks::<24>()
                     .0
                     .iter()
@@ -230,7 +232,7 @@ fn parse_one(
             }
         }
         PT_RR => {
-            if body.len() != 4 + 24 * n {
+            if body.len() < 4 + 24 * n {
                 return Err(RtpError::Rtcp("rr length"));
             }
             if out.is_none() {
@@ -238,7 +240,7 @@ fn parse_one(
             }
             RtcpPacket::ReceiverReport {
                 ssrc: w(0),
-                reports: body[4..]
+                reports: body[4..4 + 24 * n]
                     .as_chunks::<24>()
                     .0
                     .iter()
@@ -432,26 +434,8 @@ pub fn write_nack_compound(sender: u32, media: u32, seqs: &[u16], out: &mut Vec<
 
 /// Call `f(media_ssrc, seq)` for every sequence number in the Generic NACKs of an RTCP
 /// compound. Invalid compounds deliver no feedback.
-pub fn for_each_nack(compound: &[u8], mut f: impl FnMut(u32, u16)) {
-    if validate_feedback(compound).is_err() {
-        return;
-    }
-    let _ = walk_packets(compound, true, |pt, count, body| {
-        if pt == PT_RTPFB && count == 1 {
-            let words = body.as_chunks::<4>().0;
-            let media = u32::from_be_bytes(words[1]);
-            for &[a, b, c, d] in &words[2..] {
-                let pid = u16::from_be_bytes([a, b]);
-                let mut blp = u16::from_be_bytes([c, d]);
-                f(media, pid);
-                while blp != 0 {
-                    f(media, pid.wrapping_add(blp.trailing_zeros() as u16 + 1));
-                    blp &= blp - 1;
-                }
-            }
-        }
-        Ok(())
-    });
+pub fn for_each_nack(compound: &[u8], f: impl FnMut(u32, u16)) {
+    let _ = for_each_feedback(compound, |_| {}, f);
 }
 
 #[cfg(test)]
@@ -657,8 +641,7 @@ mod tests {
     #[test]
     fn rejects_unclaimed_words_and_bad_alignment() {
         for tail in [
-            &[0x80, PT_RR, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0][..],
-            &[0xa0, PT_RR, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1],
+            &[0xa0, PT_RR, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1][..],
             &[0x80, PT_SDES, 0, 1, 0, 0, 0, 0],
             &[0x81, PT_SDES, 0, 2, 0, 0, 0, 1, 0, 0, 1, 0],
             &[0x81, PT_BYE, 0, 2, 0, 0, 0, 1, 0, 0, 1, 0],
@@ -723,5 +706,62 @@ mod tests {
             for_each_nack(&wire, |_, _| count += 1);
             assert_eq!(count, seqs.len());
         }
+    }
+
+    #[test]
+    fn accepts_sr_and_rr_profile_extensions_without_parsing_them_as_blocks() {
+        // SR with 0 report blocks + 4 bytes of profile-specific extension.
+        let mut sr = Vec::new();
+        write_sender_report(0x1122_3344, 0, 0, 0, 0, &mut sr);
+        sr[3] = 7;
+        sr.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let parsed = parse_compound(&sr).unwrap();
+        assert!(matches!(
+            &parsed[..],
+            [RtcpPacket::SenderReport { reports, .. }] if reports.is_empty()
+        ));
+        let mut block_count = 0usize;
+        for_each_feedback(
+            &sr,
+            |r| block_count += r.blocks().count(),
+            |_, _| panic!("unexpected nack"),
+        )
+        .unwrap();
+        assert_eq!(block_count, 0);
+
+        // RR with 0 report blocks + 24 bytes of profile-specific extension.
+        let mut rr_ext = vec![0x80, PT_RR, 0, 7];
+        rr_ext.extend_from_slice(&0x5566_7788u32.to_be_bytes());
+        rr_ext.extend_from_slice(&[0xaa; 24]);
+        let parsed_rr = parse_compound(&rr_ext).unwrap();
+        assert!(matches!(
+            &parsed_rr[..],
+            [RtcpPacket::ReceiverReport { reports, .. }] if reports.is_empty()
+        ));
+        for_each_feedback(
+            &rr_ext,
+            |r| block_count += r.blocks().count(),
+            |_, _| panic!("unexpected nack"),
+        )
+        .unwrap();
+        assert_eq!(block_count, 0);
+    }
+
+    #[test]
+    fn reduced_size_psfb_accepted_for_feedback_only() {
+        // Reduced-size PLI (FMT=1, PT=206, length=2 words).
+        let mut pli = vec![0x81, PT_PSFB, 0, 2];
+        pli.extend_from_slice(&1u32.to_be_bytes());
+        pli.extend_from_slice(&2u32.to_be_bytes());
+        assert!(parse_compound(&pli).is_err());
+        assert!(validate_feedback(&pli).is_ok());
+        assert!(matches!(
+            &parse_feedback(&pli).unwrap()[..],
+            [RtcpPacket::Other {
+                packet_type: PT_PSFB,
+                count: 1,
+                ..
+            }]
+        ));
     }
 }

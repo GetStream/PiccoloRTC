@@ -15,6 +15,7 @@ fn roundtrip_speech_quality_and_rate() {
     for name in ["speech_a_48k.wav", "speech_b_48k.wav"] {
         let pcm = load_wav(name);
         let mut enc = Encoder::new(EncoderConfig {
+            bitrate_bps: 24_000,
             dtx: false,
             ..Default::default()
         })
@@ -109,6 +110,7 @@ fn loss_recovery_comparison() {
     // At 24 kbps libopus' DRED budget (not the configured duration) limits
     // coverage; loss_perc 20 gives ~95-135 ms per packet (see report).
     let cfg = EncoderConfig {
+        bitrate_bps: 24_000,
         dtx: false,
         dred_duration_frames: 50,
         expected_loss_pct: 20,
@@ -131,6 +133,7 @@ fn loss_recovery_comparison() {
     let bytes: usize = packets.iter().map(Vec::len).sum();
     let kbps = bytes as f64 * 8.0 / (packets.len() as f64 * 0.020) / 1000.0;
     let mut plain = Encoder::new(EncoderConfig {
+        bitrate_bps: 24_000,
         dtx: false,
         ..Default::default()
     })
@@ -451,6 +454,7 @@ fn dred_parse_semantics() {
     );
     // Packets without DRED report zero coverage, not an error.
     let mut plain = Encoder::new(EncoderConfig {
+        bitrate_bps: 24_000,
         dtx: false,
         ..Default::default()
     })

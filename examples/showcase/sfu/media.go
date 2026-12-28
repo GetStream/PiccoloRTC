@@ -16,7 +16,6 @@ import (
 )
 
 type nackKey struct {
-	sub  uint32
 	ssrc uint32
 	seq  uint16
 }
@@ -34,7 +33,7 @@ type sessionMediaSink struct {
 
 // Only a single audio track without a signaled primary can accept an unknown SSRC.
 // Returns (track, isRTX, isUnboundFallback).
-func matchTrack(tracks []*piccolopb.Track, src uint32) (*piccolopb.Track, bool, bool) {
+func matchTrack(tracks []*piccolopb.Track, inferred map[uint32]uint32, src uint32) (*piccolopb.Track, bool, bool) {
 	if src == 0 {
 		return nil, false, false
 	}
@@ -46,6 +45,9 @@ func matchTrack(tracks []*piccolopb.Track, src uint32) (*piccolopb.Track, bool, 
 			if l != nil && l.Ssrc == src {
 				return tr, false, false
 			}
+		}
+		if inferred[tr.TrackId] == src {
+			return tr, false, false
 		}
 	}
 	for _, tr := range tracks {
@@ -64,7 +66,7 @@ func matchTrack(tracks []*piccolopb.Track, src uint32) (*piccolopb.Track, bool, 
 		if tr == nil || !isAudioTrack(tr) {
 			continue
 		}
-		bound := false
+		bound := inferred[tr.TrackId] != 0
 		for _, l := range tr.Layers {
 			if l != nil && l.Ssrc != 0 {
 				bound = true
@@ -82,7 +84,7 @@ func matchTrack(tracks []*piccolopb.Track, src uint32) (*piccolopb.Track, bool, 
 	return fallback, false, true
 }
 
-func matchExactPrimaryTrack(tracks []*piccolopb.Track, src uint32) *piccolopb.Track {
+func matchExactPrimaryTrack(tracks []*piccolopb.Track, inferred map[uint32]uint32, src uint32) *piccolopb.Track {
 	if src == 0 {
 		return nil
 	}
@@ -94,6 +96,9 @@ func matchExactPrimaryTrack(tracks []*piccolopb.Track, src uint32) *piccolopb.Tr
 			if l != nil && l.Ssrc == src {
 				return tr
 			}
+		}
+		if inferred[tr.TrackId] == src {
+			return tr
 		}
 	}
 	return nil
@@ -125,19 +130,27 @@ func (s *sessionMediaSink) OnRTP(pkt []byte) {
 		}
 		return
 	}
-	tr, isRTX, isUnbound := matchTrack(s.sess.tracks, srcSSRC)
+	tr, isRTX, isUnbound := matchTrack(s.sess.tracks, s.sess.inferredIngressSSRC, srcSSRC)
 	if tr == nil || tr.Muted || tr.Paused {
 		h.mu.Unlock()
 		return
 	}
 	if isUnbound && !isRTX && isAudioTrack(tr) {
-		if len(tr.Layers) == 0 {
-			tr.Layers = []*piccolopb.Layer{{Ssrc: srcSSRC}}
-		} else if tr.Layers[0] == nil {
-			tr.Layers[0] = &piccolopb.Layer{Ssrc: srcSSRC}
-		} else {
-			tr.Layers[0].Ssrc = srcSSRC
+		isRTXPT := pt == quicmedia.RTXPayloadType
+		for _, enc := range tr.Encodings {
+			if enc != nil && enc.RtxPayloadType != 0 && enc.RtxPayloadType == uint32(pt) {
+				isRTXPT = true
+				break
+			}
 		}
+		if isRTXPT {
+			h.mu.Unlock()
+			return
+		}
+		if s.sess.inferredIngressSSRC == nil {
+			s.sess.inferredIngressSSRC = make(map[uint32]uint32)
+		}
+		s.sess.inferredIngressSSRC[tr.TrackId] = srcSSRC
 	}
 	trackID := tr.TrackId
 	if s.sess.dedup == nil {
@@ -310,6 +323,9 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 							return peer, l.Ssrc
 						}
 					}
+					if ssrc := peer.inferredIngressSSRC[tr.TrackId]; ssrc != 0 {
+						return peer, ssrc
+					}
 				}
 			}
 		}
@@ -327,6 +343,9 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 						return peer, l.Ssrc
 					}
 				}
+				if ssrc := peer.inferredIngressSSRC[tr.TrackId]; ssrc == mediaSSRC {
+					return peer, ssrc
+				}
 			}
 		}
 		return nil, 0
@@ -341,7 +360,7 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 		}
 	}
 	now := time.Now()
-	const maxNacks = 256
+	const maxSubNacks = 64
 	const nackCoalesceWindow = 40 * time.Millisecond
 	for _, p := range pkts {
 		switch msg := p.(type) {
@@ -352,26 +371,26 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 			pub, pubSSRC := resolvePublisher(msg.MediaSSRC)
 			if pub != nil && pub.conn != nil && pub.conn.mc != nil && pubSSRC != 0 {
 				var seqs []uint16
-				if pub.nackCoalesce == nil {
-					pub.nackCoalesce = make(map[nackKey]time.Time)
-				} else if len(pub.nackCoalesce) >= maxNacks {
-					for k, ts := range pub.nackCoalesce {
+				if s.sess.nackCoalesce == nil {
+					s.sess.nackCoalesce = make(map[nackKey]time.Time)
+				} else if len(s.sess.nackCoalesce) >= maxSubNacks {
+					for k, ts := range s.sess.nackCoalesce {
 						if now.Sub(ts) >= nackCoalesceWindow {
-							delete(pub.nackCoalesce, k)
+							delete(s.sess.nackCoalesce, k)
 						}
 					}
 				}
 				for _, pair := range msg.Nacks {
-					if len(pub.nackCoalesce) >= maxNacks {
+					if len(s.sess.nackCoalesce) >= maxSubNacks {
 						break
 					}
 					pair.Range(func(seq uint16) bool {
-						k := nackKey{sub: s.sess.participantID, ssrc: pubSSRC, seq: seq}
-						if last, ok := pub.nackCoalesce[k]; !ok || now.Sub(last) >= nackCoalesceWindow {
-							if !ok && len(pub.nackCoalesce) >= maxNacks {
+						k := nackKey{ssrc: pubSSRC, seq: seq}
+						if last, ok := s.sess.nackCoalesce[k]; !ok || now.Sub(last) >= nackCoalesceWindow {
+							if !ok && len(s.sess.nackCoalesce) >= maxSubNacks {
 								return false
 							}
-							pub.nackCoalesce[k] = now
+							s.sess.nackCoalesce[k] = now
 							seqs = append(seqs, seq)
 						}
 						return true
@@ -396,7 +415,7 @@ func (s *sessionMediaSink) OnRTCP(pkts []rtcp.Packet) {
 				continue
 			}
 			forwardReports(msg.SSRC, msg.Reports)
-			tr := matchExactPrimaryTrack(s.sess.tracks, msg.SSRC)
+			tr := matchExactPrimaryTrack(s.sess.tracks, s.sess.inferredIngressSSRC, msg.SSRC)
 			if tr != nil {
 				trackID := tr.TrackId
 				pubPID := s.sess.participantID
@@ -540,7 +559,7 @@ func (s *Session) runMeter(h *Hub, ch chan meterFrame) {
 			}
 			level := rmsToLevel5Bit(math.Sqrt(sumSq / float64(n)))
 			h.mu.Lock()
-			if !s.closed && !s.muted {
+			if !s.closed && !s.muted && !s.selfMuted {
 				s.audioLevel.Store(uint32(level))
 				s.lastAudioNs.Store(time.Now().UnixNano())
 			}
@@ -611,8 +630,12 @@ func (h *Hub) emitTelemetryTick() {
 			continue
 		}
 		// QUIC and WebSocket links are probed; raw TCP has no ping, so go by the client's 1 s stats reports.
-		if s.conn != nil && s.conn.transport == "tcp" && !s.lastStatsAt.IsZero() && now.Sub(s.lastStatsAt) > peerTimeout {
-			go s.conn.closeNow()
+		if s.conn != nil && s.conn.transport == "tcp" {
+			if s.lastStatsAt.IsZero() {
+				s.lastStatsAt = now
+			} else if now.Sub(s.lastStatsAt) > peerTimeout {
+				go s.conn.closeNow()
+			}
 		}
 	}
 	connQ := qualityTo2Bit(h.qualityOverride)

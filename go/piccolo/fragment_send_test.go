@@ -157,7 +157,7 @@ func TestQUICLinkIgnoresWireFragments(t *testing.T) {
 		if sErr != nil {
 			return
 		}
-		fc := NewQUICStreamConn(st, nil, nil)
+		fc := NewQUICStreamConn(qc, st, nil, nil)
 		for {
 			b, rErr := fc.ReadFrame(ctx, nil)
 			if rErr != nil || len(b) == 0 {

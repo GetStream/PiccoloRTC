@@ -36,15 +36,6 @@ public final class PiccoloClient: @unchecked Sendable {
         var closed = false
         var isDraining = false
         var drainPending = false
-        var mediaDrainScheduled = false
-        struct DeferredCommand {
-            let kind: Int32
-            let linkID: UInt32
-            let transport: UInt32
-            let reqID: UInt64
-            let data: Data
-        }
-        var deferredCommands: [DeferredCommand] = []
         var onTerminal: (@Sendable () -> Void)?
         var pendingUniCompletion: ((Error?) -> Void)?
         var sessionByPID: [UInt32: String] = [:]
@@ -123,7 +114,6 @@ public final class PiccoloClient: @unchecked Sendable {
             os_unfair_lock_lock(&transportSnapshotLock)
             _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
             os_unfair_lock_unlock(&transportSnapshotLock)
-            deferredCommands.removeAll()
             tickTimer?.cancel()
             tickTimer = nil
             transport.stopAll()
@@ -149,42 +139,6 @@ public final class PiccoloClient: @unchecked Sendable {
                 cont.yield(ev)
                 cb?(ev)
             }
-        }
-
-        private static func matchesMediaPayload(
-            cmdKind: Int32,
-            cmdBytes: UnsafeBufferPointer<UInt8>,
-            flowByte: UInt8,
-            payload: UnsafeBufferPointer<UInt8>
-        ) -> Bool {
-            if cmdKind == Int32(QA_SIGNAL_CMD_SEND_DATAGRAM.rawValue) {
-                guard cmdBytes.count == payload.count + 1, cmdBytes[0] == flowByte else {
-                    return false
-                }
-                return payload.isEmpty || memcmp(cmdBytes.baseAddress! + 1, payload.baseAddress!, payload.count) == 0
-            }
-            if cmdKind == Int32(QA_SIGNAL_CMD_SEND_STREAM.rawValue) {
-                var innerLen: UInt64 = 0
-                var shift: UInt64 = 0
-                var prefixLen = 0
-                while prefixLen < cmdBytes.count && prefixLen < 10 {
-                    let byte = cmdBytes[prefixLen]
-                    prefixLen += 1
-                    innerLen |= UInt64(byte & 0x7F) << shift
-                    if (byte & 0x80) == 0 {
-                        break
-                    }
-                    shift += 7
-                }
-                guard prefixLen > 0,
-                      innerLen == UInt64(1 + payload.count),
-                      cmdBytes.count == prefixLen + 1 + payload.count,
-                      cmdBytes[prefixLen] == flowByte else {
-                    return false
-                }
-                return payload.isEmpty || memcmp(cmdBytes.baseAddress! + prefixLen + 1, payload.baseAddress!, payload.count) == 0
-            }
-            return false
         }
 
         private func executeCommand(
@@ -241,64 +195,39 @@ public final class PiccoloClient: @unchecked Sendable {
             return nil
         }
 
-        func drainMediaSubmission(
-            expectedLinkID: UInt32,
-            flowByte: UInt8,
-            payload: UnsafeBufferPointer<UInt8>,
-            transport activeTransport: TransportKind?,
-            engineQueue: DispatchQueue
-        ) -> SendResult {
+        func drainSubmittedMedia(transport activeTransport: TransportKind?, engineQueue: DispatchQueue) -> SendResult {
             var cmd = QASignalCommand()
-            var matchedResult: SendResult?
-            var needsFullDrain = false
-
+            var coalescedCustom: [CallEvent] = []
+            var closedLinkIDs = Set<UInt32>()
+            var result: SendResult?
             while !closed {
                 let kind = qa_signal_poll_command(handle, &cmd)
                 if kind == Int32(QA_SIGNAL_CMD_NONE.rawValue) { break }
-                let owned = (cmd.data != nil && cmd.len > 0)
-                    ? Data(bytes: cmd.data!, count: cmd.len)
-                    : Data()
-                if kind == Int32(QA_SIGNAL_CMD_SEND_STREAM.rawValue) || kind == Int32(QA_SIGNAL_CMD_SEND_DATAGRAM.rawValue) {
-                    let result = kind == Int32(QA_SIGNAL_CMD_SEND_STREAM.rawValue)
-                        ? transport.sendStream(linkID: cmd.link_id, data: owned)
-                        : transport.sendDatagram(linkID: cmd.link_id, data: owned)
-                    if case let .dropped(err) = result, let cb = callbacks.onDatagramDropped {
-                        callbackQueue.async { cb(err) }
-                    }
-                    if cmd.link_id == expectedLinkID,
-                       let base = cmd.data,
-                       Self.matchesMediaPayload(
-                           cmdKind: kind,
-                           cmdBytes: UnsafeBufferPointer(start: base, count: cmd.len),
-                           flowByte: flowByte,
-                           payload: payload
-                       ) {
-                        matchedResult = result
-                    }
-                } else {
-                    deferredCommands.append(DeferredCommand(
-                        kind: kind,
-                        linkID: cmd.link_id,
-                        transport: cmd.transport,
-                        reqID: cmd.req_id,
-                        data: owned
-                    ))
-                    needsFullDrain = true
+                let ownedPayload: () -> Data = {
+                    (cmd.data != nil && cmd.len > 0)
+                        ? Data(bytes: cmd.data!, count: cmd.len)
+                        : Data()
+                }
+                if let res = executeCommand(
+                    kind: kind,
+                    linkID: cmd.link_id,
+                    rawTransport: cmd.transport,
+                    reqID: cmd.req_id,
+                    data: ownedPayload,
+                    closedLinkIDs: &closedLinkIDs,
+                    coalescedCustom: &coalescedCustom,
+                    engineQueue: engineQueue
+                ), result == nil || cmd.link_id == activeLinkID {
+                    result = res
                 }
             }
-            if needsFullDrain {
-                if isDraining {
-                    drainPending = true
-                } else if !mediaDrainScheduled {
-                    mediaDrainScheduled = true
-                    engineQueue.async { [weak self] in
-                        guard let self else { return }
-                        self.mediaDrainScheduled = false
-                        self.drain(engineQueue: engineQueue)
-                    }
-                }
+            for custom in coalescedCustom {
+                emitEvent(custom)
             }
-            return matchedResult ?? .dropped(.mediaUnavailable(transport: activeTransport))
+            if drainPending && !closed {
+                drain(engineQueue: engineQueue)
+            }
+            return result ?? .dropped(.mediaUnavailable(transport: activeTransport))
         }
 
         @discardableResult
@@ -320,25 +249,6 @@ public final class PiccoloClient: @unchecked Sendable {
                 drainPending = false
                 var coalescedCustom: [CallEvent] = []
                 var closedLinkIDs = Set<UInt32>()
-
-                if !deferredCommands.isEmpty {
-                    let pending = deferredCommands
-                    deferredCommands.removeAll(keepingCapacity: true)
-                    for item in pending where !closed {
-                        if let res = executeCommand(
-                            kind: item.kind,
-                            linkID: item.linkID,
-                            rawTransport: item.transport,
-                            reqID: item.reqID,
-                            data: { item.data },
-                            closedLinkIDs: &closedLinkIDs,
-                            coalescedCustom: &coalescedCustom,
-                            engineQueue: engineQueue
-                        ), item.linkID == activeLinkID, case .dropped = res {
-                            submission = res
-                        }
-                    }
-                }
 
                 while !closed {
                     let kind = qa_signal_poll_command(handle, &cmd)
@@ -840,8 +750,8 @@ public final class PiccoloClient: @unchecked Sendable {
 
             for t in tracks {
                 let fmtpPtr = try t.fmtp.map { try Self.dupCString($0, field: "fmtp") }
-                let ridPtr = try t.rid.map { try Self.dupCString($0, field: "rid") }
                 if let p = fmtpPtr { keptStrings.append(p) }
+                let ridPtr = try t.rid.map { try Self.dupCString($0, field: "rid") }
                 if let p = ridPtr { keptStrings.append(p) }
                 cTracks.append(QuicAudioSignalCore.QASignalTrackSpec(
                     track_id: t.trackID,
@@ -887,8 +797,8 @@ public final class PiccoloClient: @unchecked Sendable {
 
             for s in subscriptions {
                 let sessPtr = try s.sessionID.map { try Self.dupCString($0, field: "sessionID") }
-                let ridPtr = try s.rid.map { try Self.dupCString($0, field: "rid") }
                 if let p = sessPtr { keptStrings.append(p) }
+                let ridPtr = try s.rid.map { try Self.dupCString($0, field: "rid") }
                 if let p = ridPtr { keptStrings.append(p) }
                 cSubs.append(QuicAudioSignalCore.QASignalSubscription(
                     participant_id: s.participantID,
@@ -993,23 +903,17 @@ public final class PiccoloClient: @unchecked Sendable {
 
     func sendMedia(_ packet: UnsafeBufferPointer<UInt8>, rtcp: Bool) -> SendResult {
         onEngineQueueSync { core in
+            guard !core.closed else { return .dropped(.closed) }
+            core.drain(engineQueue: engineQueue)
             if let err = preflightMediaDatagram(core: core, payloadBytes: packet.count) {
                 return .dropped(err)
             }
-            let expectedLink = core.activeLinkID
-            let expectedFlow: UInt8 = rtcp ? 1 : 0
             let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
             let send = rtcp ? qa_signal_send_rtcp : qa_signal_send_rtp
             guard send(core.handle, packet.baseAddress, packet.count) else {
                 return .dropped(.mediaUnavailable(transport: tr))
             }
-            return core.drainMediaSubmission(
-                expectedLinkID: expectedLink,
-                flowByte: expectedFlow,
-                payload: packet,
-                transport: tr,
-                engineQueue: engineQueue
-            )
+            return core.drainSubmittedMedia(transport: tr, engineQueue: engineQueue)
         }
     }
 

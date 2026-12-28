@@ -1,6 +1,7 @@
 package quicmedia
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 	"time"
@@ -116,7 +117,7 @@ func TestREDNegotiatedPTCSRCExtPaddingAndBlockPTValidation(t *testing.T) {
 		0x11, 0x22, 0x33, 0x44, // 1 CSRC
 		0xbe, 0xde, 0x00, 0x01, // ext header (1 word)
 		0xaa, 0xbb, 0xcc, 0xdd, // ext body
-		0x80 | 111, 0x00, 0x00, 0x02, // redundant block header (PT 111, len 2)
+		0x80 | 111, 0x0f, 0x00, 0x02, // redundant block header (PT 111, offset 960, len 2)
 		96,         // primary block header (PT 96)
 		0x01, 0x02, // redundant data
 		0x03, 0x04, // primary data
@@ -661,4 +662,32 @@ func TestRTXHistoryLookupForRTXCooldown(t *testing.T) {
 	_, _, payload, ok = h.LookupForRTX(10, 40, 40)
 	require.True(t, ok)
 	require.Equal(t, []byte{1, 2, 3}, payload)
+}
+
+func TestParseREDRejectsZeroAndNonDecreasingOffsets(t *testing.T) {
+	// Zero offset on redundant block.
+	zeroOff := make([]byte, MinRTP+4+1+2+2)
+	zeroOff[0], zeroOff[1] = 0x80, REDPayloadType
+	binary.BigEndian.PutUint32(zeroOff[MinRTP:], uint32(0x80|DefaultPayloadType)<<24|0<<10|2)
+	zeroOff[MinRTP+4] = DefaultPayloadType
+	require.False(t, ValidRED(zeroOff))
+	require.Nil(t, SplitRED(zeroOff, DefaultPayloadType))
+
+	// Equal offsets across two redundant blocks (non-decreasing).
+	eqOff := make([]byte, MinRTP+8+1+2+2+2)
+	eqOff[0], eqOff[1] = 0x80, REDPayloadType
+	binary.BigEndian.PutUint32(eqOff[MinRTP:], uint32(0x80|DefaultPayloadType)<<24|960<<10|2)
+	binary.BigEndian.PutUint32(eqOff[MinRTP+4:], uint32(0x80|DefaultPayloadType)<<24|960<<10|2)
+	eqOff[MinRTP+8] = DefaultPayloadType
+	require.False(t, ValidRED(eqOff))
+	require.Nil(t, SplitRED(eqOff, DefaultPayloadType))
+
+	// Increasing offsets across two redundant blocks.
+	incOff := make([]byte, MinRTP+8+1+2+2+2)
+	incOff[0], incOff[1] = 0x80, REDPayloadType
+	binary.BigEndian.PutUint32(incOff[MinRTP:], uint32(0x80|DefaultPayloadType)<<24|960<<10|2)
+	binary.BigEndian.PutUint32(incOff[MinRTP+4:], uint32(0x80|DefaultPayloadType)<<24|1920<<10|2)
+	incOff[MinRTP+8] = DefaultPayloadType
+	require.False(t, ValidRED(incOff))
+	require.Nil(t, SplitRED(incOff, DefaultPayloadType))
 }

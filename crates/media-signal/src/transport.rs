@@ -22,8 +22,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use media_protocol::framing::{
-    decode_stats_report, encode_stats_report, put_varint, varint_len, AudioHealthStats,
-    TrackRxStats,
+    decode_stats_report, encode_stats_report, AudioHealthStats, TrackRxStats,
 };
 use media_protocol::MAX_STATS_FRAME;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -579,10 +578,10 @@ impl QuicMediaConn {
         if payload.is_empty() {
             return Err(SignalError::InvalidFrameLength(0));
         }
-        let total = varint_len(flow_id) + payload.len();
+        let total = 1 + payload.len();
         self.check_datagram_size(total)?;
         let mut buf = Vec::with_capacity(total);
-        put_varint(flow_id, &mut buf)?;
+        buf.push(flow_id as u8);
         buf.extend_from_slice(payload);
         self.conn
             .send_datagram(Bytes::from(buf))

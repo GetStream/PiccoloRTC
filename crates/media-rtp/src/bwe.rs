@@ -69,6 +69,7 @@ pub struct BitrateController {
     smoothed_rtt_ms: u32,
     min_rtt_ms: Option<u32>,
     min_rtt_at_ms: u64,
+    last_rtt_sample_ms: Option<u64>,
     last_q_delay_ms: u32,
     last_backoff_ms: Option<u64>,
     last_probe_ms: Option<u64>,
@@ -98,6 +99,7 @@ impl BitrateController {
             smoothed_rtt_ms: 0,
             min_rtt_ms: None,
             min_rtt_at_ms: 0,
+            last_rtt_sample_ms: None,
             last_q_delay_ms: 0,
             last_backoff_ms: None,
             last_probe_ms: None,
@@ -132,6 +134,7 @@ impl BitrateController {
     pub fn reset_rtt_baseline(&mut self) {
         self.min_rtt_ms = None;
         self.min_rtt_at_ms = 0;
+        self.last_rtt_sample_ms = None;
         self.last_q_delay_ms = 0;
     }
 
@@ -157,6 +160,7 @@ impl BitrateController {
             sample_ms
         };
         self.smoothed_rtt_ms = rtt_ms;
+        self.last_rtt_sample_ms = Some(now_ms);
         let min_rtt = match self.min_rtt_ms {
             None => {
                 self.min_rtt_at_ms = now_ms;
@@ -202,6 +206,12 @@ impl BitrateController {
     /// Incorporate RTCP Receiver Report `fraction_lost` (0..=255) and optional RTT (ms).
     pub fn on_feedback(&mut self, fraction_lost: u8, rtt_ms: Option<u32>, now_ms: u64) {
         let backed_off = rtt_ms.is_some_and(|rtt| self.observe_rtt(rtt, fraction_lost, now_ms));
+        if self
+            .last_rtt_sample_ms
+            .is_none_or(|m| now_ms.saturating_sub(m) > RTT_WINDOW_MS)
+        {
+            self.last_q_delay_ms = 0;
+        }
         if !backed_off && fraction_lost >= 64 && self.can_back_off(now_ms) {
             self.wire_budget_bps = (self.wire_budget_bps.saturating_mul(7) / 8).max(MIN_WIRE_BPS);
             self.last_backoff_ms = Some(now_ms);

@@ -122,8 +122,8 @@ def kill_container_peers() -> None:
         dexec(
             c,
             "pkill -9 -x piccolo-peer 2>/dev/null || true; "
-            "pkill -9 -f '/opt/bench/webrtc-peer/peer.mjs' 2>/dev/null || true; "
-            "pkill -9 -f 'chromium' 2>/dev/null || true",
+            "pkill -9 -f '/opt/bench/webrtc-peer/[p]eer.mjs' 2>/dev/null || true; "
+            "pkill -9 -f '[c]hromium' 2>/dev/null || true",
             check=False,
         )
 
@@ -386,6 +386,8 @@ def run_piccolo_once(
     ready_r = work_dir / f"{run_id}_piccolo_r.ready"
     go = work_dir / f"{run_id}_piccolo.go"
     nc_file = work_dir / f"{run_id}_piccolo.netchange"
+    for p in (ready_s, ready_r, go, nc_file):
+        p.unlink(missing_ok=True)
     nc_flag = f"--netchange-file {prefix}.netchange" if scenario.network_change_at_s > 0 else ""
     out_wav = work_dir / f"{run_id}_piccolo.wav"
     meta_s_path = work_dir / f"{run_id}_piccolo_s.json"
@@ -492,12 +494,13 @@ def run_piccolo_once(
     if not meta_r.get("media_capable") or not meta_s.get("media_capable"):
         raise RuntimeError(f"Piccolo media_capable=false (sender={meta_s.get('media_capable')}, recv={meta_r.get('media_capable')})")
 
-    recv_transport = meta_r.get("transport") or meta_s.get("transport")
+    recv_transport = meta_r.get("transport")
     send_transport = meta_s.get("transport")
     if scenario.udp_blocked:
-        for role, tr in (("sender", send_transport), ("receiver", recv_transport)):
-            if tr not in ("tcp", "ws"):
-                raise RuntimeError(f"Expected tcp/ws on udp_blocked for Piccolo {role}, got {tr}")
+        if send_transport != "quic":
+            raise RuntimeError(f"Expected quic on loopback for Piccolo sender, got {send_transport}")
+        if recv_transport not in ("tcp", "ws"):
+            raise RuntimeError(f"Expected tcp/ws on udp_blocked for Piccolo receiver, got {recv_transport}")
     else:
         for role, tr in (("sender", send_transport), ("receiver", recv_transport)):
             if tr != "quic":
@@ -560,7 +563,7 @@ def run_piccolo_once(
         "stack": "piccolo",
         "scenario": scenario.name,
         "rep": rep,
-        "transport": meta_r.get("transport") or meta_s.get("transport"),
+        "transport": meta_r.get("transport"),
         "sender_transport": meta_s.get("transport"),
         "codec": meta_s.get("codec"),
         "join_ms": round(float(meta_r.get("join_ms", 0.0)), 1),
@@ -611,6 +614,8 @@ def run_webrtc_once(
     ready_r = work_dir / f"{run_id}_webrtc_r.ready"
     go = work_dir / f"{run_id}_webrtc.go"
     nc_file = work_dir / f"{run_id}_webrtc.netchange"
+    for p in (ready_s, ready_r, go, nc_file):
+        p.unlink(missing_ok=True)
     nc_flag = f"--netchange-file {prefix}.netchange" if scenario.network_change_at_s > 0 else ""
     out_wav = work_dir / f"{run_id}_webrtc.wav"
     meta_s_path = work_dir / f"{run_id}_webrtc_s.json"
@@ -857,10 +862,11 @@ def fmt_recovery(rows: list[dict[str, Any]], is_event: bool) -> str:
     med = s["censored_median_ms"]
     lo = s["censored_min_ms"]
     hi = s["censored_max_ms"]
-    prefix = "" if s["recovered"] == s["total"] else ">="
+    med_prefix = ">=" if s["recovered"] <= s["total"] // 2 else ""
+    hi_prefix = ">=" if s["recovered"] < s["total"] else ""
     if s["total"] == 1:
-        return f"{s['recovered']}/{s['total']} ({prefix}{med:.0f})"
-    return f"{s['recovered']}/{s['total']} ({prefix}{med:.0f} {lo:.0f}..{hi:.0f})"
+        return f"{s['recovered']}/{s['total']} ({med_prefix}{med:.0f})"
+    return f"{s['recovered']}/{s['total']} ({med_prefix}{med:.0f} {lo:.0f}..{hi_prefix}{hi:.0f})"
 
 
 def fmt_med(vals: list[float], digits: int = 2) -> str:
@@ -1042,7 +1048,7 @@ def render_markdown(
         "- **Stacks:** Real native Piccolo (`crates/media-android::host::Host`, `media-signal`, `media-base` NetEQ, `libopus 1.6.1`, periodic RTCP RR, `QST1`) through `examples/showcase/sfu -no-aria` vs real headless Chromium (`libwebrtc` NetEQ, Opus, `setCodecPreferences` favoring native `audio/red` before `audio/opus`, trickle ICE, DTLS-SRTP, stock `coturn` TURN-TCP provisioned on all scenarios).",
         f"- **Observed codec config:** Piccolo `{', '.join(pic_codecs) or 'n/a'}`; WebRTC `{', '.join(rtc_codecs) or 'n/a'}`.",
         "- **Topology & impairments:** Sender-colocated SFU and `coturn` keep both stacks on one impaired egress `tc netem` queue per direction on `eth0`. Both `blackout_2s` (full `eth0` DROP inside one container exec) and `network_change` (OS IP replacement plus cellular qdisc plus simultaneous `network_changed()` / trickle `restartIce()`) trigger at `7.5 s` inside active speech.",
-        "- **Metrics:** Continuous-time WB-PESQ (legacy ITU-T P.862.2), global and utterance-aligned ESTOI, continuous-time waveform Dropout % and Max Gap ms (20 ms window, 10 ms hop, never bridging reference silence), sustained recovery ms to `-35 dBFS` (two consecutive 20 ms windows with combined speech NCC >= 0.25 within 400 ms of global alignment), and receiver `eth0` RX wire kbps. Audio Integrity & Artifacts evaluates each aligned sentence span independently (no splice artifacts) with `max_abs_diff`, amplitude-invariant AR(6) LPC residual click detection (`lpc_clicks`), second-difference impulse clicks (`d2_clicks`), active-speech exact-zero runs (`>= 20` samples where reference is non-zero), chirp-excluded alignment-immune active coverage % (`> -45 dBFS`), clipped samples (`|x| >= 0.99`), 5th-percentile silence noise floor dBFS, median 4-16 kHz relative spectral tilt dB (skipping dropped silent frames), and Piccolo `render_short_reads`. Native `Buffer ms` (Piccolo instantaneous occupancy vs WebRTC cumulative residence) and native `PLC/Conc %` (Piccolo decoder-active PLC vs WebRTC audible concealment) are diagnostics only.",
+        "- **Metrics:** Continuous-time WB-PESQ (legacy ITU-T P.862.2), global and utterance-aligned ESTOI, continuous-time waveform Dropout % and Max Gap ms (20 ms window, 10 ms hop, never bridging reference silence), sustained recovery ms to `-35 dBFS` (two consecutive 20 ms windows with combined speech NCC >= 0.25 within 1000 ms of global alignment), and receiver `eth0` RX wire kbps. Audio Integrity & Artifacts evaluates each aligned sentence span independently (no splice artifacts) with `max_abs_diff`, amplitude-invariant AR(6) LPC residual click detection (`lpc_clicks`), second-difference impulse clicks (`d2_clicks`), active-speech exact-zero runs (`>= 20` samples where reference is non-zero), chirp-excluded alignment-immune active coverage % (`> -45 dBFS`), clipped samples (`|x| >= 0.99`), 5th-percentile silence noise floor dBFS, median 4-16 kHz relative spectral tilt dB (skipping dropped silent frames), and Piccolo `render_short_reads`. Native `Buffer ms` (Piccolo instantaneous occupancy vs WebRTC cumulative residence) and native `PLC/Conc %` (Piccolo decoder-active PLC vs WebRTC audible concealment) are diagnostics only.",
     ])
     if manifest:
         lines.extend([

@@ -196,6 +196,7 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	if muted {
 		c.txPrevLen = 0
 		c.inDTXSilence = false
+		c.nextMarker = true
 	}
 	pub := c.published
 	c.mu.Unlock()
@@ -321,6 +322,7 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	if !c.published || !c.canPublishLocked(conn) {
 		c.txPrevLen = 0
 		c.inDTXSilence = false
+		c.nextMarker = false
 		c.mu.Unlock()
 		return false
 	}
@@ -328,12 +330,14 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		c.rtpTS += durationSamples
 		c.txPrevLen = 0
 		c.inDTXSilence = false
+		c.nextMarker = true
 		c.mu.Unlock()
 		return false
 	}
 	dtx := opusSilence(opusPayload)
 	if dtx && c.inDTXSilence && len(opusPayload) <= 1 {
 		c.rtpTS += durationSamples
+		c.nextMarker = true
 		c.mu.Unlock()
 		return false
 	}
@@ -343,6 +347,7 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 	c.rtpTS = ts + durationSamples
 	if dtx {
 		c.txPrevLen = 0
+		c.inDTXSilence = true
 		c.mu.Unlock()
 		var pktBuf [quicmedia.MaxRTPDatagram]byte
 		total := quicmedia.MinRTP + len(opusPayload)
@@ -359,21 +364,21 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		binary.BigEndian.PutUint32(pkt[8:12], c.audio.SSRC)
 		copy(pkt[quicmedia.MinRTP:], opusPayload)
 		ok := c.client.SendRTP(pkt)
-		if ok {
-			c.mu.Lock()
-			c.inDTXSilence = true
-			c.txPrevLen = 0
-			c.mu.Unlock()
-		} else {
+		if !ok {
 			c.uplinkDrops.Add(1)
 			c.mu.Lock()
+			if c.rtpSeq == seq+1 {
+				c.inDTXSilence = false
+			}
 			c.txPrevLen = 0
 			c.mu.Unlock()
 		}
 		return ok
 	}
 	c.inDTXSilence = false
-	c.txHistory.Store(seq, ts, false, opusPayload)
+	marker := c.nextMarker
+	c.nextMarker = false
+	c.txHistory.Store(seq, ts, marker, opusPayload)
 	nowMs := c.nowMs()
 	targetDepth := int(c.adaptiveRed.Depth(nowMs))
 
@@ -437,7 +442,7 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 			pktBuf[:0],
 			c.audio.REDPayloadType,
 			c.audio.PayloadType,
-			false,
+			marker,
 			seq,
 			ts,
 			c.audio.SSRC,
@@ -457,6 +462,9 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		}
 		pkt[0] = 0x80
 		pkt[1] = c.audio.PayloadType & 0x7f
+		if marker {
+			pkt[1] |= 0x80
+		}
 		binary.BigEndian.PutUint16(pkt[2:4], seq)
 		binary.BigEndian.PutUint32(pkt[4:8], ts)
 		binary.BigEndian.PutUint32(pkt[8:12], c.audio.SSRC)
@@ -549,6 +557,7 @@ type Call struct {
 	txHistory         quicmedia.RTXHistory
 	adaptiveRed       quicmedia.AdaptiveRED
 	inDTXSilence      bool
+	nextMarker        bool
 	txPrev            [3]struct {
 		seq     uint16
 		ts      uint32
@@ -572,6 +581,7 @@ type Call struct {
 	statsDone    chan struct{}
 	closed       bool
 	left         bool
+	leaveGID     uint64
 	leaveDone    chan struct{}
 
 	rxPackets         atomic.Uint64
@@ -673,16 +683,22 @@ func (c *Call) Join(ctx context.Context) error {
 		return err
 	}
 	if c.audio.Publish {
-		c.mu.Lock()
-		muted := c.muted
-		c.mu.Unlock()
-		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
-			_ = c.client.Leave(ctx, nil)
-			return err
+		for {
+			c.mu.Lock()
+			muted := c.muted
+			c.mu.Unlock()
+			if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
+				_ = c.client.Leave(ctx, nil)
+				return err
+			}
+			c.mu.Lock()
+			if c.muted == muted {
+				c.published = true
+				c.mu.Unlock()
+				break
+			}
+			c.mu.Unlock()
 		}
-		c.mu.Lock()
-		c.published = true
-		c.mu.Unlock()
 		c.emitState()
 	}
 	c.startStatsLoop()
@@ -692,20 +708,28 @@ func (c *Call) Join(ctx context.Context) error {
 // Leave idempotently stops the periodic QST1 loop, sends a final QST1 report
 // with Final=true when media is active, and leaves the call.
 func (c *Call) Leave(ctx context.Context) error {
+	gid := currentGID()
 	c.mu.Lock()
 	if c.left {
 		done := c.leaveDone
+		self := gid != 0 && c.leaveGID == gid
 		c.mu.Unlock()
-		if done != nil {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return ctx.Err()
+		if !self && done != nil {
+			c.client.mu.Lock()
+			inCB := c.client.isCallbackGoroutineLocked(gid)
+			c.client.mu.Unlock()
+			if !inCB {
+				select {
+				case <-done:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 		return nil
 	}
 	c.left = true
+	c.leaveGID = gid
 	done := make(chan struct{})
 	c.leaveDone = done
 	stopCh := c.statsStop
@@ -714,7 +738,12 @@ func (c *Call) Leave(ctx context.Context) error {
 	c.statsDone = nil
 	c.mu.Unlock()
 
-	defer close(done)
+	defer func() {
+		c.mu.Lock()
+		c.leaveGID = 0
+		c.mu.Unlock()
+		close(done)
+	}()
 	if stopCh != nil {
 		close(stopCh)
 	}
@@ -911,7 +940,7 @@ func (c *Call) emitState() {
 	snap := c.stateSnapshot()
 	for i, s := range subs {
 		st := snap
-		if i > 0 {
+		if i < len(subs)-1 {
 			st = cloneCallStateView(snap)
 		}
 		s.fn(st)
@@ -1073,6 +1102,7 @@ func (c *Call) handleClosed() {
 	c.adaptiveRed.Reset()
 	c.txPrevLen = 0
 	c.inDTXSilence = false
+	c.nextMarker = false
 	stopCh := c.statsStop
 	c.statsStop = nil
 	c.mu.Unlock()
@@ -1141,8 +1171,12 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	subs := slices.Clone(c.partSubs)
 	c.mu.Unlock()
 
-	for _, s := range subs {
-		s.fn(slices.Clone(snap.Participants))
+	for i, s := range subs {
+		parts := snap.Participants
+		if i < len(subs)-1 {
+			parts = cloneParticipantViews(snap.Participants)
+		}
+		s.fn(parts)
 	}
 	c.emitState()
 }
@@ -1339,8 +1373,14 @@ func (c *Call) handleRTP(raw []byte) {
 			spTS := binary.BigEndian.Uint32(sp[4:8])
 			isRec := i < len(split)-1
 			if isRec {
-				if redSamples, ok := opusPacketSamples(spPayload); ok && redSamples > ts-spTS {
-					continue
+				nextTS := binary.BigEndian.Uint32(split[i+1][4:8])
+				isOpus := spPT != 0 && spPT != 8 &&
+					(route.Codec == piccolopb.CodecId_CODEC_ID_OPUS || route.Codec == piccolopb.CodecId_CODEC_ID_UNSPECIFIED)
+				if isOpus {
+					redSamples, ok := opusPacketSamples(spPayload)
+					if !ok || redSamples > nextTS-spTS {
+						continue
+					}
 				}
 			}
 			binary.BigEndian.PutUint32(sp[8:12], primarySSRC)
@@ -1426,11 +1466,42 @@ func (c *Call) deliverAudioRTPWithNack(
 	} else {
 		key = dedupKey{participantID: route.ParticipantID, trackID: route.TrackID}
 	}
+	rxID := route.ReceiverID
+	if rxID == 0 {
+		rxID = primarySSRC
+		if rxID == 0 {
+			rxID = route.TrackID
+		}
+	}
 	isQUIC := c.client.Transport() == "quic"
 	var missingBuf [quicmedia.DefaultNackMaxPerBurst]uint16
 	var missing []uint16
 
 	c.mu.Lock()
+	if sessionID != "" {
+		if _, muted := c.mutedParticipants[sessionID]; muted {
+			c.mu.Unlock()
+			return
+		}
+	}
+	tr := c.rxTracks[rxID]
+	restart := false
+	if tr != nil && tr.packets > 0 {
+		delta := int16(seq - uint16(tr.maxExtSeq))
+		if delta > 3000 || delta < -3000 {
+			if tr.hasBadSeq && seq == tr.badSeq {
+				restart = true
+				tr.hasBadSeq = false
+			} else {
+				tr.hasBadSeq = true
+				tr.badSeq = seq + 1
+				c.mu.Unlock()
+				return
+			}
+		} else {
+			tr.hasBadSeq = false
+		}
+	}
 	d := c.dedup[key]
 	if d == nil {
 		if len(c.dedup) >= maxDedupEntries {
@@ -1442,6 +1513,8 @@ func (c *Call) deliverAudioRTPWithNack(
 		}
 		d = &quicmedia.RTPSeqDedup{}
 		c.dedup[key] = d
+	} else if restart {
+		*d = quicmedia.RTPSeqDedup{}
 	}
 	allowed := d.Allow(seq)
 	if !allowed {
@@ -1451,13 +1524,10 @@ func (c *Call) deliverAudioRTPWithNack(
 		}
 		return
 	}
-	if sessionID != "" {
-		if _, muted := c.mutedParticipants[sessionID]; muted {
-			c.mu.Unlock()
-			return
-		}
-	}
 	if !skipNack && isQUIC && primarySSRC != 0 {
+		if restart {
+			delete(c.nackTrackers, primarySSRC)
+		}
 		nt := c.nackTrackers[primarySSRC]
 		if nt == nil && !isRecovered && len(c.nackTrackers) < 64 {
 			nt = &quicmedia.NackTracker{}
@@ -1471,14 +1541,6 @@ func (c *Call) deliverAudioRTPWithNack(
 			}
 		}
 	}
-	rxID := route.ReceiverID
-	if rxID == 0 {
-		rxID = primarySSRC
-		if rxID == 0 {
-			rxID = route.TrackID
-		}
-	}
-	tr := c.rxTracks[rxID]
 	if tr == nil {
 		if len(c.rxTracks) >= quicmedia.MaxStatsTracks {
 			var oldest *callRxTrack
@@ -1495,8 +1557,7 @@ func (c *Call) deliverAudioRTPWithNack(
 		}
 		c.rxTracks[rxID] = tr
 	}
-	delta := int16(seq - uint16(tr.maxExtSeq))
-	if tr.packets == 0 {
+	if tr.packets == 0 || restart {
 		c.nextSourceEpoch++
 		if c.nextSourceEpoch == 0 {
 			c.nextSourceEpoch = 1
@@ -1507,31 +1568,13 @@ func (c *Call) deliverAudioRTPWithNack(
 			tr.recovered++
 		}
 	} else {
-		restart := tr.hasBadSeq && seq == tr.badSeq
-		tr.hasBadSeq = false
-		if delta > 3000 || delta < -3000 {
-			if !restart {
-				tr.hasBadSeq = true
-				tr.badSeq = seq + 1
-			} else {
-				c.nextSourceEpoch++
-				if c.nextSourceEpoch == 0 {
-					c.nextSourceEpoch = 1
-				}
-				*tr = callRxTrack{trackID: rxID, sourceEpoch: c.nextSourceEpoch, baseExtSeq: int64(seq), maxExtSeq: int64(seq)}
-				tr.packets++
-				if isRecovered {
-					tr.recovered++
-				}
-			}
-		} else {
-			ext := tr.maxExtSeq + int64(delta)
-			tr.maxExtSeq = max(tr.maxExtSeq, ext)
-			tr.baseExtSeq = min(tr.baseExtSeq, ext)
-			tr.packets++
-			if isRecovered {
-				tr.recovered++
-			}
+		delta := int16(seq - uint16(tr.maxExtSeq))
+		ext := tr.maxExtSeq + int64(delta)
+		tr.maxExtSeq = max(tr.maxExtSeq, ext)
+		tr.baseExtSeq = min(tr.baseExtSeq, ext)
+		tr.packets++
+		if isRecovered {
+			tr.recovered++
 		}
 	}
 	c.rxOrder++

@@ -54,7 +54,7 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 	}()
 	cliStream, err := cliQC.OpenStreamSync(context.Background())
 	require.NoError(t, err)
-	cliFC := NewQUICStreamConn(cliStream, cliMC.EphemeralSender(), func() error { return nil })
+	cliFC := NewQUICStreamConn(cliQC, cliStream, cliMC.EphemeralSender(), func() error { return nil })
 
 	var rtcpMu sync.Mutex
 	var nacks []rtcp.Packet
@@ -84,7 +84,7 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 	srvFCCh := make(chan ReliableConn, 1)
 	go func() {
 		srvStream := <-srvStreamCh
-		srvFC := NewQUICStreamConn(srvStream, srvMC.EphemeralSender(), func() error { return nil })
+		srvFC := NewQUICStreamConn(srvQC, srvStream, srvMC.EphemeralSender(), func() error { return nil })
 		srvFCCh <- srvFC
 		_ = readReq(t, srvFC)
 		sendEv(t, srvFC, &testSfuEvent{

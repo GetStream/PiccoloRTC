@@ -314,7 +314,7 @@ func TestCustomEventRoundTripAllTransports(t *testing.T) {
 						return
 					}
 					mc := quicmedia.NewConn(qc)
-					fc := NewQUICStreamConn(st, mc, func() error {
+					fc := NewQUICStreamConn(qc, st, mc, func() error {
 						mc.Stop()
 						e := qc.CloseWithError(0, "done")
 						mc.Wait()

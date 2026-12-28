@@ -1792,14 +1792,20 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 	if err := c.validatePublishSize(cp); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
 		return ErrClosed
 	}
+	prevTracks := c.tracks
+	prevTracksSet := c.tracksSet
 	c.tracks = cp
 	c.tracksSet = true
 	c.tracksRev++
+	myRev := c.tracksRev
 	lnk := c.lnk
 	c.mu.Unlock()
 	if lnk == nil {
@@ -1814,12 +1820,24 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 	if !isCurrent {
 		return nil
 	}
+	restore := func() {
+		c.mu.Lock()
+		if c.tracksRev == myRev {
+			c.tracks = prevTracks
+			c.tracksSet = prevTracksSet
+		}
+		c.mu.Unlock()
+	}
 	if err := ctx.Err(); err != nil {
+		restore()
 		return err
 	}
 	err := c.sendTyped(ctx, lnk, FramePublish, &piccolopb.Publish{Tracks: latest})
-	if err != nil && !errors.Is(err, ErrInvalid) {
-		c.retireAndReconnect(lnk)
+	if err != nil {
+		restore()
+		if !errors.Is(err, ErrInvalid) {
+			c.retireAndReconnect(lnk)
+		}
 	}
 	return err
 }

@@ -142,7 +142,7 @@ func (nl *nodeListener) serveQUIC(qc *quic.Conn) {
 	}
 	mc := quicmedia.NewConn(qc)
 	defer func() { mc.Stop(); _ = qc.CloseWithError(0, "closed"); mc.Wait() }()
-	fc := piccolo.NewQUICStreamConn(stream, mc.EphemeralSender(), func() error {
+	fc := piccolo.NewQUICStreamConn(qc, stream, mc.EphemeralSender(), func() error {
 		mc.Stop()
 		return qc.CloseWithError(0, "closed")
 	})

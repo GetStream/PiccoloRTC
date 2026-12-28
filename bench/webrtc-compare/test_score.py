@@ -429,8 +429,14 @@ class ScoreTest(unittest.TestCase):
         self.assertAlmostEqual(summary["recovery_rate"], 0.333, places=3)
         self.assertEqual(summary["censored_median_ms"], 5000.0)
         rendered = fmt_recovery(rows, is_event=True)
-        self.assertEqual(rendered, "1/3 (>=5000 150..5000)")
+        self.assertEqual(rendered, "1/3 (>=5000 150..>=5000)")
         self.assertEqual(fmt_recovery(rows, is_event=False), "n/a")
+        majority = [
+            {"score": {"recovery_ms": 150.0}},
+            {"score": {"recovery_ms": 220.0}},
+            {"score": {"recovery_ms": None}},
+        ]
+        self.assertEqual(fmt_recovery(majority, is_event=True), "2/3 (220 150..>=5000)")
 
 
 if __name__ == "__main__":

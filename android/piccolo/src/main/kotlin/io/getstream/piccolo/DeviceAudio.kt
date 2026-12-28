@@ -331,8 +331,19 @@ class DeviceAudio @JvmOverloads constructor(
         // stalled Bluetooth route, say); release only once they are out of it.
         runCatching { run.record?.stop() }
         runCatching { run.track?.pause(); run.track?.flush(); run.track?.stop() }
-        run.captureThread?.join(1000)
-        run.renderThread?.join(1000)
+        var interrupted = false
+        try {
+            run.captureThread?.join(1000)
+        } catch (_: InterruptedException) {
+            interrupted = true
+        }
+        if (!interrupted) {
+            try {
+                run.renderThread?.join(1000)
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
         if (run.callbackRegistered) {
             runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
             run.callbackRegistered = false
@@ -359,6 +370,9 @@ class DeviceAudio @JvmOverloads constructor(
                 if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
             }
             runCatching { am.mode = previousMode }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -548,14 +562,22 @@ class DeviceAudio @JvmOverloads constructor(
                 levels.out(out, BLOCK)
                 renderCallbacks++
                 if (outputMuted || focusLost) out.fill(0f, 0, BLOCK)
-                val w = t.write(out, 0, BLOCK, AudioTrack.WRITE_BLOCKING)
-                if (w < 0) {
-                    if (w == AudioTrack.ERROR_DEAD_OBJECT) {
-                        handleDeadObject(run, "playout: ERROR_DEAD_OBJECT")
+                var offset = 0
+                var remaining = BLOCK
+                while (remaining > 0 && run.token.get()) {
+                    val w = t.write(out, offset, remaining, AudioTrack.WRITE_BLOCKING)
+                    if (w <= 0) {
+                        if (w == AudioTrack.ERROR_DEAD_OBJECT) {
+                            handleDeadObject(run, "playout: ERROR_DEAD_OBJECT")
+                        } else if (w < 0) {
+                            Thread.sleep(10)
+                        }
                         break
                     }
-                    Thread.sleep(10)
+                    offset += w
+                    remaining -= w
                 }
+                if (!run.token.get()) break
             }
         } finally {
             finishWorker(run)

@@ -92,7 +92,7 @@ int32_t qa_opus_encoder_set_packet_loss_perc(QAOpusEncoder *enc, int32_t pct) {
     if (enc == NULL) {
         return OPUS_BAD_ARG;
     }
-    int32_t clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    int32_t clamped = pct < 0 ? 0 : (pct > 50 ? 50 : pct);
     return (int32_t)opus_encoder_ctl(enc->inner, OPUS_SET_PACKET_LOSS_PERC(clamped));
 }
 

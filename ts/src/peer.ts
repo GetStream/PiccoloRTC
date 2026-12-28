@@ -134,7 +134,7 @@ export class PiccoloPeer {
   private _rxPackets = 0;
   private _rxBytes = 0;
   private lastReportMs = -Infinity;
-  private lastCumulativeLost: number | undefined;
+  private readonly lastCumulativeLost = new Map<number, number>();
   private lastSentDtx = false;
   private dtxSkipped = false;
   private primaryPackets = 0;
@@ -644,7 +644,7 @@ export class PiccoloPeer {
 
   private resetSender(): void {
     this.lastReportMs = -Infinity;
-    this.lastCumulativeLost = undefined;
+    this.lastCumulativeLost.clear();
     this.lastSentDtx = false;
     this.dtxSkipped = false;
     this.primaryPackets = this.srOctets = 0;
@@ -705,14 +705,23 @@ export class PiccoloPeer {
     if (!parsed) return;
     const nowMs = Math.floor(performance.now());
     const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-    for (const rb of parsed.reports) {
+    for (let i = 0; i < parsed.reports.length; i++) {
+      const rb = parsed.reports[i]!;
+      const reporter = parsed.reportSenders[i]! >>> 0;
       const frac = raw[rb + 4]!;
       const rawLost = (raw[rb + 5]! << 16) | (raw[rb + 6]! << 8) | raw[rb + 7]!;
       const cumLost = (rawLost & 0x80_0000) !== 0 ? rawLost - 0x100_0000 : rawLost;
+      const prevLost = this.lastCumulativeLost.get(reporter);
       const outageGap =
-        this.lastCumulativeLost !== undefined &&
-        cumLost - this.lastCumulativeLost >= RtxHistory.SIZE;
-      this.lastCumulativeLost = cumLost;
+        prevLost !== undefined &&
+        cumLost - prevLost >= RtxHistory.SIZE;
+      if (this.lastCumulativeLost.has(reporter)) {
+        this.lastCumulativeLost.delete(reporter);
+      } else if (this.lastCumulativeLost.size >= 32) {
+        const oldest = this.lastCumulativeLost.keys().next().value;
+        if (oldest !== undefined) this.lastCumulativeLost.delete(oldest);
+      }
+      this.lastCumulativeLost.set(reporter, cumLost);
       const rttMs = reportRtt(view, rb, nowMs);
       if (outageGap) {
         if (rttMs !== undefined && rttMs > 0) {

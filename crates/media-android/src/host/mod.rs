@@ -358,7 +358,7 @@ fn enqueue_ctl(
     if let Err(mpsc::error::TrySendError::Full(_)) = ctl.try_send(command) {
         if !overflow_once.swap(true, Ordering::AcqRel) {
             events.push_reliable(
-                EventPriority::Replaceable,
+                EventPriority::Critical,
                 json!({"type":"error","code":"control_overflow","message":"control queue full"})
                     .to_string(),
             );
@@ -949,7 +949,6 @@ fn drain_capture(
     client: &SigClient,
     capture: &mut rtrb::Consumer<f32>,
     frame: &mut [f32],
-    last_capture_ms: &mut Option<u64>,
     t: u64,
 ) {
     // Drop stale capture backlog beyond MAX_CAPTURE_BACKLOG_SAMPLES.
@@ -958,31 +957,13 @@ fn drain_capture(
         if let Ok(c) = capture.read_chunk(FRAME_SAMPLES) {
             c.commit_all();
             audio.capture_drops = audio.capture_drops.saturating_add(1);
-            audio.packetizer.skip_frame();
             dropped_backlog_frames = dropped_backlog_frames.saturating_add(1);
         } else {
             break;
         }
     }
-    // RFC 3550 §5.1 capture-pause timestamp continuity: advance the RTP
-    // timestamp across pauses >= 60 ms so receiver delay estimators do not
-    // treat local mic stalls / startup waits as network jitter spikes.
-    if !audio.publish_audio {
-        *last_capture_ms = None;
-    } else if client.media_capable() && capture.slots() >= FRAME_SAMPLES {
-        if let Some(prev_ms) = *last_capture_ms {
-            let buffered_ms =
-                ((capture.slots() / FRAME_SAMPLES) as u64 + dropped_backlog_frames) * FRAME_MS;
-            let missing_ms = t.saturating_sub(prev_ms).saturating_sub(buffered_ms);
-            if missing_ms >= 60 {
-                let skipped = (missing_ms / FRAME_MS).min(500);
-                for _ in 0..skipped {
-                    audio.packetizer.skip_frame();
-                }
-                audio.clear_red_history();
-                audio.clear_dtx_silence();
-            }
-        }
+    if dropped_backlog_frames > 0 {
+        audio.skip_frames(dropped_backlog_frames);
     }
     // Bound capture processing per wake to avoid burst sends and loop starvation.
     let mut sent_this_tick = 0usize;
@@ -993,11 +974,9 @@ fn drain_capture(
             frame[a.len()..].copy_from_slice(b);
             c.commit_all();
         }
-        audio.capture_frame(frame, client, t);
+        let frame_ms = t.saturating_sub((capture.slots() / FRAME_SAMPLES) as u64 * FRAME_MS);
+        audio.capture_frame(frame, client, frame_ms);
         sent_this_tick += 1;
-    }
-    if sent_this_tick > 0 {
-        *last_capture_ms = Some(t);
     }
 }
 
@@ -1064,7 +1043,6 @@ async fn host_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut frame = vec![0f32; FRAME_SAMPLES];
-    let mut last_capture_ms: Option<u64> = None;
     let mut joined = false;
     let mut explicit_publish = false;
     let mut published_tracks: Option<Vec<Track>> = None;
@@ -1160,6 +1138,8 @@ async fn host_loop(
                     } else {
                         let c2 = client.clone();
                         let ctl2 = ctl_tx.clone();
+                        let shutdown2 = Arc::clone(&shutdown);
+                        let latest_pub_seq2 = Arc::clone(&latest_pub_seq);
                         tokio::spawn(async move {
                             if req.expired() {
                                 return;
@@ -1167,6 +1147,7 @@ async fn host_loop(
                             let mut pub_started = false;
                             let outcome = req.run(async {
                                 pub_started = true;
+                                latest_pub_seq2.fetch_max(seq, Ordering::AcqRel);
                                 c2.publish(tracks.clone()).await
                             }).await;
                             // SigClient::publish commits desired tracks synchronously before its
@@ -1180,10 +1161,15 @@ async fn host_loop(
                                         && c2.state() != ClientState::Closed
                                 }
                             };
-                            req.finish_run("publish", outcome);
                             if committed {
-                                let _ = ctl2.send(Ctl::PublishCommitted { seq, tracks }).await;
+                                tokio::select! {
+                                    _ = ctl2.send(Ctl::PublishCommitted { seq, tracks }) => {}
+                                    _ = shutdown2.notified() => {
+                                        shutdown2.notify_one();
+                                    }
+                                }
                             }
+                            req.finish_run("publish", outcome);
                         });
                     }
                 }
@@ -1308,7 +1294,7 @@ async fn host_loop(
                 let t = now_ms();
                 drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
                 if ctl.is_empty() {
-                    drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                    drain_capture(&mut audio, &client, &mut capture, &mut frame, t);
                 } else {
                     capture_notify.notify_one();
                 }
@@ -1325,7 +1311,7 @@ async fn host_loop(
                 }
                 let t = now_ms();
                 if ctl.is_empty() {
-                    drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                    drain_capture(&mut audio, &client, &mut capture, &mut frame, t);
                 } else {
                     capture_notify.notify_one();
                 }

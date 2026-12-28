@@ -238,6 +238,16 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private let config: PiccoloCall.AudioConfig
     private let onError: @Sendable (PiccoloError) -> Void
     private let onStateChange: @Sendable () -> Void
+    var isRecordPermissionGranted: @Sendable () -> Bool = {
+        #if os(iOS)
+        if #available(iOS 17.0, *) {
+            return AVAudioApplication.shared.recordPermission == .granted
+        }
+        return AVAudioSession.sharedInstance().recordPermission == .granted
+        #else
+        return true
+        #endif
+    }
     var requestRecordPermission: @Sendable () async -> Bool = {
         #if os(iOS)
         if #available(iOS 17.0, *) {
@@ -253,6 +263,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         #endif
     }
     private var lock = os_unfair_lock()
+    private var muteLock = os_unfair_lock()
     private var _canPublish = false
     private var _isMuted: Bool
     private var _isOutputMuted: Bool
@@ -359,13 +370,20 @@ public final class PiccoloAudioController: @unchecked Sendable {
         )
     }
 
+    private func syncAdapterMute() {
+        os_unfair_lock_lock(&muteLock)
+        defer { os_unfair_lock_unlock(&muteLock) }
+        let effectiveMuted = withLock { _isMuted || !_canPublish }
+        adapter.setMuted(effectiveMuted)
+    }
+
     public func setMuted(_ muted: Bool) async {
-        let (changed, shouldUpdateTrack, allowed) = withLock { () -> (Bool, Bool, Bool) in
+        let (changed, shouldUpdateTrack) = withLock { () -> (Bool, Bool) in
             let didChange = _isMuted != muted
             _isMuted = muted
-            return (didChange, _isPublished, _canPublish)
+            return (didChange, _isPublished)
         }
-        adapter.setMuted(muted || !allowed)
+        syncAdapterMute()
         if changed {
             onStateChange()
         }
@@ -479,18 +497,19 @@ public final class PiccoloAudioController: @unchecked Sendable {
 
     @discardableResult
     func applyGrants(_ g: CallGrants) async -> Bool {
-        let (changed, becameAllowed, muted) = withLock { () -> (Bool, Bool, Bool) in
+        let (changed, shouldStart) = withLock { () -> (Bool, Bool) in
             let prev = _canPublish
             _canPublish = g.canPublishAudio
             if !g.canPublishAudio {
                 _isPublished = false
             }
-            return (prev != g.canPublishAudio, g.canPublishAudio && !prev, _isMuted)
+            let becameAllowed = g.canPublishAudio && !prev
+            return (prev != g.canPublishAudio, g.canPublishAudio && (becameAllowed || !_isRunning))
         }
         if !g.canPublishAudio {
-            adapter.setMuted(true)
-        } else if becameAllowed {
-            adapter.setMuted(muted)
+            syncAdapterMute()
+        } else if shouldStart {
+            syncAdapterMute()
             beginStartup(allowPermissionPrompt: true)
         }
         if changed {
@@ -508,7 +527,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             if rm.reason == 1 { _isPublished = false }
             return didChange
         }
-        adapter.setMuted(true)
+        syncAdapterMute()
         if changed {
             onStateChange()
         }
@@ -528,11 +547,14 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func makePublishTrackSpec() -> TrackSpec {
-        let (ssrc, rtxSSRC, muted) = withLock { (_localSSRC, _localRTXSSRC, _isMuted) }
-        return TrackSpec(
+        withLock { makePublishTrackSpecLocked() }
+    }
+
+    private func makePublishTrackSpecLocked() -> TrackSpec {
+        TrackSpec(
             trackID: config.trackID,
             trackType: .audio,
-            muted: muted,
+            muted: _isMuted,
             paused: false,
             codec: .opus,
             payloadType: UInt32(config.payloadType),
@@ -541,8 +563,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
             clockRate: 48_000,
             channels: 1,
             dtx: config.dtx,
-            ssrc: ssrc,
-            rtxSSRC: config.rtx ? rtxSSRC : 0
+            ssrc: _localSSRC,
+            rtxSSRC: config.rtx ? _localRTXSSRC : 0
         )
     }
 
@@ -579,7 +601,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 ssrc: ssrc,
                 payloadType: config.payloadType,
                 captureEnabled: false
-            ) { cli.sendRTP($0) == .accepted }
+            ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
             adapter.setMuted(true)
             let stale = withLock { () -> Bool in
                 if _lifecycleEpoch != epoch { return true }
@@ -626,18 +648,18 @@ public final class PiccoloAudioController: @unchecked Sendable {
                     ssrc: ssrc,
                     payloadType: config.payloadType,
                     captureEnabled: true
-                ) { cli.sendRTP($0) == .accepted }
-                let (stale, currentMuted, currentAllowed) = withLock { () -> (Bool, Bool, Bool) in
-                    if _lifecycleEpoch != epoch { return (true, true, false) }
+                ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
+                let stale = withLock { () -> Bool in
+                    if _lifecycleEpoch != epoch { return true }
                     _isRunning = true
                     _captureRunning = true
-                    return (false, _isMuted, _canPublish)
+                    return false
                 }
                 if stale {
                     adapter.stop()
                     return
                 }
-                adapter.setMuted(currentMuted || !currentAllowed)
+                syncAdapterMute()
             } catch {
                 withLock {
                     if _lifecycleEpoch == epoch {
@@ -652,14 +674,18 @@ public final class PiccoloAudioController: @unchecked Sendable {
         guard isCurrentEpoch(epoch), config.autoPublishWhenGranted else { return }
         let shouldPublish = withLock { _lifecycleEpoch == epoch && _canPublish && !_isPublished }
         guard shouldPublish else { return }
-        let spec = makePublishTrackSpec()
+        var spec = makePublishTrackSpec()
         do {
-            try await client.publish(tracks: [spec])
-            guard isCurrentEpoch(epoch) else { return }
-            withLock {
-                if _lifecycleEpoch == epoch && _canPublish {
+            while true {
+                try await client.publish(tracks: [spec])
+                guard isCurrentEpoch(epoch) else { return }
+                let nextSpec = withLock { () -> TrackSpec? in
+                    guard _lifecycleEpoch == epoch && _canPublish else { return nil }
                     _isPublished = true
+                    return _isMuted != spec.muted ? makePublishTrackSpecLocked() : nil
                 }
+                guard let nextSpec else { return }
+                spec = nextSpec
             }
         } catch {
             guard isCurrentEpoch(epoch) else { return }
@@ -671,6 +697,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
 private final class SendableDecoder: @unchecked Sendable {
     private let decoder: JSONDecoder
     private var lock = os_unfair_lock()
+    private var muteLock = os_unfair_lock()
 
     init(_ decoder: JSONDecoder) {
         self.decoder = decoder
@@ -685,22 +712,38 @@ private final class SendableDecoder: @unchecked Sendable {
 
 final class PrioritizedEventBridge: @unchecked Sendable {
     private var lock = os_unfair_lock()
-    private var critical: [CallEvent] = []
-    private var criticalHead = 0
-    private var droppable: [CallEvent] = []
-    private var droppableHead = 0
+    private var muteLock = os_unfair_lock()
+    private var queue: [CallEvent] = []
     private var finished = false
     private var waiter: CheckedContinuation<CallEvent?, Never>?
-    private let maxDroppable = 256
-    private let maxCritical = 256
+    private let maxCapacity = 256
 
-    private static func isCritical(_ ev: CallEvent) -> Bool {
+    private static func evictionRank(_ ev: CallEvent) -> Int {
         switch ev {
-        case .attached, .grantsChanged, .remoteMuted, .closed:
-            return true
-        case .stateChanged, .callState, .customEvent, .error:
+        case .customEvent: return 0
+        case .callState: return 1
+        case .stateChanged: return 2
+        case .error: return 3
+        case .attached, .grantsChanged, .remoteMuted, .closed: return Int.max
+        }
+    }
+
+    private func evictOneLocked(for incoming: CallEvent) -> Bool {
+        var bestIdx = 0
+        var bestRank = Int.max
+        for (i, item) in queue.enumerated() {
+            let rank = Self.evictionRank(item)
+            if rank < bestRank {
+                bestRank = rank
+                bestIdx = i
+                if rank == 0 { break }
+            }
+        }
+        if Self.evictionRank(incoming) < bestRank {
             return false
         }
+        queue.remove(at: bestIdx)
+        return true
     }
 
     func yield(_ ev: CallEvent) {
@@ -713,24 +756,12 @@ final class PrioritizedEventBridge: @unchecked Sendable {
         if let w = waiter {
             waiter = nil
             resume = (w, ev)
-        } else if Self.isCritical(ev) {
-            if critical.count - criticalHead >= maxCritical {
-                criticalHead += 1
-            }
-            critical.append(ev)
-            if criticalHead >= maxCritical / 2 {
-                critical.removeFirst(criticalHead)
-                criticalHead = 0
-            }
         } else {
-            if droppable.count - droppableHead >= maxDroppable {
-                droppableHead += 1
+            if queue.count >= maxCapacity && !evictOneLocked(for: ev) {
+                os_unfair_lock_unlock(&lock)
+                return
             }
-            droppable.append(ev)
-            if droppableHead >= maxDroppable / 2 {
-                droppable.removeFirst(droppableHead)
-                droppableHead = 0
-            }
+            queue.append(ev)
         }
         os_unfair_lock_unlock(&lock)
         if let (w, e) = resume { w.resume(returning: e) }
@@ -749,38 +780,36 @@ final class PrioritizedEventBridge: @unchecked Sendable {
     }
 
     func next() async -> CallEvent? {
-        await withCheckedContinuation { cont in
-            var immediate: CallEvent??
-            os_unfair_lock_lock(&lock)
-            if criticalHead < critical.count {
-                let ev = critical[criticalHead]
-                criticalHead += 1
-                if criticalHead == critical.count {
-                    critical.removeAll(keepingCapacity: true)
-                    criticalHead = 0
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                var immediate: CallEvent??
+                os_unfair_lock_lock(&lock)
+                if !queue.isEmpty {
+                    immediate = .some(queue.removeFirst())
+                } else if finished || Task.isCancelled {
+                    immediate = .some(nil)
+                } else {
+                    waiter = cont
                 }
-                immediate = .some(ev)
-            } else if droppableHead < droppable.count {
-                let ev = droppable[droppableHead]
-                droppableHead += 1
-                if droppableHead == droppable.count {
-                    droppable.removeAll(keepingCapacity: true)
-                    droppableHead = 0
-                }
-                immediate = .some(ev)
-            } else if finished {
-                immediate = .some(nil)
-            } else {
-                waiter = cont
+                os_unfair_lock_unlock(&lock)
+                if let val = immediate { cont.resume(returning: val) }
             }
-            os_unfair_lock_unlock(&lock)
-            if let val = immediate { cont.resume(returning: val) }
+        } onCancel: {
+            var resume: CheckedContinuation<CallEvent?, Never>?
+            os_unfair_lock_lock(&self.lock)
+            if let w = self.waiter {
+                self.waiter = nil
+                resume = w
+            }
+            os_unfair_lock_unlock(&self.lock)
+            resume?.resume(returning: nil)
         }
     }
 }
 
 private final class WeakCallBox: @unchecked Sendable {
     private var lock = os_unfair_lock()
+    private var muteLock = os_unfair_lock()
     private weak var _call: PiccoloCall?
 
     func set(_ call: PiccoloCall) {
@@ -892,6 +921,7 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     private var lock = os_unfair_lock()
+    private var muteLock = os_unfair_lock()
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var leaveTask: Task<Void, Never>?
@@ -929,18 +959,18 @@ public final class PiccoloCall: @unchecked Sendable {
                 bridge.yield(event)
                 if case .closed = event { bridge.finish() }
             },
-            onInboundRTP: { [audio] pkt in
+            onInboundRTP: { [weak audio] pkt in
                 if let call = ref.get() {
                     call.handleInboundRTP(pkt)
                 } else {
-                    audio.enqueueInboundRTP(pkt)
+                    audio?.enqueueInboundRTP(pkt)
                 }
             },
-            onInboundRTCP: { [audio] pkt in
+            onInboundRTCP: { [weak audio] pkt in
                 if let call = ref.get() {
                     call.audio.handleInboundRTCP(pkt)
                 } else {
-                    audio.handleInboundRTCP(pkt)
+                    audio?.handleInboundRTCP(pkt)
                 }
             },
             tokenProvider: { reason, done in
@@ -1066,15 +1096,17 @@ public final class PiccoloCall: @unchecked Sendable {
                 periodic?.cancel()
                 await periodic?.value
                 guard let self else { return }
-                let seq = self.withLock { () -> UInt64 in
-                    self._qst1Seq &+= 1
-                    return self._qst1Seq
-                }
-                self.audio.adapter.flushStatsSnapshot()
-                let (tracks, health) = self.audio.adapter.qst1Snapshot()
-                let statsResult = self.client.sendStats(seq: seq, isFinal: true, tracks: tracks, health: health)
-                if case let .dropped(err) = statsResult {
-                    self.continuation.yield(.error(code: err.eventCode, message: err.eventMessage))
+                if self.client.state == .attached && self.client.capabilities.mediaCapable {
+                    let seq = self.withLock { () -> UInt64 in
+                        self._qst1Seq &+= 1
+                        return self._qst1Seq
+                    }
+                    self.audio.adapter.flushStatsSnapshot()
+                    let (tracks, health) = self.audio.adapter.qst1Snapshot()
+                    let statsResult = self.client.sendStats(seq: seq, isFinal: true, tracks: tracks, health: health)
+                    if case let .dropped(err) = statsResult {
+                        self.continuation.yield(.error(code: err.eventCode, message: err.eventMessage))
+                    }
                 }
                 self.audio.stopAndReset()
                 self.watcher?.stop()
@@ -1229,8 +1261,8 @@ public final class PiccoloCall: @unchecked Sendable {
                 _transport = info.transport
             }
             notifyStateChange()
-            // Defer engine startup to the immediately following .grantsChanged when attach already grants publish.
-            if !info.hasInitialPublishGrant {
+            // Defer engine startup to the immediately following .grantsChanged when attach already grants publish and permission is already granted.
+            if !(info.hasInitialPublishGrant && audio.isRecordPermissionGranted()) {
                 audio.beginStartup(allowPermissionPrompt: false)
             }
         case let .callState(cs):

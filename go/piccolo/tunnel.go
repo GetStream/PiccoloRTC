@@ -2,6 +2,7 @@ package piccolo
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"time"
@@ -32,9 +33,10 @@ var tunnelBufPool = sync.Pool{
 }
 
 type tunnelWriteReq struct {
-	ctx   context.Context
-	frame []byte
-	done  chan error
+	ctx        context.Context
+	frame      []byte
+	flushStats bool
+	done       chan error
 }
 
 type tunnelConn struct {
@@ -124,6 +126,9 @@ func (t *tunnelConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) 
 }
 
 func (t *tunnelConn) WriteFrame(ctx context.Context, frame []byte) error {
+	if len(frame) == 0 {
+		return errors.New("piccolo: empty frame")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -172,8 +177,9 @@ func (t *tunnelConn) flushFinalStats(ctx context.Context) error {
 	default:
 	}
 	req := tunnelWriteReq{
-		ctx:  ctx,
-		done: make(chan error, 1),
+		ctx:        ctx,
+		flushStats: true,
+		done:       make(chan error, 1),
 	}
 	select {
 	case t.sigCh <- req:
@@ -206,6 +212,22 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 		return false
 	}
 	final := isFinalStatsFrame(frame)
+	if frame[0] == quicmedia.FlowStats && t.pendingFinal != nil {
+		if !final {
+			t.mediaMu.Unlock()
+			return false
+		}
+		bp := tunnelBufPool.Get().(*[]byte)
+		*bp = append((*bp)[:0], frame...)
+		t.putBuf(t.pendingFinal)
+		t.pendingFinal = bp
+		t.mediaMu.Unlock()
+		select {
+		case t.mediaNotify <- struct{}{}:
+		default:
+		}
+		return true
+	}
 	var idx int
 	if t.mediaCount < tunnelMediaQueueCap {
 		idx = (t.mediaHead + t.mediaCount) % tunnelMediaQueueCap
@@ -363,7 +385,7 @@ func (t *tunnelConn) writeSig(req tunnelWriteReq) error {
 		req.done <- err
 		return nil
 	}
-	if req.frame == nil {
+	if req.flushStats {
 		err := t.flushFlowStats(req.ctx)
 		req.done <- err
 		return err

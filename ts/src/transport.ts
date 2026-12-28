@@ -199,9 +199,27 @@ export class MediaTunnelLink implements TransportLink {
         return false;
       }
       const encoded = encodeFlow(FLOW_STATS, frame);
-      if (this.signalQueueBytes + encoded.byteLength > MAX_PENDING_SIGNAL_BYTES) {
+      let splicedBytes = 0;
+      for (const queued of this.mediaQueue) {
+        if (queued.byteLength > 0 && queued[0] === FLOW_STATS) {
+          splicedBytes += queued.byteLength;
+        }
+      }
+      if (this.signalQueueBytes + splicedBytes + encoded.byteLength > MAX_PENDING_SIGNAL_BYTES) {
         return false;
       }
+      // Splice queued FLOW_STATS frames ahead of FINAL so stats stay in order on the wire.
+      let write = 0;
+      for (let i = 0; i < this.mediaQueue.length; i++) {
+        const queued = this.mediaQueue[i]!;
+        if (queued.byteLength > 0 && queued[0] === FLOW_STATS) {
+          this.signalQueueBytes += queued.byteLength;
+          this.signalQueue.push({ frame: queued, resolve: () => {}, reject: () => {} });
+        } else {
+          this.mediaQueue[write++] = queued;
+        }
+      }
+      this.mediaQueue.length = write;
       // Route final QST1 through signalQueue so Close never overtakes it on the wire.
       this.signalQueueBytes += encoded.byteLength;
       this.signalQueue.push({ frame: encoded, resolve: () => {}, reject: () => {} });

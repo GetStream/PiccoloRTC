@@ -3581,7 +3581,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         let rtx_seq_start = audio.rtx_seq;
         let mut nack1 = Vec::new();
         write_nack_compound(99, primary_ssrc, &[seq0], &mut nack1);
-        audio.ingest_rtcp(1, &nack1, &client, 1_100);
+        audio.ingest_rtcp(1, &nack1, &client, 1_060);
         assert_eq!(audio.tx_rtx_sent, 1);
 
         let raw_r0 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
@@ -3599,7 +3599,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         assert_eq!(pay0, decode_rtp(pkt0).unwrap().4);
 
         // Next frame on QUIC now packs RED depth 1 (n-1 only).
-        audio.capture_frame(&tone, &client, 1_120);
+        audio.capture_frame(&tone, &client, 1_060);
         let raw3 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
             .unwrap()
@@ -3611,7 +3611,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
 
         // Burst NACK of 3 unique unseen seqs (seq1, seq2, seq3) escalates RED to depth 3.
         let seq2 = seq1.wrapping_add(1);
-        audio.capture_frame(&tone, &client, 1_140);
+        audio.capture_frame(&tone, &client, 1_080);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
             .unwrap()
@@ -3623,7 +3623,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
             &[seq1, seq2, seq2.wrapping_add(1)],
             &mut nack,
         );
-        audio.ingest_rtcp(1, &nack, &client, 1_200);
+        audio.ingest_rtcp(1, &nack, &client, 1_100);
         assert_eq!(audio.tx_rtx_sent, 4);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
@@ -3644,7 +3644,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         assert_eq!(h1.ssrc, rtx_ssrc);
         assert_eq!(osn1, seq2);
 
-        audio.capture_frame(&tone, &client, 1_220);
+        audio.capture_frame(&tone, &client, 1_100);
         let raw4 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await
             .unwrap()
@@ -3660,6 +3660,12 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         assert_eq!(red3[2].1.ts_offset, FRAME_SAMPLES as u16);
 
         // Independent tier decay: burst tiers expire at +4 s (depth 1), tier 1 at +6 s (plain Opus).
+        // Seed one adjacent frame at 5_180 so the 4 s jump resets pause history before checking RED.
+        audio.capture_frame(&tone, &client, 5_180);
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         audio.capture_frame(&tone, &client, 5_200);
         let raw5 = tokio::time::timeout(Duration::from_secs(2), srv.media_rx.recv())
             .await

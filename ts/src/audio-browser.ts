@@ -489,6 +489,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     isMuted: () => boolean,
     onError: (msg: string) => void,
   ): Promise<void> {
+    this.stopMic();
     this.stopSource();
     const ctx = this.ctx;
     if (!ctx || !this.supported) throw new Error("WebCodecs audio unavailable");
@@ -521,7 +522,10 @@ export class BrowserAudioAdapter implements AudioAdapter {
           } finally {
             URL.revokeObjectURL(u);
           }
-          if (gen !== this.micGen || this.ctx !== ctx) {
+          if (gen !== this.micGen) {
+            return;
+          }
+          if (this.ctx !== ctx) {
             this.stopMic();
             return;
           }

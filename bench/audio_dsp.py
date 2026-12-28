@@ -316,7 +316,7 @@ def detect_clicks_lpc(
 
     frame_20 = max(64, int(0.02 * sr))
     hop = frame_20 // 2
-    ref_win = int(0.015 * sr)
+    ref_win = max(1, int(0.015 * sr))
     lpc_raw: list[int] = []
 
     for start in range(0, n - frame_20 + 1, hop):
@@ -342,10 +342,8 @@ def detect_clicks_lpc(
             d_peak = float(abs_res[peak_local])
             d_peak_norm = d_peak / seg_rms
             suppressed = False
-            # Compare at the local gain for aligned audio. A weak, unrelated
-            # transient in a neighboring frame must not mask a new click.
-            source = ref[start : start + frame_20]
-            gain = float(np.clip(np.dot(source, seg) / max(np.dot(source, source), 1e-12), 0.25, 4.0))
+            # Compare using shift/polarity-invariant RMS gain ratio so small
+            # alignment shifts or inversions do not collapse the gain estimate.
             for delta in (0, -ref_win // 2, ref_win // 2, -ref_win, ref_win):
                 r_lo = start + delta
                 r_hi = r_lo + frame_20
@@ -357,13 +355,16 @@ def detect_clicks_lpc(
                 r_rms = float(np.sqrt(np.mean(r_seg * r_seg)))
                 if r_rms <= 1e-12:
                     continue
+                gain = float(np.clip(seg_rms / max(r_rms, 1e-12), 0.25, 4.0))
                 r_res = _ar_residual(r_seg, order)
                 if r_res is None:
                     continue
                 r_peak = float(np.max(np.abs(r_res)))
                 r_peak_norm = r_peak / r_rms
-                aligned_peak = abs(r_res[peak_local]) * gain if delta == 0 else 0.0
-                if r_peak_norm >= 0.5 * d_peak_norm and max(r_peak, aligned_peak) >= 0.5 * d_peak:
+                w_lo = max(0, peak_local - 2)
+                w_hi = min(r_res.size, peak_local + 3)
+                aligned_peak = float(np.max(np.abs(r_res[w_lo:w_hi]))) * gain if w_hi > w_lo else 0.0
+                if r_peak_norm >= 0.5 * d_peak_norm and max(r_peak * gain, aligned_peak) >= 0.5 * d_peak:
                     suppressed = True
                     break
             if suppressed:
@@ -382,10 +383,15 @@ def detect_clicks_lpc(
             window = slice(max(0, pos - ref_win), min(n, pos + ref_win + 2))
             source = ref[window]
             observed = x[window]
-            gain = float(np.clip(np.dot(source, observed) / max(np.dot(source, source), 1e-12), 0.25, 4.0))
+            src_rms = float(np.sqrt(np.mean(source * source)))
+            obs_rms = float(np.sqrt(np.mean(observed * observed)))
+            gain = float(np.clip(obs_rms / max(src_rms, 1e-12), 0.25, 4.0))
             d2_r = np.abs(np.diff(source, n=2))
-            aligned_peak = gain * d2_r[pos - window.start - 1]
-            if max(float(np.max(d2_r)), aligned_peak) >= 0.6 * float(d2[pos - 1]):
+            rel = pos - window.start - 1
+            w_lo = max(0, rel - 2)
+            w_hi = min(d2_r.size, rel + 3)
+            aligned_peak = gain * float(np.max(d2_r[w_lo:w_hi])) if w_hi > w_lo else 0.0
+            if max(float(np.max(d2_r)) * gain, aligned_peak) >= 0.6 * float(d2[pos - 1]):
                 continue
         d2_pos.append(pos)
 

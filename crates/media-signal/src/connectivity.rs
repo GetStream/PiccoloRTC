@@ -101,7 +101,10 @@ impl NetworkMonitor {
 fn is_routable(addr: &str) -> bool {
     !(addr.is_empty()
         || addr == "::1"
-        || (addr.len() >= 4 && addr[..4].eq_ignore_ascii_case("fe80"))
+        || addr
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"fe80"))
         || addr.starts_with("127.")
         || addr.starts_with("169.254."))
 }
@@ -355,5 +358,13 @@ mod tests {
             assert!((750..=1_000).contains(&d2), "out of bounds: {d2}");
         }
         assert!(seen.len() > 1, "expected spread across attempts");
+    }
+
+    #[test]
+    fn is_routable_handles_multibyte_utf8_at_byte_four() {
+        assert!(is_routable("en0\u{00e9}"));
+        assert!(!is_routable("fe80::1"));
+        assert!(!is_routable("FE80::1"));
+        assert!(!is_routable(""));
     }
 }

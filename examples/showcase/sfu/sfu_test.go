@@ -1467,8 +1467,8 @@ func TestControlRejectsInvalidPosts(t *testing.T) {
 			t.Errorf("got %d, want %d with unchanged quality", w.Code, tc.status)
 		}
 	}
-	// Same-host http:// and https:// Origins (including default ports) are accepted.
-	for _, origin := range []string{"http://sfu.local", "https://sfu.local", "https://sfu.local:443"} {
+	// Same-scheme, same-host Origins (including default ports) are accepted.
+	for _, origin := range []string{"https://sfu.local", "https://sfu.local:443"} {
 		req := httptest.NewRequest("POST", "https://sfu.local/quality", strings.NewReader(`{"level":""}`))
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/json")
@@ -1477,6 +1477,14 @@ func TestControlRejectsInvalidPosts(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Errorf("origin %s: got %d, want 200", origin, w.Code)
 		}
+	}
+	reqMismatch := httptest.NewRequest("POST", "https://sfu.local/quality", strings.NewReader(`{"level":""}`))
+	reqMismatch.Header.Set("Origin", "http://sfu.local")
+	reqMismatch.Header.Set("Content-Type", "application/json")
+	wMismatch := httptest.NewRecorder()
+	handler.ServeHTTP(wMismatch, reqMismatch)
+	if wMismatch.Code != http.StatusForbidden {
+		t.Errorf("http origin on https request: got %d, want 403", wMismatch.Code)
 	}
 }
 
@@ -1511,14 +1519,14 @@ func TestMatchTrackPrimaryBeforeRTXAndExactSR(t *testing.T) {
 		TrackId: 2, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
 		Layers: []*piccolopb.Layer{{Ssrc: 200, RtxSsrc: 300}},
 	}
-	tr, isRTX, isUnbound := matchTrack([]*piccolopb.Track{t1, t2}, 200)
+	tr, isRTX, isUnbound := matchTrack([]*piccolopb.Track{t1, t2}, nil, 200)
 	if tr != t2 || isRTX || isUnbound {
 		t.Fatalf("expected primary track 2, got tr=%v isRTX=%v isUnbound=%v", tr, isRTX, isUnbound)
 	}
-	if matchExactPrimaryTrack([]*piccolopb.Track{t1}, 200) != nil {
+	if matchExactPrimaryTrack([]*piccolopb.Track{t1}, nil, 200) != nil {
 		t.Fatal("exact primary match must not match RTX SSRC")
 	}
-	if matchExactPrimaryTrack([]*piccolopb.Track{t1, t2}, 200) != t2 {
+	if matchExactPrimaryTrack([]*piccolopb.Track{t1, t2}, nil, 200) != t2 {
 		t.Fatal("exact primary match failed for SSRC 200")
 	}
 }
@@ -1587,7 +1595,11 @@ func TestCallStateSnapshotChunksOversizedPayload(t *testing.T) {
 }
 
 func TestDedupLRUEvictionAndNACKIsolationAndUnboundBinding(t *testing.T) {
-	h := &Hub{sessions: make(map[string]*Session)}
+	h := &Hub{sessions: make(map[string]*Session), stopCh: make(chan struct{})}
+	defer func() {
+		close(h.stopCh)
+		h.wg.Wait()
+	}()
 	pub := &Session{
 		sessionID: "pub", participantID: 1, conn: &activeConn{id: 1, mc: quicmedia.NewTunnelConn(context.Background(), func([]byte) bool { return true })},
 		tracks: []*piccolopb.Track{{TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO}},
@@ -1602,15 +1614,27 @@ func TestDedupLRUEvictionAndNACKIsolationAndUnboundBinding(t *testing.T) {
 	}
 	h.sessions["pub"], h.sessions["sub1"], h.sessions["sub2"] = pub, sub1, sub2
 
-	// Unbound audio ingress binds observed SSRC 777 onto publisher track.
+	// Unbound audio ingress binds observed SSRC 777 without mutating track layers.
+	// RTX payload type packets must not claim initial binding.
 	pubSink := sessionMediaSink{hub: h, sess: pub, connID: 1}
+	rtxPkt := make([]byte, quicmedia.MinRTP+3)
+	rtxPkt[0], rtxPkt[1] = 0x80, quicmedia.RTXPayloadType
+	binary.BigEndian.PutUint16(rtxPkt[2:4], 1)
+	binary.BigEndian.PutUint32(rtxPkt[8:12], 666)
+	pubSink.OnRTP(rtxPkt)
+	if pub.inferredIngressSSRC[1] != 0 {
+		t.Fatalf("RTX PT packet must not bind unbound audio track, got %d", pub.inferredIngressSSRC[1])
+	}
 	pkt := make([]byte, quicmedia.MinRTP+3)
 	pkt[0], pkt[1] = 0x80, 111
 	binary.BigEndian.PutUint16(pkt[2:4], 1)
 	binary.BigEndian.PutUint32(pkt[8:12], 777)
 	pubSink.OnRTP(pkt)
-	if len(pub.tracks[0].Layers) == 0 || pub.tracks[0].Layers[0].Ssrc != 777 {
-		t.Fatalf("expected unbound audio track to bind SSRC 777, got %v", pub.tracks[0].Layers)
+	if pub.inferredIngressSSRC[1] != 777 {
+		t.Fatalf("expected unbound audio track to infer SSRC 777, got %d", pub.inferredIngressSSRC[1])
+	}
+	if len(pub.tracks[0].Layers) != 0 {
+		t.Fatalf("expected track layers to remain unmutated, got %v", pub.tracks[0].Layers)
 	}
 
 	// Verify LRU eviction retains recently used SSRC 100 while evicting oldest unused SSRC 101.

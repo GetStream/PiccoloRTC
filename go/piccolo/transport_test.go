@@ -185,13 +185,13 @@ func TestInterleaveUDPAddrsAndQUICGracefulClose(t *testing.T) {
 	cliStream, err := cliQC.OpenStreamSync(context.Background())
 	require.NoError(t, err)
 
-	cliFC := NewQUICStreamConn(cliStream, nil, nil)
+	cliFC := NewQUICStreamConn(cliQC, cliStream, nil, nil)
 	payload := append([]byte{FrameClientClose}, bytes.Repeat([]byte{0x08}, 4)...)
 	require.NoError(t, cliFC.WriteFrame(context.Background(), payload))
 	require.NoError(t, cliFC.Close())
 
 	srvStream := <-srvStreamCh
-	srvFC := NewQUICStreamConn(srvStream, nil, nil)
+	srvFC := NewQUICStreamConn(srvQC, srvStream, nil, nil)
 	gotFrame, err := srvFC.ReadFrame(context.Background(), nil)
 	require.NoError(t, err)
 	require.Equal(t, payload, gotFrame)

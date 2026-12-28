@@ -356,7 +356,7 @@ export class CallStateStore {
       participantId: p.participantId,
       backstage: p.backstage,
       userId: p.userId || existing?.userId || "",
-      sessionId: p.sessionId || existing?.sessionId || "",
+      sessionId: isFull ? p.sessionId : (p.sessionId || existing?.sessionId || ""),
       tracks: isFull ? p.tracks : p.tracks !== undefined ? p.tracks : existing?.tracks,
       metadata: isFull ? p.metadata : p.metadata !== undefined ? p.metadata : existing?.metadata,
     };

@@ -308,11 +308,12 @@ unsafe fn enter<'a>(m: *mut QAMedia) -> Option<CallbackGuard<'a>> {
         return None;
     }
     // SAFETY: The caller keeps this aligned handle live on one serial queue.
-    let m = unsafe { &*m };
-    if m.in_callback.replace(true) {
+    // Check and set the reentrancy flag through a raw pointer before creating references.
+    if unsafe { (*core::ptr::addr_of!((*m).in_callback)).replace(true) } {
         return None;
     }
     // SAFETY: The flag excludes reentry until both exclusive borrows expire.
+    let m = unsafe { &*m };
     let (engine, scratch) = unsafe { (&mut *m.engine.get(), &mut *m.stats_scratch.get()) };
     Some(CallbackGuard {
         busy: &m.in_callback,

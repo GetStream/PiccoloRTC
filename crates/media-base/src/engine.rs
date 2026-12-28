@@ -824,6 +824,7 @@ pub struct MediaEngine<C: AudioCodec> {
     pub tx_octets: u32,
     pub last_sr_ms: u64,
     last_sent: (u32, u64),
+    last_encode_ms: Option<u64>,
     pub last_rr_ms: u64,
     last_e2e_rtt_ms: Option<u64>,
     last_report_loss: VecDeque<(u32, i32)>,
@@ -844,8 +845,10 @@ pub struct MediaEngine<C: AudioCodec> {
 }
 
 impl<C: AudioCodec> MediaEngine<C> {
-    pub fn new(codec: C, tx: TxConfig) -> Self {
+    pub fn new(mut codec: C, tx: TxConfig) -> Self {
         let base_bps = tx.bitrate_bps.clamp(MIN_OPUS_BPS, MAX_OPUS_BPS);
+        codec.set_bitrate(base_bps as i32);
+        codec.set_dtx(tx.dtx);
         let rtx_valid = tx.rtx && tx.rtx_pt != 0 && tx.rtx_ssrc != 0 && tx.rtx_ssrc != tx.ssrc;
         Self {
             codec,
@@ -876,6 +879,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             tx_octets: 0,
             last_sr_ms: 0,
             last_sent: (0, 0),
+            last_encode_ms: None,
             last_rr_ms: 0,
             last_e2e_rtt_ms: None,
             last_report_loss: VecDeque::with_capacity(MAX_RTCP_REPORTERS),
@@ -921,10 +925,14 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.last_e2e_rtt_ms = None;
         self.last_report_loss.clear();
         self.last_sr_ms = 0;
+        self.last_encode_ms = None;
     }
 
     pub fn configure_tx(&mut self, tx: TxConfig) {
         self.publish_audio = tx.publish;
+        if !tx.preserve_clock || !tx.publish {
+            self.last_encode_ms = None;
+        }
         self.red_pt = if tx.red { tx.red_pt } else { 0 };
         self.red = tx.red && tx.red_pt != 0;
         let rtx_valid = tx.rtx && tx.rtx_pt != 0 && tx.rtx_ssrc != 0 && tx.rtx_ssrc != tx.ssrc;
@@ -948,6 +956,12 @@ impl<C: AudioCodec> MediaEngine<C> {
             self.packetizer.payload_type = tx.payload_type;
             if tx.ssrc != 0 && self.packetizer.ssrc != tx.ssrc {
                 self.packetizer.ssrc = tx.ssrc;
+                self.rtx_history.clear();
+                self.clear_red_history();
+                self.tx_packets = 0;
+                self.tx_octets = 0;
+                self.in_dtx_silence = false;
+                self.last_encode_ms = None;
             }
         }
     }
@@ -1058,6 +1072,17 @@ impl<C: AudioCodec> MediaEngine<C> {
         }
     }
 
+    /// Advance the outbound RTP clock across a capture pause, clearing RED and DTX state.
+    pub fn skip_frames(&mut self, count: u64) {
+        let n = count.min(500);
+        for _ in 0..n {
+            self.packetizer.skip_frame();
+        }
+        self.clear_red_history();
+        self.in_dtx_silence = false;
+        self.last_encode_ms = self.last_encode_ms.map(|m| m.saturating_add(n * FRAME_MS));
+    }
+
     /// Encode one 20 ms mono 48 kHz PCM frame, adapting Opus bitrate, LBRR, and RED depth.
     pub fn encode_frame(
         &mut self,
@@ -1070,6 +1095,13 @@ impl<C: AudioCodec> MediaEngine<C> {
         if !self.publish_audio || pcm.len() != FRAME_SAMPLES {
             return;
         }
+        if let Some(prev_ms) = self.last_encode_ms {
+            let missing_ms = now_ms.saturating_sub(prev_ms).saturating_sub(FRAME_MS);
+            if missing_ms >= 60 {
+                self.skip_frames(missing_ms / FRAME_MS);
+            }
+        }
+        self.last_encode_ms = Some(now_ms);
         if self.muted || self.track_muted {
             self.clear_red_history();
             self.in_dtx_silence = false;
@@ -1119,7 +1151,8 @@ impl<C: AudioCodec> MediaEngine<C> {
             return;
         };
         if dtx {
-            if emit_rtp(&self.rtp_buf[..pkt_len]) {
+            let dtx_fits = max_datagram_bytes.is_none_or(|m| pkt_len < m);
+            if dtx_fits && emit_rtp(&self.rtp_buf[..pkt_len]) {
                 self.last_sent = (hdr.timestamp, now_ms);
                 self.tx_packets = self.tx_packets.wrapping_add(1);
                 self.tx_octets = self.tx_octets.wrapping_add(n as u32);
@@ -1662,28 +1695,46 @@ impl<C: AudioCodec> MediaEngine<C> {
         }
 
         let local_ssrc = self.packetizer.ssrc;
+        let arrival_rtp_ts = arrival_ms.wrapping_mul(SAMPLE_RATE as u64 / 1000) as u32;
+        let is_restart = {
+            let Some(tr) = self.rx_tracks.get_mut(&decoder_key) else {
+                return;
+            };
+            tr.last_used_ms = now_ms;
+            tr.jitter.set_ordered(!is_quic);
+            let (seq_update, ext_max) = {
+                let ss = tr
+                    .source_stats
+                    .get_or_insert_with(|| SourceStats::new(pkt_seq));
+                (ss.update_seq(pkt_seq), ss.extended_max())
+            };
+            if matches!(seq_update, SeqUpdate::BadJump) {
+                return;
+            }
+            let restart = matches!(seq_update, SeqUpdate::Restart(_));
+            if restart {
+                tr.seq_unwrap.last = None;
+                tr.ts_unwrap.last = None;
+                tr.reset_rebuffer();
+            }
+            let skip_jitter = matches!(seq_update, SeqUpdate::Reordered(ext) if ext == ext_max);
+            if !skip_jitter {
+                if let Some(ss) = tr.source_stats.as_mut() {
+                    ss.update_jitter(pkt_ts, arrival_rtp_ts);
+                }
+            }
+            restart
+        };
+        if is_restart {
+            let epoch = self.alloc_source_epoch();
+            if let Some(tr) = self.rx_tracks.get_mut(&decoder_key) {
+                tr.source_epoch = epoch;
+            }
+            self.codec.reset_decoder(decoder_key);
+        }
         let Some(tr) = self.rx_tracks.get_mut(&decoder_key) else {
             return;
         };
-        tr.last_used_ms = now_ms;
-        tr.jitter.set_ordered(!is_quic);
-        let arrival_rtp_ts = arrival_ms.wrapping_mul(SAMPLE_RATE as u64 / 1000) as u32;
-        let ss = tr
-            .source_stats
-            .get_or_insert_with(|| SourceStats::new(pkt_seq));
-        let seq_update = ss.update_seq(pkt_seq);
-        if matches!(seq_update, SeqUpdate::Restart(_)) {
-            tr.nack.reset();
-            tr.source_epoch = tr.source_epoch.wrapping_add(1);
-            if tr.source_epoch == 0 {
-                tr.source_epoch = 1;
-            }
-        }
-        let skip_jitter = matches!(seq_update, SeqUpdate::BadJump)
-            || matches!(seq_update, SeqUpdate::Reordered(ext) if ext == ss.extended_max());
-        if !skip_jitter {
-            ss.update_jitter(pkt_ts, arrival_rtp_ts);
-        }
         if is_quic {
             tr.nack.record(pkt_seq, now_ms);
         }
@@ -1694,16 +1745,16 @@ impl<C: AudioCodec> MediaEngine<C> {
             let raw_count = blocks.redundant_count;
             for i in (0..raw_count).rev() {
                 let Some(block) = blocks.redundant_blocks[i] else {
-                    continue;
+                    break;
                 };
                 if block.ts_offset <= next_offset {
-                    continue;
+                    break;
                 }
                 let Some(red_samples) = valid_opus_samples(block.payload) else {
-                    continue;
+                    break;
                 };
                 if red_samples > usize::from(block.ts_offset - next_offset) {
-                    continue;
+                    break;
                 }
                 let back = (raw_count - i) as u16;
                 valid_blocks[valid_count] = (back, block.ts_offset, block.payload, red_samples);
@@ -2708,13 +2759,15 @@ mod tests {
             session_key: "",
         };
         let opus_20ms = [0x68, 1, 2, 3];
-        // Build a RED packet claiming 3 redundant blocks, all with invalid/overlapping offsets:
-        // block 0: ts_offset=960, len=4
-        // block 1: ts_offset=960 (duplicate offset, overlaps block 0), len=4
-        // block 2: ts_offset=100 (smaller than 960-sample frame duration), len=4
+        // Build a RED packet with strictly descending offsets where the middle block overlaps
+        // the newest valid block; validation must stop at the first invalid block so the
+        // oldest block is not accepted with a mismatched sequence offset.
+        // block 0: ts_offset=2000 (gap from 960 would fit, but must stop at block 1)
+        // block 1: ts_offset=1500 (gap from 960 is 540 < 960-sample duration)
+        // block 2: ts_offset=960 (valid)
         let mut pkt = Vec::new();
         pkt.extend_from_slice(&[0x80, 63, 0, 10, 0, 0, 0x25, 0x80, 0, 0, 0, 9]);
-        for (off, len) in [(960u16, 4u16), (960, 4), (100, 4)] {
+        for (off, len) in [(2000u16, 4u16), (1500, 4), (960, 4)] {
             pkt.push(0x80 | 111);
             pkt.push((off >> 6) as u8);
             pkt.push((((off & 0x3f) as u8) << 2) | ((len >> 8) as u8 & 0x03));
@@ -2731,8 +2784,9 @@ mod tests {
         // Only the single non-overlapping 960-offset block is valid:
         // window = (1 + 1) * 20 = 40 ms, + clamped RTT 40 ms = 80 ms.
         assert_eq!(tr.active_floor_ms, 80);
+        assert_eq!(engine.rx_red_recovered, 1);
 
-        // Now send a packet whose only redundant block has ts_offset < frame duration: 0 valid blocks.
+        // Now send a packet whose newest redundant block has ts_offset < frame duration: 0 valid blocks.
         let mut bad_only = Vec::new();
         bad_only.extend_from_slice(&[0x80, 63, 0, 11, 0, 0, 0x29, 0x40, 0, 0, 0, 10]);
         for off in [200u16, 100u16] {
@@ -2749,5 +2803,138 @@ mod tests {
             false
         });
         assert_eq!(engine.rx_tracks.get(&10).unwrap().active_floor_ms, 0);
+    }
+
+    #[test]
+    fn ingest_rtp_bad_jump_dropped_and_restart_resets_decoder_and_unwrappers() {
+        struct ResetTrackingCodec {
+            inner: MockCodec,
+            resets: Vec<u32>,
+        }
+        impl AudioCodec for ResetTrackingCodec {
+            fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Option<usize> {
+                self.inner.encode(pcm, out)
+            }
+            fn open_decoder(&mut self, id: u32) {
+                self.inner.open_decoder(id);
+            }
+            fn close_decoder(&mut self, id: u32) {
+                self.inner.close_decoder(id);
+            }
+            fn reset_decoder(&mut self, id: u32) {
+                self.resets.push(id);
+                self.inner.reset_decoder(id);
+            }
+            fn decode(&mut self, id: u32, packet: Option<&[u8]>, out: &mut [f32]) -> bool {
+                self.inner.decode(id, packet, out)
+            }
+            fn decode_fec(&mut self, id: u32, next: &[u8], out: &mut [f32]) -> bool {
+                self.inner.decode_fec(id, next, out)
+            }
+            fn set_bitrate(&mut self, bps: i32) {
+                self.inner.set_bitrate(bps);
+            }
+            fn set_loss_hint(&mut self, pct: u8) {
+                self.inner.set_loss_hint(pct);
+            }
+            fn set_dtx(&mut self, dtx: bool) {
+                self.inner.set_dtx(dtx);
+            }
+        }
+
+        let mut engine = MediaEngine::new(
+            ResetTrackingCodec {
+                inner: MockCodec::new(),
+                resets: Vec::new(),
+            },
+            TxConfig::default(),
+        );
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 1,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "",
+        };
+        let mut buf = [0u8; 32];
+        let opus_20ms = [0x68, 1, 2, 3];
+        let mut send =
+            |eng: &mut MediaEngine<ResetTrackingCodec>, seq: u16, ts: u32, now_ms: u64| {
+                let n = encode_rtp_into(111, false, seq, ts, 7, &opus_20ms, &mut buf).unwrap();
+                eng.ingest_rtp(
+                    &buf[..n],
+                    meta,
+                    1,
+                    true,
+                    Some(40),
+                    now_ms,
+                    now_ms,
+                    None,
+                    |_| false,
+                );
+            };
+
+        // Pass probation.
+        send(&mut engine, 100, 96_000, 100);
+        send(&mut engine, 101, 96_960, 120);
+        assert!(engine.codec.resets.is_empty());
+
+        // Single huge jump is rejected before NACK tracking or jitter insertion.
+        send(&mut engine, 40_000, 500_000, 140);
+        let tr = engine.rx_tracks.get_mut(&7).unwrap();
+        assert_eq!(tr.seq_unwrap.last, Some((1u64 << 16) + 101));
+        assert_eq!(tr.ts_unwrap.last, Some((1u64 << 32) + 96_960));
+        let mut nacks = [0u16; NACK_MAX_BATCH];
+        assert_eq!(tr.nack.collect_nacks(1_000, &mut nacks), 0);
+        assert!(engine.codec.resets.is_empty());
+
+        // Sequential second packet confirms restart and resets unwrappers, rebuffer, and decoder.
+        send(&mut engine, 40_001, 500_960, 160);
+        assert_eq!(engine.codec.resets, vec![7]);
+        let tr = engine.rx_tracks.get(&7).unwrap();
+        assert_eq!(tr.seq_unwrap.last, Some((1u64 << 16) + 40_001));
+        assert_eq!(tr.ts_unwrap.last, Some((1u64 << 32) + 500_960));
+    }
+
+    #[test]
+    fn encode_frame_skips_capture_pause_gap_and_clamps_skip_frames() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                red: false,
+                ssrc: 42,
+                initial_seq: 10,
+                initial_ts: 9_600,
+                ..TxConfig::default()
+            },
+        );
+        let pcm = [0.2f32; FRAME_SAMPLES];
+        let mut sent = Vec::new();
+        engine.encode_frame(&pcm, true, None, 1_000, |p| {
+            sent.push(p.to_vec());
+            true
+        });
+        assert_eq!(sent.len(), 1);
+        let first = RtpPacket::parse(&sent[0]).unwrap();
+        assert_eq!(first.header.sequence, 10);
+        assert_eq!(first.header.timestamp, 9_600);
+
+        // 120 ms elapsed since previous 20 ms frame -> missing_ms = 100 >= 60 -> skip 5 frames.
+        engine.encode_frame(&pcm, true, None, 1_120, |p| {
+            sent.push(p.to_vec());
+            true
+        });
+        assert_eq!(sent.len(), 2);
+        let second = RtpPacket::parse(&sent[1]).unwrap();
+        assert_eq!(second.header.sequence, 11);
+        assert_eq!(second.header.timestamp, 9_600 + 6 * 960);
+
+        // skip_frames clamps to 500.
+        engine.skip_frames(1_000);
+        let hdr = engine.packetizer.next_header();
+        assert_eq!(hdr.timestamp, 9_600 + (7 + 500) * 960);
     }
 }

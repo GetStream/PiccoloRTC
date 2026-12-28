@@ -44,4 +44,4 @@ COPY --from=rust-builder /src/bench/webrtc-compare/piccolo-peer/target/release/p
 COPY --from=go-builder /out/showcase-sfu /usr/local/bin/showcase-sfu
 COPY bench/webrtc-compare/webrtc-peer/peer.mjs ./webrtc-peer/peer.mjs
 COPY bench/audio_dsp.py ./audio_dsp.py
-COPY bench/webrtc-compare/generate_ref.py bench/webrtc-compare/score.py bench/webrtc-compare/test_score.py ./
+COPY bench/webrtc-compare/generate_ref.py bench/webrtc-compare/orchestrator.py bench/webrtc-compare/score.py bench/webrtc-compare/test_score.py ./

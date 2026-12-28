@@ -706,7 +706,9 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
     assert_eq!(rtcp_len as usize, 1 + sr.len());
     assert_eq!(rtcp_frame.1[rtcp_hdr], FLOW_RTCP as u8);
 
-    // Unknown tunneled flow IDs (0x04..0x07) over TCP are rejected and never queued as media.
+    // Reserved tunneled flow IDs (0x04..=0x07) over TCP are silently ignored without closing.
+    let _ = drain_events(h);
+    let _ = drain_cmds(h);
     let mut framed = Vec::new();
     media_signal::wire::write_varint_frame_into(&[0x04, 0xde, 0xad], &mut framed).unwrap();
     // SAFETY: The input chunk stays live until the call returns.
@@ -717,9 +719,12 @@ fn tcp_tunneled_media_outbound_inbound_and_small_buf() {
         unsafe { qa_signal_poll_tunneled_media(h, &mut ol, buf.as_mut_ptr(), buf.len()) },
         0
     );
-    assert!(drain_events(h)
+    assert!(!drain_events(h)
         .iter()
         .any(|e| e.contains("event_decode_failed")));
+    assert!(!drain_cmds(h)
+        .iter()
+        .any(|(c, _)| c.kind == QA_SIGNAL_CMD_CLOSE_LINK));
 
     // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };

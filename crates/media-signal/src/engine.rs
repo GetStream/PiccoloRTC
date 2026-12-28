@@ -1198,6 +1198,16 @@ impl SignalEngine {
         }
     }
 
+    fn is_attached_media_link(&self, link_id: u32) -> bool {
+        self.primary
+            .as_ref()
+            .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams())
+            || self
+                .draining
+                .as_ref()
+                .is_some_and(|d| d.link.id == link_id && !d.link.transport.uses_datagrams())
+    }
+
     /// Feed one complete unframed `[type][payload]` message (or tunneled media
     /// frame on TCP/WSS when `payload[0] < 0x08`) received on a message-framed
     /// transport (e.g. binary WebSocket).
@@ -1205,10 +1215,7 @@ impl SignalEngine {
         if self.state == ClientState::Closed || payload.is_empty() {
             return;
         }
-        let is_attached_media = self
-            .primary
-            .as_ref()
-            .is_some_and(|p| p.id == link_id && p.attached && !p.transport.uses_datagrams());
+        let is_attached_media = self.is_attached_media_link(link_id);
         let step = {
             let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
                 self.primary.as_mut()
@@ -1271,13 +1278,7 @@ impl SignalEngine {
         }
         // Process frames one by one so a later decode error never discards earlier valid events.
         loop {
-            let is_attached_media =
-                self.primary.as_ref().is_some_and(|p| {
-                    p.id == link_id && p.attached && !p.transport.uses_datagrams()
-                }) || self
-                    .draining
-                    .as_ref()
-                    .is_some_and(|d| d.link.id == link_id && !d.link.transport.uses_datagrams());
+            let is_attached_media = self.is_attached_media_link(link_id);
             let step = {
                 // Not `link_mut`: this must leave `self.inbound_tunneled` free to borrow.
                 let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
@@ -1360,7 +1361,13 @@ impl SignalEngine {
                 }
                 let pt = payload[1] & 0x7f;
                 let ssrc = u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                let route = self.resolve_ssrc_media(ssrc, pt);
+                let route = if is_primary {
+                    self.store.resolve_ssrc_media(ssrc, pt)
+                } else {
+                    self.draining
+                        .as_ref()
+                        .and_then(|d| d.routes.resolve_ssrc_media(ssrc, pt))
+                };
                 if is_primary {
                     if let Some(d) = self.draining.as_mut() {
                         d.new_rtp_seen = d.new_rtp_seen.saturating_add(1);
@@ -1616,13 +1623,15 @@ impl SignalEngine {
                 self.apply_committed_call_state(link_id, cs, now_ms);
             }
             SfuEvent::SessionUpdate(dir) => {
-                if role != LinkRole::Primary {
+                if self.attached_primary_id() != Some(link_id) {
                     return;
                 }
                 self.apply_session_update(dir);
             }
             SfuEvent::CustomEvent(ev) => {
-                if role != LinkRole::Primary || !validate_custom_event(&ev.name, &ev.data, true) {
+                if self.attached_primary_id() != Some(link_id)
+                    || !validate_custom_event(&ev.name, &ev.data, true)
+                {
                     return;
                 }
                 self.push_event(EngineEvent::CustomEvent(ev));
@@ -1667,8 +1676,8 @@ impl SignalEngine {
         };
         let prev_epoch = self.store.epoch();
         let prev_session = self.store.session_id().to_string();
+        self.retire_draining(true);
         if let Some(old) = old_primary {
-            self.retire_draining(true);
             let same_session = !prev_session.is_empty() && prev_session == att.session_id;
             let overlap_ms = self.cfg.handover_overlap_ms.min(MAX_HANDOVER_OVERLAP_MS);
             if matches!(role, LinkRole::Candidate)
@@ -2665,12 +2674,6 @@ fn decode_link_frame(
     frame: &[u8],
 ) -> Result<Option<SfuEvent>, (&'static str, SignalError)> {
     if !uses_datagrams && !frame.is_empty() && frame[0] < 0x08 {
-        if frame[0] > FLOW_EPHEMERAL as u8 {
-            return Err((
-                "event_decode_failed",
-                SignalError::Invalid("unknown tunneled flow"),
-            ));
-        }
         if is_attached_media {
             push_tunneled_into(inbound_tunneled, link_id, frame);
         }
@@ -4723,7 +4726,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tunneled_flow_bytes_are_rejected_on_message_and_stream() {
+    fn reserved_tunneled_flow_bytes_are_ignored_on_message_and_stream() {
         for flow in 0x04u8..=0x07 {
             // Message transport (WebSocket).
             let mut ws_cfg = test_cfg();
@@ -4740,22 +4743,27 @@ mod tests {
                 .unwrap();
             eng.on_link_connected(link_id, 1);
             let _ = eng.drain_commands();
+            let _ = eng.drain_events();
             eng.on_link_message(link_id, &[flow, 1, 2, 3], 2);
             assert!(
-                eng.drain_commands().iter().any(
-                    |c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)
-                ),
-                "flow 0x{flow:02x} must close link on on_link_message"
+                eng.pop_tunneled_datagram().is_none(),
+                "flow 0x{flow:02x} must not queue tunneled media on on_link_message"
             );
             assert!(
-                eng.drain_events().iter().any(|ev| matches!(
+                !eng.drain_commands().iter().any(
+                    |c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)
+                ),
+                "flow 0x{flow:02x} must not close link on on_link_message"
+            );
+            assert!(
+                !eng.drain_events().iter().any(|ev| matches!(
                     ev,
                     EngineEvent::Error {
                         code: "event_decode_failed",
                         ..
                     }
                 )),
-                "flow 0x{flow:02x} must emit error on on_link_message"
+                "flow 0x{flow:02x} must not emit error on on_link_message"
             );
 
             // Stream transport (TCP).
@@ -4773,24 +4781,29 @@ mod tests {
                 .unwrap();
             eng.on_link_connected(link_id, 1);
             let _ = eng.drain_commands();
+            let _ = eng.drain_events();
             let mut framed = Vec::new();
             write_varint_frame_into(&[flow, 1, 2, 3], &mut framed).unwrap();
             eng.on_link_stream_bytes(link_id, &framed, 2);
             assert!(
-                eng.drain_commands().iter().any(
-                    |c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)
-                ),
-                "flow 0x{flow:02x} must close link on on_link_stream_bytes"
+                eng.pop_tunneled_datagram().is_none(),
+                "flow 0x{flow:02x} must not queue tunneled media on on_link_stream_bytes"
             );
             assert!(
-                eng.drain_events().iter().any(|ev| matches!(
+                !eng.drain_commands().iter().any(
+                    |c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)
+                ),
+                "flow 0x{flow:02x} must not close link on on_link_stream_bytes"
+            );
+            assert!(
+                !eng.drain_events().iter().any(|ev| matches!(
                     ev,
                     EngineEvent::Error {
                         code: "event_decode_failed",
                         ..
                     }
                 )),
-                "flow 0x{flow:02x} must emit error on on_link_stream_bytes"
+                "flow 0x{flow:02x} must not emit error on on_link_stream_bytes"
             );
         }
     }

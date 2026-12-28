@@ -173,6 +173,9 @@ func readCanonicalUvarint(r *bufio.Reader) (uint64, error) {
 	for i := range binary.MaxVarintLen64 {
 		b, err := r.ReadByte()
 		if err != nil {
+			if i > 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
 		if b < 0x80 {
@@ -315,8 +318,9 @@ func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
 
 // NewQUICStreamConn wraps one bidirectional QUIC stream as a ReliableConn.
 // When dgram is non-nil, the returned value also implements EphemeralSender.
-func NewQUICStreamConn(stream *quic.Stream, dgram EphemeralSender, onClose func() error) ReliableConn {
+func NewQUICStreamConn(qc *quic.Conn, stream *quic.Stream, dgram EphemeralSender, onClose func() error) ReliableConn {
 	base := &quicStreamConn{
+		qc:      qc,
 		stream:  stream,
 		r:       bufio.NewReaderSize(stream, 8192),
 		onClose: onClose,
@@ -1029,15 +1033,9 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 		}
 	}
 	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
-	fc := NewQUICStreamConn(stream, dgram, func() error {
+	fc := NewQUICStreamConn(conn, stream, dgram, func() error {
 		return closeResources(0, "closed")
 	})
-	switch w := fc.(type) {
-	case *quicStreamConn:
-		w.qc = conn
-	case *quicStreamDatagramConn:
-		w.qc = conn
-	}
 	return NewClientConn(fc), conn, nil
 }
 

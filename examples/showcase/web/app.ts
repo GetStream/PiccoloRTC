@@ -834,6 +834,7 @@ function resetLocal(next: string): PiccoloCall | undefined {
   const old = call;
   call = undefined;
   idleState = next;
+  liveTelemetry.clear();
   resetTelemetry();
   syncUI();
   return old;
@@ -985,6 +986,7 @@ async function joinCall(): Promise<void> {
     }>;
   }>("call.telemetry", (msg) => {
     if (call !== cur || !msg?.participants) return;
+    liveTelemetry.clear();
     for (const p of msg.participants) liveTelemetry.set(p.participant_id, p);
     if (status) renderCluster(status, cur.state);
   });

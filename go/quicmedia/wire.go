@@ -66,11 +66,18 @@ func parseRED(red []byte) ([]byte, int, bool) {
 	if checkAt > len(body) {
 		return nil, 0, false
 	}
+	var prevOffset uint32
 	for i := range n {
-		size := int(binary.BigEndian.Uint32(body[4*i:]) & 0x3ff)
+		h := binary.BigEndian.Uint32(body[4*i:])
+		offset := (h >> 10) & 0x3fff
+		size := int(h & 0x3ff)
+		if offset == 0 || (i > 0 && offset >= prevOffset) {
+			return nil, 0, false
+		}
 		if size == 0 || size >= len(body)-checkAt {
 			return nil, 0, false
 		}
+		prevOffset = offset
 		checkAt += size
 	}
 	if checkAt >= len(body) {

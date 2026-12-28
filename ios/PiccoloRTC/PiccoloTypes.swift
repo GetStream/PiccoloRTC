@@ -564,6 +564,18 @@ public struct AttachedInfo: Sendable, Equatable {
     public let mediaCapable: Bool
     let hasInitialPublishGrant: Bool
 
+    public static func == (lhs: AttachedInfo, rhs: AttachedInfo) -> Bool {
+        lhs.sessionID == rhs.sessionID &&
+            lhs.selfParticipantID == rhs.selfParticipantID &&
+            lhs.epoch == rhs.epoch &&
+            lhs.startedAtUnix == rhs.startedAtUnix &&
+            lhs.e2eeEnabled == rhs.e2eeEnabled &&
+            lhs.generation == rhs.generation &&
+            lhs.url == rhs.url &&
+            lhs.transport == rhs.transport &&
+            lhs.mediaCapable == rhs.mediaCapable
+    }
+
     init(
         sessionID: String,
         selfParticipantID: UInt32,

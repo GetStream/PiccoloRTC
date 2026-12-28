@@ -153,6 +153,9 @@ func sameOriginControl(r *http.Request) bool {
 	default:
 		return false
 	}
+	if strings.EqualFold(u.Scheme, "https") != (r.TLS != nil) {
+		return false
+	}
 	normOrigin, ok1 := normalizeHostPort(u.Host, defaultPort)
 	normHost, ok2 := normalizeHostPort(r.Host, defaultPort)
 	return ok1 && ok2 && normOrigin == normHost
