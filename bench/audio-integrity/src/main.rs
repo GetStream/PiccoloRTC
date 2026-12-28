@@ -354,7 +354,9 @@ fn drain_events(
         let Ok(ev) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        let t_ms = t0.map(|s| s.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+        let t_ms = t0
+            .map(|s| s.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         match ev.get("type").and_then(Value::as_str) {
             Some("token_required") => {
                 if let Some(req_id) = ev.get("request_id").and_then(Value::as_u64) {
@@ -443,7 +445,10 @@ fn run_peer(
             Some("attached") => attached_info = Some(ev),
             Some("error") => errors.push(raw),
             Some("closed") => {
-                bail!("{} closed before attach: {raw} (errors={errors:?})", spec.user_id)
+                bail!(
+                    "{} closed before attach: {raw} (errors={errors:?})",
+                    spec.user_id
+                )
             }
             _ => {}
         }
@@ -472,13 +477,15 @@ fn run_peer(
     // Prime 600 ms of silence so SFU track subscriptions settle before speech.
     let silence = [0.0f32; FRAME_SAMPLES];
     let mut render_buf = [0.0f32; FRAME_SAMPLES];
-    let prime_t0 = Instant::now();
-    for tick in 0..60u64 {
-        let target = prime_t0 + Duration::from_millis(tick * FRAME_MS);
+    let mut next_prime = Instant::now();
+    for _tick in 0..60u64 {
         let now = Instant::now();
-        if target > now {
-            thread::sleep(target - now);
+        if next_prime > now {
+            thread::sleep(next_prime - now);
+        } else if now.duration_since(next_prime) > Duration::from_millis(FRAME_MS * 2) {
+            next_prime = now;
         }
+        next_prime += Duration::from_millis(FRAME_MS);
         host.pull_render(&mut render_buf);
         if spec.publish_audio {
             host.push_capture(&silence);
@@ -517,12 +524,18 @@ fn run_peer(
     let mut max_render_abs = 0.0f32;
 
     let t0 = Instant::now();
+    // Wait one clean 10 ms period after prime tick 59 so tick 0 does not pull back-to-back.
+    let mut next_tick = t0 + Duration::from_millis(FRAME_MS);
+    let mut os_stall_resets = 0u64;
     for tick in 0..total_ticks {
-        let target = t0 + Duration::from_millis(tick * FRAME_MS);
         let now = Instant::now();
-        if target > now {
-            thread::sleep(target - now);
+        if next_tick > now {
+            thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > Duration::from_millis(FRAME_MS * 2) {
+            os_stall_resets += 1;
+            next_tick = now;
         }
+        next_tick += Duration::from_millis(FRAME_MS);
         let elapsed_ms = tick * FRAME_MS;
 
         if let Some((m0, m1)) = spec.mute_window_ms {
@@ -626,6 +639,7 @@ fn run_peer(
         "capture_drops": capture_drops,
         "render_short_reads": render_short_reads,
         "render_short_samples": render_short_samples,
+        "os_stall_resets": os_stall_resets,
         "max_capture_abs": max_capture_abs,
         "max_render_abs": max_render_abs,
         "mute_started_ms": mute_started_ms,
