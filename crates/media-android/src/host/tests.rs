@@ -4793,10 +4793,103 @@ fn playout_lost_does_not_arm_post_plc_merge() {
     audio.rx_tracks.insert(ssrc, tr);
     let _ = audio.render_frame(40);
     let _ = audio.render_frame(60);
-    let _ = audio.render_frame(80); // lost slot 2 -> PLC
+    let plc = audio.render_frame(80).to_vec(); // lost slot 2 -> PLC
+    let next = audio.render_frame(100).to_vec(); // real slot 3
+    let max_boundary_step = (next[0] - plc[FRAME_SAMPLES - 1]).abs();
     assert!(
-        !audio.rx_tracks[&ssrc].was_concealed,
-        "Playout::Lost PLC must rely on libopus overlap-add, not arm merge"
+        max_boundary_step <= 0.15,
+        "expected smooth PLC-to-frame transition, step={max_boundary_step}"
+    );
+}
+
+#[test]
+fn ordered_hold_recovery_does_not_rewind_or_step() {
+    let mut audio = AudioPipeline::new(
+        OpusCodec::new(32_000).unwrap(),
+        2001,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let ssrc = 0x8888;
+    audio.codec.open(ssrc);
+    let mut frames = Vec::new();
+    let mut enc = vec![0u8; 1276];
+    for idx in 0..8usize {
+        let start = idx * FRAME_SAMPLES;
+        let pcm: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| {
+                let t = (start + i) as f32 / 48_000.0;
+                0.2 * (std::f32::consts::TAU * 150.0 * t).sin()
+                    + 0.15 * (std::f32::consts::TAU * 230.0 * t).sin()
+            })
+            .collect();
+        let n = audio.codec.encode(&pcm, &mut enc).unwrap();
+        frames.push(enc[..n].to_vec());
+    }
+
+    let mut tr = RxTrackState::new(1, 2, 1, 1, 0);
+    tr.primary_ssrc = ssrc;
+    tr.jitter = media_base::jitter::JitterBuffer::new(media_base::jitter::JitterConfig {
+        catchup: true,
+        max_delay_ms: 260,
+        ..media_base::jitter::JitterConfig::default()
+    });
+    for (i, payload) in frames.iter().take(4).enumerate() {
+        tr.jitter.push(
+            Packet {
+                ext_seq: i as u64,
+                timestamp: (i * FRAME_SAMPLES) as u64,
+                payload: payload.clone(),
+                dtx: false,
+            },
+            i as u64 * 20,
+        );
+    }
+    audio.rx_tracks.insert(ssrc, tr);
+
+    let mut out = Vec::new();
+    for t in [40, 60, 80, 100] {
+        out.extend_from_slice(audio.render_frame(t));
+    }
+    // Stall for one tick (Hold runs PLC), then deliver the delayed frames.
+    out.extend_from_slice(audio.render_frame(120));
+    let hold_end = out.len();
+    for (offset, payload) in frames.iter().skip(4).enumerate() {
+        let seq = 4 + offset;
+        audio.rx_tracks.get_mut(&ssrc).unwrap().jitter.push(
+            Packet {
+                ext_seq: seq as u64,
+                timestamp: (seq * FRAME_SAMPLES) as u64,
+                payload: payload.clone(),
+                dtx: false,
+            },
+            140,
+        );
+    }
+    out.extend_from_slice(audio.render_frame(140));
+    out.extend_from_slice(audio.render_frame(160));
+
+    let max_step = out[hold_end - 8..hold_end + 8]
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_step <= 0.15,
+        "expected smooth Hold-to-frame transition without rewind step, max_step={max_step}"
+    );
+    // Ensure the first 60 samples after Hold do not duplicate the tail 240 samples earlier.
+    let prev = &out[hold_end - 240..hold_end - 180];
+    let after = &out[hold_end..hold_end + 60];
+    let exact_rewind_diff: f32 = prev
+        .iter()
+        .zip(after)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / 60.0;
+    assert!(
+        exact_rewind_diff > 0.01,
+        "output duplicated 240-sample concealed tail after Hold (mean diff={exact_rewind_diff})"
     );
 }
 
@@ -4867,4 +4960,54 @@ fn software_aec_attenuates_delayed_echo_and_toggles_cleanly() {
 
     audio.set_software_aec(false, 0);
     assert!(audio.software_aec.is_none());
+}
+
+#[test]
+fn pull_render_10ms_cadence_refills_without_short_reads() {
+    let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(RING);
+    let mut audio = AudioPipeline::new(
+        OpusCodec::new(32_000).unwrap(),
+        2003,
+        false,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let notify = Arc::new(Notify::new());
+    let render = Mutex::new(cons);
+    refill_render(&mut audio, &mut prod, 0);
+    assert_eq!(RING - prod.slots(), FRAME_SAMPLES);
+
+    let mut out = [0.0f32; FRAME_SAMPLES / 2];
+    let mut wake_count = 0usize;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for i in 0..10u64 {
+        let n = pull_render_from_ring(&render, &notify, &mut out);
+        assert_eq!(n, out.len(), "short read at 10 ms callback {i}");
+        let woke = {
+            let fut = std::pin::pin!(notify.notified());
+            std::future::Future::poll(fut, &mut cx).is_ready()
+        };
+        if i == 0 {
+            assert!(
+                woke,
+                "pull_render must notify when ring drops to RENDER_AHEAD ({RENDER_AHEAD})"
+            );
+            refill_render(&mut audio, &mut prod, 10);
+            assert_eq!(
+                RING - prod.slots(),
+                FRAME_SAMPLES + RENDER_AHEAD,
+                "refill_render must top up when buffered == RENDER_AHEAD"
+            );
+            wake_count += 1;
+            continue;
+        }
+        if woke {
+            wake_count += 1;
+            refill_render(&mut audio, &mut prod, (i + 1) * 10);
+        }
+    }
+    assert!(
+        wake_count >= 5,
+        "expected refill wake at 10 ms boundary, got {wake_count}"
+    );
 }

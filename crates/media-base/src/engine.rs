@@ -51,14 +51,25 @@ pub const MAX_RED_DATAGRAM: usize = 1_400;
 pub const BASE_LOSS_HINT_PCT: u8 = 0;
 /// Maximum adaptive expected packet loss hint passed to Opus LBRR.
 pub const MAX_LOSS_HINT_PCT: u8 = 50;
-/// Cross-fade tail length (5 ms at 48 kHz) used after Stretch/Hold concealment.
-const MERGE_OVERLAP: usize = 240;
+/// Tail fade-out length (5 ms at 48 kHz) when flushing a partial FIFO into silence.
+const SILENCE_FADE_SAMPLES: usize = 240;
+
+fn fade_tail_to_zero(samples: &mut [f32]) {
+    let fade = samples.len().min(SILENCE_FADE_SAMPLES);
+    if fade == 0 {
+        return;
+    }
+    let start = samples.len() - fade;
+    for (i, sample) in samples[start..].iter_mut().enumerate() {
+        *sample *= (fade - 1 - i) as f32 / fade as f32;
+    }
+}
 
 pub const VAR_JITTER_TARGET_DELAY_MS: u64 = 40;
 const VAR_JITTER_TARGET_SAMPLES: usize = 2 * FRAME_SAMPLES;
 pub const VAR_JITTER_MAX_BUFFERED_SAMPLES: usize = 20 * FRAME_SAMPLES;
 const VAR_JITTER_MAX_PACKETS: usize = 128;
-const VAR_JITTER_MAX_PLC_RUN: u32 = 5;
+const VAR_JITTER_MAX_PLC_RUN: u32 = 8;
 
 /// Minimal codec contract implemented by `media-android`'s `OpusCodec` and the iOS
 /// C function-pointer vtable over `PiccoloOpusCore`.
@@ -503,6 +514,9 @@ impl VarJitter {
             *slot = self.pending_pcm.pop_front().unwrap_or(0.0);
         }
         if avail < FRAME_SAMPLES {
+            if avail > 0 {
+                fade_tail_to_zero(&mut out[..avail]);
+            }
             out[avail..FRAME_SAMPLES].fill(0.0);
         }
         if concealed_any {
@@ -553,8 +567,6 @@ pub struct RxTrack {
     pub last_used_ms: u64,
     pub pcm_fifo: VecDeque<f32>,
     pub tsm_scratch: Vec<f32>,
-    pub last_concealed_tail: [f32; MERGE_OVERLAP],
-    pub was_concealed: bool,
     pub last_tsm_ms: u64,
 }
 
@@ -608,8 +620,6 @@ impl RxTrack {
             last_used_ms: now_ms,
             pcm_fifo: VecDeque::with_capacity(4 * FRAME_SAMPLES),
             tsm_scratch: Vec::with_capacity(2 * FRAME_SAMPLES),
-            last_concealed_tail: [0.0; MERGE_OVERLAP],
-            was_concealed: false,
             last_tsm_ms: 0,
         }
     }
@@ -712,7 +722,6 @@ impl RxTrack {
         self.last_20ms_seq = None;
         self.nack.reset();
         self.pcm_fifo.clear();
-        self.was_concealed = false;
         self.last_tsm_ms = 0;
         self.active_floor_ms = 0;
         self.glitch_run_ms = 0;
@@ -1457,7 +1466,7 @@ impl<C: AudioCodec> MediaEngine<C> {
         write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], rtcp_buf);
         if emit_rtcp(rtcp_buf) && has_fresh {
             tr.reserve_repair_time(
-                rtt_opt.unwrap_or(0).saturating_add(40).clamp(60, 120),
+                rtt_opt.unwrap_or(0).saturating_add(40).clamp(60, 160),
                 now_ms,
             );
         }
@@ -1774,17 +1783,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                                 } else {
                                     tr.pcm_fifo.len().min(tsm::MAX_PERIOD)
                                 };
-                                if tr.was_concealed {
-                                    tr.tsm_scratch.clear();
-                                    tsm::merge_with_max_lag(
-                                        &tr.last_concealed_tail,
-                                        &self.dec_buf,
-                                        0,
-                                        &mut tr.tsm_scratch,
-                                    );
-                                    tr.was_concealed = false;
-                                    tr.pcm_fifo.extend(tr.tsm_scratch.iter().copied());
-                                } else if scale == TimeScale::Compress
+                                if scale == TimeScale::Compress
                                     && !p.dtx
                                     && pops == 1
                                     && now_ms.saturating_sub(tr.last_tsm_ms) >= 60
@@ -1821,16 +1820,11 @@ impl<C: AudioCodec> MediaEngine<C> {
                             }
                             #[cfg(not(feature = "tsm"))]
                             {
-                                tr.was_concealed = false;
                                 tr.pcm_fifo.extend(self.dec_buf.iter().copied());
                             }
                         } else {
                             self.dec_buf.fill(0.0);
                             if self.codec.decode(id, None, &mut self.dec_buf) {
-                                let start = self.dec_buf.len() - MERGE_OVERLAP;
-                                tr.last_concealed_tail
-                                    .copy_from_slice(&self.dec_buf[start..]);
-                                tr.was_concealed = true;
                                 tr.pcm_fifo.extend(self.dec_buf.iter().copied());
                             }
                             concealed_this_tick = true;
@@ -1844,7 +1838,6 @@ impl<C: AudioCodec> MediaEngine<C> {
                                 && self.codec.decode_fec(id, &np.payload, &mut self.dec_buf)
                         });
                         if recovered {
-                            tr.was_concealed = false;
                             tr.pcm_fifo.extend(self.dec_buf.iter().copied());
                             fec_this_tick = true;
                         } else {
@@ -1859,13 +1852,10 @@ impl<C: AudioCodec> MediaEngine<C> {
                     }
                     Playout::Stretch | Playout::Hold => {
                         // Only a hold ran out of speech at the render deadline.
+                        // Rely on libopus PLC overlap-add continuity into the next real frame.
                         lost_this_tick |= matches!(playout, Playout::Hold);
                         self.dec_buf.fill(0.0);
                         if self.codec.decode(id, None, &mut self.dec_buf) {
-                            let start = self.dec_buf.len() - MERGE_OVERLAP;
-                            tr.last_concealed_tail
-                                .copy_from_slice(&self.dec_buf[start..]);
-                            tr.was_concealed = true;
                             tr.pcm_fifo.extend(self.dec_buf.iter().copied());
                         }
                         concealed_this_tick = true;
@@ -1890,17 +1880,19 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
             } else if silence_hit && !tr.pcm_fifo.is_empty() {
                 self.dec_buf.fill(0.0);
+                let mut avail = 0usize;
                 for slot in self.dec_buf.iter_mut() {
                     match tr.pcm_fifo.pop_front() {
-                        Some(s) => *slot = s,
+                        Some(s) => {
+                            *slot = s;
+                            avail += 1;
+                        }
                         None => break,
                     }
                 }
+                fade_tail_to_zero(&mut self.dec_buf[..avail]);
                 self.mixer.add(&self.dec_buf, 1.0);
-                tr.was_concealed = false;
                 tr.note_played();
-            } else if silence_hit {
-                tr.was_concealed = false;
             }
         }
         self.mixer.finish(out_pcm);
@@ -2385,5 +2377,28 @@ mod tests {
         }
         engine.drop_session("old");
         assert_eq!(engine.rx_tracks.len(), 1);
+    }
+
+    #[test]
+    fn partial_fifo_fades_smoothly_to_zero_on_silence() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut tr = RxTrack::new(1, 2, 1, 1, 0);
+        tr.primary_ssrc = 42;
+        tr.pcm_fifo.extend(core::iter::repeat_n(0.5f32, 320));
+        engine.rx_tracks.insert(42, tr);
+
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        let _ = engine.render_frame(100, &mut out, |_| false);
+        assert_eq!(out[0], 0.5);
+        assert_eq!(out[319], 0.0);
+        assert!(out[320..].iter().all(|&s| s == 0.0));
+        let max_step = out
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_step <= 0.01,
+            "expected smooth fade, max_step={max_step}"
+        );
     }
 }

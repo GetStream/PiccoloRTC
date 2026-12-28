@@ -5,27 +5,31 @@ import argparse
 import json
 import math
 import statistics
-import wave
+import sys
+from pathlib import Path
 import numpy as np
 from scipy.signal import correlate, resample_poly
 from pesq import pesq
 from pystoi import stoi
 
+_BENCH_ROOT = str(Path(__file__).resolve().parent.parent)
+if _BENCH_ROOT not in sys.path:
+    sys.path.insert(0, _BENCH_ROOT)
+
+from audio_dsp import (
+    active_dropout_stats,
+    analyze_span_artifacts,
+    best_ncc_lag as _best_ncc_lag,
+    detect_sentence_spans,
+    read_wav_f64,
+    slice_with_pad,
+)
 from generate_ref import make_chirp
 
 
 def read_wav_f32(path: str) -> tuple[int, np.ndarray]:
-    with wave.open(path, "rb") as w:
-        sr = w.getframerate()
-        ch = w.getnchannels()
-        sw = w.getsampwidth()
-        raw = w.readframes(w.getnframes())
-    if sw != 2:
-        raise ValueError(f"Expected 16-bit PCM WAV, got {sw * 8}-bit")
-    data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    if ch > 1:
-        data = data.reshape(-1, ch).mean(axis=1)
-    return sr, data
+    sr, data = read_wav_f64(path)
+    return sr, data.astype(np.float32)
 
 
 def find_chirp(
@@ -102,64 +106,6 @@ def segmental_snr_db(ref: np.ndarray, deg: np.ndarray, sr: int) -> float:
     return round(float(np.mean(vals)), 2) if vals else float("nan")
 
 
-def active_dropout_stats(
-    ref: np.ndarray, deg: np.ndarray, sr: int
-) -> tuple[int, int, float | None, float]:
-    """Measure active-speech dropout on continuous time with 20 ms window and 10 ms hop.
-
-    Never bridges gaps across reference silence. Returns
-    (dropout_frames_10ms, active_ref_frames_10ms, dropout_pct, max_gap_ms).
-    """
-    frame = int(0.02 * sr)
-    hop = int(0.01 * sr)
-    min_len = min(ref.size, deg.size)
-    if min_len < frame:
-        return 0, 0, None, 0.0
-    drop_frames = 0
-    active_frames = 0
-    cur_gap = 0
-    max_gap = 0
-    for start in range(0, min_len - frame + 1, hop):
-        r = ref[start : start + frame]
-        d = deg[start : start + frame]
-        r_rms = float(np.sqrt(np.mean(r * r)))
-        if r_rms > 0.015:
-            active_frames += 1
-            d_rms = float(np.sqrt(np.mean(d * d)))
-            if d_rms < 0.002:
-                drop_frames += 1
-                cur_gap += 1
-                if cur_gap > max_gap:
-                    max_gap = cur_gap
-            else:
-                cur_gap = 0
-        else:
-            cur_gap = 0
-    dropout_pct = round(100.0 * drop_frames / active_frames, 2) if active_frames > 0 else None
-    max_gap_ms = round(max_gap * 10.0 + (10.0 if max_gap > 0 else 0.0), 1)
-    return drop_frames, active_frames, dropout_pct, max_gap_ms
-
-
-def _best_ncc_lag(ref_sig: np.ndarray, deg_sig: np.ndarray) -> tuple[int, float]:
-    if deg_sig.size < ref_sig.size or ref_sig.size == 0:
-        return 0, 0.0
-    r = ref_sig.astype(np.float64)
-    d = deg_sig.astype(np.float64)
-    xc = correlate(d, r, mode="valid", method="fft")
-    r_energy = float(np.dot(r, r)) + 1e-12
-    sq = d * d
-    csum = np.empty(sq.size + 1, dtype=np.float64)
-    csum[0] = 0.0
-    np.cumsum(sq, out=csum[1:])
-    local_e = np.maximum(csum[r.size :] - csum[: -r.size], 0.0)
-    amp_ratio = xc / r_energy
-    ncc_arr = xc / (np.sqrt(local_e) * math.sqrt(r_energy) + 1e-12)
-    masked = np.where(amp_ratio >= 0.05, ncc_arr, -1.0)
-    idx = int(np.argmax(masked))
-    best_ncc = float(ncc_arr[idx]) if masked[idx] > -1.0 else 0.0
-    return idx, best_ncc
-
-
 def align_speech_offset(ref_seg: np.ndarray, deg_window: np.ndarray, sr: int) -> tuple[int, float]:
     """Coarse-to-fine NCC alignment returning (sample_offset_in_deg_window, refined_ncc)."""
     if deg_window.size <= ref_seg.size or ref_seg.size == 0:
@@ -179,51 +125,6 @@ def align_speech_offset(ref_seg: np.ndarray, deg_window: np.ndarray, sr: int) ->
         return coarse, round(coarse_ncc, 4)
     best_local, fine_ncc = _best_ncc_lag(ref_seg, deg_window[r_lo:r_hi])
     return r_lo + best_local, round(fine_ncc, 4)
-
-
-def detect_sentence_spans(ref: np.ndarray, speech_start: int, speech_end: int, sr: int) -> list[tuple[int, int]]:
-    """Auto-detect non-silent utterance spans (>= 0.5 s) separated by >= 0.2 s silence."""
-    frame = int(0.02 * sr)
-    min_active_frames = int(0.5 / 0.02)
-    min_sil_frames = int(0.2 / 0.02)
-    seg = ref[speech_start:speech_end]
-    n_frames = seg.size // frame
-    active = np.array(
-        [math.sqrt(float(np.mean(seg[i * frame : (i + 1) * frame] ** 2))) > 0.01 for i in range(n_frames)],
-        dtype=bool,
-    )
-    spans: list[tuple[int, int]] = []
-    start: int | None = None
-    sil_run = 0
-    for i, is_act in enumerate(active):
-        if is_act:
-            if start is None:
-                start = i
-            sil_run = 0
-        else:
-            if start is not None:
-                sil_run += 1
-                if sil_run >= min_sil_frames:
-                    end = i - sil_run + 1
-                    if end - start >= min_active_frames:
-                        spans.append((speech_start + start * frame, speech_start + end * frame))
-                    start = None
-                    sil_run = 0
-    if start is not None:
-        end = n_frames - sil_run
-        if end - start >= min_active_frames:
-            spans.append((speech_start + start * frame, speech_start + end * frame))
-    return spans
-
-
-def slice_with_pad(sig: np.ndarray, start: int, length: int) -> np.ndarray:
-    out = np.zeros(length, dtype=np.float32)
-    src_lo = max(0, start)
-    src_hi = min(sig.size, start + length)
-    if src_hi > src_lo:
-        dst_lo = src_lo - start
-        out[dst_lo : dst_lo + (src_hi - src_lo)] = sig[src_lo:src_hi]
-    return out
 
 
 def compute_blackout_recovery_ms(
@@ -261,6 +162,36 @@ def psnr_db(ref: np.ndarray, deg: np.ndarray) -> float:
     if mse <= 1e-10:
         return 99.0
     return round(min(99.0, 20.0 * math.log10(1.0 / math.sqrt(mse))), 2)
+
+
+def analyze_audio_artifacts(
+    ref_speech: np.ndarray,
+    deg_speech: np.ndarray,
+    sr: int,
+    deg_start: int = 0,
+) -> dict:
+    """Deterministic DSP integrity metrics over a single aligned span."""
+    art = analyze_span_artifacts(
+        [ref_speech],
+        [deg_speech],
+        [deg_start],
+        sr=sr,
+        ref_noise=ref_speech,
+        deg_noise=deg_speech,
+    )
+    frame_10 = max(1, int(0.01 * sr))
+    cov_thr = 10.0 ** (-45.0 / 20.0)
+    n_r10 = ref_speech.size // frame_10
+    n_d10 = deg_speech.size // frame_10
+    if n_r10 > 0 and n_d10 > 0:
+        r10 = np.sqrt(np.mean(ref_speech[: n_r10 * frame_10].astype(np.float64).reshape(n_r10, frame_10) ** 2, axis=1))
+        d10 = np.sqrt(np.mean(deg_speech[: n_d10 * frame_10].astype(np.float64).reshape(n_d10, frame_10) ** 2, axis=1))
+        r_act = int(np.sum(r10 > cov_thr))
+        d_act = int(np.sum(d10 > cov_thr))
+        art["active_coverage_pct"] = round(100.0 * d_act / r_act, 1) if r_act > 0 else None
+    else:
+        art["active_coverage_pct"] = None
+    return art
 
 
 def emodel_mos(latency_ms: float | None, conceal_pct: float | None) -> float | None:
@@ -322,8 +253,8 @@ def score_capture(
 
     approx_offset_samples = int(round(-(clock_delta_ms or 0.0) * sr / 1000.0))
     win_pre = int(0.4 * sr)
-    win_post_start = int(1.5 * sr)
-    win_post_end = int(2.0 * sr)
+    win_post_start = int(3.0 * sr)
+    win_post_end = int(3.0 * sr)
 
     start_idx, start_snr, start_ncc, start_amp = find_chirp(
         out,
@@ -372,6 +303,7 @@ def score_capture(
     utterance_pad = int(0.35 * sr)
     aligned_ref_parts: list[np.ndarray] = []
     aligned_deg_parts: list[np.ndarray] = []
+    aligned_deg_starts: list[int] = []
     sentence_latencies_ms: list[float | None] = []
     sentence_nccs: list[float] = []
     valid_sentence_lats: list[float] = []
@@ -398,6 +330,7 @@ def score_capture(
         sentence_nccs.append(local_ncc)
         aligned_ref_parts.append(r_seg)
         aligned_deg_parts.append(slice_with_pad(out, d_start, r_seg.size))
+        aligned_deg_starts.append(d_start)
 
     if aligned_ref_parts:
         ref_eval = np.concatenate(aligned_ref_parts)
@@ -465,8 +398,45 @@ def score_capture(
     )
     psnr = psnr_db(ref_eval, deg_eval)
     mos_emodel = emodel_mos(latency_ms, conceal_pct)
+    artifacts = analyze_span_artifacts(
+        aligned_ref_parts if aligned_ref_parts else [ref_speech],
+        aligned_deg_parts if aligned_deg_parts else [deg_speech_global],
+        aligned_deg_starts if aligned_deg_starts else [global_deg_start],
+        sr=sr,
+        ref_noise=ref_speech,
+        deg_noise=deg_speech_global,
+    )
+    # Alignment-immune active coverage over the full chirp-excluded output speech window.
+    frame_10 = max(1, int(0.01 * sr))
+    cov_thr = 10.0 ** (-45.0 / 20.0)
+    out_lo = max(0, speech_start + approx_offset_samples - int(0.4 * sr))
+    out_hi = min(out.size, speech_end + approx_offset_samples + int(3.0 * sr))
+    # Exclude the start and end chirp regions in output coordinates when detected.
+    out_cov_mask = np.ones(max(0, out_hi - out_lo), dtype=bool)
+    if start_locked:
+        a = max(0, min(out_cov_mask.size, start_idx - out_lo - frame_10))
+        b = max(0, min(out_cov_mask.size, start_idx + chirp_len - out_lo + frame_10))
+        if b > a:
+            out_cov_mask[a:b] = False
+    if end_locked:
+        a = max(0, min(out_cov_mask.size, end_idx - out_lo - frame_10))
+        b = max(0, min(out_cov_mask.size, end_idx + chirp_len - out_lo + frame_10))
+        if b > a:
+            out_cov_mask[a:b] = False
+    n_r10 = ref_speech.size // frame_10
+    n_o10 = out_cov_mask.size // frame_10
+    if n_r10 > 0 and n_o10 > 0:
+        r10 = np.sqrt(np.mean(ref_speech[: n_r10 * frame_10].reshape(n_r10, frame_10) ** 2, axis=1))
+        o_win = out[out_lo : out_lo + n_o10 * frame_10].astype(np.float64)
+        o_win = np.where(out_cov_mask[: n_o10 * frame_10], o_win, 0.0)
+        o10 = np.sqrt(np.mean(o_win.reshape(n_o10, frame_10) ** 2, axis=1))
+        r_act = int(np.sum(r10 > cov_thr))
+        o_act = int(np.sum(o10 > cov_thr))
+        artifacts["active_coverage_pct"] = round(100.0 * o_act / r_act, 1) if r_act > 0 else None
+    else:
+        artifacts["active_coverage_pct"] = None
 
-    return {
+    res = {
         "wb_pesq": pesq_wb_global,
         "wb_pesq_aligned": pesq_wb_aligned,
         "mos_emodel": mos_emodel,
@@ -497,6 +467,8 @@ def score_capture(
         "out_rms_dbfs": out_rms_dbfs,
         "out_duration_s": out.size / sr if sr else 0.0,
     }
+    res.update(artifacts)
+    return res
 
 
 def main() -> None:

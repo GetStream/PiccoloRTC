@@ -7,7 +7,13 @@ import unittest
 import numpy as np
 
 from generate_ref import SAMPLE_RATE, make_chirp, write_wav_i16
-from score import active_dropout_stats, compute_blackout_recovery_ms, emodel_mos, score_capture
+from score import (
+    active_dropout_stats,
+    analyze_audio_artifacts,
+    compute_blackout_recovery_ms,
+    emodel_mos,
+    score_capture,
+)
 
 
 def make_synthetic_ref(td: str) -> tuple[str, dict, np.ndarray]:
@@ -317,6 +323,79 @@ class ScoreTest(unittest.TestCase):
             res = score_capture(ref_wav, ref_meta, out_wav)
             self.assertIsNone(res["sentence_latencies_ms"][1])
             self.assertIsNone(res["max_jitter_step_ms"])
+
+    def test_audio_artifacts_clean_loopback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ref_wav, ref_meta, full = make_synthetic_ref(td)
+            out_wav = os.path.join(td, "clean_loop.wav")
+            write_wav_i16(out_wav, SAMPLE_RATE, full)
+            res = score_capture(ref_wav, ref_meta, out_wav)
+            self.assertEqual(res["lpc_clicks"], 0)
+            self.assertEqual(res["d2_clicks"], 0)
+            self.assertEqual(res["zero_run_count"], 0)
+            self.assertEqual(res["clipped_samples"], 0)
+            self.assertAlmostEqual(res["active_coverage_pct"], 100.0, delta=1.0)
+
+    def test_audio_artifacts_catches_quiet_rewind_impulse_zero_run_and_clipping(self) -> None:
+        n = 2 * SAMPLE_RATE
+        t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+
+        # Unmodified 240-sample rewind at both -18 dBFS and -28 dBFS (no synthetic edge forced).
+        for level_dbfs in (-18.0, -28.0):
+            amp = float(10.0 ** (level_dbfs / 20.0)) * np.sqrt(2.0)
+            ref_t = (amp * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+            deg_rewind = ref_t.copy()
+            deg_rewind[24_000:24_240] = ref_t[24_000 - 240 : 24_000]
+            rewind_res = analyze_audio_artifacts(ref_t, deg_rewind, SAMPLE_RATE)
+            self.assertGreaterEqual(
+                rewind_res["lpc_clicks"],
+                1,
+                f"failed to detect unmodified 240-sample rewind at {level_dbfs} dBFS",
+            )
+
+        ref = (0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+        # Single-sample impulse click.
+        deg_imp = ref.copy()
+        deg_imp[30_000] = 0.85
+        imp_res = analyze_audio_artifacts(ref, deg_imp, SAMPLE_RATE)
+        self.assertGreaterEqual(imp_res["d2_clicks"], 1)
+
+        # 150 ms exact-zero mid-word drop.
+        deg_zero = ref.copy()
+        deg_zero[40_000 : 40_000 + int(0.15 * SAMPLE_RATE)] = 0.0
+        zero_res = analyze_audio_artifacts(ref, deg_zero, SAMPLE_RATE)
+        self.assertGreaterEqual(zero_res["zero_run_count"], 1)
+        self.assertGreaterEqual(zero_res["max_zero_run_ms"], 140.0)
+
+        # Dropped frames must be skipped in hf_tilt_db so outages do not skew spectral tilt.
+        tilt_res = analyze_audio_artifacts(ref, deg_zero, SAMPLE_RATE)
+        self.assertIsNotNone(tilt_res["hf_tilt_db"])
+        self.assertAlmostEqual(tilt_res["hf_tilt_db"], 0.0, delta=0.5)
+
+        # Clipping detection.
+        deg_clip = ref.copy()
+        deg_clip[10_000:10_010] = 1.0
+        clip_res = analyze_audio_artifacts(ref, deg_clip, SAMPLE_RATE)
+        self.assertGreater(clip_res["clipped_samples"], 0)
+
+    def test_active_coverage_is_immune_to_large_latency_shift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ref_wav, ref_meta, full = make_synthetic_ref(td)
+            delay_samples = int(2.5 * SAMPLE_RATE)
+            out_wav = os.path.join(td, "shifted.wav")
+            write_wav_i16(
+                out_wav,
+                SAMPLE_RATE,
+                np.concatenate([np.zeros(delay_samples, dtype=np.float32), full]),
+            )
+            res = score_capture(
+                ref_wav,
+                ref_meta,
+                out_wav,
+                {"send_start_unix_ms": 1000.0},
+                {"recv_start_unix_ms": 1000.0},
+            )
+            self.assertAlmostEqual(res["active_coverage_pct"], 100.0, delta=2.0)
 
 
 if __name__ == "__main__":

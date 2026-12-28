@@ -47,10 +47,10 @@ impl Default for JitterConfig {
     fn default() -> Self {
         JitterConfig {
             min_delay_ms: 20,
-            max_delay_ms: 120,
+            max_delay_ms: 200,
             start_delay_ms: 40,
             max_packets: 64,
-            max_plc_frames: 5,
+            max_plc_frames: 8,
             catchup: false,
             max_catchup_ms: 600,
             max_hold_ms: 300,
@@ -590,7 +590,9 @@ impl JitterBuffer {
             } else {
                 // Prime in whole frames without rounding down a repair floor.
                 let whole_ms = self.target_ms / 20 * 20;
-                whole_ms.max(self.floor_ms).clamp(20, self.cfg.max_delay_ms)
+                whole_ms
+                    .max(self.floor_ms)
+                    .clamp(20, self.cfg.max_delay_ms.max(self.floor_ms))
             };
             if now_ms.saturating_sub(started) < prime_ms as u64 && self.level_ms() < prime_ms + 20 {
                 return (
@@ -622,12 +624,12 @@ impl JitterBuffer {
                     (self.filtered_cushion_q3 * 7 + sample_q3 + 4) >> 3
                 };
                 let filtered_ms = self.filtered_cushion_q3 >> 3;
-                let goal_ms = self.target_ms;
-                let scale = if cushion_ms + 15 <= goal_ms
-                    || (self.grow && cushion_ms < self.cfg.max_delay_ms)
+                let goal_cushion_ms = self.target_ms.saturating_sub(20);
+                let scale = if cushion_ms.max(filtered_ms) + 15 <= goal_cushion_ms
+                    || (self.grow && cushion_ms < self.cfg.max_delay_ms.max(self.floor_ms))
                 {
                     TimeScale::Expand
-                } else if cushion_ms.min(filtered_ms) > goal_ms.saturating_add(25) {
+                } else if cushion_ms.min(filtered_ms) > self.target_ms.saturating_add(25) {
                     TimeScale::Compress
                 } else {
                     TimeScale::Normal
@@ -640,7 +642,7 @@ impl JitterBuffer {
                 let below_target = self.catchup()
                     && self.target_ms > self.cfg.start_delay_ms
                     && self.level_ms() + 20 <= self.target_ms;
-                let late = self.grow && self.level_ms() < self.cfg.max_delay_ms;
+                let late = self.grow && self.level_ms() < self.cfg.max_delay_ms.max(self.floor_ms);
                 if (below_floor || below_target || late)
                     && self
                         .last_stretch_ms
@@ -731,7 +733,7 @@ impl JitterBuffer {
         }
         if self.catchup() && self.held < self.cfg.max_hold_ms / 20 {
             // Late or lost, it cannot be told yet: hold the position. Conceal the first
-            // frames, then play silence (concealment past ~100 ms is no better).
+            // frames, then play silence (concealment past ~160 ms is no better).
             self.held += 1;
             return (
                 if self.held <= self.cfg.max_plc_frames {
@@ -752,6 +754,15 @@ impl JitterBuffer {
             self.started_at_ms = None;
             self.unhold();
             return (Playout::Silence, TimeScale::Normal);
+        }
+        if self.grow {
+            // A fresh packet arrived late behind `next_ts` (e.g. RTT step-up during handover):
+            // pause playout advancement for one frame instead of marching ahead and dropping
+            // the delayed stream as late until starvation.
+            self.grow = false;
+            self.plc_run += 1;
+            self.stats.late_grows += 1;
+            return (Playout::Stretch, TimeScale::Normal);
         }
         self.plc_run += 1;
         self.next_ts = Some(next_ts + FRAME_TS);
@@ -1081,10 +1092,12 @@ mod tests {
         );
         // The stall is held: concealed for max_plc_frames, then silent.
         assert!(s.contains("HHHS"), "{s}");
-        // The clump left ~300 ms of excess for the caller to play out faster.
+        // The clump left ~300 ms buffered; excess is whatever exceeds the adaptive target.
         let mut jb = catchup();
         run(&mut jb, &arr, 37);
-        assert!(jb.excess_ms() >= 150, "excess {}", jb.excess_ms());
+        assert!(jb.level_ms() >= 260, "level {}", jb.level_ms());
+        assert_eq!(jb.excess_ms(), jb.level_ms().saturating_sub(jb.target_ms));
+        assert!(jb.excess_ms() >= 60, "excess {}", jb.excess_ms());
 
         // Without catch-up the stall is concealed ahead, then dropped (late or resync).
         let mut jb = JitterBuffer::new(JitterConfig::default());
@@ -1838,5 +1851,94 @@ mod tests {
             TimeScale::Normal,
             "single burst after zero cushion must be debounced by IIR"
         );
+    }
+
+    #[test]
+    fn clean_jittered_stream_does_not_fire_spurious_tsm() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut now = 0u64;
+        let mut next_seq = 0u64;
+        let mut next_slot = 0u64;
+        let mut pending: Vec<(u64, Packet)> = Vec::new();
+        let mut expands = 0usize;
+        let mut compresses = 0usize;
+        for tick in 0..120u64 {
+            // Re-anchor after a DTX pause mid-run as well.
+            if tick == 60 {
+                pending.clear();
+                let mut dtx = pkt(next_seq, next_slot);
+                dtx.dtx = true;
+                jb.push(dtx, now);
+                next_seq += 1;
+                next_slot += 10;
+                for k in 0..12 {
+                    let _ = jb.pop_tsm(now + k * 20, 0);
+                }
+                now += 240;
+            }
+            let jitter = (tick * 3) % 9; // 0..8 ms clean arrival jitter
+            if !(60..62).contains(&tick) {
+                pending.push((now + jitter, pkt(next_seq, next_slot)));
+                next_seq += 1;
+                next_slot += 1;
+            }
+            pending.sort_by_key(|(arr, _)| *arr);
+            let mut i = 0;
+            while i < pending.len() {
+                if pending[i].0 <= now {
+                    let (arr, p) = pending.remove(i);
+                    jb.push(p, arr);
+                } else {
+                    i += 1;
+                }
+            }
+            let (_, scale) = jb.pop_tsm(now, 0);
+            if scale == TimeScale::Expand {
+                expands += 1;
+            } else if scale == TimeScale::Compress {
+                compresses += 1;
+            }
+            now += 20;
+        }
+        assert_eq!(expands, 0, "unexpected Expand on clean jittered stream");
+        assert_eq!(
+            compresses, 0,
+            "unexpected Compress on clean jittered stream"
+        );
+    }
+
+    #[test]
+    fn single_tick_dip_is_debounced_before_expand() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.set_floor_ms(100);
+        // Build a healthy cushion (post-pop 80 ms == goal_cushion_ms 80 ms).
+        for i in 0..6u64 {
+            jb.push(pkt(i, i), i * 20);
+        }
+        assert_eq!(jb.pop_tsm(100, 0).1, TimeScale::Normal);
+        assert_eq!(jb.pop_tsm(120, 0).1, TimeScale::Normal);
+        // Single-tick dip to low post-pop cushion while filtered_ms stays high.
+        assert_eq!(jb.pop_tsm(140, 0).1, TimeScale::Normal);
+        // Sustained deficit with floor_ms eventually triggers Expand.
+        let mut expanded = false;
+        for step in 0..15u64 {
+            jb.push(pkt(6 + step, 6 + step), 160 + step * 20);
+            if jb.pop_tsm(160 + step * 20, 0).1 == TimeScale::Expand {
+                expanded = true;
+                break;
+            }
+        }
+        assert!(expanded, "expected Expand after sustained floor deficit");
+    }
+
+    #[test]
+    fn seven_frame_burst_loss_conceals_without_starving() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        let mut arr: Vec<_> = (0..6u64).map(|i| (pkt(i, i), i * 20)).collect();
+        arr.extend((13..18u64).map(|i| (pkt(i, i), i * 20)));
+        let s: String = run(&mut jb, &arr, 24).into_iter().collect();
+        let first_l = s.find('L').expect("expected loss run");
+        assert_eq!(&s[first_l..first_l + 7], "LLLLLLL", "{s}");
+        assert!(!jb.starved);
     }
 }

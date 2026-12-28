@@ -522,7 +522,7 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(tracks[0].underruns, 0)
     }
 
-    func testOpusPLCRecoversNonZeroAudioAndCapsAtFiveFrames() throws {
+    func testOpusPLCRecoversNonZeroAudioAndCapsAtEightFrames() throws {
         let frames = try encodeSineOpusFrames(count: 6, freqHz: 440.0, amplitude: 0.5, dtx: false)
         let rx = AudioEngine()
         defer { rx.stop() }
@@ -544,15 +544,15 @@ final class AudioEngineTests: XCTestCase {
                 rx.mixAndQueuePlayoutFrame()
                 _ = drainPlayoutFrame(rx)
             }
-            // Run dry for 8 ticks: first 5 invoke native Opus PLC, ticks 6..8 output silence.
-            for miss in 1...8 {
+            // Run dry for 10 ticks: first 8 invoke native Opus PLC, ticks 9..10 output silence.
+            for miss in 1...10 {
                 clock.set(1_160 + UInt64(miss * 20))
                 rx.mixAndQueuePlayoutFrame()
                 let pcm = drainPlayoutFrame(rx)
                 XCTAssertTrue(pcm.allSatisfy { $0.isFinite && abs($0) <= 2.0 })
                 if miss == 1 {
                     firstPLCRMS = rms(pcm)
-                } else if miss > 5 {
+                } else if miss > 8 {
                     if !pcm.allSatisfy({ $0 == 0 }) {
                         postCapZero = false
                     }
@@ -563,10 +563,10 @@ final class AudioEngineTests: XCTestCase {
         let (tracks, _) = rx.qst1Snapshot()
         XCTAssertEqual(tracks.count, 1)
         XCTAssertGreaterThan(firstPLCRMS, 0.02, "Native Opus PLC must synthesize non-zero audio after tone")
-        XCTAssertTrue(postCapZero, "Non-DTX PLC must stop after 5 frames and output silence")
-        XCTAssertEqual(tracks[0].concealedMs, 100)
-        XCTAssertEqual(tracks[0].packetsLost, 5)
-        XCTAssertEqual(tracks[0].underruns, 5)
+        XCTAssertTrue(postCapZero, "Non-DTX PLC must stop after 8 frames and output silence")
+        XCTAssertEqual(tracks[0].concealedMs, 160)
+        XCTAssertEqual(tracks[0].packetsLost, 8)
+        XCTAssertEqual(tracks[0].underruns, 8)
     }
 
     func testOpusInBandLBRRFECRecoversSingleFrameLoss() throws {
@@ -1231,7 +1231,8 @@ final class AudioEngineTests: XCTestCase {
                 sessionID: "bob-sess-1",
                 data: makeRTPBytes(seq: 1, ts: Self.frameTS, ssrc: 0x1111, payload: frames[1])
             ))
-            for i in 0..<6 {
+            // Play 5 ticks (all 6 frames drain cleanly when WSOLA trims the 120 ms burst toward target).
+            for i in 0..<5 {
                 clock.set(1_100 + UInt64(i * 20))
                 audio.mixAndQueuePlayoutFrame()
             }
@@ -1241,7 +1242,7 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(tracks.count, 1, "Handover must reuse a single logical receiver")
         XCTAssertEqual(tracks[0].trackID, 42, "Late gen=1 packet must not rewind receiverID from 42 to 1")
         XCTAssertEqual(tracks[0].sourceEpoch, initialEpoch, "sourceEpoch must remain immutable across handover")
-        XCTAssertEqual(tracks[0].playedMs, 120)
+        XCTAssertEqual(tracks[0].playedMs, 100)
         XCTAssertEqual(tracks[0].concealedMs, 0)
         XCTAssertEqual(tracks[0].underruns, 0)
         XCTAssertEqual(tracks[0].packetsLost, 0)

@@ -70,7 +70,7 @@ On QUIC, RFC 2198 RED (`PT 63`) starts at zero depth. One NACK or RR loss of 1 t
 
 The shared Rust engine uses Opus LBRR when RED is inactive. It ignores outage loss spanning the entire repair history for RED adaptation while still feeding RTT to congestion control. RED couples primary bitrate limits to 3/4, 5/8 and 1/2 of the configured rate at depths 1, 2 and 3. The controller smooths end-to-end SR/RR RTT, backs off at 50 ms of queuing or severe loss, and cuts the primary immediately at 100 ms of queuing.
 
-The jitter buffer reserves time for RED and a repair round trip, then lowers the floor by 20 ms per clean second. Time compression requires both the current and filtered audio cushions to exceed `target + 25 ms`. TCP and WSS skip RED. Ordered playout holds its position for up to 300 ms during a stall, concealing at most five frames, with a 260 ms max adaptive delay. The `jitter_alloc` test covers steady playout, loss lookahead and duplicate bursts.
+The jitter buffer reserves time for RED and a repair round trip, then lowers the floor by 20 ms per clean second. Time compression requires both the current and filtered audio cushions to exceed `target + 25 ms`. TCP and WSS skip RED. Ordered playout holds its position for up to 300 ms during a stall, concealing at most eight frames, with a 260 ms max adaptive delay. The `jitter_alloc` test covers steady playout, loss lookahead and duplicate bursts.
 
 `QST1` (`0x02` `FrameStats`) is a compact binary playout report carrying `seq`, flags (`FINAL = 0x01`, `HAS_EXT = 0x02`), and up to 16 per-track records (`track_id`, `source_epoch`, `played_ms`, `concealed_ms`, `underruns`, `buffer_ms`, `packets_lost`, `packets_recovered`). An optional `EXT_AUDIO_HEALTH` TLV appends `max_glitch_ms` and `uplink_drops`. Wire size is capped at 600 B uniformly across Rust, Go, and TypeScript.
 
@@ -130,7 +130,7 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 320,128 B (312.6 KiB) | 145,554 B (142.1 KiB) | 172,664 B (168.6 KiB) | 56, all `_qa_signal_*` | 335,872 B |
+| `QuicAudioSignalCore.xcframework` | 324,720 B (317.1 KiB) | 147,926 B (144.5 KiB) | 173,960 B (169.9 KiB) | 56, all `_qa_signal_*` | 335,872 B |
 | `PiccoloOpusCore.xcframework` | 353,184 B (344.9 KiB) | 192,885 B (188.4 KiB) | 198,064 B (193.4 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.
