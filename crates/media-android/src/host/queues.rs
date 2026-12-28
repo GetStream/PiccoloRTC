@@ -43,7 +43,8 @@ impl EventQueue {
                 return;
             }
             if g.reliable.len() >= MAX_RELIABLE_EVENTS {
-                // Evict the oldest droppable delta to make room for a critical event.
+                // Evict the oldest droppable delta first; if every entry is critical,
+                // evict the oldest entry so the queue never exceeds MAX_RELIABLE_EVENTS.
                 if let Some(pos) = g
                     .reliable
                     .iter()
@@ -51,6 +52,8 @@ impl EventQueue {
                 {
                     g.reliable.remove(pos);
                     g.resync_notice_needed = true;
+                } else {
+                    g.reliable.pop_front();
                 }
             }
             g.reliable.push_back((priority, json_event));

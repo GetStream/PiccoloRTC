@@ -11,14 +11,14 @@ if [ -f "$ROOT/env.sh" ]; then
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# Locate Java runtime (prefer JAVA_HOME, then GoLand JBR, then PATH).
+# Locate Java runtime (prefer JAVA_HOME, then PATH, then GoLand JBR).
 JAVA_BIN=""
 if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
   JAVA_BIN="$JAVA_HOME/bin/java"
-elif [ -x "/Applications/GoLand.app/Contents/jbr/Contents/Home/bin/java" ]; then
-  JAVA_BIN="/Applications/GoLand.app/Contents/jbr/Contents/Home/bin/java"
 elif command -v java >/dev/null 2>&1; then
   JAVA_BIN="$(command -v java)"
+elif [ -x "/Applications/GoLand.app/Contents/jbr/Contents/Home/bin/java" ]; then
+  JAVA_BIN="/Applications/GoLand.app/Contents/jbr/Contents/Home/bin/java"
 else
   echo "error: java not found (set JAVA_HOME or install a JDK)" >&2
   exit 1

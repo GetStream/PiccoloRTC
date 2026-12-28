@@ -76,6 +76,7 @@ val cargoNdk = tasks.register<CargoNdk>("cargoNdk") {
     outDir.set(layout.buildDirectory.dir("rustJniLibs"))
     val rustCrates = listOf(
         "crates/media-android",
+        "crates/media-aec",
         "crates/media-signal",
         "crates/media-base",
         "crates/media-rtp",

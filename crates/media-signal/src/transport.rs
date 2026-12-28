@@ -1,4 +1,4 @@
-//! Async Signal v2 transports: QUIC (`stream-sfu-v2` + Flows 0–3), TLS/TCP
+//! Async Signal v2 transports: QUIC (`stream-sfu-v2` + Flows 0..3), TLS/TCP
 //! (`stream-sfu-v2`), and binary WebSocket (`/signal/v2`).
 //!
 //! All state and control messages travel on the mandatory reliable ordered
@@ -307,7 +307,7 @@ pub(crate) fn encode_stats_frame(
     Ok(Bytes::from(raw))
 }
 
-/// Multiplexes QUIC datagram Flows 0–3 (`RTP`, `RTCP`, `QST1`, `FlowEphemeral`)
+/// Multiplexes QUIC datagram Flows 0..3 (`RTP`, `RTCP`, `QST1`, `FlowEphemeral`)
 /// over a single `quinn::Connection`.
 pub struct QuicMediaConn {
     conn: quinn::Connection,
@@ -367,21 +367,21 @@ impl QuicMediaConn {
         let uni_sink = Arc::clone(&sink);
         let uni_handle = tokio::spawn(async move {
             let sem = Arc::new(tokio::sync::Semaphore::new(crate::MAX_INCOMING_UNI_STREAMS));
+            let mut tasks = tokio::task::JoinSet::new();
             while let Ok(mut rs) = uni_conn.accept_uni().await {
+                while tasks.try_join_next().is_some() {}
                 let Ok(permit) = sem.clone().try_acquire_owned() else {
                     let _ = rs.stop(0u32.into());
                     continue;
                 };
                 let sink = Arc::clone(&uni_sink);
-                tokio::spawn(async move {
+                tasks.spawn(async move {
+                    let _permit = permit;
                     let res = tokio::time::timeout(
                         Duration::from_secs(10),
                         rs.read_to_end(crate::MAX_UNI_STREAM_MESSAGE_BYTES),
                     )
                     .await;
-                    // Release concurrency permit immediately after reading so a slow
-                    // sink callback cannot starve incoming uni-streams.
-                    drop(permit);
                     match res {
                         Ok(Ok(buf)) if !buf.is_empty() => {
                             let target = {
@@ -405,6 +405,7 @@ impl QuicMediaConn {
                     }
                 });
             }
+            tasks.abort_all();
         });
         Arc::new(Self {
             conn,

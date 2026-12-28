@@ -25,6 +25,7 @@ const (
 	defaultAudioChannels     uint32 = 1
 	defaultOpusFrameSamples  uint32 = 960
 	defaultCallStatsInterval        = time.Second
+	maxDedupEntries                 = 256
 )
 
 // CallAudioConfig configures optional outbound Opus audio publishing on Call.
@@ -1259,6 +1260,9 @@ func (c *Call) handleRTP(raw []byte) {
 			}
 			spMarker := sp[1]&0x80 != 0
 			spPT := sp[1] & 0x7f
+			if primaryPT == 0 && (route.Codec == piccolopb.CodecId_CODEC_ID_OPUS || route.Codec == piccolopb.CodecId_CODEC_ID_UNSPECIFIED) && spPT != 96 && spPT != 111 {
+				continue
+			}
 			spSeq := binary.BigEndian.Uint16(sp[2:4])
 			spTS := binary.BigEndian.Uint32(sp[4:8])
 			binary.BigEndian.PutUint32(sp[8:12], primarySSRC)
@@ -1352,6 +1356,13 @@ func (c *Call) deliverAudioRTPWithNack(
 	c.mu.Lock()
 	d := c.dedup[key]
 	if d == nil {
+		if len(c.dedup) >= maxDedupEntries {
+			// Evict one entry when the map is full so churning speakers cannot grow memory without bound.
+			for oldKey := range c.dedup {
+				delete(c.dedup, oldKey)
+				break
+			}
+		}
 		d = &quicmedia.RTPSeqDedup{}
 		c.dedup[key] = d
 	}

@@ -101,7 +101,7 @@ impl NetworkMonitor {
 fn is_routable(addr: &str) -> bool {
     !(addr.is_empty()
         || addr == "::1"
-        || addr.starts_with("fe80")
+        || (addr.len() >= 4 && addr[..4].eq_ignore_ascii_case("fe80"))
         || addr.starts_with("127.")
         || addr.starts_with("169.254."))
 }

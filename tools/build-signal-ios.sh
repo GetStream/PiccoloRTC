@@ -90,7 +90,9 @@ xcodebuild -create-xcframework \
   -library "$W/sim/libquicaudio_signal_core.a" -headers "$W/headers" \
   -output "$OUT" >/dev/null
 src=$(git rev-parse --short HEAD)
-git diff --quiet HEAD -- crates || src="$src+dirty"
+if [ -n "$(git status --porcelain -- crates Cargo.toml Cargo.lock)" ]; then
+  src="$src+dirty"
+fi
 printf 'built from %s (features bare, profile size, iOS %s, localized _qa_signal_* only)\n' \
   "$src" "$IPHONEOS_DEPLOYMENT_TARGET" > "$OUT/SOURCE"
 echo "== $OUT"

@@ -804,8 +804,8 @@ export class BitrateController {
     this.congestedUntilMs = 0;
   }
 
-  onRtt(rttMs: number, nowMs: number): void {
-    if (rttMs <= 0) return;
+  onRtt(rttMs: number, nowMs: number, fractionLost = 0): boolean {
+    if (rttMs <= 0) return false;
     if (
       this.minRttMs === undefined ||
       rttMs <= this.minRttMs ||
@@ -820,23 +820,29 @@ export class BitrateController {
       (this.lastBackoffMs === 0 ||
         nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS)
     ) {
+      const num = fractionLost >= 13 ? 2 : 3;
+      const den = fractionLost >= 13 ? 3 : 4;
       this._wireBudgetBps = Math.max(
         BitrateController.MIN_WIRE_BPS,
-        Math.floor((this._wireBudgetBps * 3) / 4),
+        Math.floor((this._wireBudgetBps * num) / den),
       );
       this.lastBackoffMs = nowMs;
       this.congestedUntilMs = Math.max(
         this.congestedUntilMs,
         nowMs + BitrateController.CONGESTION_HOLD_MS,
       );
+      return true;
     }
+    return false;
   }
 
   onFeedback(fractionLost: number, rttMs: number | undefined, nowMs: number): void {
-    if (rttMs !== undefined && rttMs > 0) {
-      this.onRtt(rttMs, nowMs);
-    }
-    if (this.lastQDelayMs >= 40 && fractionLost >= 13) {
+    const backedOff =
+      rttMs !== undefined && rttMs > 0 ? this.onRtt(rttMs, nowMs, fractionLost) : false;
+    const canBackoff =
+      this.lastBackoffMs === 0 ||
+      nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS;
+    if (!backedOff && canBackoff && this.lastQDelayMs >= 40 && fractionLost >= 13) {
       const num = fractionLost >= 38 ? 2 : 3;
       const den = fractionLost >= 38 ? 3 : 4;
       this._wireBudgetBps = Math.max(
@@ -845,11 +851,12 @@ export class BitrateController {
       );
       this.lastBackoffMs = nowMs;
       this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 4_000);
-    } else if (fractionLost >= 64) {
+    } else if (!backedOff && canBackoff && fractionLost >= 64) {
       this._wireBudgetBps = Math.max(
         BitrateController.MIN_WIRE_BPS,
         Math.floor((this._wireBudgetBps * 7) / 8),
       );
+      this.lastBackoffMs = nowMs;
       this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 2_500);
     } else if (
       fractionLost <= 5 &&

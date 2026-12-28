@@ -442,14 +442,20 @@ describe("RTP & QST1", () => {
     bwe.onRtt(20, 1_500);
     assert.equal(bwe.wireBudgetBps, initialBudget);
     bwe.onFeedback(20, 80, 2_000);
-    assert.ok(bwe.wireBudgetBps < initialBudget);
-    assert.ok(bwe.evaluate(3, 2_000).redDepth <= 1);
+    const firstCut = bwe.wireBudgetBps;
+    assert.ok(firstCut < initialBudget);
+    // Repeated feedback inside cooldown must not double-cut.
+    bwe.onFeedback(80, 80, 2_100);
+    assert.equal(bwe.wireBudgetBps, firstCut);
+    bwe.onFeedback(20, 80, 3_500);
+    assert.ok(bwe.evaluate(3, 3_500).redDepth <= 1);
     const backedOffBudget = bwe.wireBudgetBps;
     bwe.onPathChanged();
     assert.equal(bwe.wireBudgetBps, backedOffBudget);
-    assert.equal(bwe.evaluate(3, 2_000).redDepth, 3);
+    assert.equal(bwe.evaluate(3, 3_500).redDepth, 2);
     bwe.reset();
     assert.equal(bwe.wireBudgetBps, initialBudget);
+    assert.equal(bwe.evaluate(3, 3_500).redDepth, 3);
 
     // Parse RFC 3550 RR fraction_lost matching target SSRC.
     const rr = new Uint8Array(32);

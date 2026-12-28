@@ -2172,4 +2172,24 @@ describe("PiccoloCall", () => {
     await call.leave();
     call.close();
   });
+
+  it("retains rxSeqDedup entries when active sessionId contains colons", () => {
+    const link = new FakeLink();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:colon-sid",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+    });
+    const dedup = (call.audio as unknown as { rxSeqDedup: Map<string, unknown> }).rxSeqDedup;
+    dedup.set("sfu-a:sess-1:1:1", {});
+    dedup.set("sfu-b:sess-old:1:1", {});
+    (call.audio as unknown as { pruneParticipants: (s: Set<string>) => void }).pruneParticipants(
+      new Set(["sfu-a:sess-1"]),
+    );
+    assert.equal(dedup.has("sfu-a:sess-1:1:1"), true);
+    assert.equal(dedup.has("sfu-b:sess-old:1:1"), false);
+    call.close();
+  });
 });

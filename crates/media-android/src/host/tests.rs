@@ -5011,3 +5011,14 @@ fn pull_render_10ms_cadence_refills_without_short_reads() {
         "expected refill wake at 10 ms boundary, got {wake_count}"
     );
 }
+
+#[test]
+fn event_queue_bounds_all_critical_events() {
+    let q = EventQueue::new();
+    for i in 0..(MAX_RELIABLE_EVENTS + 50) {
+        q.push_reliable(EventPriority::Critical, format!(r#"{{"i":{i}}}"#));
+    }
+    let g = q.inner.lock().unwrap();
+    assert_eq!(g.reliable.len(), MAX_RELIABLE_EVENTS);
+    assert!(g.reliable.front().unwrap().1.contains(r#""i":50"#));
+}

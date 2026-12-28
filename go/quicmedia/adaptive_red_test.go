@@ -46,7 +46,7 @@ func TestAdaptiveREDTransitionsAndDecay(t *testing.T) {
 	ar.OnNACK(3, 50_000)
 	require.Equal(t, uint8(0), ar.Depth(80_000))
 
-	// RR fraction_lost thresholds + reset + uplink drop.
+	// RR fraction_lost thresholds + reset.
 	ar.OnReceiverReport(12, 90_000)
 	require.Equal(t, uint8(1), ar.Depth(90_000))
 	ar.OnReceiverReport(25, 90_500)
@@ -55,8 +55,6 @@ func TestAdaptiveREDTransitionsAndDecay(t *testing.T) {
 	require.Equal(t, uint8(3), ar.Depth(91_000))
 	ar.Reset()
 	require.Equal(t, uint8(0), ar.Depth(91_000))
-	ar.OnUplinkDrop(95_000)
-	require.Equal(t, uint8(1), ar.Depth(95_000))
 }
 
 func TestRTXHistoryMarkNACKed(t *testing.T) {

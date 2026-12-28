@@ -390,6 +390,7 @@ pub struct RtxFrame<'a> {
 struct RtxSlot {
     valid: bool,
     nacked: bool,
+    last_rtx_ms: Option<u64>,
     seq: u16,
     timestamp: u32,
     marker: bool,
@@ -429,6 +430,7 @@ impl RtxHistory {
         let slot = &mut self.slots[(seq as usize) % RTX_HISTORY_CAP];
         slot.valid = true;
         slot.nacked = false;
+        slot.last_rtx_ms = None;
         slot.seq = seq;
         slot.timestamp = timestamp;
         slot.marker = marker;
@@ -463,11 +465,34 @@ impl RtxHistory {
         }
     }
 
+    /// Look up a previously sent primary frame for RTX retransmission, refusing
+    /// repeats within `cooldown_ms` so inbound NACK floods cannot amplify uplink traffic.
+    pub fn get_for_rtx(&mut self, seq: u16, now_ms: u64, cooldown_ms: u64) -> Option<RtxFrame<'_>> {
+        let slot = &mut self.slots[(seq as usize) % RTX_HISTORY_CAP];
+        if !slot.valid || slot.seq != seq {
+            return None;
+        }
+        if slot
+            .last_rtx_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < cooldown_ms)
+        {
+            return None;
+        }
+        slot.last_rtx_ms = Some(now_ms);
+        Some(RtxFrame {
+            seq: slot.seq,
+            timestamp: slot.timestamp,
+            marker: slot.marker,
+            payload: &slot.payload,
+        })
+    }
+
     /// Drop all stored frames (e.g. on primary SSRC change).
     pub fn clear(&mut self) {
         for slot in &mut self.slots {
             slot.valid = false;
             slot.nacked = false;
+            slot.last_rtx_ms = None;
             slot.payload.clear();
         }
     }

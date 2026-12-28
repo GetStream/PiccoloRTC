@@ -481,7 +481,8 @@ impl ClientInner {
             l.close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, &mut shutdown)
                 .await;
         }
-        let allow_fresh = self.cfg.migrate_policy.is_some() || same_host(&self.cfg.url, &target);
+        let allow_fresh = self.cfg.migrate_policy.as_ref().is_some_and(|p| p(&target))
+            || same_host(&self.cfg.url, &target);
         self.reconnect_loop(initial_code, target, allow_fresh, None)
             .await;
     }

@@ -1,7 +1,7 @@
 //! Signal v2 (`stream.video.sfu.signal.v2`) Android host powered by [`media_signal::Client`].
 //!
 //! Reuses `media_signal` directly for Tokio + Quinn + Rustls + WebSocket + Happy Eyeballs +
-//! make-before-break migration + 1-RTT `Attach.subscribe` + media Flows 0–3 (QUIC datagrams
+//! make-before-break migration + 1-RTT `Attach.subscribe` + media Flows 0..3 (QUIC datagrams
 //! or TLS/TCP & WSS tunneling) + `QST1` stats. Adds lock-free `rtrb` 48 kHz mono float PCM rings,
 //! plain `libopus` 20 ms encode/decode (neural features stay off), RFC 3550 RTP packetization/
 //! playout via `media_base`, periodic `QST1` reporting on Flow 2, and a poll-only JSON event queue

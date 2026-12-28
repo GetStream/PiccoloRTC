@@ -1,7 +1,7 @@
 ---
 name: rust
 description: >-
-  Guidelines for writing, reviewing, and optimizing Rust code in PiccoloRTC —
+  Guidelines for writing, reviewing, and optimizing Rust code in PiccoloRTC:
   security, memory safety, Miri/Stacked Borrows compliance, hot-path performance,
   and zero-cost C ABI (`media-signal-ffi`) and JNI (`media-android`) shims. Use
   whenever changing any crate under `crates/`, any `unsafe` block, wire/media
@@ -32,7 +32,7 @@ Repo-specific rules for PiccoloRTC's Rust workspace (edition `2021`, MSRV `1.92`
 | `crates/media-base` | Jitter buffer & audio pipeline | Zero-alloc steady state (`jitter_alloc`); `tsm` feature; Miri-tested |
 | `crates/media-codec-opus` | Opus C ABI wrapper (`_qa_opus_*`) | `<= 460,800` B static lib; 10 exports |
 | `crates/media-signal` | Sans-IO Signalling v2 FSM | Must pass `--no-default-features` (`no_std` + `alloc`) |
-| `crates/media-signal-ffi` | `#![no_std]` C ABI v2 shim (`qa_signal.h`) | `[profile.size]`: `opt-level = "z"`, fat LTO, `panic = "abort"`; `<= 230,400` B; 38 `_qa_signal_*` exports; Miri + ASan/UBSan/TSan tested |
+| `crates/media-signal-ffi` | `#![no_std]` C ABI v2 shim (`qa_signal.h`) | `[profile.size]`: `opt-level = "z"`, fat LTO, `panic = "abort"`; `<= 335,872` B; 56 `_qa_signal_*` exports; Miri + ASan/UBSan/TSan tested |
 | `crates/media-android` | Poll-only JNI bridge & host runtime | `[profile.android]`: fat LTO, stripped, unwind ON for `catch_unwind`; `-Xcheck:jni` tested |
 
 ## Non-Negotiable Rules
@@ -41,14 +41,14 @@ Repo-specific rules for PiccoloRTC's Rust workspace (edition `2021`, MSRV `1.92`
 - **Justify every `unsafe` block.** Place a `// SAFETY:` comment immediately above it naming the exact invariant upheld by the checks or caller contract.
 - **Check raw pointers *before* slicing.** Validate null, alignment, `isize::MAX` byte size, and **range overlap** *before* calling `slice::from_raw_parts` / `from_raw_parts_mut`.
 - **Zero-alloc steady state on media hot paths.** Use caller-owned buffers, stack scratch (`STACK_PACKET_CAP`, `STACK_UTF16_CAP`), `DirectByteBuffer`, or fixed-capacity inline rings.
-- **Preserve ABI & `no_std` boundaries.** Keep `media-signal` clean under `--no-default-features`. Never drift from `_qa_signal_*` = 38, `_qa_opus_*` = 10, or XCFramework size budgets without updating headers, bindings, and CI together.
+- **Preserve ABI & `no_std` boundaries.** Keep `media-signal` clean under `--no-default-features`. Never drift from `_qa_signal_*` = 56, `_qa_opus_*` = 10, or XCFramework size budgets without updating headers, bindings, and CI together.
 
 > [!CAUTION]
 > **Pitfalls already caught in this repo:**
 > - Checking `ranges_overlap` *after* calling `opt_slice` triggers immediate Miri Stacked Borrows UB because `&[u8]` and `&mut [u8]` already aliased.
-> - Casting `jint` directly to `usize` wraps negative lengths to huge allocations — reject `raw_len < 0` first.
-> - Passing an unrounded size to C `aligned_alloc` in `bare`'s `#[global_allocator]` is UB — always use `l.size().next_multiple_of(l.align())`.
-> - Reading Java strings via JNI modified UTF-8 mishandles embedded NULs and surrogate pairs — decode UTF-16 with `GetStringRegion`.
+> - Casting `jint` directly to `usize` wraps negative lengths to huge allocations, so reject `raw_len < 0` first.
+> - Passing an unrounded size to C `aligned_alloc` in `bare`'s `#[global_allocator]` is UB, so always use `l.size().next_multiple_of(l.align())`.
+> - Reading Java strings via JNI modified UTF-8 mishandles embedded NULs and surrogate pairs, so decode UTF-16 with `GetStringRegion`.
 > - Using `unwrap()` inside `media-signal-ffi` aborts the entire iOS host process in `[profile.size]`.
 
 ## Verification

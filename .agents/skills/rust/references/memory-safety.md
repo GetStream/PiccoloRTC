@@ -60,7 +60,7 @@ let rc = unsafe { qa_signal_pack_rtp(111, false, 1, 960, 0x1234, base.add(8), 8,
 assert_ne!(rc, QA_SIGNAL_OK);
 ```
 
-- **Never pass null to `from_raw_parts`**, even when `len == 0` — return `&[]` / `&mut []`.
+- **Never pass null to `from_raw_parts`**, even when `len == 0`: return `&[]` / `&mut []`.
 - **NUL-terminated output strings:** Always check `bytes.len() < cap` (strict `<`, leaving room for the trailing `\0`) before copying and writing `*buf.add(bytes.len()) = 0`, matching `write_str_out`.
 
 ## `#[repr(C)]` ABI & `bare` Allocator Safety

@@ -24,7 +24,7 @@ CALL_CID = "default:bench-compare"
 TURN_USER = "bench"
 TURN_PASS = "benchpass"
 RECORD_DURATION_MS = 21_500  # 19 s ref + 2.5 s tail/latency headroom
-# Trigger mid-call impairments solidly inside Sentence 1 active speech (6.79..11.86 s).
+# Trigger mid-call impairments solidly inside Sentence 1 active speech.
 ACTIVE_EVENT_AT_S = 7.5
 
 
@@ -756,6 +756,11 @@ def run_webrtc_once(
     transport = f"{pair.get('localCandidateType', '?')}/{proto}"
     if scenario.udp_blocked and transport != "relay/tcp":
         raise RuntimeError(f"Expected relay/tcp on udp_blocked, got {transport}")
+    if scenario.network_change_at_s > 0:
+        if meta_r.get("ice_restart_error"):
+            raise RuntimeError(f"WebRTC ICE restart failed: {meta_r['ice_restart_error']}")
+        if int(meta_r.get("ice_restart_count", 0) or 0) == 0:
+            raise RuntimeError("WebRTC reported zero ICE restarts during network_change scenario")
 
     ev_end = blackout_info.get("blackout_end_unix_ms") or netchange_info.get("event_end_unix_ms")
     ev_flag = f"--event-end-unix-ms {ev_end}" if ev_end is not None else ""
@@ -1031,7 +1036,7 @@ def main() -> None:
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = Path(args.out_dir) if args.out_dir else bench_dir / "out" / ts
     out_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(out_dir, 0o777)
+    os.chmod(out_dir, 0o755)
 
     if not args.no_build:
         print(f"[build] Building Docker image {IMAGE}...")

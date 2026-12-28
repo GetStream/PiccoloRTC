@@ -383,10 +383,12 @@ pub unsafe extern "C" fn qa_signal_new(cfg: *const QASignalConfig) -> *mut QASig
     if cfg.is_null() || !cfg.is_aligned() {
         return core::ptr::null_mut();
     }
-    let c = unsafe { &*cfg };
-    if c.struct_size as usize != core::mem::size_of::<QASignalConfig>() {
+    // Read struct_size before forming a shared reference so an undersized struct never triggers UB.
+    let struct_size = unsafe { cfg.cast::<u32>().read() } as usize;
+    if struct_size != core::mem::size_of::<QASignalConfig>() {
         return core::ptr::null_mut();
     }
+    let c = unsafe { &*cfg };
     if c.e2ee {
         return core::ptr::null_mut();
     }
@@ -807,7 +809,7 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc(
     ssrc: u32,
     out: *mut QASignalTrackRoute,
 ) -> bool {
-    if out.is_null() {
+    if out.is_null() || !out.is_aligned() {
         return false;
     }
     let Some(h) = (unsafe { h.as_ref() }) else {
@@ -846,7 +848,7 @@ pub unsafe extern "C" fn qa_signal_resolve_ssrc_media(
     payload_type: u8,
     out: *mut QASignalTrackRoute,
 ) -> bool {
-    if out.is_null() {
+    if out.is_null() || !out.is_aligned() {
         return false;
     }
     let Some(h) = (unsafe { h.as_ref() }) else {
@@ -990,6 +992,17 @@ pub unsafe extern "C" fn qa_signal_poll_tunneled_media(
     if buf.is_null() || cap < len {
         return len;
     }
+    if !out_link_id.is_null()
+        && (!out_link_id.is_aligned()
+            || ranges_overlap(
+                out_link_id.cast::<u8>(),
+                core::mem::size_of::<u32>(),
+                buf,
+                len,
+            ))
+    {
+        return 0;
+    }
     let Some((link_id, pkt)) = eng.pop_tunneled_datagram() else {
         return 0;
     };
@@ -1010,7 +1023,7 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
     len: usize,
     out: *mut QASignalDatagramResult,
 ) -> i32 {
-    if out.is_null() {
+    if out.is_null() || !out.is_aligned() {
         return QA_SIGNAL_DG_NONE;
     }
     let mut res = QASignalDatagramResult {
@@ -1025,6 +1038,15 @@ pub unsafe extern "C" fn qa_signal_classify_datagram(
         payload: core::ptr::null(),
         payload_len: 0,
     };
+    if ranges_overlap(
+        dg,
+        len,
+        out.cast::<u8>(),
+        core::mem::size_of::<QASignalDatagramResult>(),
+    ) {
+        unsafe { core::ptr::write(out, res) };
+        return QA_SIGNAL_DG_NONE;
+    }
     let (Some(h), Some(slice)) = (unsafe { h.as_mut() }, unsafe { opt_slice(dg, len) }) else {
         unsafe { core::ptr::write(out, res) };
         return QA_SIGNAL_DG_NONE;
@@ -1149,6 +1171,9 @@ pub unsafe extern "C" fn qa_signal_send_stats(
         *dst = to_rx_stats(src);
     }
     let converted = &converted[..raw_tracks.len()];
+    if !health.is_null() && !health.is_aligned() {
+        return false;
+    }
     let ah =
         unsafe { health.as_ref() }.map_or_else(AudioHealthStats::default, |x| AudioHealthStats {
             max_glitch_ms: x.max_glitch_ms,
@@ -1193,7 +1218,7 @@ pub unsafe extern "C" fn qa_signal_poll_command(
     h: *mut QASignal,
     out: *mut QASignalCommand,
 ) -> i32 {
-    if out.is_null() {
+    if out.is_null() || !out.is_aligned() {
         return QA_SIGNAL_CMD_NONE;
     }
     let mut res = QASignalCommand {
@@ -1344,6 +1369,16 @@ pub unsafe extern "C" fn qa_signal_parse_rtp(
     payload_offset: *mut usize,
     payload_len: *mut usize,
 ) -> bool {
+    if (!pt.is_null() && !pt.is_aligned())
+        || (!marker.is_null() && !marker.is_aligned())
+        || (!seq.is_null() && !seq.is_aligned())
+        || (!ts.is_null() && !ts.is_aligned())
+        || (!ssrc.is_null() && !ssrc.is_aligned())
+        || (!payload_offset.is_null() && !payload_offset.is_aligned())
+        || (!payload_len.is_null() && !payload_len.is_aligned())
+    {
+        return false;
+    }
     let Some(slice) = (unsafe { opt_slice(pkt, len) }) else {
         return false;
     };
@@ -1604,6 +1639,20 @@ mod tests {
         let raw = [0u8; core::mem::size_of::<QASignalConfig>() + 8];
         let misaligned = unsafe { raw.as_ptr().add(1) } as *const QASignalConfig;
         assert!(unsafe { qa_signal_new(misaligned) }.is_null());
+
+        // Undersized struct_size is rejected before forming a reference.
+        let mut small = [0u32; 2];
+        small[0] = 4;
+        assert!(unsafe { qa_signal_new(small.as_ptr().cast::<QASignalConfig>()) }.is_null());
+
+        // Overlapping dg and out in qa_signal_classify_datagram is rejected safely.
+        let mut dg_out = [0u8; core::mem::size_of::<QASignalDatagramResult>() + 16];
+        let out_ptr = dg_out.as_mut_ptr().cast::<QASignalDatagramResult>();
+        let dg_ptr = dg_out.as_ptr();
+        assert_eq!(
+            unsafe { qa_signal_classify_datagram(h, link_id, dg_ptr, 16, out_ptr) },
+            QA_SIGNAL_DG_NONE
+        );
 
         unsafe { qa_signal_free(h) };
     }

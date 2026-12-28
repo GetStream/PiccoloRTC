@@ -23,10 +23,16 @@ QAOpusEncoder *qa_opus_encoder_create(int32_t sample_rate, int32_t channels, int
     int err = OPUS_OK;
     OpusEncoder *inner = opus_encoder_create(sample_rate, channels, OPUS_APPLICATION_VOIP, &err);
     if (inner == NULL || err != OPUS_OK) {
+        if (inner != NULL) {
+            opus_encoder_destroy(inner);
+        }
         return NULL;
     }
 
     if (opus_encoder_ctl(inner, OPUS_SET_BITRATE(bitrate_bps)) != OPUS_OK ||
+        opus_encoder_ctl(inner, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE)) != OPUS_OK ||
+        opus_encoder_ctl(inner, OPUS_SET_EXPERT_FRAME_DURATION(OPUS_FRAMESIZE_20_MS)) != OPUS_OK ||
+        opus_encoder_ctl(inner, OPUS_SET_COMPLEXITY(9)) != OPUS_OK ||
         opus_encoder_ctl(inner, OPUS_SET_INBAND_FEC(1)) != OPUS_OK ||
         opus_encoder_ctl(inner, OPUS_SET_PACKET_LOSS_PERC(0)) != OPUS_OK ||
         opus_encoder_ctl(inner, OPUS_SET_DTX(1)) != OPUS_OK) {
@@ -69,7 +75,7 @@ int32_t qa_opus_encoder_set_packet_loss_perc(QAOpusEncoder *enc, int32_t pct) {
     if (enc == NULL) {
         return OPUS_BAD_ARG;
     }
-    int32_t clamped = pct < 0 ? 0 : (pct > 50 ? 50 : pct);
+    int32_t clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
     return (int32_t)opus_encoder_ctl(enc->inner, OPUS_SET_PACKET_LOSS_PERC(clamped));
 }
 
@@ -95,6 +101,9 @@ QAOpusDecoder *qa_opus_decoder_create(int32_t sample_rate, int32_t channels) {
     int err = OPUS_OK;
     OpusDecoder *inner = opus_decoder_create(sample_rate, channels, &err);
     if (inner == NULL || err != OPUS_OK) {
+        if (inner != NULL) {
+            opus_decoder_destroy(inner);
+        }
         return NULL;
     }
 

@@ -529,7 +529,9 @@ export class PiccoloClient {
   }
 
   private allowFreshJwt(targetUrl: string): boolean {
-    return sameHost(this.cfg.url, targetUrl) || this.cfg.allowMigrate !== undefined;
+    return this.cfg.allowMigrate
+      ? this.cfg.allowMigrate(targetUrl)
+      : sameHost(this.cfg.url, targetUrl);
   }
 
   private combineSignals(a: AbortSignal, b?: AbortSignal): { signal: AbortSignal; dispose: () => void } {

@@ -671,7 +671,9 @@ export class PiccoloPeer {
     }
     if (!this.rtxEnabled || this.rtxSsrc === 0 || lostForSelf === 0) return;
     const rtxPt = this.rtxPayloadType || RTX_PAYLOAD_TYPE;
+    let rtxSent = 0;
     for (const n of nacks) {
+      if (rtxSent >= 16) break;
       if ((n.mediaSsrc >>> 0) !== primarySsrc) continue;
       const entry = this.rtxHistory.lookup(n.seq);
       if (!entry) continue;
@@ -689,6 +691,7 @@ export class PiccoloPeer {
       if (this.client.sendRTP(rtxPkt)) {
         this._txPackets++;
         this._txBytes += rtxPkt.byteLength;
+        rtxSent++;
       }
     }
   }

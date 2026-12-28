@@ -543,7 +543,7 @@ func (t *NackTracker) Record(seq uint16) {
 		}
 		t.maxSeq = seq
 		for i := range t.slots {
-			if t.slots[i].active && uint16(t.maxSeq-t.slots[i].seq) >= DefaultNackWindow {
+			if t.slots[i].active && uint16(t.maxSeq-t.slots[i].seq) > DefaultNackWindow {
 				t.slots[i].active = false
 			}
 		}

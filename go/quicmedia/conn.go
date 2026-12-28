@@ -749,7 +749,7 @@ func (c *Conn) readLoop() {
 
 func (c *Conn) handleRTP(pkt []byte) {
 	// FlowRTP (flow 0) is already demultiplexed from FlowRTCP (flow 1) by flow ID,
-	// so do not apply RFC 5761 IsRTCP checks (which drop marker-set PT 64–95).
+	// so do not apply RFC 5761 IsRTCP checks (which drop marker-set PT 64..95).
 	if len(pkt) <= MinRTP || len(pkt) > MaxRTPDatagram {
 		return
 	}
@@ -784,6 +784,9 @@ func (c *Conn) handleRTCP(pkt []byte) {
 }
 
 func (c *Conn) handleEphemeral(pkt []byte) {
+	if len(pkt) == 0 || len(pkt) > MaxRTPDatagram {
+		return
+	}
 	c.mu.Lock()
 	es, ok := c.sink.(EphemeralSink)
 	if !ok {

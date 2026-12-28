@@ -4,12 +4,12 @@
 //! Format contract (ARCHITECTURE.md §4): 48 kHz, mono, float32 PCM, 20 ms
 //! frames ([`FRAME_SAMPLES`] = 960 samples), `OPUS_APPLICATION_VOIP`.
 //!
-//! * [`Encoder`] — fixed-bitrate VOIP encoder with DTX and DRED controls.
-//! * [`Decoder`] — decode, packet-loss concealment, independent runtime flags
+//! * [`Encoder`]: fixed-bitrate VOIP encoder with DTX and DRED controls.
+//! * [`Decoder`]: decode, packet-loss concealment, independent runtime flags
 //!   for Deep PLC and OSCE (see [`DecoderFeatures`]).
-//! * [`DredDecoder`] — parses the DRED extension of a later packet and lets a
+//! * [`DredDecoder`]: parses the DRED extension of a later packet and lets a
 //!   [`Decoder`] reconstruct lost frames from it (jitter-buffer gap filling).
-//! * [`capabilities`] — what is compiled in and the exact DRED model identity.
+//! * [`capabilities`]: what is compiled in and the exact DRED model identity.
 //!
 //! All types are `Send` but not `Sync`. Nothing allocates on the per-frame
 //! path: callers provide the PCM and packet buffers.
@@ -128,7 +128,7 @@ pub struct EncoderConfig {
     /// * ≤16 kbps: no DRED at any loss percentage.
     /// * 24 kbps: coverage is budget-limited to ~55 ms (10 % loss) /
     ///   ~135 ms (20 %) median per packet whatever the duration (≥50).
-    ///   The packet grows by ~3–5 B (61 → 64–66 B/packet, i.e. DRED is
+    ///   The packet grows by ~3 to 5 B (61 -> 64 to 66 B/packet, i.e. DRED is
     ///   partly additive to the configured bitrate); at exactly 5 % loss the
     ///   stream jumps to ~84 B/packet (~34 kbps) for only ~15 ms of DRED.
     /// * Longer coverage needs more bitrate (48 kbps/20 %: ~455 ms;

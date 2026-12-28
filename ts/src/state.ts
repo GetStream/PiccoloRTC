@@ -281,7 +281,12 @@ export class CallStateStore {
         }
       }
       for (const p of chunk.participants) {
-        upserted.push(this.mergeParticipant(p));
+        const merged = this.mergeParticipant(p);
+        if (!merged) {
+          this.markNeedsResync();
+          return { outcome: "resync_needed", epochChanged };
+        }
+        upserted.push(merged);
       }
     }
 
@@ -310,20 +315,24 @@ export class CallStateStore {
     return { outcome: "committed", epochChanged, delta, snapshot };
   }
 
-  private mergeParticipant(p: Participant): ParticipantView {
+  private mergeParticipant(p: Participant): ParticipantView | undefined {
     const existing = this.byId.get(p.participantId);
+    if (!existing && !p.userId) {
+      return undefined;
+    }
     if (existing?.sessionId && existing.sessionId !== p.sessionId) {
       if (this.bySession.get(existing.sessionId) === p.participantId) {
         this.bySession.delete(existing.sessionId);
       }
     }
+    const isFull = p.userId !== "";
     const view: ParticipantView = {
       participantId: p.participantId,
       backstage: p.backstage,
       userId: p.userId || existing?.userId || "",
       sessionId: p.sessionId || existing?.sessionId || "",
-      tracks: p.tracks !== undefined ? p.tracks : existing?.tracks,
-      metadata: p.metadata !== undefined ? p.metadata : existing?.metadata,
+      tracks: isFull ? p.tracks : p.tracks !== undefined ? p.tracks : existing?.tracks,
+      metadata: isFull ? p.metadata : p.metadata !== undefined ? p.metadata : existing?.metadata,
     };
     this.byId.set(view.participantId, view);
     if (view.sessionId) {
@@ -351,6 +360,9 @@ export class CallStateStore {
       this.inboundById.delete(rid);
     }
     for (const tr of upd.tracks) {
+      if (tr.receiverId === 0) {
+        continue;
+      }
       if (tr.participantId === 0 || tr.trackId === 0) {
         this.inboundById.delete(tr.receiverId);
         continue;
@@ -513,26 +525,33 @@ function resolveSSRCMediaIn(
   const pt = payloadType & 0x7f;
   const p = byId.get(route.participantId);
   const track: Track | undefined = p?.tracks?.find((t) => t.trackId === route.trackId);
-  let codec: CodecId = pt === 0 ? CodecId.Pcmu : pt === 8 ? CodecId.Pcma : CodecId.Unspecified;
+  let codec: CodecId = CodecId.Unspecified;
   let isRed = false;
   let isRtx = route.isRtx;
-  if (track) {
+  if (track && track.encodings.length > 0) {
+    let matched = false;
     for (const e of track.encodings) {
-      if (e.payloadType === pt) {
+      if (e.payloadType === pt && (pt !== 0 || e.codec === CodecId.Pcmu)) {
         codec = e.codec;
+        matched = true;
         break;
       }
       if (e.rtxPayloadType && e.rtxPayloadType === pt) {
         codec = e.codec;
         isRtx = true;
+        matched = true;
         break;
       }
       if (e.redPayloadType && e.redPayloadType === pt) {
         codec = e.codec;
         isRed = true;
+        matched = true;
         break;
       }
     }
+    if (!matched) return undefined;
+  } else {
+    codec = pt === 0 ? CodecId.Pcmu : pt === 8 ? CodecId.Pcma : CodecId.Unspecified;
   }
   if (codec === CodecId.Unspecified && (pt === 96 || pt === 111)) {
     codec = CodecId.Opus;

@@ -2,7 +2,7 @@
 //!
 //! Owns the 6-state [`ClientState`] FSM, materialized [`CallStateStore`],
 //! declarative `Publish`/`Subscribe` state (remapped by `session_id` across
-//! epochs), QUIC Flow 0–3 media forwarding (including zero-alloc [`Bytes`]
+//! epochs), QUIC Flow 0..3 media forwarding (including zero-alloc [`Bytes`]
 //! send paths), monotonic `generation` guards, concurrent
 //! make-before-break `Migrate` / `network_changed`, automatic reconnect with
 //! entrypoint fallback, and single-deadline graceful `Leave`.
@@ -2223,7 +2223,7 @@ impl Client {
         read_rw(&self.inner.store).inbound_tracks()
     }
 
-    /// Install or replace the single consumer for inbound Flows 0–2 (`RTP`, `RTCP`, `QST1`).
+    /// Install or replace the single consumer for inbound Flows 0..2 (`RTP`, `RTCP`, `QST1`).
     /// Notifies `on_generation_changed` with the active committed generation before
     /// exposing the sink, and drops the previous sink outside the client lock.
     pub fn set_media_sink(&self, sink: Option<Arc<dyn MediaSink>>) {

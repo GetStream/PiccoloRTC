@@ -138,6 +138,9 @@ func CloneTLS(cfg *tls.Config, alpns ...string) *tls.Config {
 
 // WriteVarintFrame writes a uvarint length-prefixed frame to w in a single Write call.
 func WriteVarintFrame(w io.Writer, payload []byte) error {
+	if len(payload) > MaxMessageBytes {
+		return fmt.Errorf("%w: frame size %d exceeds %d", ErrInvalid, len(payload), MaxMessageBytes)
+	}
 	var hdr [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(hdr[:], uint64(len(payload)))
 	total := n + len(payload)
@@ -720,7 +723,7 @@ func (c *ClientConn) ReadRawFrame(ctx context.Context) ([]byte, error) {
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
 // WriteUniFrame writes one raw [type][payload] frame on a fresh QUIC unidirectional
-// stream and closes it with FIN (FIN terminates the frame — no length prefix needed).
+// stream and closes it with FIN (FIN terminates the frame, so no length prefix is needed).
 func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 	if qc == nil {
 		return ErrUnavailable

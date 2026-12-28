@@ -682,9 +682,10 @@ export class PiccoloAudioController {
       }
     }
     for (const k of [...this.rxSeqDedup.keys()]) {
-      const firstColon = k.indexOf(":");
-      const prefix = firstColon > 0 ? k.slice(0, firstColon) : k;
-      if (prefix !== "pid" && !activeSessions.has(prefix)) {
+      const lastColon = k.lastIndexOf(":");
+      const secondLastColon = lastColon > 0 ? k.lastIndexOf(":", lastColon - 1) : -1;
+      const prefix = secondLastColon > 0 ? k.slice(0, secondLastColon) : k;
+      if (!prefix.startsWith("pid:") && !activeSessions.has(prefix)) {
         this.rxSeqDedup.delete(k);
       }
     }

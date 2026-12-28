@@ -440,7 +440,7 @@ func (c *Client) isCallbackGoroutineLocked(gid uint64) bool {
 
 // Client manages the full Piccolo client lifecycle behind one handle:
 // connect/fallback, materialized CallState, declarative Publish/Subscribe,
-// QUIC Flow 0–3 media forwarding, automatic reconnect/token refresh, and
+// QUIC Flow 0..3 media forwarding, automatic reconnect/token refresh, and
 // make-before-break Migrate handover with rollback on target failure.
 type Client struct {
 	cfg       ClientConfig

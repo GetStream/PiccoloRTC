@@ -116,11 +116,9 @@ pub fn parse_connector_target(
         if authority.is_empty() {
             return Err(SignalError::Invalid("invalid target URL"));
         }
-        // Reject userinfo (`user@host`) and whitespace.
+        // Reject userinfo (`user@host`), whitespace, and ASCII control characters.
         if authority.as_bytes().contains(&b'@')
-            || target
-                .bytes()
-                .any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\\'))
+            || target.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
         {
             return Err(SignalError::Invalid("invalid target URL"));
         }
@@ -143,12 +141,10 @@ pub fn parse_connector_target(
         });
     }
 
-    if target.bytes().any(|b| {
-        matches!(
-            b,
-            b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'?' | b'#' | b'\\' | b'@'
-        )
-    }) {
+    if target
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@'))
+    {
         return Err(SignalError::Invalid("invalid target host:port"));
     }
     let (host, opt_port) = split_host_optional_port(target)
@@ -423,5 +419,7 @@ mod tests {
         assert!(parse_connector_target("user@sfu.example.com:443", "").is_err());
         assert!(parse_connector_target("wss://user@sfu.example.com/v2", "").is_err());
         assert!(parse_connector_target("[not-v6]:443", "").is_err());
+        assert!(parse_connector_target("wss://sfu.example.com/\x00bad", "").is_err());
+        assert!(parse_connector_target("sfu.example.com:443\x7f", "").is_err());
     }
 }

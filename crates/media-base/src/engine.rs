@@ -1122,11 +1122,11 @@ impl<C: AudioCodec> MediaEngine<C> {
                 self.tx_packets = self.tx_packets.wrapping_add(1);
                 self.tx_octets = self.tx_octets.wrapping_add(n as u32);
                 self.packetizer.commit(true);
+                self.in_dtx_silence = true;
             } else {
                 self.uplink_drops = self.uplink_drops.saturating_add(1);
-                self.packetizer.commit(false);
+                self.packetizer.skip_frame();
             }
-            self.in_dtx_silence = true;
             self.clear_red_history();
             return;
         }
@@ -1184,11 +1184,19 @@ impl<C: AudioCodec> MediaEngine<C> {
             }
         }
 
-        let sent = if emit_rtp(wire_pkt) {
-            true
-        } else if sent_red {
-            sent_red = false;
-            emit_rtp(&self.rtp_buf[..pkt_len])
+        let plain_fits = max_datagram_bytes.is_none_or(|m| pkt_len < m);
+        let sent = if sent_red {
+            if emit_rtp(wire_pkt) {
+                true
+            } else if plain_fits {
+                sent_red = false;
+                emit_rtp(&self.rtp_buf[..pkt_len])
+            } else {
+                sent_red = false;
+                false
+            }
+        } else if plain_fits {
+            emit_rtp(wire_pkt)
         } else {
             false
         };
@@ -1312,8 +1320,9 @@ impl<C: AudioCodec> MediaEngine<C> {
         if !self.rtx || self.rtx_pt == 0 || self.rtx_ssrc == 0 || self.rtx_ssrc == local_ssrc {
             return;
         }
+        let rtx_cooldown_ms = rtt_ms.unwrap_or(40).max(40) as u64;
         for &seq in &seqs[..count] {
-            let Some(frame) = self.rtx_history.get(seq) else {
+            let Some(frame) = self.rtx_history.get_for_rtx(seq, now_ms, rtx_cooldown_ms) else {
                 continue;
             };
             let Some(rtx_len) = pack_rtx_into(
@@ -2046,7 +2055,7 @@ mod tests {
             rtx_pkts.push(p.to_vec());
             true
         });
-        assert_eq!(rtx_pkts.len(), 2);
+        assert_eq!(rtx_pkts.len(), 1);
         assert_eq!(engine.adaptive_red.depth(1_060), 1);
 
         engine.encode_frame(&pcm, true, Some(1200), 1_080, |p| {
@@ -2400,5 +2409,142 @@ mod tests {
             max_step <= 0.01,
             "expected smooth fade, max_step={max_step}"
         );
+    }
+
+    #[test]
+    fn rtx_cooldown_suppresses_nack_amplification() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                rtx: true,
+                rtx_pt: 112,
+                rtx_ssrc: 99,
+                ssrc: 42,
+                initial_seq: 10,
+                ..TxConfig::default()
+            },
+        );
+        let pcm = [0.1f32; FRAME_SAMPLES];
+        let mut sent = 0usize;
+        engine.encode_frame(&pcm, true, None, 100, |_| {
+            sent += 1;
+            true
+        });
+        assert_eq!(sent, 1);
+
+        // Build a Generic NACK RTCP packet targeting SSRC 42, seq 10.
+        let mut nack = [0u8; 16];
+        nack[0] = 0x81; // V=2, FMT=1 (NACK)
+        nack[1] = 205; // RTPFB
+        nack[2..4].copy_from_slice(&3u16.to_be_bytes()); // length = 3 words
+        nack[4..8].copy_from_slice(&77u32.to_be_bytes()); // sender SSRC
+        nack[8..12].copy_from_slice(&42u32.to_be_bytes()); // media SSRC
+        nack[12..14].copy_from_slice(&10u16.to_be_bytes()); // PID = 10
+
+        let mut rtx_count = 0usize;
+        engine.ingest_rtcp(&nack, true, Some(20), 110, |_| {
+            rtx_count += 1;
+            true
+        });
+        engine.ingest_rtcp(&nack, true, Some(20), 120, |_| {
+            rtx_count += 1;
+            true
+        });
+        assert_eq!(
+            rtx_count, 1,
+            "repeated NACK inside cooldown must not amplify RTX"
+        );
+
+        engine.ingest_rtcp(&nack, true, Some(20), 160, |_| {
+            rtx_count += 1;
+            true
+        });
+        assert_eq!(rtx_count, 2, "NACK after cooldown elapses must resend RTX");
+    }
+
+    #[test]
+    fn encode_frame_drops_plain_rtp_exceeding_max_datagram_bytes() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                red: false,
+                ssrc: 42,
+                ..TxConfig::default()
+            },
+        );
+        let pcm = [0.2f32; FRAME_SAMPLES];
+        let mut emitted = 0usize;
+        engine.encode_frame(&pcm, true, Some(8), 100, |_| {
+            emitted += 1;
+            true
+        });
+        assert_eq!(emitted, 0);
+        assert_eq!(engine.uplink_drops, 1);
+    }
+
+    #[test]
+    fn dtx_send_failure_skips_frame_without_advancing_seq_or_silence() {
+        struct DtxMockCodec(MockCodec, bool);
+        impl AudioCodec for DtxMockCodec {
+            fn encode(&mut self, _pcm: &[f32], out: &mut [u8]) -> Option<usize> {
+                if self.1 {
+                    out[0] = 0x00;
+                    Some(1)
+                } else {
+                    self.0.encode(_pcm, out)
+                }
+            }
+            fn set_bitrate(&mut self, bps: i32) {
+                self.0.set_bitrate(bps);
+            }
+            fn set_dtx(&mut self, enabled: bool) {
+                self.0.set_dtx(enabled);
+            }
+            fn set_loss_hint(&mut self, pct: u8) {
+                self.0.set_loss_hint(pct);
+            }
+            fn decode(&mut self, source: u32, pkt: Option<&[u8]>, out: &mut [f32]) -> bool {
+                self.0.decode(source, pkt, out)
+            }
+            fn decode_fec(&mut self, source: u32, pkt: &[u8], out: &mut [f32]) -> bool {
+                self.0.decode_fec(source, pkt, out)
+            }
+            fn open_decoder(&mut self, id: u32) {
+                self.0.open_decoder(id);
+            }
+            fn close_decoder(&mut self, id: u32) {
+                self.0.close_decoder(id);
+            }
+            fn reset_decoder(&mut self, source: u32) {
+                self.0.reset_decoder(source);
+            }
+        }
+        let mut engine = MediaEngine::new(
+            DtxMockCodec(MockCodec::new(), true),
+            TxConfig {
+                publish: true,
+                red: false,
+                ssrc: 42,
+                initial_seq: 100,
+                ..TxConfig::default()
+            },
+        );
+        let pcm = [0.0f32; FRAME_SAMPLES];
+        engine.encode_frame(&pcm, true, None, 100, |_| false);
+        assert_eq!(engine.uplink_drops, 1);
+        assert!(!engine.in_dtx_silence);
+        assert_eq!(engine.packetizer.next_header().sequence, 100);
+
+        engine.codec.1 = false;
+        let mut sent = Vec::new();
+        engine.encode_frame(&pcm, true, None, 120, |p| {
+            sent.push(p.to_vec());
+            true
+        });
+        assert_eq!(sent.len(), 1);
+        let parsed = RtpPacket::parse(&sent[0]).unwrap();
+        assert_eq!(parsed.header.sequence, 100);
     }
 }

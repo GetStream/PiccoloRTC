@@ -1,6 +1,7 @@
 package piccolo
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"sync"
@@ -1398,4 +1399,25 @@ func TestCallMutedParticipantSkipsREDNackTracking(t *testing.T) {
 		defer srv.mu.Unlock()
 		return len(srv.rtcps) > 0
 	}, 120*time.Millisecond, 10*time.Millisecond, "muted participant must not emit RTCP NACKs for RED")
+}
+
+func TestWriteVarintFrameRejectsOversizedPayload(t *testing.T) {
+	var buf bytes.Buffer
+	err := WriteVarintFrame(&buf, make([]byte, MaxMessageBytes+1))
+	require.ErrorIs(t, err, ErrInvalid)
+	require.Empty(t, buf.Bytes())
+}
+
+func TestCallDedupMapIsBounded(t *testing.T) {
+	call := NewCall(CallConfig{URL: "wss://example.invalid/signal/v2"})
+	pkt := []byte{0x80, 111, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0xaa}
+	for i := uint32(1); i <= maxDedupEntries+50; i++ {
+		call.deliverAudioRTPWithNack(
+			ResolvedMediaRoute{ParticipantID: i, TrackID: 1, Codec: piccolopb.CodecId_CODEC_ID_OPUS, PayloadType: 111},
+			pkt, i, 1, 1, 111, false, false, true,
+		)
+	}
+	call.mu.Lock()
+	defer call.mu.Unlock()
+	require.LessOrEqual(t, len(call.dedup), maxDedupEntries)
 }

@@ -106,8 +106,66 @@ describe("CallStateStore & policy", () => {
     assert.equal(rtx?.isRtx, true);
     const red = store.resolveSSRCMedia(0x1111_1111, 63);
     assert.equal(red?.isRed, true);
-    const pcmu = store.resolveSSRCMedia(0x1111_1111, 0);
-    assert.equal(pcmu?.codec, CodecId.Pcmu);
+    // Unregistered PT 0 on an Opus-only track must not resolve as PCMU.
+    assert.equal(store.resolveSSRCMedia(0x1111_1111, 0), undefined);
+  });
+
+  it("replaces full participant records and rejects unknown patches", () => {
+    const store = new CallStateStore();
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 1,
+        isSnapshot: true,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [
+          {
+            participantId: 10,
+            backstage: false,
+            userId: "alice",
+            sessionId: "sfu:sess-10",
+            metadata: { roles: ["host"] },
+            tracks: [{ trackId: 1, trackType: TrackType.Audio, encodings: [], layers: [] }],
+          },
+        ],
+      }).outcome,
+      "committed",
+    );
+    // Full record omitting tracks and metadata must clear stale values.
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 2,
+        isSnapshot: false,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 10, backstage: false, userId: "alice", sessionId: "sfu:sess-10" }],
+      }).outcome,
+      "committed",
+    );
+    assert.equal(store.participantById(10)?.tracks, undefined);
+    assert.equal(store.participantById(10)?.metadata, undefined);
+
+    // Patch for an unknown participantId must trigger resync_needed instead of inserting a ghost.
+    assert.equal(
+      store.apply({
+        epoch: 1,
+        version: 3,
+        isSnapshot: false,
+        chunkIndex: 0,
+        moreChunks: false,
+        truncated: false,
+        removedParticipantIds: [],
+        participants: [{ participantId: 999, backstage: false, userId: "", sessionId: "" }],
+      }).outcome,
+      "resync_needed",
+    );
+    assert.equal(store.participantById(999), undefined);
   });
 
   it("preserves late-publisher sessionId subscription intents across epochs", () => {

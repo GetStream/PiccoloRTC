@@ -149,6 +149,11 @@ public final class AudioEngine: @unchecked Sendable {
     private var cachedStats = StatsSnapshot(tracks: [], health: .init())
     private var levelsLock = os_unfair_lock()
     private var _levels: AudioLevels = .zero
+    private static let maxInboundRTPQueue = 256
+    private var inboundRTPLock = os_unfair_lock()
+    private var inboundRTPQueue: [(UInt64, InboundRTPPacket)] = []
+    private var inboundRTPReadIdx = 0
+    private var inboundRTPDrainScheduled = false
     private var sessionGenLock = os_unfair_lock()
     private var _sessionGenSnapshot: UInt64 = 0
     private var configLock = os_unfair_lock()
@@ -556,9 +561,37 @@ public final class AudioEngine: @unchecked Sendable {
         os_unfair_lock_lock(&sessionGenLock)
         let gen = _sessionGenSnapshot
         os_unfair_lock_unlock(&sessionGenLock)
+        os_unfair_lock_lock(&inboundRTPLock)
+        if inboundRTPQueue.count - inboundRTPReadIdx >= Self.maxInboundRTPQueue {
+            inboundRTPReadIdx += 1
+        }
+        inboundRTPQueue.append((gen, pkt))
+        let shouldSchedule = !inboundRTPDrainScheduled
+        if shouldSchedule {
+            inboundRTPDrainScheduled = true
+        }
+        os_unfair_lock_unlock(&inboundRTPLock)
+        guard shouldSchedule else { return }
         workQueue.async {
-            guard self.started, self.sessionGen == gen else { return }
-            self.handleInboundRTP(pkt)
+            while true {
+                os_unfair_lock_lock(&self.inboundRTPLock)
+                if self.inboundRTPReadIdx >= self.inboundRTPQueue.count {
+                    self.inboundRTPQueue.removeAll(keepingCapacity: true)
+                    self.inboundRTPReadIdx = 0
+                    self.inboundRTPDrainScheduled = false
+                    os_unfair_lock_unlock(&self.inboundRTPLock)
+                    break
+                }
+                let item = self.inboundRTPQueue[self.inboundRTPReadIdx]
+                self.inboundRTPReadIdx += 1
+                if self.inboundRTPReadIdx >= 64 && self.inboundRTPReadIdx * 2 >= self.inboundRTPQueue.count {
+                    self.inboundRTPQueue.removeFirst(self.inboundRTPReadIdx)
+                    self.inboundRTPReadIdx = 0
+                }
+                os_unfair_lock_unlock(&self.inboundRTPLock)
+                guard self.started, self.sessionGen == item.0 else { continue }
+                self.handleInboundRTP(item.1)
+            }
         }
     }
 

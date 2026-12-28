@@ -151,7 +151,15 @@ export class MediaTunnelLink implements TransportLink {
       return false;
     }
     if (this.mediaQueue.length >= MAX_PENDING_MEDIA_WRITES) {
-      return false;
+      if (flowId === FLOW_RTP) {
+        return false;
+      }
+      // Evict the oldest RTP datagram so RTCP, QST1, and ephemeral control frames get through under load.
+      const rtpIdx = this.mediaQueue.findIndex((buf) => buf[0] === FLOW_RTP);
+      if (rtpIdx < 0) {
+        return false;
+      }
+      this.mediaQueue.splice(rtpIdx, 1);
     }
     this.mediaQueue.push(encodeFlow(flowId, payload));
     this.scheduleFlush();

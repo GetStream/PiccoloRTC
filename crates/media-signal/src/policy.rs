@@ -13,7 +13,6 @@ use crate::proto::{
     MAX_ENCODINGS_PER_TRACK, MAX_LAYERS_PER_TRACK, MAX_SUBSCRIPTIONS, MAX_TRACKS_PER_LIST,
 };
 use crate::state::{CallStateStore, ParticipantView};
-use crate::wire::{decode_uvarint, UvarintRead};
 use crate::{SignalError, MAX_MESSAGE_BYTES, WS_PATH};
 
 /// Maximum length of an encoding `fmtp` string in a published track.
@@ -138,13 +137,8 @@ pub fn validate_publish_tracks(
     }
     let mut scratch = Vec::with_capacity(256);
     SfuRequest::encode_publish_frame_into(tracks, &mut scratch)?;
-    // encode_publish_frame_into writes raw protobuf starting directly at SfuRequest field 2 (0x12).
-    let mut publish_bytes = scratch.len();
-    if scratch.first() == Some(&0x12) {
-        if let UvarintRead::Complete(len, _) = decode_uvarint(&scratch[1..]) {
-            publish_bytes = len as usize;
-        }
-    }
+    // encode_publish_frame_into prefixes the raw protobuf body with FRAME_PUBLISH (1 byte).
+    let publish_bytes = scratch.len().saturating_sub(1);
     if publish_bytes > MAX_PUBLISH_TRACKS_BYTES {
         return Err(SignalError::Invalid("publish tracks exceed size budget"));
     }

@@ -2,12 +2,12 @@
 //!
 //! Packets are keyed by unwrapped RTP timestamp. Each 20 ms tick, [`JitterBuffer::pop`]
 //! returns what to render:
-//! * `Frame` — the packet for this slot;
-//! * `Lost` — a gap caused by loss, with the next buffered packet (if any) so the caller
+//! * `Frame`: the packet for this slot;
+//! * `Lost`: a gap caused by loss, with the next buffered packet (if any) so the caller
 //!   can try DRED recovery before falling back to PLC;
-//! * `Silence` — intentional silence (DTX/mute: timestamp gap with contiguous sequence
+//! * `Silence`: intentional silence (DTX/mute: timestamp gap with contiguous sequence
 //!   numbers, or the stream paused after a DTX packet); no unbounded PLC;
-//! * `NotStarted` — nothing buffered yet.
+//! * `NotStarted`: nothing buffered yet.
 //!
 //! Delay adapts within [min, max]: the target tracks the observed jitter via a
 //! NetEq-style relative arrival delay histogram (97th percentile, exponential forgetting)
@@ -1412,7 +1412,7 @@ mod tests {
             now += 60;
         }
         // Spike was at arrival ~280 ms; after 45 bursts (now = 2700 ms > 2000 ms), only the 40 ms
-        // bundle spread (+20 ms margin = 60 ms) remains — decayed completely instead of 6 s hold.
+        // bundle spread (+20 ms margin = 60 ms) remains, decayed completely instead of 6 s hold.
         jb.pop(now);
         assert!(
             jb.target_ms() <= 60,

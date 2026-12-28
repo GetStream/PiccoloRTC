@@ -1417,7 +1417,7 @@ impl SignalEngine {
         }
     }
 
-    /// Zero-copy classification of one inbound QUIC datagram (Flows 0–3) on `link_id`.
+    /// Zero-copy classification of one inbound QUIC datagram (Flows 0..3) on `link_id`.
     ///
     /// For RTP and RTCP packets, the returned slice borrows directly from `dg` with zero
     /// heap allocations and zero payload copies. For `FLOW_EPHEMERAL` (`CustomEvent`), validates
@@ -1662,7 +1662,7 @@ impl SignalEngine {
                     return;
                 }
                 if role == LinkRole::Candidate {
-                    // Fence expired candidates — never let them win migration.
+                    // Fence expired candidates so they can never win migration.
                     if self
                         .handover
                         .as_ref()
