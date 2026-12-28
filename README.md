@@ -113,7 +113,7 @@ For self-signed dev SFUs, pin the CA via `pinnedAnchor`, `caPem`, `tls.Config.Ro
 
 ## Release the iOS package
 
-Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. [release-ios.yml](.github/workflows/release-ios.yml) builds the XCFramework and publishes the same version to [piccolo-rtc-swift](https://github.com/GetStream/piccolo-rtc-swift). It needs a `PICCOLO_RTC_SWIFT_TOKEN` secret: a fine-grained token with read and write access to Contents on that repository.
+Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. [release-ios.yml](.github/workflows/release-ios.yml) builds the XCFramework and publishes the same version to [piccolo-rtc-swift](https://github.com/GetStream/piccolo-rtc-swift). It pushes there with the `PICCOLO_RTC_SWIFT_DEPLOY_KEY` secret, a deploy key with write access to that repository only.
 
 ## Status
 

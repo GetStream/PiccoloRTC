@@ -1,8 +1,9 @@
 name: Release iOS
 
-# A version tag builds PiccoloRTCCore.xcframework and publishes it, with the Swift
-# sources, as the same version of GetStream/piccolo-rtc-swift. Pull requests that
-# touch the packaging only run the build.
+# A version tag builds PiccoloRTCCore.xcframework, attaches it to a release here, and
+# pushes the Swift sources with its checksum to GetStream/piccolo-rtc-swift. That push
+# starts the workflow there that publishes the same version. Pull requests that touch
+# the packaging only run the build.
 on:
   push:
     tags:
@@ -20,19 +21,10 @@ concurrency:
   group: release-ios-${{ github.ref }}
 
 jobs:
-  release:
+  build:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
-      # First, so a missing or expired token fails before the build.
-      - name: Check out the distribution package
-        if: github.event_name == 'push'
-        uses: actions/checkout@v7
-        with:
-          repository: GetStream/piccolo-rtc-swift
-          ref: main
-          token: ${{ secrets.PICCOLO_RTC_SWIFT_TOKEN }}
-          path: target/dist
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
@@ -46,8 +38,28 @@ jobs:
           path: target/core-ios/PiccoloRTCCore.xcframework.zip
           if-no-files-found: error
 
+  publish:
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out the distribution package
+        uses: actions/checkout@v7
+        with:
+          repository: GetStream/piccolo-rtc-swift
+          ref: main
+          ssh-key: ${{ secrets.PICCOLO_RTC_SWIFT_DEPLOY_KEY }}
+          path: target/dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: PiccoloRTCCore
+          path: target/core-ios
+      - name: Select Xcode 26
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Update the distribution package
-        if: github.event_name == 'push'
         env:
           VERSION: ${{ github.ref_name }}
         run: |
@@ -65,11 +77,11 @@ jobs:
 
       # The release asset is not public yet, so compile against the local XCFramework.
       - name: Compile the distribution package
-        if: github.event_name == 'push'
         run: |
           set -euo pipefail
           mkdir target/dist-check
-          cp -R target/dist/Package.swift target/dist/Sources target/core-ios/PiccoloRTCCore.xcframework target/dist-check/
+          cp -R target/dist/Package.swift target/dist/Sources target/dist-check/
+          ditto -x -k target/core-ios/PiccoloRTCCore.xcframework.zip target/dist-check
           cd target/dist-check
           perl -0pi -e 's/url: "[^"]+",\s*checksum: "[^"]+"/path: "PiccoloRTCCore.xcframework"/' Package.swift
           for platform in "iOS" "iOS Simulator"; do
@@ -77,26 +89,26 @@ jobs:
               -derivedDataPath .build/xcode ARCHS=arm64
           done
 
-      # gh uploads to a draft and creates the tag when it publishes, so the tag
-      # never exists without its asset.
-      - name: Publish the release
-        if: github.event_name == 'push'
+      # The distribution repo downloads the asset from this release, so upload it first.
+      - name: Attach the XCFramework to the release
         env:
           VERSION: ${{ github.ref_name }}
-          GH_TOKEN: ${{ secrets.PICCOLO_RTC_SWIFT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cd target/dist
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release view "$VERSION" >/dev/null 2>&1 ||
+            gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes ${flags[@]+"${flags[@]}"}
+          gh release upload "$VERSION" target/core-ios/PiccoloRTCCore.xcframework.zip --clobber
+      - name: Push the distribution package
+        working-directory: target/dist
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Release $VERSION"
+          git diff --cached --quiet || git commit -m "Release $VERSION"
           git push origin HEAD:main
-          flags=()
-          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
-          gh release create "$VERSION" ../core-ios/PiccoloRTCCore.xcframework.zip \
-            --repo GetStream/piccolo-rtc-swift \
-            --target "$(git rev-parse HEAD)" \
-            --title "$VERSION" \
-            --notes "Built from [PiccoloRTC $VERSION](https://github.com/$GITHUB_REPOSITORY/tree/$VERSION)." \
-            ${flags[@]+"${flags[@]}"}
