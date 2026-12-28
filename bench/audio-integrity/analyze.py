@@ -22,10 +22,13 @@ from audio_dsp import (
     FRAME_20MS as FRAME,
     SR,
     align_signed_lag,
+    analyze_span_artifacts,
     analyze_zero_runs,
+    best_ncc_lag,
     compute_aec_metrics,
     compute_double_talk_metrics,
     detect_clicks_lpc,
+    detect_sentence_spans,
     frame_rms_db,
     read_wav_f64 as _read_wav_f64,
     rms_db,
@@ -104,12 +107,18 @@ def _measure_handover(
     pre_s = max(0.5, nc_s - 1.0)
     post_s = min((x.size / SR) - 1.0, nc_s + 0.3)
     win_len = int(0.6 * SR)
+    pad_pre = int(0.15 * SR)
+    pad_post = int(0.3 * SR)
     pre_ref = clean_ref[int(pre_s * SR) : int(pre_s * SR) + win_len]
     post_ref = clean_ref[int(post_s * SR) : int(post_s * SR) + win_len]
-    pre_sig = x[int(pre_s * SR) : int(pre_s * SR) + win_len + int(0.3 * SR)]
-    post_sig = x[int(post_s * SR) : int(post_s * SR) + win_len + int(0.3 * SR)]
-    pre_lag, pre_corr, _ = align_signed_lag(pre_ref, pre_sig, max_lag_s=0.3, sr=SR)
-    post_lag, post_corr, _ = align_signed_lag(post_ref, post_sig, max_lag_s=0.3, sr=SR)
+    pre_lo = max(0, int(pre_s * SR) - pad_pre)
+    pre_hi = min(x.size, int(pre_s * SR) + win_len + pad_post)
+    post_lo = max(0, int(post_s * SR) - pad_pre)
+    post_hi = min(x.size, int(post_s * SR) + win_len + pad_post)
+    pre_off, pre_corr = best_ncc_lag(pre_ref, x[pre_lo:pre_hi])
+    post_off, post_corr = best_ncc_lag(post_ref, x[post_lo:post_hi])
+    pre_lag = (pre_lo + pre_off) - int(pre_s * SR)
+    post_lag = (post_lo + post_off) - int(post_s * SR)
     lag_confident = pre_corr >= 0.25 and post_corr >= 0.25
     lag_shift_ms = round(abs(post_lag - pre_lag) * 1000.0 / SR, 2) if lag_confident else None
 
@@ -185,12 +194,15 @@ def analyze_suite(
         if not wav_path.exists():
             continue
         x = read_wav_f64(wav_path)
+        ref_src: np.ndarray | None = None
         ref_aligned = None
+        global_lag = 0
         exclude_spans: list[tuple[int, int]] | None = None
         if name in ("transport_tcp", "transport_wss", "transport_quic_handover", "transport_quic"):
-            lag, corr, ref_aligned = align_signed_lag(clean_ref, x, max_lag_s=0.6, sr=SR)
+            ref_src = clean_ref
+            global_lag, corr, ref_aligned = align_signed_lag(clean_ref, x, max_lag_s=0.6, sr=SR)
             comparisons[f"{name}_vs_clean"] = {
-                "align_lag_ms": round(lag * 1000.0 / SR, 2),
+                "align_lag_ms": round(global_lag * 1000.0 / SR, 2),
                 "xcorr_to_clean": round(corr, 4),
             }
             if name == "transport_quic":
@@ -200,9 +212,60 @@ def analyze_suite(
                 exclude_spans = [(max(0, int((m0_s - 0.1) * SR)), min(x.size, int((m1_s + 0.3) * SR)))]
         elif name == "peer_b_clean_ref":
             barge_ref = np.concatenate([clean_ref[barge_off:], clean_ref[:barge_off]])
-            padded = np.concatenate([np.zeros(int(2.5 * SR)), barge_ref])
-            _, _, ref_aligned = align_signed_lag(padded, x, max_lag_s=0.6, sr=SR)
-        files[name] = analyze_one(x, ref_aligned=ref_aligned, exclude_spans=exclude_spans)
+            ref_src = np.concatenate([np.zeros(int(2.5 * SR)), barge_ref])
+            global_lag, _, ref_aligned = align_signed_lag(ref_src, x, max_lag_s=0.6, sr=SR)
+        metrics = analyze_one(x, ref_aligned=ref_aligned, exclude_spans=exclude_spans)
+        if ref_src is not None:
+            # Align each utterance independently so a legitimate DTX re-anchor between
+            # sentences does not misalign speech onsets and create false clicks/zero runs.
+            spans = detect_sentence_spans(ref_src, 0, ref_src.size, SR)
+            if not spans:
+                spans = [(0, min(ref_src.size, x.size))]
+            span_pad = int(0.15 * SR)
+            ref_parts: list[np.ndarray] = []
+            deg_parts: list[np.ndarray] = []
+            deg_starts: list[int] = []
+            for s_start, s_end in spans:
+                r_seg = ref_src[s_start:s_end]
+                if r_seg.size < int(0.25 * SR):
+                    continue
+                est = s_start + global_lag
+                if exclude_spans and any(est < b and est + r_seg.size > a for a, b in exclude_spans):
+                    continue
+                w_lo = max(0, est - span_pad)
+                w_hi = min(x.size, est + r_seg.size + span_pad)
+                if w_hi - w_lo >= r_seg.size:
+                    off, ncc = best_ncc_lag(r_seg, x[w_lo:w_hi])
+                    d_start = w_lo + off if ncc >= 0.25 else est
+                else:
+                    d_start = est
+                # Trim to the recorded overlap so spans running past EOF are not zero-padded.
+                if d_start < 0:
+                    skip = -d_start
+                    r_seg = r_seg[skip:]
+                    d_start = 0
+                avail = min(r_seg.size, x.size - d_start)
+                if avail < int(0.25 * SR):
+                    continue
+                ref_parts.append(r_seg[:avail])
+                deg_parts.append(x[d_start : d_start + avail])
+                deg_starts.append(d_start)
+            if ref_parts:
+                art = analyze_span_artifacts(ref_parts, deg_parts, deg_starts, sr=SR)
+                for key in (
+                    "max_abs_diff",
+                    "max_abs_diff_rel",
+                    "lpc_clicks",
+                    "d2_clicks",
+                    "boundary_clicks_960",
+                    "clipped_samples",
+                    "dc_offset",
+                    "zero_run_count",
+                    "zero_run_total_ms",
+                    "max_zero_run_ms",
+                ):
+                    metrics[key] = art[key]
+        files[name] = metrics
         pa = sc["peer_a"]
         pb = sc["peer_b"]
         transports[name] = {
@@ -246,12 +309,18 @@ def analyze_suite(
         pb = by_name["transport_quic"]["peer_b"]
         m0_s = (pb.get("mute_started_ms") or 4000.0) / 1000.0
         m1_s = (pb.get("mute_ended_ms") or 5500.0) / 1000.0
+        mute_a = max(0, int((m0_s + 0.08 - 0.25) * SR))
+        mute_b = min(x_q.size, int((m0_s + 0.08 + 0.25) * SR))
+        unmute_a = max(0, int((m1_s + 0.08 - 0.25) * SR))
+        unmute_b = min(x_q.size, int((m1_s + 0.08 + 0.25) * SR))
         comparisons["mute_event"] = {
             "mute_trigger_s": round(m0_s, 3),
             "unmute_trigger_s": round(m1_s, 3),
             "mute_mid_rms_dbfs": round(rms_db(x_q[int((m0_s + 0.4) * SR) : int((m1_s - 0.2) * SR)]), 2),
             "mute_edge_max_diff": max_diff_around(x_q, m0_s + 0.08, 0.25),
             "unmute_edge_max_diff": max_diff_around(x_q, m1_s + 0.08, 0.25),
+            "mute_edge_d2_clicks": detect_clicks_lpc(x_q[mute_a:mute_b], sr=SR)["d2_clicks"],
+            "unmute_edge_d2_clicks": detect_clicks_lpc(x_q[unmute_a:unmute_b], sr=SR)["d2_clicks"],
         }
 
     # Sender and receiver mid-word handover checks on transport_quic_handover.
@@ -264,6 +333,7 @@ def analyze_suite(
 
     return {
         "speech_source": summary.get("speech_source", "unknown"),
+        "ref_max_abs_diff": round(ref_max_diff, 4),
         "ref_max_abs_diff_rel": round(ref_max_diff_rel, 3),
         "files": files,
         "comparisons": comparisons,
@@ -321,6 +391,8 @@ def evaluate_gates(report: dict[str, Any]) -> list[dict[str, Any]]:
 
     if "mute_event" in comps:
         me = comps["mute_event"]
+        ref_diff = float(report.get("ref_max_abs_diff", 0.0) or 0.0)
+        edge_limit = max(0.10, ref_diff * 1.15)
         gate(
             "transport_quic:mute_silence",
             me["mute_mid_rms_dbfs"] <= -90.0,
@@ -328,8 +400,12 @@ def evaluate_gates(report: dict[str, Any]) -> list[dict[str, Any]]:
         )
         gate(
             "transport_quic:mute_edges",
-            me["mute_edge_max_diff"] <= 0.10 and me["unmute_edge_max_diff"] <= 0.10,
-            f"mute={me['mute_edge_max_diff']} unmute={me['unmute_edge_max_diff']}",
+            me["mute_edge_max_diff"] <= edge_limit
+            and me["unmute_edge_max_diff"] <= edge_limit
+            and me.get("mute_edge_d2_clicks", 0) == 0
+            and me.get("unmute_edge_d2_clicks", 0) == 0,
+            f"mute={me['mute_edge_max_diff']} unmute={me['unmute_edge_max_diff']} "
+            f"lim={edge_limit:.3f} d2={me.get('mute_edge_d2_clicks', 0)}/{me.get('unmute_edge_d2_clicks', 0)}",
         )
 
     for key, prefix in (

@@ -391,8 +391,13 @@ fn run_peer(
     spec: PeerSpec,
     attach_barrier: Arc<SyncBarrier>,
     go_barrier: Arc<SyncBarrier>,
+    done_barrier: Arc<SyncBarrier>,
 ) -> Result<Value> {
-    let mut guard = BarrierGuard::new(vec![Arc::clone(&attach_barrier), Arc::clone(&go_barrier)]);
+    let mut guard = BarrierGuard::new(vec![
+        Arc::clone(&attach_barrier),
+        Arc::clone(&go_barrier),
+        Arc::clone(&done_barrier),
+    ]);
     let auth_json = json!({
         "user_id": spec.user_id,
         "name": spec.name,
@@ -490,7 +495,6 @@ fn run_peer(
     }
 
     go_barrier.wait()?;
-    guard.disarm();
 
     let total_ticks = spec.total_ms.div_ceil(FRAME_MS);
     let speech_start_tick = spec.speech_start_ms / FRAME_MS;
@@ -593,13 +597,17 @@ fn run_peer(
         );
     }
 
-    if let Some(ref path) = spec.record_wav {
-        write_wav_mono_i16(path, SAMPLE_RATE as u32, &recorded)?;
-    }
-
+    // Snapshot before writing WAV or leaving so both peers still see each other attached.
     let snapshot = serde_json::from_str::<Value>(&host.snapshot_json()).unwrap_or(Value::Null);
     let capture_drops = host.capture_dropped_samples();
     let local_ssrc = host.local_ssrc();
+
+    done_barrier.wait()?;
+    guard.disarm();
+
+    if let Some(ref path) = spec.record_wav {
+        write_wav_mono_i16(path, SAMPLE_RATE as u32, &recorded)?;
+    }
 
     host.leave();
 
@@ -949,14 +957,17 @@ fn main() -> Result<()> {
         eprintln!("=== {} (target={}) ===", sc.name, sc.transport);
         let attach_barrier = SyncBarrier::new(2);
         let go_barrier = SyncBarrier::new(2);
+        let done_barrier = SyncBarrier::new(2);
         let ab1 = Arc::clone(&attach_barrier);
         let gb1 = Arc::clone(&go_barrier);
+        let db1 = Arc::clone(&done_barrier);
         let ab2 = Arc::clone(&attach_barrier);
         let gb2 = Arc::clone(&go_barrier);
+        let db2 = Arc::clone(&done_barrier);
         let spec_a = sc.peer_a;
         let spec_b = sc.peer_b;
-        let h_a = thread::spawn(move || run_peer(spec_a, ab1, gb1));
-        let h_b = thread::spawn(move || run_peer(spec_b, ab2, gb2));
+        let h_a = thread::spawn(move || run_peer(spec_a, ab1, gb1, db1));
+        let h_b = thread::spawn(move || run_peer(spec_b, ab2, gb2, db2));
         let res_a = h_a.join().expect("peer_a panic")?;
         let res_b = h_b.join().expect("peer_b panic")?;
         eprintln!(

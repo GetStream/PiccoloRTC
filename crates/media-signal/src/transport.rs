@@ -618,6 +618,7 @@ enum TunnelSigCmd {
 struct TunnelMediaQueues {
     ctrl: VecDeque<(u64, Bytes)>,
     rtp: VecDeque<(tokio::time::Instant, Bytes)>,
+    ephemeral: VecDeque<Bytes>,
 }
 
 struct TunnelMediaQueue {
@@ -632,6 +633,7 @@ impl TunnelMediaQueue {
             buf: Mutex::new(TunnelMediaQueues {
                 ctrl: VecDeque::with_capacity(TUNNEL_MEDIA_QUEUE_CAP),
                 rtp: VecDeque::with_capacity(TUNNEL_MEDIA_QUEUE_CAP),
+                ephemeral: VecDeque::with_capacity(TUNNEL_MEDIA_QUEUE_CAP),
             }),
             notify: tokio::sync::Notify::new(),
             stopped: AtomicBool::new(false),
@@ -647,17 +649,20 @@ impl TunnelMediaQueue {
             if self.stopped.load(Ordering::Acquire) {
                 return Err(SignalError::Unavailable("tunnel media stopped".into()));
             }
-            if q.ctrl.len() + q.rtp.len() >= TUNNEL_MEDIA_QUEUE_CAP {
-                // Evict the oldest queued RTP packet so RTCP, QST1 stats, and ephemeral
-                // control frames survive congestion.
-                if q.rtp.pop_front().is_none() {
+            if q.ctrl.len() + q.rtp.len() + q.ephemeral.len() >= TUNNEL_MEDIA_QUEUE_CAP {
+                // Never let ephemeral bursts evict control or voice RTP. For RTP, RTCP,
+                // or QST1 stats, shed oldest ephemeral first, then oldest queued RTP.
+                if flow == FLOW_EPHEMERAL {
+                    return Err(SignalError::Unavailable("tunnel media queue full".into()));
+                }
+                if q.ephemeral.pop_front().is_none() && q.rtp.pop_front().is_none() {
                     return Err(SignalError::Unavailable("tunnel media queue full".into()));
                 }
             }
-            if flow == FLOW_RTP {
-                q.rtp.push_back((tokio::time::Instant::now(), frame));
-            } else {
-                q.ctrl.push_back((flow, frame));
+            match flow {
+                FLOW_RTP => q.rtp.push_back((tokio::time::Instant::now(), frame)),
+                FLOW_EPHEMERAL => q.ephemeral.push_back(frame),
+                _ => q.ctrl.push_back((flow, frame)),
             }
         }
         self.notify.notify_one();
@@ -669,9 +674,12 @@ impl TunnelMediaQueue {
         if let Some((flow, frame)) = q.ctrl.pop_front() {
             return Some((flow, None, frame));
         }
-        q.rtp
+        if let Some((enqueued_at, frame)) = q.rtp.pop_front() {
+            return Some((FLOW_RTP, Some(enqueued_at), frame));
+        }
+        q.ephemeral
             .pop_front()
-            .map(|(enqueued_at, frame)| (FLOW_RTP, Some(enqueued_at), frame))
+            .map(|frame| (FLOW_EPHEMERAL, None, frame))
     }
 
     fn stop(&self) {
@@ -679,6 +687,7 @@ impl TunnelMediaQueue {
         let mut q = self.buf.lock().unwrap_or_else(|e| e.into_inner());
         q.ctrl.clear();
         q.rtp.clear();
+        q.ephemeral.clear();
         self.notify.notify_waiters();
     }
 }
@@ -2267,6 +2276,109 @@ mod tests {
                 "control frames were evicted or delayed"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tunnel.close();
+    }
+
+    #[tokio::test]
+    async fn tunnel_ephemeral_flood_never_evicts_or_preempts_rtcp_stats_or_rtp() {
+        struct HangingReader;
+        impl ReliableReader for HangingReader {
+            fn read_frame<'a>(
+                &'a mut self,
+                _dst: &'a mut Vec<u8>,
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        struct GateWriter {
+            gate: Arc<tokio::sync::Notify>,
+            started: Arc<tokio::sync::Notify>,
+            written: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl ReliableWriter for GateWriter {
+            fn write_frame<'a>(
+                &'a mut self,
+                frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                let data = frame.to_vec();
+                let gate = Arc::clone(&self.gate);
+                let started = Arc::clone(&self.started);
+                let written = Arc::clone(&self.written);
+                Box::pin(async move {
+                    if data[0] == 0x10 {
+                        started.notify_one();
+                        gate.notified().await;
+                    }
+                    written.lock().unwrap().push(data);
+                    Ok(())
+                })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (mut link, tunnel) = TunnelMediaConn::wrap(ReliableLink {
+            transport: "tcp",
+            reader: Box::new(HangingReader),
+            writer: Box::new(GateWriter {
+                gate: Arc::clone(&gate),
+                started: Arc::clone(&started),
+                written: Arc::clone(&written),
+            }),
+        });
+        let sig_task = tokio::spawn(async move {
+            link.writer.write_frame(&[0x10, 0x01]).await.unwrap();
+        });
+        started.notified().await;
+
+        for _ in 0..TUNNEL_MEDIA_QUEUE_CAP {
+            assert!(tunnel.send_ephemeral(&[0x01, 0x02]).is_ok());
+        }
+        assert!(
+            tunnel.send_ephemeral(&[0x01, 0x03]).is_err(),
+            "ephemeral must drop once the queue is full"
+        );
+        assert!(tunnel.send_rtp(&[0x80; 12]));
+        assert!(tunnel.send_rtcp(&[0x80; 8]));
+        assert!(tunnel
+            .send_stats(1, false, &[], AudioHealthStats::default())
+            .is_ok());
+        assert!(
+            tunnel.send_ephemeral(&[0x01, 0x04]).is_err(),
+            "ephemeral must not evict RTP or control frames"
+        );
+
+        gate.notify_one();
+        sig_task.await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            let done = {
+                let snap = written.lock().unwrap();
+                if snap.len() >= 5 {
+                    assert_eq!(snap[0][0], 0x10);
+                    assert_eq!(snap[1][0], FLOW_RTCP as u8);
+                    assert_eq!(snap[2][0], FLOW_STATS as u8);
+                    assert_eq!(snap[3][0], FLOW_RTP as u8);
+                    assert_eq!(snap[4][0], FLOW_EPHEMERAL as u8);
+                    true
+                } else {
+                    false
+                }
+            };
+            if done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "frames did not drain in priority order"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tunnel.close();
     }

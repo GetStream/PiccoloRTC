@@ -648,7 +648,7 @@ public final class AudioEngine: @unchecked Sendable {
             }
             #endif
             let fmt = input.outputFormat(forBus: 0)
-            guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+            guard fmt.sampleRate > 0, fmt.channelCount > 0, fmt.commonFormat == .pcmFormatFloat32 else {
                 throw PiccoloError.audioStartFailed("invalid input hardware format")
             }
             inputNode = input

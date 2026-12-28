@@ -20,7 +20,9 @@ from audio_dsp import (
     active_dropout_stats,
     analyze_span_artifacts,
     best_ncc_lag as _best_ncc_lag,
+    detect_sentence_spans,
     read_wav_f64,
+    slice_with_pad,
 )
 from generate_ref import make_chirp
 
@@ -123,51 +125,6 @@ def align_speech_offset(ref_seg: np.ndarray, deg_window: np.ndarray, sr: int) ->
         return coarse, round(coarse_ncc, 4)
     best_local, fine_ncc = _best_ncc_lag(ref_seg, deg_window[r_lo:r_hi])
     return r_lo + best_local, round(fine_ncc, 4)
-
-
-def detect_sentence_spans(ref: np.ndarray, speech_start: int, speech_end: int, sr: int) -> list[tuple[int, int]]:
-    """Auto-detect non-silent utterance spans (>= 0.5 s) separated by >= 0.2 s silence."""
-    frame = int(0.02 * sr)
-    min_active_frames = int(0.5 / 0.02)
-    min_sil_frames = int(0.2 / 0.02)
-    seg = ref[speech_start:speech_end]
-    n_frames = seg.size // frame
-    active = np.array(
-        [math.sqrt(float(np.mean(seg[i * frame : (i + 1) * frame] ** 2))) > 0.01 for i in range(n_frames)],
-        dtype=bool,
-    )
-    spans: list[tuple[int, int]] = []
-    start: int | None = None
-    sil_run = 0
-    for i, is_act in enumerate(active):
-        if is_act:
-            if start is None:
-                start = i
-            sil_run = 0
-        else:
-            if start is not None:
-                sil_run += 1
-                if sil_run >= min_sil_frames:
-                    end = i - sil_run + 1
-                    if end - start >= min_active_frames:
-                        spans.append((speech_start + start * frame, speech_start + end * frame))
-                    start = None
-                    sil_run = 0
-    if start is not None:
-        end = n_frames - sil_run
-        if end - start >= min_active_frames:
-            spans.append((speech_start + start * frame, speech_start + end * frame))
-    return spans
-
-
-def slice_with_pad(sig: np.ndarray, start: int, length: int) -> np.ndarray:
-    out = np.zeros(length, dtype=np.float32)
-    src_lo = max(0, start)
-    src_hi = min(sig.size, start + length)
-    if src_hi > src_lo:
-        dst_lo = src_lo - start
-        out[dst_lo : dst_lo + (src_hi - src_lo)] = sig[src_lo:src_hi]
-    return out
 
 
 def compute_blackout_recovery_ms(

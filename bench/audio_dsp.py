@@ -116,6 +116,53 @@ def align_signed_lag(
     return best_lag, corr, aligned
 
 
+def detect_sentence_spans(
+    ref: np.ndarray, speech_start: int, speech_end: int, sr: int
+) -> list[tuple[int, int]]:
+    """Auto-detect non-silent utterance spans (>= 0.5 s) separated by >= 0.2 s silence."""
+    frame = int(0.02 * sr)
+    min_active_frames = int(0.5 / 0.02)
+    min_sil_frames = int(0.2 / 0.02)
+    seg = ref[speech_start:speech_end]
+    n_frames = seg.size // frame
+    active = np.array(
+        [math.sqrt(float(np.mean(seg[i * frame : (i + 1) * frame] ** 2))) > 0.01 for i in range(n_frames)],
+        dtype=bool,
+    )
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    sil_run = 0
+    for i, is_act in enumerate(active):
+        if is_act:
+            if start is None:
+                start = i
+            sil_run = 0
+        else:
+            if start is not None:
+                sil_run += 1
+                if sil_run >= min_sil_frames:
+                    end = i - sil_run + 1
+                    if end - start >= min_active_frames:
+                        spans.append((speech_start + start * frame, speech_start + end * frame))
+                    start = None
+                    sil_run = 0
+    if start is not None:
+        end = n_frames - sil_run
+        if end - start >= min_active_frames:
+            spans.append((speech_start + start * frame, speech_start + end * frame))
+    return spans
+
+
+def slice_with_pad(sig: np.ndarray, start: int, length: int) -> np.ndarray:
+    out = np.zeros(length, dtype=np.float32)
+    src_lo = max(0, start)
+    src_hi = min(sig.size, start + length)
+    if src_hi > src_lo:
+        dst_lo = src_lo - start
+        out[dst_lo : dst_lo + (src_hi - src_lo)] = sig[src_lo:src_hi]
+    return out
+
+
 def active_dropout_stats(
     ref: np.ndarray, deg: np.ndarray, sr: int
 ) -> tuple[int, int, float | None, float]:
@@ -292,18 +339,32 @@ def detect_clicks_lpc(
         if _in_spans(pos, exclude_spans):
             continue
         if ref is not None:
-            r_lo = max(0, start - ref_win)
-            r_hi = min(n, start + frame_20 + ref_win)
-            r_seg = ref[r_lo:r_hi]
-            r_res = _ar_residual(r_seg, order)
-            if r_res is not None:
+            d_peak = float(abs_res[peak_local])
+            d_peak_norm = d_peak / seg_rms
+            suppressed = False
+            # Compare using identical frame_20 window lengths so clean self-reference
+            # always matches exactly, checking offsets within +/-ref_win for small jitter.
+            # When comparing a quiet frame edge right before a loud onset, raw residual
+            # peak comparison prevents an 8x RMS jump in the reference from masking it.
+            for delta in (0, -ref_win // 2, ref_win // 2, -ref_win, ref_win):
+                r_lo = start + delta
+                r_hi = r_lo + frame_20
+                if r_lo < 0 or r_hi > n:
+                    continue
+                r_seg = ref[r_lo:r_hi]
                 r_rms = float(np.sqrt(np.mean(r_seg * r_seg)))
-                if r_rms > 1e-4:
-                    r_abs = np.abs(r_res)
-                    r_peak_norm = float(np.max(r_abs)) / r_rms
-                    d_peak_norm = float(abs_res[peak_local]) / seg_rms
-                    if r_peak_norm >= 0.5 * d_peak_norm:
-                        continue
+                if r_rms <= 1e-4:
+                    continue
+                r_res = _ar_residual(r_seg, order)
+                if r_res is None:
+                    continue
+                r_peak = float(np.max(np.abs(r_res)))
+                r_peak_norm = r_peak / r_rms
+                if r_peak_norm >= 0.5 * d_peak_norm or r_peak >= 0.5 * d_peak:
+                    suppressed = True
+                    break
+            if suppressed:
+                continue
         lpc_raw.append(pos)
 
     lpc_pos = _dedup_positions(lpc_raw, min_gap=16)
@@ -536,18 +597,20 @@ def compute_aec_metrics(
             active_erle.append(float(off_fr[i] - on_fr[i]))
             active_res.append(float(on_fr[i]))
 
-    # Convergence: first frame (with active off) where 5-frame (100 ms) rolling ERLE >= 25 dB
-    # for 5 consecutive frames.
+    # Convergence: first active frame starting 5 consecutive active frames with ERLE >= 25 dB.
     convergence_ms: float | None = None
     run = 0
+    run_start = 0
     for i in range(0, min(off_fr.size, c1)):
         if off_fr[i] <= -35.0:
             continue
         erle_i = float(off_fr[i] - on_fr[i])
         if erle_i >= 25.0:
+            if run == 0:
+                run_start = i
             run += 1
             if run >= 5:
-                convergence_ms = round((i - 4) * 20.0, 1)
+                convergence_ms = round(run_start * 20.0, 1)
                 break
         else:
             run = 0
