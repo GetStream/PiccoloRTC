@@ -841,9 +841,12 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(osn, expectedSeq1.seq)
         XCTAssertEqual(Data(parsedRTX.payload.dropFirst(2)), expectedSeq1.payload)
 
-        // Duplicate NACK for the same seq must still retransmit, but must NOT bump RED to depth 2.
+        // Duplicate NACK for the same seq inside the 40ms cooldown is suppressed,
+        // and once the cooldown elapses it retransmits without bumping RED to depth 2.
         sink.clear()
         tx.workQueue.sync { tx.handleInboundRTCP(nack1, nowMs: 1_100) }
+        XCTAssertEqual(sink.all().count, 0)
+        tx.workQueue.sync { tx.handleInboundRTCP(nack1, nowMs: 1_130) }
         XCTAssertEqual(sink.all().count, 1)
         sink.clear()
         tx.workQueue.sync {

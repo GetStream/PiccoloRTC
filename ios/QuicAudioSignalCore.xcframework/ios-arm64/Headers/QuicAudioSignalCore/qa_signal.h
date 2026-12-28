@@ -1,5 +1,5 @@
 /*
- * qa_signal.h — C ABI v2 of the sans-IO Signal v2 + QUIC media core
+ * qa_signal.h: C ABI v2 of the sans-IO Signal v2 + QUIC media core
  * (crates/media-signal-ffi), a thin #![no_std] shim over
  * media_signal::engine::SignalEngine.
  *
