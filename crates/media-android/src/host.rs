@@ -4079,6 +4079,7 @@ async fn host_loop(
         let capture_notified = capture_notify.notified();
         let render_notified = render_notify.notified();
         tokio::select! {
+            biased;
             c = ctl.recv() => match c {
                 Some(Ctl::Join) => {
                     if !joined {
@@ -4368,6 +4369,21 @@ async fn host_loop(
                     }
                 }
             }
+            _ = tick.tick(), if joined => {
+                if client.state() == ClientState::Closed {
+                    leaving = true;
+                    continue;
+                }
+                let t = now_ms();
+                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
+                if ctl.is_empty() {
+                    drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                } else {
+                    capture_notify.notify_one();
+                }
+                refill_render(&mut audio, &mut render, t);
+                audio.maybe_send_stats(t, &client);
+            }
             _ = rtp_notified => {
                 let t = now_ms();
                 drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
@@ -4378,7 +4394,11 @@ async fn host_loop(
                     continue;
                 }
                 let t = now_ms();
-                drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                if ctl.is_empty() {
+                    drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
+                } else {
+                    capture_notify.notify_one();
+                }
             }
             _ = render_notified, if joined => {
                 if client.state() == ClientState::Closed {
@@ -4388,17 +4408,6 @@ async fn host_loop(
                 let t = now_ms();
                 drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
                 refill_render(&mut audio, &mut render, t);
-            }
-            _ = tick.tick(), if joined => {
-                if client.state() == ClientState::Closed {
-                    leaving = true;
-                    continue;
-                }
-                let t = now_ms();
-                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
-                drain_capture(&mut audio, &client, &mut capture, &mut frame, &mut last_capture_ms, t);
-                refill_render(&mut audio, &mut render, t);
-                audio.maybe_send_stats(t, &client);
             }
         }
     }

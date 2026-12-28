@@ -486,11 +486,11 @@ type Call struct {
 		ts      uint32
 		payload []byte
 	}
-	txPrevLen int
-	dedup             map[dedupKey]*quicmedia.RTPSeqDedup
-	nackTrackers      map[uint32]*quicmedia.NackTracker
-	rxTracks          map[uint32]*callRxTrack
-	nextSourceEpoch   uint32
+	txPrevLen       int
+	dedup           map[dedupKey]*quicmedia.RTPSeqDedup
+	nackTrackers    map[uint32]*quicmedia.NackTracker
+	rxTracks        map[uint32]*callRxTrack
+	nextSourceEpoch uint32
 
 	nextSubID uint64
 	audioSubs []subEntry[func(InboundAudioPacket)]
