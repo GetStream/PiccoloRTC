@@ -947,6 +947,38 @@ def render_markdown(
                 f"{fmt_med_range([r.get('wire_rx_kbps') for r in rows], 1)} |"
             )
 
+    lines.extend([
+        "",
+        "## Audio Integrity & Artifacts (`median (min..max)`)",
+        "",
+        "| Scenario | Stack | Max \\|diff\\| | Clicks (lpc/d2) | Zero Runs ms | Max Zero ms | Active Cov % | Clipped | Noise Floor dBFS | HF Tilt dB | Short Reads |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
+    for sname in scenarios:
+        for stack in ("piccolo", "webrtc"):
+            rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack and r.get("status", "ok") == "ok"]
+            if not rows:
+                continue
+            lpc_med = fmt_med_range([r["score"].get("lpc_clicks") for r in rows], 0)
+            d2_med = fmt_med_range([r["score"].get("d2_clicks") for r in rows], 0)
+            short_reads = (
+                fmt_med_range([r.get("render_short_reads") for r in rows], 0)
+                if stack == "piccolo"
+                else "n/a"
+            )
+            lines.append(
+                f"| `{sname}` | `{stack}` | "
+                f"{fmt_med_range([r['score'].get('max_abs_diff') for r in rows], 4)} | "
+                f"{lpc_med} / {d2_med} | "
+                f"{fmt_med_range([r['score'].get('zero_run_total_ms') for r in rows], 1)} | "
+                f"{fmt_med_range([r['score'].get('max_zero_run_ms') for r in rows], 1)} | "
+                f"{fmt_med_range([r['score'].get('active_coverage_pct') for r in rows], 1)} | "
+                f"{fmt_med_range([r['score'].get('clipped_samples') for r in rows], 0)} | "
+                f"{fmt_med_range([r['score'].get('noise_floor_dbfs') for r in rows], 1)} | "
+                f"{fmt_med_range([r['score'].get('hf_tilt_db') for r in rows], 2)} | "
+                f"{short_reads} |"
+            )
+
     pic_codecs = sorted({str(r.get("codec") or "") for r in results if r.get("stack") == "piccolo" and r.get("codec")})
     rtc_codecs = sorted({str(r.get("codec") or "") for r in results if r.get("stack") == "webrtc" and r.get("codec")})
     lines.extend([
@@ -956,7 +988,7 @@ def render_markdown(
         "- **Stacks:** Real native Piccolo (`crates/media-android::host::Host`, `media-signal`, `media-base` NetEQ, `libopus 1.6.1`, periodic RTCP RR, `QST1`) through `examples/showcase/sfu -no-aria` vs real headless Chromium (`libwebrtc` NetEQ, Opus, `setCodecPreferences` favoring native `audio/red` before `audio/opus`, trickle ICE, DTLS-SRTP, stock `coturn` TURN-TCP provisioned on all scenarios).",
         f"- **Observed codec config:** Piccolo `{', '.join(pic_codecs) or 'n/a'}`; WebRTC `{', '.join(rtc_codecs) or 'n/a'}`.",
         "- **Topology & impairments:** Sender-colocated SFU and `coturn` keep both stacks on one impaired egress `tc netem` queue per direction on `eth0`. Both `blackout_2s` (full `eth0` DROP inside one container exec) and `network_change` (OS IP replacement plus cellular qdisc plus simultaneous `network_changed()` / trickle `restartIce()`) trigger at `7.5 s` inside active speech.",
-        "- **Metrics:** Continuous-time WB-PESQ (legacy ITU-T P.862.2), global and utterance-aligned ESTOI, continuous-time waveform Dropout % and Max Gap ms (20 ms window, 10 ms hop, never bridging reference silence), sustained recovery ms to `-35 dBFS` (2 disjoint consecutive 20 ms windows), and receiver `eth0` RX wire kbps. Native `Buffer ms` (Piccolo instantaneous occupancy vs WebRTC cumulative residence) and native `PLC/Conc %` (Piccolo decoder-active PLC vs WebRTC audible concealment) are diagnostics only.",
+        "- **Metrics:** Continuous-time WB-PESQ (legacy ITU-T P.862.2), global and utterance-aligned ESTOI, continuous-time waveform Dropout % and Max Gap ms (20 ms window, 10 ms hop, never bridging reference silence), sustained recovery ms to `-35 dBFS` (2 disjoint consecutive 20 ms windows), and receiver `eth0` RX wire kbps. Audio Integrity & Artifacts evaluates each aligned sentence span independently (no splice artifacts) with `max_abs_diff`, amplitude-invariant AR(6) LPC residual click detection (`lpc_clicks`), second-difference impulse clicks (`d2_clicks`), active-speech exact-zero runs (`>= 20` samples where reference is non-zero), chirp-excluded alignment-immune active coverage % (`> -45 dBFS`), clipped samples (`|x| >= 0.99`), 5th-percentile silence noise floor dBFS, median 4-16 kHz relative spectral tilt dB (skipping dropped silent frames), and Piccolo `render_short_reads`. Native `Buffer ms` (Piccolo instantaneous occupancy vs WebRTC cumulative residence) and native `PLC/Conc %` (Piccolo decoder-active PLC vs WebRTC audible concealment) are diagnostics only.",
     ])
     if manifest:
         lines.extend([

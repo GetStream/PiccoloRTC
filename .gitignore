@@ -32,3 +32,7 @@ ts/node_modules/
 bench/webrtc-compare/out/
 bench/webrtc-compare/webrtc-peer/node_modules/
 bench/webrtc-compare/__pycache__/
+bench/__pycache__/
+bench/audio-integrity/out/
+bench/audio-integrity/target/
+bench/audio-integrity/__pycache__/

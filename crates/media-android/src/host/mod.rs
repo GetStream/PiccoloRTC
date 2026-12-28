@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 /// Ring capacity in samples (400 ms each way at 48 kHz).
 const RING: usize = 48_000 * 2 / 5;
-/// Render samples kept ahead of the output audio thread (10 ms = 1/2 frame).
+/// Render samples kept ahead of the output audio thread (10 ms = half frame).
 const RENDER_AHEAD: usize = FRAME_SAMPLES / 2;
 /// Standard dynamic Opus RTP payload type (RFC 7587, matching WebRTC).
 const OPUS_PT: u8 = DEFAULT_PAYLOAD_TYPE;
@@ -786,7 +786,7 @@ impl Host {
                     out[a.len()..n].copy_from_slice(b);
                     r.commit_all();
                 }
-                (n, c.slots() < RENDER_AHEAD)
+                (n, c.slots() <= RENDER_AHEAD)
             }
             Err(_) => (0, false),
         };
@@ -964,8 +964,8 @@ fn drain_capture(
 }
 
 fn refill_render(audio: &mut AudioPipeline, render: &mut rtrb::Producer<f32>, t: u64) {
-    // Keep render ring at RENDER_AHEAD (10 ms) and replenish immediately on demand.
-    while RING - render.slots() < RENDER_AHEAD && render.slots() >= FRAME_SAMPLES {
+    // Refill whenever buffered render drops to or below RENDER_AHEAD (10 ms).
+    while RING - render.slots() <= RENDER_AHEAD && render.slots() >= FRAME_SAMPLES {
         let out = audio.render_frame(t);
         if let Ok(mut c) = render.write_chunk(FRAME_SAMPLES) {
             let (a, b) = c.as_mut_slices();
@@ -1244,6 +1244,15 @@ async fn host_loop(
                     }
                 }
             }
+            _ = render_notified, if joined => {
+                if client.state() == ClientState::Closed {
+                    leaving = true;
+                    continue;
+                }
+                let t = now_ms();
+                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
+                refill_render(&mut audio, &mut render, t);
+            }
             _ = tick.tick(), if joined => {
                 if client.state() == ClientState::Closed {
                     leaving = true;
@@ -1274,15 +1283,6 @@ async fn host_loop(
                 } else {
                     capture_notify.notify_one();
                 }
-            }
-            _ = render_notified, if joined => {
-                if client.state() == ClientState::Closed {
-                    leaving = true;
-                    continue;
-                }
-                let t = now_ms();
-                drain_network(&mut audio, &client, &rtp_q, &rtcp_q, &inbound_dirty, t0, t);
-                refill_render(&mut audio, &mut render, t);
             }
         }
     }

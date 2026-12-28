@@ -5926,17 +5926,13 @@ async fn stress_tunnel_media_backpressure_never_starves_signaling() {
         .await
         .unwrap();
 
-    // Saturate the bounded cap-64 media queue and prove non-blocking drop on full.
-    let mut dropped = 0usize;
+    // Saturate the bounded cap-64 media queue; RTP evicts oldest queued RTP non-blockingly.
     for _ in 0..100 {
-        if !client.send_rtp(&pkt) {
-            dropped += 1;
-        }
+        assert!(
+            client.send_rtp(&pkt),
+            "bounded media queue must evict oldest RTP non-blockingly"
+        );
     }
-    assert!(
-        dropped > 0,
-        "expected bounded media queue to drop when full"
-    );
 
     // Also try unreliable custom events under full queue (must never block or panic).
     let _ = client.send_unreliable_event("meter", b"1");

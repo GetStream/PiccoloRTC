@@ -133,6 +133,7 @@ public final class AudioEngine: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
+    private var sinkNode: AVAudioSinkNode?
     let workQueue = DispatchQueue(label: "io.getstream.piccolo.audio", qos: .userInteractive)
     private let workQueueKey = DispatchSpecificKey<Bool>()
 
@@ -161,7 +162,6 @@ public final class AudioEngine: @unchecked Sendable {
     private var maxSeenGeneration: UInt32 = 0
     var started = false
     var captureEnabled = true
-    var inputTapInstalled = false
     var preferredRoute: AudioRoute?
     var interrupted = false
     var pendingConfigChange = false
@@ -633,7 +633,6 @@ public final class AudioEngine: @unchecked Sendable {
             try configureAudioSession(captureEnabled: captureEnabled)
         }
         self.captureEnabled = captureEnabled
-        self.inputTapInstalled = false
 
         var inputNode: AVAudioInputNode?
         var hwFormat: AVAudioFormat?
@@ -752,18 +751,23 @@ public final class AudioEngine: @unchecked Sendable {
 
             let inRing = self.captureRing
             let isInterleaved = hwFormat.isInterleaved
-            let channels = Int(hwFormat.channelCount)
-            let tapFrames = AVAudioFrameCount(max(Int(hwFormat.sampleRate * 0.020), 256))
-            input.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { buf, _ in
-                let n = Int(buf.frameLength)
-                guard n > 0 else { return }
-                if let fData = buf.floatChannelData {
-                    let stride = isInterleaved ? channels : 1
-                    _ = inRing.write(from: fData[0], count: n, stride: stride)
-                    sig.add(data: 1)
+            let channels = max(1, Int(hwFormat.channelCount))
+            let sink = AVAudioSinkNode { _, frameCount, audioBufferList -> OSStatus in
+                let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+                guard !abl.isEmpty, let src = abl[0].mData?.assumingMemoryBound(to: Float.self) else {
+                    return noErr
                 }
+                let maxFloats = Int(abl[0].mDataByteSize) / MemoryLayout<Float>.size
+                let stride = isInterleaved ? channels : 1
+                let n = min(Int(frameCount), maxFloats / stride)
+                guard n > 0 else { return noErr }
+                _ = inRing.write(from: src, count: n, stride: stride)
+                sig.add(data: 1)
+                return noErr
             }
-            self.inputTapInstalled = true
+            self.sinkNode = sink
+            engine.attach(sink)
+            engine.connect(input, to: sink, format: hwFormat)
         }
 
         installSessionObservers()
@@ -783,16 +787,11 @@ public final class AudioEngine: @unchecked Sendable {
         _sessionGenSnapshot = stoppedGen
         os_unfair_lock_unlock(&sessionGenLock)
         let wasStarted = started
-        let hadTap = inputTapInstalled
         started = false
-        inputTapInstalled = false
         interrupted = false
         pendingConfigChange = false
 
         removeSessionObservers()
-        if hadTap {
-            engine.inputNode.removeTap(onBus: 0)
-        }
         captureSignal?.cancel()
         captureSignal = nil
         playoutTimer?.cancel()
@@ -800,6 +799,11 @@ public final class AudioEngine: @unchecked Sendable {
 
         if wasStarted || engine.isRunning {
             engine.stop()
+        }
+        if let sink = sinkNode {
+            engine.disconnectNodeInput(sink)
+            engine.detach(sink)
+            sinkNode = nil
         }
         if let node = sourceNode {
             engine.disconnectNodeOutput(node)
