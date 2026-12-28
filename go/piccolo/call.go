@@ -27,9 +27,9 @@ const (
 	defaultCallStatsInterval        = time.Second
 )
 
-// CallAudioConfig configures optional outbound Opus audio publishing on Call.
+// CallAudioConfig configures outbound Opus audio publishing on Call.
 type CallAudioConfig struct {
-	Publish        bool
+	DisablePublish bool   // Join publishes an unmuted audio track unless set
 	TrackID        uint32 // default 1
 	SSRC           uint32 // random non-zero via crypto/rand if 0
 	RTXSSRC        uint32 // random non-zero != SSRC via crypto/rand if 0 and !DisableRTX
@@ -502,6 +502,8 @@ type Call struct {
 	statsStop    chan struct{}
 	statsDone    chan struct{}
 	closed       bool
+	autoPublish  bool // Join got as far as publishing, so a later grant may publish too
+	publishing   bool
 	left         bool
 	leaveDone    chan struct{}
 
@@ -590,27 +592,56 @@ func NewCall(cfg CallConfig) *Call {
 	return c
 }
 
-// Join attaches to the call, publishes the configured Opus track if
-// Audio.Publish is true, and starts the periodic QST1 loop if enabled.
+// Join attaches to the call, publishes an unmuted Opus track unless
+// Audio.DisablePublish is set, and starts the periodic QST1 loop if enabled.
+// Without a grant to publish, the track is published once the grant arrives.
 // If publishing fails, Join leaves cleanly and returns the publish error.
 func (c *Call) Join(ctx context.Context) error {
 	if err := c.client.Join(ctx); err != nil {
 		return err
 	}
-	if c.audio.Publish {
-		c.mu.Lock()
-		muted := c.muted
-		c.mu.Unlock()
-		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
-			_ = c.client.Leave(ctx, nil)
-			return err
-		}
-		c.mu.Lock()
-		c.published = true
-		c.mu.Unlock()
-		c.emitState()
+	c.mu.Lock()
+	c.autoPublish = !c.audio.DisablePublish
+	c.mu.Unlock()
+	if err := c.publishAudio(ctx); err != nil {
+		_ = c.client.Leave(ctx, nil)
+		return err
 	}
 	c.startStatsLoop()
+	return nil
+}
+
+func (c *Call) wantsPublishLocked() bool {
+	return c.autoPublish && !c.published && !c.publishing && !c.closed && !c.left &&
+		c.canPublishLocked(StateAttached)
+}
+
+// publishAudio publishes the audio track if it is wanted, granted and not yet out.
+func (c *Call) publishAudio(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.wantsPublishLocked() {
+		c.mu.Unlock()
+		return nil
+	}
+	c.publishing = true
+	for {
+		muted := c.muted
+		c.mu.Unlock()
+		err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)})
+		c.mu.Lock()
+		if err != nil {
+			c.publishing = false
+			c.mu.Unlock()
+			return err
+		}
+		if c.muted == muted { // else SetMuted ran meanwhile and left the update to us
+			break
+		}
+	}
+	c.publishing = false
+	c.published = !c.closed
+	c.mu.Unlock()
+	c.emitState()
 	return nil
 }
 
@@ -981,9 +1012,19 @@ func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
 	}
 	c.mu.Lock()
 	changed := c.applySessionUpdateLocked(upd)
+	publish := c.wantsPublishLocked()
 	c.mu.Unlock()
 	if changed {
 		c.emitState()
+	}
+	if publish {
+		// Not inline: this runs on the reader. A failed write reconnects the link, and
+		// Client.Publish has already recorded the track for the next Attach.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+			defer cancel()
+			_ = c.publishAudio(ctx)
+		}()
 	}
 }
 

@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import os
 @testable import PiccoloRTC
@@ -1400,4 +1401,94 @@ final class PiccoloCallTests: XCTestCase {
         let extraState = await nextState(from: call.states, timeout: 0.05)
         XCTAssertNil(extraState)
     }
+
+    private func makeAudioCall(_ adapter: PiccoloAudioAdapter, audio: PiccoloCall.AudioConfig = .init()) throws -> PiccoloCall {
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: audio,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.requestRecordPermission = { true }
+        return call
+    }
+
+    func testEveryJoinStartsWithMicAndSpeakerOn() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try makeAudioCall(adapter)
+        let grants = CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)
+
+        call.audio.resetForJoin()
+        await call.handle(.grantsChanged(grants))
+        XCTAssertFalse(call.audio.isMuted)
+        XCTAssertFalse(call.audio.isOutputMuted)
+        XCTAssertEqual(adapter.mutedHistory.last, false)
+        XCTAssertEqual(adapter.outputMutedHistory.last, false)
+
+        // Muting in one session doesn't carry over into the next one.
+        await call.audio.setMuted(true)
+        call.audio.setOutputMuted(true)
+        await call.handle(.closed(code: .leave, reason: "bye"))
+        XCTAssertFalse(call.audio.isMuted)
+        XCTAssertFalse(call.audio.isOutputMuted)
+        XCTAssertEqual(adapter.outputMutedHistory.last, false)
+        XCTAssertEqual(adapter.mutedHistory.last, true, "nothing is captured between sessions")
+
+        call.audio.resetForJoin()
+        await call.handle(.grantsChanged(grants))
+        XCTAssertFalse(call.audio.isMuted)
+        XCTAssertEqual(adapter.mutedHistory.last, false)
+    }
+
+    func testMuteChosenBetweenSessionsSurvivesRepeatedReset() async throws {
+        let call = try makeAudioCall(MockAudioAdapter())
+        call.audio.resetForJoin()
+        call.audio.stopAndReset()
+        await call.audio.setMuted(true)
+        call.audio.setOutputMuted(true)
+        call.audio.stopAndReset()
+        call.audio.resetForJoin()
+        XCTAssertTrue(call.audio.isMuted)
+        XCTAssertTrue(call.audio.isOutputMuted)
+    }
+
+    func testStartMutedOptOutsApplyToEveryJoin() async throws {
+        let call = try makeAudioCall(MockAudioAdapter(), audio: .init(startMuted: true, startOutputMuted: true))
+        call.audio.resetForJoin()
+        XCTAssertTrue(call.audio.isMuted)
+        XCTAssertTrue(call.audio.isOutputMuted)
+        await call.audio.setMuted(false)
+        call.audio.setOutputMuted(false)
+        call.audio.stopAndReset()
+        XCTAssertTrue(call.audio.isMuted)
+        XCTAssertTrue(call.audio.isOutputMuted)
+    }
+
+    #if os(iOS)
+    func testLoudspeakerIsTheDefaultRoute() async throws {
+        let engine = AudioEngine()
+        let call = try makeAudioCall(DefaultAudioAdapter(engine: engine))
+        let session = AVAudioSession.sharedInstance()
+        defer { try? session.setActive(false) }
+
+        call.audio.resetForJoin()
+        try engine.workQueue.sync { try engine.configureAudioSession() }
+        XCTAssertTrue(session.categoryOptions.contains(.defaultToSpeaker))
+
+        call.audio.setRoute(.earpiece)
+        engine.workQueue.sync {}
+        XCTAssertFalse(session.categoryOptions.contains(.defaultToSpeaker))
+
+        // The next join is back on the loudspeaker.
+        call.audio.stopAndReset()
+        try engine.workQueue.sync {
+            XCTAssertNil(engine.preferredRoute)
+            try engine.configureAudioSession()
+        }
+        XCTAssertTrue(session.categoryOptions.contains(.defaultToSpeaker))
+    }
+    #endif
 }

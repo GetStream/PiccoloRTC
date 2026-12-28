@@ -69,6 +69,15 @@ call.join()
 
 Request `RECORD_AUDIO` at runtime and run a `microphone|mediaPlayback` foreground service during active calls.
 
+### Mic and speaker defaults
+
+In every SDK, `join()` starts with the mic live and the speaker on. Participants without the grant to publish only listen, and their mic starts once they get it. On phones a connected headset wins over the loudspeaker. To opt out:
+
+| SDK | Mic off | Speaker off |
+| --- | --- | --- |
+| iOS, Android | `startMuted` | `startOutputMuted` |
+| TypeScript | `audio.mic: false` | `audio.outputMuted: true` |
+| Go | `Audio.DisablePublish` | n/a |
 
 ## Repo layout
 
