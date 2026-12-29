@@ -318,6 +318,10 @@ public final class AudioEngine: @unchecked Sendable {
     var isQUICTransport: @Sendable () -> Bool = { false }
     var sendRTCP: (@Sendable (Data) -> Bool)?
     var onRTP: (@Sendable (Data) -> Bool)?
+    /// Suppresses encoding while `startEarly()` is warming up capture before the
+    /// transport has queued `Attach`, preventing pre-connect `uplinkDrops` and
+    /// unsent `rtx_history` entries. Latches off once `cachedMediaCapable()` is true.
+    private var awaitingInitialMedia: Bool = false
     private var captureProcessor: AudioProcessor?
     private var observerTokens: [NSObjectProtocol] = []
 
@@ -1176,6 +1180,7 @@ public final class AudioEngine: @unchecked Sendable {
             _ = qa_signal_media_configure_tx(media, &offTx)
             onRTP = nil
         }
+        awaitingInitialMedia = false
         frameFIFO.removeAll(keepingCapacity: true)
         frameFIFOReadOffset = 0
         lastStatsPublishMs = 0
@@ -1605,7 +1610,17 @@ public final class AudioEngine: @unchecked Sendable {
         max(0, frameFIFO.count - frameFIFOReadOffset)
     }
 
+    public func setAwaitingInitialMedia(_ waiting: Bool) {
+        workQueue.async { [weak self] in
+            self?.awaitingInitialMedia = waiting
+        }
+    }
+
     func encodeFrame() {
+        if awaitingInitialMedia {
+            guard mediaClient?.cachedMediaCapable() == true else { return }
+            awaitingInitialMedia = false
+        }
         let now = nowMsProvider()
         let remainingAfter = (frameFIFO.count - frameFIFOReadOffset) / Self.frameSamples
         let offsetMs = UInt64(remainingAfter) * 20

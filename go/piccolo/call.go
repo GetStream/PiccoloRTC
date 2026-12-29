@@ -191,6 +191,7 @@ type AudioController struct {
 // emits no state change if republishing fails.
 func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	c := a.call
+	conn := c.client.State()
 	c.mu.Lock()
 	prev := c.muted
 	changed := prev != muted
@@ -198,11 +199,14 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	c.muteRev++
 	myRev := c.muteRev
 	if muted {
+		c.awaitingGrant = false
+		c.ignoresRevocation = false
 		c.txPrevLen = 0
 		c.inDTXSilence = false
 		c.nextMarker = true
 	}
-	pub := c.published
+	wasPublished := c.published
+	pub := wasPublished || (c.audio.Publish && !muted && conn == StateAttached && c.canPublishLocked(conn))
 	c.mu.Unlock()
 
 	if pub {
@@ -213,6 +217,14 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 			}
 			c.mu.Unlock()
 			return err
+		}
+		if !wasPublished {
+			c.mu.Lock()
+			if c.muteRev == myRev && !c.closed {
+				c.published = true
+				changed = true
+			}
+			c.mu.Unlock()
 		}
 	}
 	if changed {
@@ -551,7 +563,10 @@ type Call struct {
 	sessionID         string
 	selfParticipantID uint32
 	grants            *piccolopb.CallGrants
+	lastAttachedUpd   *piccolopb.SessionUpdate
 	published         bool
+	awaitingGrant     bool
+	ignoresRevocation bool
 	muted             bool
 	muteRev           uint64
 	outputMuted       bool
@@ -692,6 +707,8 @@ func (c *Call) Join(ctx context.Context) error {
 	if err := c.client.Join(ctx); err != nil {
 		c.mu.Lock()
 		c.published = false
+		c.awaitingGrant = false
+		c.ignoresRevocation = false
 		c.mu.Unlock()
 		return err
 	}
@@ -713,6 +730,8 @@ func (c *Call) declareAudio(ctx context.Context) error {
 		c.mu.Lock()
 		if c.muted == muted {
 			c.published = true
+			c.awaitingGrant = true
+			c.ignoresRevocation = false
 			c.mu.Unlock()
 			return nil
 		}
@@ -1060,9 +1079,24 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		return false
 	}
 	changed := false
-	if upd.Grants != nil && !proto.Equal(c.grants, upd.Grants) {
-		c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
-		changed = true
+	if upd.Grants != nil {
+		wasAwaiting := c.awaitingGrant
+		c.awaitingGrant = false
+		if !proto.Equal(c.grants, upd.Grants) {
+			c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
+			changed = true
+		}
+		if !upd.Grants.CanPublishAudio {
+			if c.published {
+				c.published = false
+				changed = true
+			}
+			if wasAwaiting {
+				c.ignoresRevocation = true
+			}
+		} else {
+			c.ignoresRevocation = false
+		}
 	}
 	var hasSpecificOpt, specificPaused bool
 	var hasDefaultOpt, defaultPaused bool
@@ -1092,7 +1126,20 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		}
 	}
 	for _, rm := range upd.GetRemoteMutes() {
-		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
+		if rm == nil || (rm.TrackId != 0 && rm.TrackId != c.audio.TrackID) {
+			continue
+		}
+		if rm.Reason == piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED {
+			if c.published {
+				c.published = false
+				changed = true
+			}
+			if c.ignoresRevocation {
+				c.ignoresRevocation = false
+				continue
+			}
+		}
+		if !c.muted {
 			c.muted = true
 			c.muteRev++
 			c.txPrevLen = 0
@@ -1107,6 +1154,7 @@ func (c *Call) handleAttached(info AttachedInfo) {
 	c.mu.Lock()
 	c.sessionID = info.SessionID
 	c.selfParticipantID = info.SelfParticipantID
+	c.lastAttachedUpd = info.SessionUpdate
 	c.applySessionUpdateLocked(info.SessionUpdate)
 	c.mu.Unlock()
 	c.emitState()
@@ -1117,6 +1165,12 @@ func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
 		return
 	}
 	c.mu.Lock()
+	if c.lastAttachedUpd == upd {
+		c.lastAttachedUpd = nil
+		c.mu.Unlock()
+		return
+	}
+	c.lastAttachedUpd = nil
 	changed := c.applySessionUpdateLocked(upd)
 	c.mu.Unlock()
 	if changed {
@@ -1130,7 +1184,10 @@ func (c *Call) handleClosed() {
 	c.sessionID = ""
 	c.selfParticipantID = 0
 	c.grants = nil
+	c.lastAttachedUpd = nil
 	c.published = false
+	c.awaitingGrant = false
+	c.ignoresRevocation = false
 	clear(c.mutedParticipants)
 	clear(c.dedup)
 	clear(c.nackTrackers)

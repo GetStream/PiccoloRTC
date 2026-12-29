@@ -579,7 +579,7 @@ object PiccoloJniTest {
                 ),
             )
             checkTrue(call.audio.driver === mockDriver, "driver escape hatch")
-            checkTrue(mockDriver.inputMuted, "input starts muted until grants enable publishing")
+            checkTrue(!mockDriver.inputMuted, "input starts unmuted for 1-RTT publishing when publish=true and startMuted=false")
             checkTrue(!call.audio.isOutputMuted && !mockDriver.outputMuted, "output starts unmuted")
             call.audio.setOutputMuted(true)
             checkTrue(call.audio.isOutputMuted && mockDriver.outputMuted, "output mute forwarded")
@@ -630,6 +630,57 @@ object PiccoloJniTest {
             call.client.dispatchEvent(h, gen, """{"type":"session_update","grants":{"can_publish_audio":false}}""")
             Looper.getMainLooper().drainAll()
             checkTrue(!call.audio.canPublish && mockDriver.inputMuted, "grant revoke enforced")
+
+            // Early 1-RTT refusal mutes driver without sticky-muting user intent; startMuted stays muted.
+            val deniedDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val deniedCall = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:call-denied",
+                    auth = jsonAuth,
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { deniedDriver }),
+                ),
+            )
+            checkTrue(!deniedDriver.inputMuted, "early join starts unmuted")
+            val dh = deniedCall.client.currentHandleForTest()
+            val dgen = deniedCall.client.currentLifecycleGenForTest()
+            deniedCall.client.dispatchEvent(dh, dgen, """{"type":"attached","session_id":"s2","self_participant_id":3,"generation":1,"transport":"quic","media_capable":true}""")
+            deniedCall.client.dispatchEvent(dh, dgen, """{"type":"session_update","grants":{"can_publish_audio":false},"remote_mutes":[{"track_id":1,"reason":2}]}""")
+            Looper.getMainLooper().drainAll()
+            checkTrue(!deniedCall.audio.canPublish && deniedDriver.inputMuted, "denied grant mutes driver")
+            checkTrue(!deniedCall.audio.isMuted, "initial PERMISSION_REVOKED does not sticky-mute user intent")
+            deniedCall.client.dispatchEvent(dh, dgen, """{"type":"session_update","grants":{"can_publish_audio":true}}""")
+            Looper.getMainLooper().drainAll()
+            checkTrue(deniedCall.audio.canPublish && !deniedDriver.inputMuted, "subsequent grant restores unmuted capture")
+            deniedCall.close()
+
+            val mutedDriver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val mutedCall = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:call-muted",
+                    auth = jsonAuth,
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(startMuted = true, driverFactory = { mutedDriver }),
+                ),
+            )
+            checkTrue(mutedDriver.inputMuted && mutedCall.audio.isMuted, "startMuted=true stays muted before attach")
+            mutedCall.close()
 
             expectThrows(IllegalStateException::class.java, "send reliable before attach") {
                 call.send("chat.message", mapOf("text" to "hi"))

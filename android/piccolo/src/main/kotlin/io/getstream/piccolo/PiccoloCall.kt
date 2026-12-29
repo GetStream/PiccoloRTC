@@ -328,6 +328,8 @@ class PiccoloAudioController internal constructor(
 
     @Volatile var canPublish: Boolean = false
         private set
+    @Volatile private var awaitingGrant: Boolean = config.publish && !config.startMuted
+    @Volatile private var ignoresRevocation: Boolean = false
     @Volatile var isMuted: Boolean = config.startMuted
         private set
     @Volatile var isOutputMuted: Boolean = config.startOutputMuted
@@ -369,15 +371,20 @@ class PiccoloAudioController internal constructor(
         } else {
             driver?.preferredRoute = config.defaultRoute
         }
-        driver?.inputMuted = true
+        val initialEffectiveMuted = isMuted || !awaitingGrant
+        driver?.inputMuted = initialEffectiveMuted
         driver?.echoCancellation = config.echoCancellation
-        client.setMuted(true)
+        client.setMuted(initialEffectiveMuted)
     }
 
     fun setMuted(muted: Boolean) {
         val changed = isMuted != muted
         isMuted = muted
-        val effectiveMuted = muted || !canPublish
+        if (muted) {
+            awaitingGrant = false
+            ignoresRevocation = false
+        }
+        val effectiveMuted = muted || (!canPublish && !awaitingGrant)
         driver?.inputMuted = effectiveMuted
         client.setMuted(effectiveMuted)
         if (changed) onStateChange?.invoke()
@@ -447,6 +454,8 @@ class PiccoloAudioController internal constructor(
 
     internal fun resetOnClosed(notify: Boolean = true) {
         canPublish = false
+        awaitingGrant = false
+        ignoresRevocation = false
         mutedParticipants.clear()
         driver?.inputMuted = true
         driver?.stop()
@@ -454,8 +463,15 @@ class PiccoloAudioController internal constructor(
     }
 
     internal fun applyGrants(grants: CallGrants): Boolean {
+        val wasAwaiting = awaitingGrant
+        awaitingGrant = false
         val changed = canPublish != grants.canPublishAudio
         canPublish = grants.canPublishAudio
+        if (grants.canPublishAudio) {
+            ignoresRevocation = false
+        } else if (wasAwaiting) {
+            ignoresRevocation = true
+        }
         val effectiveMuted = isMuted || !canPublish
         driver?.inputMuted = effectiveMuted
         client.setMuted(effectiveMuted)
@@ -465,7 +481,13 @@ class PiccoloAudioController internal constructor(
 
     internal fun applyRemoteMute(mute: RemoteMute) {
         if (mute.trackId == 1 || mute.trackId == 0) {
+            if (mute.reason == 2 && ignoresRevocation) {
+                ignoresRevocation = false
+                return
+            }
             isMuted = true
+            awaitingGrant = false
+            ignoresRevocation = false
             driver?.inputMuted = true
             client.setMuted(true)
             onStateChange?.invoke()

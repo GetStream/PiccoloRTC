@@ -1240,6 +1240,10 @@ public final class PiccoloClient: @unchecked Sendable {
         core.cachedTransportSnapshot().transport == .quic
     }
 
+    func cachedMediaCapable() -> Bool {
+        core.cachedTransportSnapshot().mediaCapable
+    }
+
     func cachedMaxMediaDatagramSize() -> Int {
         let snap = core.cachedTransportSnapshot()
         return snap.mediaCapable ? snap.maxMediaDatagramSize : 0

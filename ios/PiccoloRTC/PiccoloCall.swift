@@ -32,6 +32,7 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func handleInboundRTCP(_ data: Data)
     func dropReceiver(sessionID: String)
     func onPathChanged()
+    func setAwaitingInitialMedia(_ waiting: Bool)
     func qst1Snapshot() -> ([RxStats], AudioHealth)
     func flushStatsSnapshot()
 }
@@ -57,6 +58,7 @@ public extension PiccoloAudioAdapter {
     func handleInboundRTCP(_ data: Data) {}
     func dropReceiver(sessionID: String) {}
     func onPathChanged() {}
+    func setAwaitingInitialMedia(_ waiting: Bool) {}
     func flushStatsSnapshot() {}
     func setRoute(_ route: AudioRoute) {
         setOutputDevice(route == .speaker ? "speaker" : route == .earpiece ? "earpiece" : nil)
@@ -92,6 +94,7 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func setEchoCancellation(_ enabled: Bool) { engine.setEchoCancellation(enabled) }
     public func setProcessor(_ processor: AudioEngine.AudioProcessor?) { engine.setProcessor(processor) }
     public func onPathChanged() { engine.onPathChanged() }
+    public func setAwaitingInitialMedia(_ waiting: Bool) { engine.setAwaitingInitialMedia(waiting) }
     public func configureRedundancy(
         red: Bool,
         rtx: Bool,
@@ -546,6 +549,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         }
         oldTask?.cancel()
         oldMuteTask?.cancel()
+        adapter.setAwaitingInitialMedia(false)
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
     }
 
@@ -672,11 +676,17 @@ public final class PiccoloAudioController: @unchecked Sendable {
         }
         guard let (epoch, spec) = start else { return }
         guard (try? await client.publish(tracks: [spec])) != nil else { return }
-        let muteChanged = withLock { () -> Bool in
-            guard _lifecycleEpoch == epoch else { return false }
+        let (shouldArmEarly, muteChanged) = withLock { () -> (Bool, Bool) in
+            guard _lifecycleEpoch == epoch else { return (false, false) }
             _canPublish = true
             _isPublished = true
             _awaitingGrant = true
+            return (true, _isMuted != spec.muted)
+        }
+        guard shouldArmEarly else { return }
+        adapter.setAwaitingInitialMedia(true)
+        withLock {
+            guard _lifecycleEpoch == epoch, _awaitingGrant else { return }
             _startupTask = Task<PiccoloError?, Never> { [weak self] in
                 guard let self else { return nil }
                 let err = await self.ensureStartedAndPublished(emitErrors: false)
@@ -687,7 +697,6 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 }
                 return err
             }
-            return _isMuted != spec.muted
         }
         if muteChanged {
             await enqueueMuteReconcile()
@@ -708,6 +717,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             return (_lifecycleEpoch, true, t)
         }
         guard early else { return true }
+        adapter.setAwaitingInitialMedia(false)
         syncAdapterMute()
         task?.cancel()
         _ = await task?.value
@@ -723,14 +733,14 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func startAttachedFullDuplex() async -> PiccoloError? {
-        let task = withLock { () -> Task<PiccoloError?, Never>? in
+        let (early, task) = withLock { () -> (Bool, Task<PiccoloError?, Never>?) in
             let early = _awaitingGrant
             _awaitingGrant = false
             _ignoresRevocation = false
             _canPublish = true
             _attachedStartupFailed = false
             if _isRunning && _captureRunning && _isPublished {
-                return nil
+                return (early, nil)
             }
             let prev = _startupTask
             let next = Task<PiccoloError?, Never> { [weak self] in
@@ -743,7 +753,10 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 return await self.ensureStartedAndPublished(emitErrors: false)
             }
             _startupTask = next
-            return next
+            return (early, next)
+        }
+        if !early {
+            adapter.setAwaitingInitialMedia(false)
         }
         let err = await task?.value
         if err != nil {

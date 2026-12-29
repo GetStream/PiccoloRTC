@@ -733,6 +733,66 @@ func TestCallMutedOrSubscribeOnlySendsNothingBeforeAttached(t *testing.T) {
 	}
 }
 
+func TestCallEarlyPublishDeniedClearsPublishedAndPreservesMuteIntent(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:early-denied",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	defer func() { _ = call.Leave(context.Background()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+
+	att := srv.nextReq(t).GetAttach()
+	require.NotNil(t, att)
+	require.Len(t, att.GetActiveTracks().GetTracks(), 1)
+	sendEv(t, srv.fc, &testSfuEvent{Attached: &piccolopb.Attached{
+		SessionId:   "self-denied",
+		ResumeToken: []byte("r-denied"),
+		Epoch:       1,
+		SessionUpdate: &piccolopb.SessionUpdate{
+			Grants: &piccolopb.CallGrants{CanPublishAudio: false},
+			RemoteMutes: []*piccolopb.RemoteMute{{
+				TrackId: 1,
+				Reason:  piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED,
+			}},
+		},
+	}})
+	require.NoError(t, <-joinErr)
+
+	snap := call.State()
+	require.False(t, snap.Audio.CanPublish)
+	require.False(t, snap.Audio.Published)
+	require.False(t, snap.Audio.Muted, "initial PERMISSION_REVOKED must not sticky-mute user intent")
+	require.False(t, call.Audio.WriteOpus([]byte{0x48, 0x01}, 960))
+
+	// When later granted CanPublishAudio, SetMuted(false) republishes cleanly.
+	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{
+		Grants: &piccolopb.CallGrants{CanPublishAudio: true},
+	}})
+	require.Eventually(t, call.Audio.CanPublish, 2*time.Second, 5*time.Millisecond)
+
+	unmuteErr := make(chan error, 1)
+	go func() { unmuteErr <- call.Audio.SetMuted(ctx, false) }()
+	pubReq := srv.nextReq(t).GetPublish()
+	require.NotNil(t, pubReq)
+	require.Len(t, pubReq.GetTracks(), 1)
+	require.False(t, pubReq.GetTracks()[0].Muted)
+	require.NoError(t, <-unmuteErr)
+
+	require.True(t, call.State().Audio.Published)
+	require.True(t, call.Audio.WriteOpus([]byte{0x48, 0x02}, 960))
+}
+
 func TestCallSetMutedRollbackOnPublishFailure(t *testing.T) {
 	cliFC, cliMC, srv := newCallTestServer(t)
 	call := NewCall(CallConfig{
