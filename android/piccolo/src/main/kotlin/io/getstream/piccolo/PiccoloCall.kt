@@ -325,6 +325,7 @@ class PiccoloAudioController internal constructor(
     private val onStateChange: (() -> Unit)? = null,
 ) {
     private val mutedParticipants: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val muteLock = Any()
 
     @Volatile var canPublish: Boolean = false
         private set
@@ -375,11 +376,14 @@ class PiccoloAudioController internal constructor(
     }
 
     fun setMuted(muted: Boolean) {
-        val changed = isMuted != muted
-        isMuted = muted
-        val effectiveMuted = muted || !canPublish
-        driver?.inputMuted = effectiveMuted
-        client.setMuted(effectiveMuted)
+        val changed = synchronized(muteLock) {
+            val didChange = isMuted != muted
+            isMuted = muted
+            val effectiveMuted = muted || !canPublish
+            driver?.inputMuted = effectiveMuted
+            client.setMuted(effectiveMuted)
+            didChange
+        }
         if (changed) onStateChange?.invoke()
     }
 
@@ -446,28 +450,36 @@ class PiccoloAudioController internal constructor(
     }
 
     internal fun resetOnClosed(notify: Boolean = true) {
-        canPublish = false
         mutedParticipants.clear()
-        driver?.inputMuted = true
+        synchronized(muteLock) {
+            canPublish = false
+            driver?.inputMuted = true
+            client.setMuted(true)
+        }
         driver?.stop()
         if (notify) onStateChange?.invoke()
     }
 
     internal fun applyGrants(grants: CallGrants): Boolean {
-        val changed = canPublish != grants.canPublishAudio
-        canPublish = grants.canPublishAudio
-        val effectiveMuted = isMuted || !canPublish
-        driver?.inputMuted = effectiveMuted
-        client.setMuted(effectiveMuted)
+        val changed = synchronized(muteLock) {
+            val didChange = canPublish != grants.canPublishAudio
+            canPublish = grants.canPublishAudio
+            val effectiveMuted = isMuted || !canPublish
+            driver?.inputMuted = effectiveMuted
+            client.setMuted(effectiveMuted)
+            didChange
+        }
         if (changed) onStateChange?.invoke()
         return changed
     }
 
     internal fun applyRemoteMute(mute: RemoteMute) {
         if (mute.trackId == 1 || mute.trackId == 0) {
-            isMuted = true
-            driver?.inputMuted = true
-            client.setMuted(true)
+            synchronized(muteLock) {
+                isMuted = true
+                driver?.inputMuted = true
+                client.setMuted(true)
+            }
             onStateChange?.invoke()
         }
     }

@@ -133,3 +133,12 @@ func TestTunnelConnParentContextCancel(t *testing.T) {
 	require.False(t, c.SendRTP(rtp))
 	require.ErrorIs(t, c.SendStats(StatsReport{Seq: 1}), context.Canceled)
 }
+
+func TestSendDatagramZeroMaxSizeReturnsErrTooLong(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &Conn{ctx: ctx, cancel: cancel, doneCh: make(chan struct{})}
+	c.maxDatagram.Store(0)
+	require.Equal(t, 0, c.MaxRTPSize())
+	require.ErrorIs(t, c.SendDatagram([]byte("x")), ErrTooLong)
+}

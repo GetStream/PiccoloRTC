@@ -81,6 +81,11 @@ func parseConnectorTarget(target, defaultWSPath string) (hostPort, host, wsURL s
 	if target == "" {
 		return "", "", "", false, fmt.Errorf("%w: empty target", ErrInvalid)
 	}
+	for i := 0; i < len(target); i++ {
+		if target[i] <= 0x20 || target[i] == 0x7f {
+			return "", "", "", false, fmt.Errorf("%w: invalid character in target %q", ErrInvalid, target)
+		}
+	}
 	if strings.Contains(target, "://") {
 		u, parseErr := url.Parse(target)
 		if parseErr != nil || u.Host == "" || u.User != nil {
@@ -414,7 +419,6 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, super
 	} else if !sameTargetHost(c.cfg.URL, target) {
 		return
 	}
-	allowUnauthFresh := true
 
 	c.mu.Lock()
 	if c.lnk != oldLnk || c.state == StateClosed || c.activeURL != activeURL {
@@ -459,7 +463,7 @@ func (c *Client) startHandover(oldLnk *clientLink, mig *piccolopb.Migrate, super
 	if prevCancel != nil {
 		prevCancel()
 	}
-	go c.runMigrate(mCtx, mCancel, oldLnk, hid, target, tok, allowUnauthFresh, ownerAttempt)
+	go c.runMigrate(mCtx, mCancel, oldLnk, hid, target, tok, ownerAttempt)
 }
 
 func jitterBackoff(d time.Duration) time.Duration {
@@ -477,7 +481,6 @@ func (c *Client) runMigrate(
 	hid uint64,
 	target string,
 	tok []byte,
-	allowUnauthFresh bool,
 	ownerAttempt uint64,
 ) {
 	defer c.wg.Done()
@@ -504,8 +507,7 @@ func (c *Client) runMigrate(
 		var joinTok []byte
 		var resumeTok []byte
 		if needFresh {
-			// Require allowUnauthFresh so a fresh join JWT is never sent to an untrusted target.
-			if !allowUnauthFresh || c.cfg.Tokens == nil {
+			if c.cfg.Tokens == nil {
 				goto failed
 			}
 			var tokErr error
@@ -517,7 +519,7 @@ func (c *Client) runMigrate(
 			resumeTok = tok
 		}
 
-		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(mCtx, target, resumeTok, joinTok, allowUnauthFresh)
+		newLnk, att, staged, stagedOverflow, attachedRev, err := c.dialAndAttach(mCtx, target, resumeTok, joinTok, true)
 		if err == nil {
 			retired, oldSessionID, ok := c.installLink(newLnk, att, staged, stagedOverflow, attachedRev, target, oldLnk, hid, ownerAttempt)
 			if !ok {
@@ -542,9 +544,7 @@ func (c *Client) runMigrate(
 			isTerminal = true
 			goto failed
 		case CloseRefreshToken:
-			// Require allowUnauthFresh for both RESUME_EXPIRED and UNAUTHORIZED so a
-			// fresh join JWT is never exfiltrated to an untrusted cross-host target.
-			if !allowUnauthFresh || c.cfg.Tokens == nil || needFresh {
+			if c.cfg.Tokens == nil || needFresh {
 				refreshCode = code
 				goto failed
 			}
@@ -592,8 +592,7 @@ failed:
 	c.mu.Unlock()
 	c.flushTransitions()
 
-	deniedRefresh := (refreshCode == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED || refreshCode == piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED) && !allowUnauthFresh
-	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || deniedRefresh || len(resumeTok) == 0, refreshCode, false, allowUnauthFresh, recAttempt)
+	err := c.attachWithRetry(c.ctx, target, resumeTok, needFresh || len(resumeTok) == 0, refreshCode, false, true, recAttempt)
 	if err == nil || c.isClosedOrLostOwnership(recAttempt) || c.ctx.Err() != nil {
 		return
 	}
@@ -929,6 +928,16 @@ func (c *Client) attachWithRetry(
 		if code, action := closeCodeAndAction(err); action == CloseTerminal || (initialJoin && code == piccolopb.CloseCode_CLOSE_CODE_CALL_FULL) {
 			return closeErr{code: code}
 		} else if action == CloseRefreshToken {
+			if code == piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED {
+				if hasAlt && !useEntry {
+					primaryUnauthDenied = true
+					useEntry = true
+					skipBackoff = true
+					attempt--
+					continue
+				}
+				return closeErr{code: code}
+			}
 			refreshCode = code
 		}
 		recordFailure()

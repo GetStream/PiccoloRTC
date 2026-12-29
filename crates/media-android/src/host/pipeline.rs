@@ -30,15 +30,13 @@ pub(super) fn encode_rtp(
 }
 
 pub(super) fn decode_rtp_span(pkt: &[u8]) -> Option<(u8, u16, u32, u32, usize, usize)> {
-    let parsed = RtpPacket::parse(pkt).ok()?;
-    let ptr = parsed.payload.as_ptr() as usize;
-    let base = pkt.as_ptr() as usize;
+    let parsed = RtpPacket::parse_raw(pkt).ok()?;
     Some((
-        parsed.header.payload_type,
-        parsed.header.sequence,
-        parsed.header.timestamp,
-        parsed.header.ssrc,
-        ptr - base,
+        parsed.payload_type,
+        parsed.sequence,
+        parsed.timestamp,
+        parsed.ssrc,
+        parsed.payload_offset,
         parsed.payload.len(),
     ))
 }

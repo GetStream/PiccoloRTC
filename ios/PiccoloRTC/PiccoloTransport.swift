@@ -84,6 +84,10 @@ final class PiccoloTransportManager: @unchecked Sendable {
         self.pinnedAnchor = pinnedAnchor
     }
 
+    func transportKind(for linkID: UInt32) -> TransportKind? {
+        links[linkID]?.transport
+    }
+
     func usableDatagramSize(for linkID: UInt32) -> Int {
         guard let link = links[linkID], !link.closed else { return 0 }
         switch link.transport {

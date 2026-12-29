@@ -8,6 +8,7 @@ object AudioFaults {
     var throwOnSetCommDevice = false
     var readReturnOverride: (() -> Int)? = null
     var writeReturnOverride: (() -> Int)? = null
+    var onTrackBuild: (() -> Unit)? = null
     var trackCreated = 0
     var trackReleased = 0
     var recordCreated = 0
@@ -31,6 +32,7 @@ object AudioFaults {
         throwOnSetCommDevice = false
         readReturnOverride = null
         writeReturnOverride = null
+        onTrackBuild = null
         trackCreated = 0
         trackReleased = 0
         recordCreated = 0
@@ -75,7 +77,10 @@ open class AudioDeviceCallback {
     open fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {}
 }
 
-class AudioFocusRequest private constructor(val focusGain: Int) {
+class AudioFocusRequest private constructor(
+    val focusGain: Int,
+    val listener: AudioManager.OnAudioFocusChangeListener?,
+) {
     class Builder(private val focusGain: Int) {
         private var audioAttributes: AudioAttributes? = null
         private var listener: AudioManager.OnAudioFocusChangeListener? = null
@@ -95,7 +100,7 @@ class AudioFocusRequest private constructor(val focusGain: Int) {
             return this
         }
 
-        fun build(): AudioFocusRequest = AudioFocusRequest(focusGain)
+        fun build(): AudioFocusRequest = AudioFocusRequest(focusGain, listener)
     }
 }
 
@@ -119,9 +124,15 @@ class AudioManager {
     var inputDevices: Array<AudioDeviceInfo> = emptyArray()
     var outputDevices: Array<AudioDeviceInfo> = emptyArray()
 
+    var lastCallback: AudioDeviceCallback? = null
+    var lastFocusListener: OnAudioFocusChangeListener? = null
+    var focusRequestRef: AudioFocusRequest? = null
+
     fun requestAudioFocus(focusRequest: AudioFocusRequest): Int {
         AudioFaults.focusRequests++
         AudioFaults.lastFocusGain = focusRequest.focusGain
+        focusRequestRef = focusRequest
+        lastFocusListener = focusRequest.listener
         return AUDIOFOCUS_REQUEST_GRANTED
     }
 
@@ -131,10 +142,12 @@ class AudioManager {
     }
 
     fun registerAudioDeviceCallback(cb: AudioDeviceCallback, handler: Handler?) {
+        lastCallback = cb
         AudioFaults.callbacksRegistered++
     }
 
     fun unregisterAudioDeviceCallback(cb: AudioDeviceCallback) {
+        if (lastCallback === cb) lastCallback = null
         AudioFaults.callbacksUnregistered++
     }
 
@@ -231,6 +244,7 @@ class AudioTrack {
         fun setPerformanceMode(m: Int): Builder = this
         fun build(): AudioTrack {
             AudioFaults.trackCreated++
+            AudioFaults.onTrackBuild?.invoke()
             return AudioTrack()
         }
     }

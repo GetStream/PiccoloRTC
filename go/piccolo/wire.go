@@ -437,63 +437,30 @@ func (c *tcpFrameConn) Transport() string    { return "tcp" }
 func (c *tcpFrameConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 func (c *tcpFrameConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var dlMu sync.Mutex
-	canceled := false
-	done := false
-	setFrameDL := false
-	var ctxDL time.Time
-	hadCtxDL := false
-	if d, ok := ctx.Deadline(); ok {
-		ctxDL = d
-		hadCtxDL = true
-		_ = c.conn.SetReadDeadline(ctxDL)
-	}
-	var stop func() bool
-	if ctx.Done() != nil {
-		stop = context.AfterFunc(ctx, func() {
-			dlMu.Lock()
-			canceled = true
-			if !done {
-				_ = c.conn.SetReadDeadline(time.Unix(1, 0))
+	return WithReadDeadline(
+		ctx,
+		c.conn.SetReadDeadline,
+		func() { _ = c.conn.SetReadDeadline(time.Time{}) },
+		func() (b []byte, err error) {
+			if _, err = c.r.Peek(1); err != nil {
+				return nil, err
 			}
-			dlMu.Unlock()
-		})
-	}
-	b, err := func() ([]byte, error) {
-		if _, pErr := c.r.Peek(1); pErr != nil {
-			return nil, pErr
-		}
-		dlMu.Lock()
-		if !canceled {
 			dl := time.Now().Add(tcpFrameReadTimeout)
-			if hadCtxDL && ctxDL.Before(dl) {
+			if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 				dl = ctxDL
 			}
 			_ = c.conn.SetReadDeadline(dl)
-			setFrameDL = true
-		}
-		dlMu.Unlock()
-		return ReadVarintFrame(c.r, dst)
-	}()
-	stopped := stop == nil || stop()
-	dlMu.Lock()
-	done = true
-	if err == nil || hadCtxDL || !stopped || setFrameDL {
-		_ = c.conn.SetReadDeadline(time.Time{})
-	}
-	dlMu.Unlock()
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		if hadCtxDL && errors.Is(err, os.ErrDeadlineExceeded) && !time.Now().Before(ctxDL) {
-			return nil, context.DeadlineExceeded
-		}
-	}
-	return b, err
+			defer func() {
+				if err != nil {
+					_ = c.conn.SetReadDeadline(time.Time{})
+				}
+			}()
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
+			return ReadVarintFrame(c.r, dst)
+		},
+	)
 }
 
 // writeDeadline is writeTimeout from now, or the deadline of ctx if that comes first.
@@ -505,15 +472,55 @@ func writeDeadline(ctx context.Context) time.Time {
 	return dl
 }
 
+// withWriteDeadline runs fn with writeTimeout (or ctx's deadline, if earlier) and
+// expires the write deadline if ctx is canceled while fn is blocked.
+// entered is true iff fn was invoked (so callers only latch a fatal write error
+// when the underlying stream may have been partially written).
+func withWriteDeadline(ctx context.Context, setDeadline func(time.Time) error, fn func() error) (entered bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var mu sync.Mutex
+	done := false
+	_ = setDeadline(writeDeadline(ctx))
+	var stop func() bool
+	if ctx.Done() != nil {
+		stop = context.AfterFunc(ctx, func() {
+			mu.Lock()
+			if !done {
+				_ = setDeadline(time.Unix(1, 0))
+			}
+			mu.Unlock()
+		})
+	}
+	err = fn()
+	stopped := stop == nil || stop()
+	mu.Lock()
+	done = true
+	if err == nil && !stopped {
+		_ = setDeadline(time.Time{})
+	}
+	mu.Unlock()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return true, ctxErr
+		}
+	}
+	return true, err
+}
+
 func (c *tcpFrameConn) WriteFrame(ctx context.Context, frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	_ = c.conn.SetWriteDeadline(writeDeadline(ctx))
-	if err := WriteVarintFrame(c.conn, frame); err != nil {
-		c.writeErr = err
+	if entered, err := withWriteDeadline(ctx, c.conn.SetWriteDeadline, func() error {
+		return WriteVarintFrame(c.conn, frame)
+	}); err != nil {
+		if entered {
+			c.writeErr = err
+		}
 		return err
 	}
 	return nil
@@ -725,9 +732,12 @@ func (c *gobwasWSConn) WriteFrame(ctx context.Context, frame []byte) error {
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	_ = c.conn.SetWriteDeadline(writeDeadline(ctx))
-	if err := wsutil.WriteMessage(c.conn, c.state, ws.OpBinary, frame); err != nil {
-		c.writeErr = err
+	if entered, err := withWriteDeadline(ctx, c.conn.SetWriteDeadline, func() error {
+		return wsutil.WriteMessage(c.conn, c.state, ws.OpBinary, frame)
+	}); err != nil {
+		if entered {
+			c.writeErr = err
+		}
 		return err
 	}
 	return nil

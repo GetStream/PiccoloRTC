@@ -1229,7 +1229,7 @@ func TestCallQST1PacketsLostRecoveryAndImmutableSourceEpoch(t *testing.T) {
 	// Receive seq 1, 2, 5 -> 2 lost (3, 4).
 	route, _ := call.Client().ResolveSSRCMedia(primarySSRC, quicmedia.DefaultPayloadType)
 	for _, seq := range []uint16{1, 2, 5} {
-		call.deliverAudioRTP(route, makeAudioRTP(primarySSRC, seq, uint32(seq)*960, false, []byte{byte(seq)}), primarySSRC, seq, uint32(seq)*960, quicmedia.DefaultPayloadType, false, false)
+		call.deliverAudioRTPWithNack(route, makeAudioRTP(primarySSRC, seq, uint32(seq)*960, false, []byte{byte(seq)}), primarySSRC, seq, uint32(seq)*960, quicmedia.DefaultPayloadType, false, false, false)
 	}
 	r1 := call.buildStatsReport(false)
 	require.Len(t, r1.Tracks, 1)
@@ -1254,7 +1254,7 @@ func TestCallQST1PacketsLostRecoveryAndImmutableSourceEpoch(t *testing.T) {
 			}}},
 		}},
 	}})
-	call.deliverAudioRTP(route, makeAudioRTP(primarySSRC, 3, 3*960, false, []byte{3}), primarySSRC, 3, 3*960, quicmedia.DefaultPayloadType, false, true)
+	call.deliverAudioRTPWithNack(route, makeAudioRTP(primarySSRC, 3, 3*960, false, []byte{3}), primarySSRC, 3, 3*960, quicmedia.DefaultPayloadType, false, true, false)
 	r2 := call.buildStatsReport(false)
 	require.Len(t, r2.Tracks, 1)
 	require.Equal(t, uint32(80), r2.Tracks[0].PlayedMs)
@@ -1345,8 +1345,8 @@ func TestCallRxTracksFallbackKeyedByPrimarySSRC(t *testing.T) {
 	)
 	rA := ResolvedMediaRoute{ParticipantID: 1, TrackID: 1, ReceiverID: 0}
 	rB := ResolvedMediaRoute{ParticipantID: 2, TrackID: 1, ReceiverID: 0}
-	c.deliverAudioRTP(rA, makeAudioRTP(ssrcA, 1, 960, false, []byte{1}), ssrcA, 1, 960, quicmedia.DefaultPayloadType, false, false)
-	c.deliverAudioRTP(rB, makeAudioRTP(ssrcB, 1, 960, false, []byte{2}), ssrcB, 1, 960, quicmedia.DefaultPayloadType, false, false)
+	c.deliverAudioRTPWithNack(rA, makeAudioRTP(ssrcA, 1, 960, false, []byte{1}), ssrcA, 1, 960, quicmedia.DefaultPayloadType, false, false, false)
+	c.deliverAudioRTPWithNack(rB, makeAudioRTP(ssrcB, 1, 960, false, []byte{2}), ssrcB, 1, 960, quicmedia.DefaultPayloadType, false, false, false)
 
 	report := c.buildStatsReport(false)
 	require.Len(t, report.Tracks, 2, "participants with ReceiverID=0 and TrackID=1 must not collide in rxTracks")

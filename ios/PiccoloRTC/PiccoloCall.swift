@@ -318,6 +318,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
         (adapter as? DefaultAudioAdapter)?.engine.onEngineFailure = { [weak self] error in
             self?.handleEngineFailure(error)
         }
+        if let engine = (adapter as? DefaultAudioAdapter)?.engine {
+            client.setOutboundMediaDropHandler { [weak engine] in
+                engine?.noteUplinkDrop()
+            }
+        }
     }
 
     private func configureAdapterRedundancy(rtxSSRC: UInt32) {
@@ -329,7 +334,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             rtxPayloadType: AudioEngine.defaultRTXPayloadType,
             rtxSSRC: rtxSSRC,
             isQUIC: { [weak cli] in cli?.cachedIsQUIC() ?? false },
-            sendRTCP: { [weak cli] data in cli?.sendRTCP(data) == .accepted }
+            sendRTCP: { [weak cli] data in cli?.enqueueRTCPAsync(data) ?? false }
         )
     }
 
@@ -691,14 +696,14 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     /// Starts playout without capture, and undoes it if the controller was stopped meanwhile.
-    private func startListening(epoch: UInt64, ssrc: UInt32) {
+    private func startListening(epoch: UInt64, ssrc: UInt32, reportError: Bool = true) {
         let cli = client
         do {
             try adapter.start(
                 ssrc: ssrc,
                 payloadType: config.payloadType,
                 captureEnabled: false
-            ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
+            ) { [weak cli] pkt -> Bool in cli?.enqueueRTPAsync(pkt) ?? false }
             adapter.setMuted(true)
             let stale = withLock { () -> Bool in
                 if _lifecycleEpoch != epoch { return true }
@@ -710,7 +715,9 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 adapter.stop()
             }
         } catch {
-            onError(.audioStartFailed(error.localizedDescription))
+            if reportError {
+                onError(.audioStartFailed(error.localizedDescription))
+            }
         }
     }
 
@@ -721,29 +728,6 @@ public final class PiccoloAudioController: @unchecked Sendable {
         guard !running else { return }
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
         startListening(epoch: epoch, ssrc: ssrc)
-    }
-
-    private func restorePlayoutOnly(epoch: UInt64, ssrc: UInt32) {
-        let cli = client
-        do {
-            try adapter.start(
-                ssrc: ssrc,
-                payloadType: config.payloadType,
-                captureEnabled: false
-            ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
-            adapter.setMuted(true)
-            let stale = withLock { () -> Bool in
-                if _lifecycleEpoch != epoch { return true }
-                _isRunning = true
-                _captureRunning = false
-                return false
-            }
-            if stale {
-                adapter.stop()
-            }
-        } catch {
-            // Original capture-upgrade error was already reported.
-        }
     }
 
     @discardableResult
@@ -769,7 +753,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                     ssrc: ssrc,
                     payloadType: config.payloadType,
                     captureEnabled: true
-                ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
+                ) { [weak cli] pkt -> Bool in cli?.enqueueRTPAsync(pkt) ?? false }
                 let stale = withLock { () -> Bool in
                     if _lifecycleEpoch != epoch { return true }
                     _isRunning = true
@@ -791,7 +775,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 let startErr = PiccoloError.audioStartFailed(error.localizedDescription)
                 if emitErrors { onError(startErr) }
                 if running && !captureRunning && isCurrentEpoch(epoch) {
-                    restorePlayoutOnly(epoch: epoch, ssrc: ssrc)
+                    startListening(epoch: epoch, ssrc: ssrc, reportError: false)
                 }
                 return startErr
             }
@@ -828,7 +812,6 @@ public final class PiccoloAudioController: @unchecked Sendable {
 private final class SendableDecoder: @unchecked Sendable {
     private let decoder: JSONDecoder
     private var lock = os_unfair_lock()
-    private var muteLock = os_unfair_lock()
 
     init(_ decoder: JSONDecoder) {
         self.decoder = decoder
@@ -843,7 +826,6 @@ private final class SendableDecoder: @unchecked Sendable {
 
 final class PrioritizedEventBridge: @unchecked Sendable {
     private var lock = os_unfair_lock()
-    private var muteLock = os_unfair_lock()
     private var queue: [CallEvent] = []
     private var finished = false
     private var waiter: CheckedContinuation<CallEvent?, Never>?
@@ -940,7 +922,6 @@ final class PrioritizedEventBridge: @unchecked Sendable {
 
 private final class WeakCallBox: @unchecked Sendable {
     private var lock = os_unfair_lock()
-    private var muteLock = os_unfair_lock()
     private weak var _call: PiccoloCall?
 
     func set(_ call: PiccoloCall) {
@@ -1052,7 +1033,6 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     private var lock = os_unfair_lock()
-    private var muteLock = os_unfair_lock()
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var leaveTask: Task<Void, Never>?
@@ -1113,8 +1093,14 @@ public final class PiccoloCall: @unchecked Sendable {
                 }
             }
         )
-        let client = try PiccoloClient(options: config.options, callbacks: cbs)
-        client.core.onTerminal = { [bridge] in bridge.finish() }
+        let client = try PiccoloClient(
+            options: config.options,
+            callbacks: cbs,
+            onTerminal: { [bridge] in bridge.finish() },
+            onNetworkChange: {
+                ref.get()?.audio.adapter.onPathChanged()
+            }
+        )
         self.client = client
         self.audio = PiccoloAudioController(
             client: client,
@@ -1127,9 +1113,6 @@ public final class PiccoloCall: @unchecked Sendable {
                 ref.get()?.notifyStateChange()
             }
         )
-        client.core.onNetworkChange = {
-            ref.get()?.audio.adapter.onPathChanged()
-        }
         self.watcher = config.watchNetwork ? NetworkWatcher(client: client) {
             ref.get()?.networkChanged()
         } : nil

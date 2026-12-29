@@ -501,7 +501,7 @@ object PiccoloJniTest {
             checkEq(AudioEffectFaults.created, AudioEffectFaults.released, "effects released on effect failure")
         }
 
-        // 12. A14: DeviceAudio stops cleanly on ERROR_DEAD_OBJECT instead of spinning forever.
+        // 12. A14: DeviceAudio retries ERROR_DEAD_OBJECT with a bound and falls back to receive-only for capture.
         test("a14_device_audio_handles_error_dead_object") {
             val am = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
             val ctx = Context(am)
@@ -513,31 +513,60 @@ object PiccoloJniTest {
             val events = mutableListOf<String>()
             da.onEvent = { name, _ -> events += name }
 
+            // Persistent capture ERROR_DEAD_OBJECT: retries up to 2 times, then keeps receive-only playout alive.
             AudioFaults.readReturnOverride = { AudioRecord.ERROR_DEAD_OBJECT }
             checkTrue(da.start(), "start succeeds")
-            val deadline = System.currentTimeMillis() + 2_000
-            while (System.currentTimeMillis() < deadline && Looper.getMainLooper().pendingCount() == 0) {
-                Thread.sleep(10)
+            val deadline = System.currentTimeMillis() + 3_000
+            while (System.currentTimeMillis() < deadline && da.captureAvailable) {
+                Looper.getMainLooper().drainAll()
+                if (da.captureAvailable) Thread.sleep(10)
             }
             Looper.getMainLooper().drainAll()
-            checkTrue(!da.running, "DeviceAudio must stop on capture ERROR_DEAD_OBJECT")
+            checkTrue(da.running, "receive-only playout stays alive after capture ERROR_DEAD_OBJECT retries exhaust")
+            checkTrue(!da.captureAvailable, "capture disabled after ERROR_DEAD_OBJECT retries exhaust")
+            checkEq(3, AudioFaults.recordCreated, "initial attempt + 2 bounded capture restarts")
+            checkEq(3, AudioFaults.recordReleased, "failed capture records released")
             checkTrue("error" in events, "expected error event on ERROR_DEAD_OBJECT, got $events")
-            checkTrue("stopped" in events, "expected stopped event on ERROR_DEAD_OBJECT, got $events")
-            checkEq(AudioManager.MODE_NORMAL, am.mode, "mode restored after ERROR_DEAD_OBJECT")
-            checkEq(AudioFaults.trackCreated, AudioFaults.trackReleased, "track released after ERROR_DEAD_OBJECT")
-            checkEq(AudioFaults.recordCreated, AudioFaults.recordReleased, "record released after ERROR_DEAD_OBJECT")
+            da.stop()
+            checkEq(AudioManager.MODE_NORMAL, am.mode, "mode restored after stop")
+            checkEq(AudioFaults.trackCreated, AudioFaults.trackReleased, "track released after stop")
+            checkEq(AudioFaults.recordCreated, AudioFaults.recordReleased, "record released after stop")
 
-            // Verify playout ERROR_DEAD_OBJECT also stops cleanly.
+            // Transient capture ERROR_DEAD_OBJECT: recovers full-duplex on restart.
+            AudioFaults.reset()
+            events.clear()
+            val failOnce = AtomicBoolean(true)
+            AudioFaults.readReturnOverride = {
+                if (failOnce.compareAndSet(true, false)) AudioRecord.ERROR_DEAD_OBJECT else 480
+            }
+            checkTrue(da.start(), "start succeeds for transient capture failure")
+            val deadlineTransient = System.currentTimeMillis() + 3_000
+            while (System.currentTimeMillis() < deadlineTransient && AudioFaults.recordCreated < 2) {
+                Looper.getMainLooper().drainAll()
+                if (AudioFaults.recordCreated < 2) Thread.sleep(10)
+            }
+            Looper.getMainLooper().drainAll()
+            checkTrue(da.running, "DeviceAudio stays running after transient capture restart")
+            checkTrue(da.captureAvailable, "capture recovered after transient ERROR_DEAD_OBJECT")
+            checkEq(2, AudioFaults.recordCreated, "restarted once on transient capture ERROR_DEAD_OBJECT")
+            da.stop()
+
+            // Verify persistent playout ERROR_DEAD_OBJECT retries up to 2 times then stops cleanly.
             AudioFaults.reset()
             events.clear()
             AudioFaults.writeReturnOverride = { AudioTrack.ERROR_DEAD_OBJECT }
             checkTrue(da.start(), "restart succeeds after dead object")
-            val deadline2 = System.currentTimeMillis() + 2_000
-            while (System.currentTimeMillis() < deadline2 && Looper.getMainLooper().pendingCount() == 0) {
-                Thread.sleep(10)
+            val deadline2 = System.currentTimeMillis() + 3_000
+            while (System.currentTimeMillis() < deadline2 && da.running) {
+                Looper.getMainLooper().drainAll()
+                if (da.running) Thread.sleep(10)
             }
             Looper.getMainLooper().drainAll()
-            checkTrue(!da.running, "DeviceAudio must stop on playout ERROR_DEAD_OBJECT")
+            checkTrue(!da.running, "DeviceAudio must stop after playout ERROR_DEAD_OBJECT retries exhaust")
+            checkEq(3, AudioFaults.trackCreated, "initial attempt + 2 bounded playout restarts")
+            checkEq(AudioFaults.trackCreated, AudioFaults.trackReleased, "all playout tracks released")
+            checkEq(AudioFaults.recordCreated, AudioFaults.recordReleased, "all capture records released")
+            checkEq(AudioManager.MODE_NORMAL, am.mode, "mode restored after playout ERROR_DEAD_OBJECT")
             checkTrue("error" in events && "stopped" in events, "expected error+stopped on playout ERROR_DEAD_OBJECT, got $events")
         }
 
@@ -1814,6 +1843,178 @@ object PiccoloJniTest {
             )
             checkEq(false, callCfg.audio.dtx, "PiccoloAudioConfig.dtx must be configurable")
             checkEq(5, callCfg.maxRetries, "PiccoloCallConfig.maxRetries must be configurable")
+        }
+
+        test("device_audio_ignores_initial_devices_added_and_focus_loss_mutes_capture") {
+            val spk = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 100, productName = "Speaker")
+            val btExisting = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 101, productName = "BT Existing")
+            val btNew = android.media.AudioDeviceInfo(android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 102, productName = "BT New")
+            val am = AudioManager().apply {
+                mode = AudioManager.MODE_NORMAL
+                availableCommunicationDevices = listOf(spk, btExisting)
+                outputDevices = arrayOf(spk, btExisting)
+            }
+            val sawNonZeroAfterFocusLoss = AtomicBoolean(false)
+            val focusLostObserved = AtomicBoolean(false)
+            val drainInFlightBlock = AtomicReference<CountDownLatch?>(null)
+            val pushedAfterFocusLoss = CountDownLatch(2)
+            AudioFaults.readReturnOverride = null
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int {
+                    if (focusLostObserved.get()) {
+                        for (i in 0 until n) {
+                            if (pcm[i] != 0f) sawNonZeroAfterFocusLoss.set(true)
+                        }
+                        pushedAfterFocusLoss.countDown()
+                    }
+                    drainInFlightBlock.get()?.countDown()
+                    return n
+                }
+
+                override fun pullRender(out: FloatArray, n: Int): Int = 0
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            da.preferredRoute = AudioRoute.SPEAKER
+            try {
+                checkTrue(da.start(), "DeviceAudio starts")
+                checkEq(100, am.communicationDevice?.id, "explicit speaker kept on start")
+                val cb = am.lastCallback ?: throw AssertionError("expected AudioDeviceCallback registered")
+                // Initial inventory delivery for already-present BT must not clear explicitRoute.
+                cb.onAudioDevicesAdded(arrayOf(spk, btExisting))
+                checkEq(100, am.communicationDevice?.id, "initial onAudioDevicesAdded must not override speaker")
+                // Genuinely new external output clears explicitRoute and routes to it.
+                am.availableCommunicationDevices = listOf(spk, btExisting, btNew)
+                cb.onAudioDevicesAdded(arrayOf(btNew))
+                checkEq(101, am.communicationDevice?.id, "new external output clears explicitRoute")
+
+                // Focus loss zeroes capture buffer (including anything a tap might write).
+                da.tap = AudioTap { render, pcm, n ->
+                    if (!render) pcm.fill(0.5f, 0, n)
+                }
+                val focusListener = am.lastFocusListener ?: throw AssertionError("expected focus listener")
+                focusListener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                // Wait for any capture block already past the focusLost check to finish first.
+                val drained = CountDownLatch(1)
+                drainInFlightBlock.set(drained)
+                checkTrue(drained.await(2, TimeUnit.SECONDS), "expected in-flight capture block to finish")
+                focusLostObserved.set(true)
+                checkTrue(pushedAfterFocusLoss.await(2, TimeUnit.SECONDS), "expected capture blocks after focus loss")
+                checkTrue(!sawNonZeroAfterFocusLoss.get(), "capture buffer must be zeroed while focusLost is true")
+            } finally {
+                da.stop()
+            }
+        }
+
+        test("device_audio_concurrent_start_stop_no_leak") {
+            val am = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = 0
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            repeat(20) {
+                val starter = Thread {
+                    Looper.setMyLooperForTest(null)
+                    da.start()
+                }
+                val stopper = Thread {
+                    Looper.setMyLooperForTest(null)
+                    da.stop()
+                }
+                starter.start()
+                stopper.start()
+                starter.join(3_000)
+                stopper.join(3_000)
+                checkTrue(!starter.isAlive, "starter thread exited on iteration $it")
+                checkTrue(!stopper.isAlive, "stopper thread exited on iteration $it")
+                da.stop()
+                checkTrue(!da.running, "not running after stop")
+                checkEq(AudioFaults.trackCreated, AudioFaults.trackReleased, "no AudioTrack leak on iteration $it")
+                checkEq(AudioFaults.recordCreated, AudioFaults.recordReleased, "no AudioRecord leak on iteration $it")
+                checkEq(AudioFaults.callbacksRegistered, AudioFaults.callbacksUnregistered, "no callback leak on iteration $it")
+                checkEq(AudioFaults.focusRequests, AudioFaults.focusAbandoned, "no focus leak on iteration $it")
+                checkEq(AudioManager.MODE_NORMAL, am.mode, "audio mode restored on iteration $it")
+            }
+        }
+
+        test("device_audio_dead_object_racing_with_stop_never_resurrects") {
+            val am = AudioManager().apply { mode = AudioManager.MODE_NORMAL }
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = 0
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            val events = mutableListOf<String>()
+
+            // Case 1: stop() called inside onEvent("error") before teardown/restart.
+            val failOnce1 = AtomicBoolean(true)
+            AudioFaults.readReturnOverride = {
+                if (failOnce1.compareAndSet(true, false)) AudioRecord.ERROR_DEAD_OBJECT else 480
+            }
+            da.onEvent = { name, _ ->
+                events += name
+                if (name == "error") da.stop()
+            }
+            checkTrue(da.start(), "case 1 start succeeds")
+            val d1 = System.currentTimeMillis() + 2_000
+            while (System.currentTimeMillis() < d1 && Looper.getMainLooper().pendingCount() == 0) {
+                Thread.sleep(5)
+            }
+            checkTrue(Looper.getMainLooper().pendingCount() > 0, "dead object callback queued")
+            Looper.getMainLooper().drainAll()
+            checkTrue(!da.running, "case 1 must remain stopped")
+            checkEq(1, AudioFaults.trackCreated, "case 1 must not start replacement track")
+            checkEq(1, AudioFaults.trackReleased, "case 1 track released")
+            checkEq(1, AudioFaults.recordCreated, "case 1 must not start replacement record")
+            checkEq(1, AudioFaults.recordReleased, "case 1 record released")
+            checkEq(listOf("started", "error", "stopped"), events, "case 1 emits stopped exactly once")
+
+            // Case 2: stop() races mid-restart during handleDeadObject's startInternal().
+            AudioFaults.reset()
+            events.clear()
+            da.onEvent = { name, _ -> events += name }
+            val failOnce2 = AtomicBoolean(true)
+            AudioFaults.readReturnOverride = {
+                if (failOnce2.compareAndSet(true, false)) AudioRecord.ERROR_DEAD_OBJECT else 480
+            }
+            checkTrue(da.start(), "case 2 start succeeds")
+            val d2 = System.currentTimeMillis() + 2_000
+            while (System.currentTimeMillis() < d2 && Looper.getMainLooper().pendingCount() == 0) {
+                Thread.sleep(5)
+            }
+            checkTrue(Looper.getMainLooper().pendingCount() > 0, "case 2 dead object callback queued")
+            AudioFaults.onTrackBuild = {
+                AudioFaults.onTrackBuild = null
+                da.stop()
+            }
+            Looper.getMainLooper().drainAll()
+            checkTrue(!da.running, "case 2 must never resurrect via receive-only fallback")
+            checkEq(2, AudioFaults.trackCreated, "case 2 aborted restart without receive-only fallback track")
+            checkEq(AudioFaults.trackCreated, AudioFaults.trackReleased, "case 2 tracks released")
+            checkEq(AudioFaults.recordCreated, AudioFaults.recordReleased, "case 2 records released")
+            checkEq(AudioFaults.focusRequests, AudioFaults.focusAbandoned, "case 2 focus abandoned")
+            checkEq(AudioManager.MODE_NORMAL, am.mode, "case 2 audio mode restored")
+        }
+
+        test("network_watcher_ignores_callbacks_when_stopped_and_filters_nulls") {
+            val cm = FakeConnectivityManager()
+            val seen = mutableListOf<Triple<Boolean, String, String?>>()
+            val watcher = NetworkWatcher(cm.context) { online, network, addresses ->
+                seen += Triple(online, network, addresses)
+            }
+            watcher.start()
+            val cb = cm.callbacks.single()
+            val net = Network()
+            cb.onLinkPropertiesChanged(net, linkProperties("eth0", "10.0.0.1"))
+            cb.onLinkPropertiesChanged(net, LinkProperties(interfaceName = null, linkAddresses = listOf(LinkAddress(InetAddress.getByName("10.0.0.2")))))
+            watcher.stop()
+            val countAfterStop = seen.size
+            cb.onAvailable(net)
+            cb.onLost(net)
+            cb.onLinkPropertiesChanged(net, linkProperties("wlan0", "10.0.0.3"))
+            checkEq(countAfterStop, seen.size, "callbacks after stop must be ignored")
+            checkEq("eth0,10.0.0.1", seen[0].third, "non-null interfaceName included")
+            checkEq("10.0.0.2", seen[1].third, "null interfaceName omitted")
         }
 
         println("ALL $passed ANDROID JNI TESTS PASSED")

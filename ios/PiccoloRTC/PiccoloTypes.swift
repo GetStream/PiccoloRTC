@@ -82,7 +82,7 @@ public enum CloseCode: UInt32, Sendable, Equatable {
     case unavailable = 13
 }
 
-public enum PiccoloError: Error, Sendable, Equatable {
+public enum PiccoloError: Error, LocalizedError, Sendable, Equatable {
     case e2eeUnsupported
     case initializationFailed
     case invalidArgument(String)
@@ -93,6 +93,8 @@ public enum PiccoloError: Error, Sendable, Equatable {
     case transportFailed(String)
     case audioStartFailed(String)
     case micPermissionDenied
+
+    public var errorDescription: String? { eventMessage }
 
     var eventCode: String {
         switch self {
@@ -520,6 +522,24 @@ public struct InboundRTPPacket: Sendable, Equatable {
     /// Raw RTP packet bytes. May be a `Data` slice with a non-zero `startIndex`;
     /// index relative to `data.startIndex` or read via `withUnsafeBytes`.
     public let data: Data
+    let arrivalMs: UInt64
+    let isQUIC: Bool?
+
+    public static func == (lhs: InboundRTPPacket, rhs: InboundRTPPacket) -> Bool {
+        lhs.generation == rhs.generation &&
+            lhs.ssrc == rhs.ssrc &&
+            lhs.payloadType == rhs.payloadType &&
+            lhs.participantID == rhs.participantID &&
+            lhs.trackID == rhs.trackID &&
+            lhs.receiverID == rhs.receiverID &&
+            lhs.layerIndex == rhs.layerIndex &&
+            lhs.trackType == rhs.trackType &&
+            lhs.codec == rhs.codec &&
+            lhs.isRTX == rhs.isRTX &&
+            lhs.isRED == rhs.isRED &&
+            lhs.publisherSessionID == rhs.publisherSessionID &&
+            lhs.data == rhs.data
+    }
 
     public init(
         generation: UInt32,
@@ -536,6 +556,42 @@ public struct InboundRTPPacket: Sendable, Equatable {
         publisherSessionID: String = "",
         data: Data
     ) {
+        self.init(
+            generation: generation,
+            ssrc: ssrc,
+            payloadType: payloadType,
+            participantID: participantID,
+            trackID: trackID,
+            receiverID: receiverID,
+            layerIndex: layerIndex,
+            trackType: trackType,
+            codec: codec,
+            isRTX: isRTX,
+            isRED: isRED,
+            publisherSessionID: publisherSessionID,
+            data: data,
+            arrivalMs: 0,
+            isQUIC: nil
+        )
+    }
+
+    init(
+        generation: UInt32,
+        ssrc: UInt32,
+        payloadType: UInt8,
+        participantID: UInt32,
+        trackID: UInt32,
+        receiverID: UInt32,
+        layerIndex: UInt32,
+        trackType: TrackType,
+        codec: CodecId,
+        isRTX: Bool,
+        isRED: Bool,
+        publisherSessionID: String = "",
+        data: Data,
+        arrivalMs: UInt64,
+        isQUIC: Bool?
+    ) {
         self.generation = generation
         self.ssrc = ssrc
         self.payloadType = payloadType
@@ -549,6 +605,8 @@ public struct InboundRTPPacket: Sendable, Equatable {
         self.isRED = isRED
         self.publisherSessionID = publisherSessionID
         self.data = data
+        self.arrivalMs = arrivalMs
+        self.isQUIC = isQUIC
     }
 }
 
@@ -905,5 +963,71 @@ public struct ClientCallbacks: Sendable {
         self.onInboundRTCP = onInboundRTCP
         self.onDatagramDropped = onDatagramDropped
         self.tokenProvider = tokenProvider
+    }
+}
+
+struct BoundedRing<Element> {
+    private var buffer: [Element?]
+    private var head = 0
+    private var count = 0
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        self.buffer = Array(repeating: nil, count: self.capacity)
+    }
+
+    mutating func pushOverwriteOldest(_ element: Element) {
+        if count == capacity {
+            buffer[head] = element
+            head = (head + 1) % capacity
+        } else {
+            buffer[(head + count) % capacity] = element
+            count += 1
+        }
+    }
+
+    mutating func pop() -> Element? {
+        guard count > 0 else { return nil }
+        let element = buffer[head]
+        buffer[head] = nil
+        head = (head + 1) % capacity
+        count -= 1
+        return element
+    }
+
+    var isEmpty: Bool { count == 0 }
+    var isFull: Bool { count == capacity }
+
+    mutating func clear() {
+        guard count > 0 else {
+            head = 0
+            return
+        }
+        for i in 0..<count {
+            buffer[(head + i) % capacity] = nil
+        }
+        head = 0
+        count = 0
+    }
+
+    mutating func removeAll(where predicate: (Element) -> Bool) {
+        guard count > 0 else { return }
+        var kept: [Element] = []
+        kept.reserveCapacity(count)
+        for i in 0..<count {
+            let idx = (head + i) % capacity
+            if let item = buffer[idx] {
+                if !predicate(item) {
+                    kept.append(item)
+                }
+                buffer[idx] = nil
+            }
+        }
+        head = 0
+        count = kept.count
+        for (i, item) in kept.enumerated() {
+            buffer[i] = item
+        }
     }
 }

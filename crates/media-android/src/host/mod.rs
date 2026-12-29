@@ -941,6 +941,7 @@ fn drain_network(
             audio.on_hitless_handover(q_min, q_gen);
         } else {
             audio.on_generation_changed(q_gen);
+            rtp_q.tighten_min_generation(q_gen);
         }
     } else if audio.draining_gen != 0 && !client.is_draining() {
         audio.draining_gen = 0;
