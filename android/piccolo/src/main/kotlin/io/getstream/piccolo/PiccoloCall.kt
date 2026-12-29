@@ -256,6 +256,7 @@ data class PiccoloAudioConfig(
     val bitrate: Int = 32_000,
     val red: Boolean = true,
     val rtx: Boolean = true,
+    val dtx: Boolean = true,
     val startMuted: Boolean = false,
     val startOutputMuted: Boolean = false,
     val defaultRoute: AudioRoute = AudioRoute.SPEAKER,
@@ -276,6 +277,8 @@ data class PiccoloCallConfig(
     val watchNetwork: Boolean = true,
     val autoSubscribe: AutoSubscribePolicy = AutoSubscribePolicy.All,
     val audio: PiccoloAudioConfig = PiccoloAudioConfig(),
+    /** Maximum reconnect/join retry attempts (`0` means unlimited until `leave()` or terminal close). */
+    val maxRetries: Int = 0,
     val allowCrossHostMigrate: Boolean = false,
 ) {
     override fun equals(other: Any?): Boolean =
@@ -290,6 +293,7 @@ data class PiccoloCallConfig(
                 watchNetwork == other.watchNetwork &&
                 autoSubscribe == other.autoSubscribe &&
                 audio == other.audio &&
+                maxRetries == other.maxRetries &&
                 allowCrossHostMigrate == other.allowCrossHostMigrate
             )
 
@@ -303,6 +307,7 @@ data class PiccoloCallConfig(
         r = 31 * r + watchNetwork.hashCode()
         r = 31 * r + autoSubscribe.hashCode()
         r = 31 * r + audio.hashCode()
+        r = 31 * r + maxRetries
         r = 31 * r + allowCrossHostMigrate.hashCode()
         return r
     }
@@ -493,6 +498,8 @@ class PiccoloCall @JvmOverloads constructor(
             bitrate = config.audio.bitrate,
             red = config.audio.red,
             rtx = config.audio.rtx,
+            dtx = config.audio.dtx,
+            maxRetries = config.maxRetries,
             unifiedSessionId = config.unifiedSessionId,
             allowCrossHostMigrate = config.allowCrossHostMigrate,
         ),

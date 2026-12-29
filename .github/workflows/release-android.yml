@@ -1,0 +1,159 @@
+name: Release Android
+
+# A version tag builds the io.getstream.piccolo:piccolo AAR (arm64-v8a, armeabi-v7a, x86_64),
+# attaches it to the GitHub Release, and publishes the Maven repository layout to the `maven`
+# branch so downstream Gradle builds can resolve io.getstream.piccolo:piccolo:<version>.
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+-*"
+  pull_request:
+    paths:
+      - .github/workflows/release-android.yml
+      - android/**
+      - crates/media-android/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-android-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.event_name == 'push' && github.ref_name || '0.0.0-ci' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: Build, lint, and stage Maven publication
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK"
+          NDK="$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          test -n "$NDK"
+          export ANDROID_NDK_HOME="$NDK"
+          echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          cd android
+          ./gradlew --no-daemon \
+            :piccolo:assembleRelease \
+            :piccolo:lintRelease \
+            :piccolo:publishReleasePublicationToBuildRepository \
+            -Ppiccolo.version="$VERSION" \
+            -Ppiccolo.abis=arm64-v8a,armeabi-v7a,x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: piccolo-android-maven
+          path: android/piccolo/build/repo
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: piccolo-android-aar
+          path: android/piccolo/build/outputs/aar/piccolo-release.aar
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build
+    # The organization's IP allow list blocks API writes from standard GitHub runners.
+    runs-on: { group: github-public-amd64 }
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: piccolo-android-maven
+          path: target/maven-new
+      - uses: actions/download-artifact@v8
+        with:
+          name: piccolo-android-aar
+          path: target/aar-new
+      - name: Attach AAR to the GitHub release
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          cp target/aar-new/piccolo-release.aar "target/aar-new/piccolo-${VERSION}.aar"
+          gh release view "$VERSION" >/dev/null 2>&1 ||
+            gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes "${flags[@]}"
+          gh release upload "$VERSION" "target/aar-new/piccolo-${VERSION}.aar" --clobber
+      - name: Publish Maven repository to maven branch
+        run: |
+          set -euo pipefail
+          rm -rf target/maven-branch
+          mkdir -p target/maven-branch
+          cd target/maven-branch
+          git init
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads origin maven >/dev/null 2>&1; then
+            git fetch --depth 1 origin maven
+            git checkout -B maven FETCH_HEAD
+          else
+            git checkout --orphan maven
+          fi
+          COORDS="io/getstream/piccolo/piccolo"
+          mkdir -p "$COORDS"
+          rm -rf "$COORDS/$VERSION"
+          cp -R "../maven-new/$COORDS/$VERSION" "$COORDS/$VERSION"
+          python3 - "$COORDS" "$VERSION" <<'PY'
+          import datetime, os, sys, xml.etree.ElementTree as ET
+          coords, version = sys.argv[1], sys.argv[2]
+          versions = sorted(
+              d for d in os.listdir(coords)
+              if os.path.isdir(os.path.join(coords, d))
+          )
+          def ver_key(v):
+              core, _, pre = v.partition("-")
+              nums = tuple(int(p) if p.isdigit() else 0 for p in core.split("."))
+              return (nums, 1 if not pre else 0, pre)
+          versions.sort(key=ver_key)
+          latest = versions[-1]
+          stable = [v for v in versions if "-" not in v]
+          release = stable[-1] if stable else latest
+          updated = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+          root = ET.Element("metadata")
+          ET.SubElement(root, "groupId").text = "io.getstream.piccolo"
+          ET.SubElement(root, "artifactId").text = "piccolo"
+          ver = ET.SubElement(root, "versioning")
+          ET.SubElement(ver, "latest").text = latest
+          ET.SubElement(ver, "release").text = release
+          vs = ET.SubElement(ver, "versions")
+          for v in versions:
+              ET.SubElement(vs, "version").text = v
+          ET.SubElement(ver, "lastUpdated").text = updated
+          ET.indent(root, space="  ")
+          out = os.path.join(coords, "maven-metadata.xml")
+          ET.ElementTree(root).write(out, encoding="UTF-8", xml_declaration=True)
+          PY
+          python3 - "$COORDS/maven-metadata.xml" <<'PY'
+          import hashlib, sys
+          p = sys.argv[1]
+          data = open(p, "rb").read()
+          for alg in ("md5", "sha1", "sha256", "sha512"):
+              h = getattr(hashlib, alg)(data).hexdigest()
+              with open(f"{p}.{alg}", "w", encoding="ascii") as f:
+                  f.write(h)
+          PY
+          git add -A
+          git diff --cached --quiet || git commit -m "Publish io.getstream.piccolo:piccolo:$VERSION"
+          git push origin HEAD:maven

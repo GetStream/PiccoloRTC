@@ -1793,6 +1793,29 @@ object PiccoloJniTest {
             }
         }
 
+        test("piccolo_config_dtx_and_max_retries_accepted") {
+            val client = PiccoloClient(
+                PiccoloConfig(
+                    url = "wss://127.0.0.1:4433",
+                    callCid = "default:jni-parity",
+                    initialToken = "dummy-jwt",
+                    publishAudio = true,
+                    dtx = false,
+                    maxRetries = 5,
+                ),
+            )
+            client.close()
+            val callCfg = PiccoloCallConfig(
+                url = "wss://127.0.0.1:4433",
+                callCid = "default:jni-parity",
+                auth = PiccoloAuth.token("dummy-jwt"),
+                audio = PiccoloAudioConfig(dtx = false),
+                maxRetries = 5,
+            )
+            checkEq(false, callCfg.audio.dtx, "PiccoloAudioConfig.dtx must be configurable")
+            checkEq(5, callCfg.maxRetries, "PiccoloCallConfig.maxRetries must be configurable")
+        }
+
         println("ALL $passed ANDROID JNI TESTS PASSED")
     }
 }

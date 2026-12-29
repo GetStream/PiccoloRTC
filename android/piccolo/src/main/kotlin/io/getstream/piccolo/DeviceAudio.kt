@@ -259,6 +259,7 @@ class DeviceAudio @JvmOverloads constructor(
         const val SOFTWARE_AEC_DELAY_MS = 40
         const val RATE = 48_000
         const val BLOCK = 480
+        @Suppress("InlinedApi")
         private val EXTERNAL_DEVICE_TYPES = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_USB_HEADSET,
@@ -448,7 +449,11 @@ class DeviceAudio @JvmOverloads constructor(
             .setAudioFormat(fmt)
             .setBufferSizeInBytes(maxOf(min, 4 * BLOCK * 4))
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                }
+            }
             .build()
             .also { check(it.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack not initialized" } }
     }
@@ -726,6 +731,7 @@ class DeviceAudio @JvmOverloads constructor(
         }
     }
 
+    @Suppress("InlinedApi")
     private fun routeForType(t: Int): AudioRoute = when (t) {
         AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
@@ -743,6 +749,7 @@ class DeviceAudio @JvmOverloads constructor(
         if (Looper.myLooper() == Looper.getMainLooper()) cb(name, info) else main.post { cb(name, info) }
     }
 
+    @Suppress("InlinedApi")
     private fun typeName(t: Int): String = when (t) {
         AudioDeviceInfo.TYPE_BUILTIN_MIC -> "BUILTIN_MIC"
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "BUILTIN_SPEAKER"

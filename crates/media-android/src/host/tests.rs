@@ -162,6 +162,8 @@ fn test_cfg(url: &str, initial_token: Option<&str>) -> HostConfig {
         bitrate: 24_000,
         red: true,
         rtx: true,
+        dtx: true,
+        max_retries: 0,
         allow_cross_host_migrate: false,
     }
 }
@@ -5180,4 +5182,19 @@ fn set_muted_serializes_capture_flag_and_ctl_order() {
     host.set_muted(false);
     assert!(!host.capture_muted.load(Ordering::Acquire));
     host.close();
+}
+
+#[test]
+fn default_audio_track_propagates_dtx_flag() {
+    let dtx_off = default_audio_track(100, 101, true, true, false, false);
+    assert!(!dtx_off.encodings[0].dtx);
+    let dtx_on = default_audio_track(100, 101, true, true, true, false);
+    assert!(dtx_on.encodings[0].dtx);
+}
+
+#[test]
+fn host_config_defaults_dtx_and_max_retries() {
+    let cfg = HostConfig::default();
+    assert!(cfg.dtx);
+    assert_eq!(cfg.max_retries, 0);
 }
