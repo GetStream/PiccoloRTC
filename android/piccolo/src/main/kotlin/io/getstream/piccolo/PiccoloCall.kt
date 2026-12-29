@@ -452,6 +452,14 @@ class PiccoloAudioController internal constructor(
         driver?.stop()
     }
 
+    internal fun resetOnJoinFailed() {
+        awaitingGrant = false
+        ignoresRevocation = false
+        driver?.inputMuted = true
+        client.setMuted(true)
+        driver?.stop()
+    }
+
     internal fun resetOnClosed(notify: Boolean = true) {
         canPublish = false
         awaitingGrant = false
@@ -627,6 +635,7 @@ class PiccoloCall @JvmOverloads constructor(
     fun join() {
         check(!closed && connection != ConnectionState.CLOSED) { "call is closed" }
         if (!audio.start()) {
+            runCatching { audio.resetOnJoinFailed() }
             if (!closed && connection != ConnectionState.CLOSED) {
                 emitError(CallEvent.Error("audio_start_failed", "audio driver failed to start", ""))
             }
@@ -634,20 +643,20 @@ class PiccoloCall @JvmOverloads constructor(
         }
         if (closed || connection == ConnectionState.CLOSED) {
             runCatching { watcher?.stop() }
-            runCatching { audio.stop() }
+            runCatching { audio.resetOnJoinFailed() }
             return
         }
         try {
             watcher?.start()
             if (closed || connection == ConnectionState.CLOSED) {
                 runCatching { watcher?.stop() }
-                runCatching { audio.stop() }
+                runCatching { audio.resetOnJoinFailed() }
                 return
             }
             client.join()
         } catch (t: Throwable) {
             runCatching { watcher?.stop() }
-            runCatching { audio.stop() }
+            runCatching { audio.resetOnJoinFailed() }
             failPendingJoins(t)
             throw t
         }

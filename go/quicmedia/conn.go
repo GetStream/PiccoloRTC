@@ -349,7 +349,6 @@ func NewTunnelConn(ctx context.Context, send func(frame []byte) bool) *Conn {
 		ctx:        tCtx,
 		cancel:     cancel,
 		doneCh:     make(chan struct{}),
-		sinkBound:  make(chan struct{}),
 		stats:      newStatsGate(now),
 		rtcp:       newRTCPGate(now),
 	}
@@ -440,7 +439,7 @@ func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.ephemQueue.reset()
 	c.stats.resetSeq()
 	c.mu.Unlock()
-	if s != nil {
+	if s != nil && c.sinkBound != nil {
 		c.sinkOnce.Do(func() { close(c.sinkBound) })
 	}
 }
@@ -827,15 +826,29 @@ func (c *Conn) handleDatagram(d []byte, statsScratch []TrackRxStats) {
 	}
 }
 
+// preSinkHold caps how long readLoop leaves inbound QUIC datagrams queued in
+// quic-go before the first non-nil SetSink. Once elapsed, readLoop drains and
+// discards stale pre-attach datagrams rather than delivering a multi-second
+// burst after a stalled attach.
+var preSinkHold = 800 * time.Millisecond
+
 func (c *Conn) readLoop() {
 	c.readGID.Store(currentGID())
 	defer c.wg.Done()
 	// A client sends audio right behind Attach, before the server has accepted it and bound a
-	// sink. Until then datagrams stay in quic-go's receive queue, which holds at most 128.
-	select {
-	case <-c.sinkBound:
-	case <-c.ctx.Done():
-		return
+	// sink. Until then datagrams stay in quic-go's receive queue (at most 128), bounded by
+	// preSinkHold so a stalled attach never replays seconds of stale audio.
+	hold := preSinkHold
+	if hold > 0 {
+		timer := time.NewTimer(hold)
+		select {
+		case <-c.sinkBound:
+			timer.Stop()
+		case <-timer.C:
+		case <-c.ctx.Done():
+			timer.Stop()
+			return
+		}
 	}
 	var statsScratch [MaxStatsTracks]TrackRxStats
 	for {

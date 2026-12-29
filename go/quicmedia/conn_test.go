@@ -782,3 +782,37 @@ func TestSendStatsNilQUICReturnsCanceledBeforeQueueError(t *testing.T) {
 	err := cc.SendStats(StatsReport{Seq: 1, Final: false})
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestConnPreSinkHoldExpiresAndDiscardsStaleDatagrams(t *testing.T) {
+	prev := preSinkHold
+	preSinkHold = 40 * time.Millisecond
+	defer func() { preSinkHold = prev }()
+
+	srvQC, cliQC := testQUICPair(t)
+	srv := NewConn(srvQC)
+	t.Cleanup(srv.Close)
+	cli := NewConn(cliQC)
+	t.Cleanup(cli.Close)
+
+	stale := []byte{0x80, DefaultPayloadType, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}
+	require.True(t, cli.SendRTP(stale))
+
+	// Wait past preSinkHold so readLoop drains and discards the stale datagram before SetSink.
+	time.Sleep(120 * time.Millisecond)
+
+	sink := &recordingSink{}
+	srv.SetSink(sink, 1)
+
+	fresh := []byte{0x80, DefaultPayloadType, 0, 2, 0, 0, 0, 0x40, 0, 0, 0, 0x99, 0xfe}
+	require.True(t, cli.SendRTP(fresh))
+
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.rtps) >= 1
+	}, 2*time.Second, 5*time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Len(t, sink.rtps, 1)
+	require.Equal(t, byte(2), sink.rtps[0][3], "stale pre-SetSink datagram should have been discarded after preSinkHold")
+}

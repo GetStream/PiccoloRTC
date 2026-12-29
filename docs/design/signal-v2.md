@@ -67,7 +67,7 @@ Reliable `CustomEvent`s carry a 1 to 64 byte UTF-8 name and up to 256 KiB of dat
 An `Attach` that declares tracks lets RTP follow it at once, so the first mic packet leaves one round trip after the dial starts instead of two. This holds for a cold `Join` and for a reconnect. A handover keeps sending on the old link until the new one is attached.
 
 - Client: only RTP goes early. RTCP, `QST1` and custom events wait for `Attached`. An `Attach` without tracks sends nothing early.
-- Server: `quicmedia.Conn` leaves datagrams in the QUIC receive queue (at most 128) until the first `SetSink`, so audio that beats the join decision is kept. TCP and WSS carry it in order behind `Attach`. A server without this hold drops the early packets and nothing else changes.
+- Server: on QUIC, `quicmedia.Conn` leaves inbound datagrams in the QUIC receive queue (at most 128, bounded to 800 ms) until the first `SetSink`, so audio that beats the join decision is kept without replaying stale audio after a stalled attach. On TCP and WSS, `Attach` and tunneled RTP share one ordered stream (`Attach` is read and `SetSink` runs before subsequent tunneled frames are read); `tunnelConn.ReadFrame` calls `HandleDatagram` synchronously and drops any media frame that arrives before `SetSink`. A server without this hold drops early packets and nothing else changes.
 - Grants still decide. The server drops audio from a session that may not publish. iOS opens the mic during the dial only when the record permission is already granted and `autoPublishWhenGranted` is on, and closes it if `Attached` brings no publish grant.
 - QUIC 0-RTT stays disabled, because early data can be replayed.
 

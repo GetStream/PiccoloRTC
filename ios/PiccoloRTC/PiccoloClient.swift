@@ -1042,10 +1042,17 @@ public final class PiccoloClient: @unchecked Sendable {
     private func preflightMediaDatagram(
         core: Core,
         payloadBytes: Int?,
+        requireAttached: Bool = true,
         requireDatagrams: Bool = false
     ) -> PiccoloError? {
         guard !core.closed else { return .closed }
         let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
+        if requireAttached {
+            let st = qa_signal_state(core.handle)
+            guard st == QA_SIGNAL_STATE_ATTACHED.rawValue || st == QA_SIGNAL_STATE_HANDOVER.rawValue else {
+                return .mediaUnavailable(transport: tr)
+            }
+        }
         guard qa_signal_media_capable(core.handle) else {
             return .mediaUnavailable(transport: tr)
         }
@@ -1085,7 +1092,7 @@ public final class PiccoloClient: @unchecked Sendable {
         onEngineQueueSync { core in
             guard !core.closed else { return .dropped(.closed) }
             core.drain(engineQueue: engineQueue)
-            if let err = preflightMediaDatagram(core: core, payloadBytes: packet.count) {
+            if let err = preflightMediaDatagram(core: core, payloadBytes: packet.count, requireAttached: rtcp) {
                 return .dropped(err)
             }
             let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
@@ -1256,7 +1263,9 @@ public final class PiccoloClient: @unchecked Sendable {
             }
             let rawTr = qa_signal_active_transport(core.handle)
             let tr = TransportKind(rawTransport: rawTr)
-            let engineMediaCap = qa_signal_media_capable(core.handle)
+            let st = qa_signal_state(core.handle)
+            let attached = st == QA_SIGNAL_STATE_ATTACHED.rawValue || st == QA_SIGNAL_STATE_HANDOVER.rawValue
+            let engineMediaCap = attached && qa_signal_media_capable(core.handle)
             let activeLinkID = qa_signal_active_link_id(core.handle)
             let usable = (engineMediaCap && activeLinkID != 0)
                 ? core.transport.usableDatagramSize(for: activeLinkID)

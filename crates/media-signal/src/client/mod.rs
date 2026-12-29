@@ -1448,6 +1448,12 @@ impl ClientInner {
                 ))
             }
             Err(e) => {
+                {
+                    let mut st = lock_mu(&self.mu);
+                    if st.early.ptr_eq(&Arc::downgrade(&lnk)) {
+                        st.early = Weak::new();
+                    }
+                }
                 let mut shutdown = self.shutdown_rx.clone();
                 lnk.close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, &mut shutdown)
                     .await;

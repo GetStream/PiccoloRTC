@@ -645,6 +645,7 @@ func TestCallSendsAudioBeforeAttached(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return call.Audio.WriteOpus([]byte{0x48, 0x02}, 960)
 	}, 2*time.Second, time.Millisecond)
+	require.Greater(t, call.Client().MaxRTPSize(), 0)
 	require.Eventually(t, func() bool {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
@@ -774,6 +775,9 @@ func TestCallEarlyPublishDeniedClearsPublishedAndPreservesMuteIntent(t *testing.
 	require.False(t, snap.Audio.Published)
 	require.False(t, snap.Audio.Muted, "initial PERMISSION_REVOKED must not sticky-mute user intent")
 	require.False(t, call.Audio.WriteOpus([]byte{0x48, 0x01}, 960))
+	call.client.mu.Lock()
+	require.Empty(t, call.client.tracks, "denied early track must be cleared so reconnects do not re-declare it")
+	call.client.mu.Unlock()
 
 	// When later granted CanPublishAudio, SetMuted(false) republishes cleanly.
 	sendEv(t, srv.fc, &testSfuEvent{SessionUpdate: &piccolopb.SessionUpdate{

@@ -581,10 +581,15 @@ public final class PiccoloAudioController: @unchecked Sendable {
     func applyGrants(_ g: CallGrants) async -> Bool {
         let (changed, shouldStart) = withLock { () -> (Bool, Bool) in
             let prev = _canPublish
+            let wasAwaiting = _awaitingGrant
+            _awaitingGrant = false
             _canPublish = g.canPublishAudio
             if g.canPublishAudio {
                 _ignoresRevocation = false
             } else {
+                if wasAwaiting {
+                    _ignoresRevocation = true
+                }
                 _isPublished = false
                 _attachedStartupFailed = false
             }

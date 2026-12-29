@@ -749,7 +749,13 @@ func (c *Client) Transport() string {
 	lnk := c.lnk
 	closed := c.state == StateClosed
 	c.mu.Unlock()
-	if closed || lnk == nil || lnk.fc == nil {
+	if closed {
+		return ""
+	}
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
+	if lnk == nil || lnk.fc == nil {
 		return ""
 	}
 	if tr, ok := lnk.fc.(interface{ Transport() string }); ok {
@@ -776,7 +782,13 @@ func (c *Client) MaxDatagramSize() int {
 	lnk := c.lnk
 	closed := c.state == StateClosed
 	c.mu.Unlock()
-	if closed || lnk == nil || lnk.media == nil {
+	if closed {
+		return 0
+	}
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
+	if lnk == nil || lnk.media == nil {
 		return 0
 	}
 	return lnk.media.MaxDatagramSize()
@@ -789,10 +801,23 @@ func (c *Client) MaxRTPSize() int {
 	lnk := c.lnk
 	closed := c.state == StateClosed
 	c.mu.Unlock()
-	if closed || lnk == nil || lnk.media == nil {
+	if closed {
+		return 0
+	}
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
+	if lnk == nil || lnk.media == nil {
 		return 0
 	}
 	return lnk.media.MaxRTPSize()
+}
+
+func (c *Client) clearLocalTracks() {
+	c.mu.Lock()
+	c.tracks = nil
+	c.tracksSet = false
+	c.mu.Unlock()
 }
 
 // Snapshot returns the latest committed materialized CallSnapshot.

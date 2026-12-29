@@ -730,7 +730,7 @@ func (c *Call) declareAudio(ctx context.Context) error {
 		c.mu.Lock()
 		if c.muted == muted {
 			c.published = true
-			c.awaitingGrant = true
+			c.awaitingGrant = !muted
 			c.ignoresRevocation = false
 			c.mu.Unlock()
 			return nil
@@ -1074,11 +1074,10 @@ func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
 	return report
 }
 
-func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
+func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) (changed bool, clearTracks bool) {
 	if upd == nil {
-		return false
+		return false, false
 	}
-	changed := false
 	if upd.Grants != nil {
 		wasAwaiting := c.awaitingGrant
 		c.awaitingGrant = false
@@ -1089,6 +1088,7 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		if !upd.Grants.CanPublishAudio {
 			if c.published {
 				c.published = false
+				clearTracks = true
 				changed = true
 			}
 			if wasAwaiting {
@@ -1132,6 +1132,7 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		if rm.Reason == piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED {
 			if c.published {
 				c.published = false
+				clearTracks = true
 				changed = true
 			}
 			if c.ignoresRevocation {
@@ -1147,7 +1148,7 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 			changed = true
 		}
 	}
-	return changed
+	return changed, clearTracks
 }
 
 func (c *Call) handleAttached(info AttachedInfo) {
@@ -1155,8 +1156,11 @@ func (c *Call) handleAttached(info AttachedInfo) {
 	c.sessionID = info.SessionID
 	c.selfParticipantID = info.SelfParticipantID
 	c.lastAttachedUpd = info.SessionUpdate
-	c.applySessionUpdateLocked(info.SessionUpdate)
+	_, clearTracks := c.applySessionUpdateLocked(info.SessionUpdate)
 	c.mu.Unlock()
+	if clearTracks {
+		c.client.clearLocalTracks()
+	}
 	c.emitState()
 }
 
@@ -1171,8 +1175,11 @@ func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
 		return
 	}
 	c.lastAttachedUpd = nil
-	changed := c.applySessionUpdateLocked(upd)
+	changed, clearTracks := c.applySessionUpdateLocked(upd)
 	c.mu.Unlock()
+	if clearTracks {
+		c.client.clearLocalTracks()
+	}
 	if changed {
 		c.emitState()
 	}
