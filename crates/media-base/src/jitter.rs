@@ -265,9 +265,10 @@ impl JitterBuffer {
     }
 
     /// An ordered stream can deliver a whole run of packets after a stall.
-    pub(crate) fn set_ordered(&mut self, ordered: bool) {
+    /// Returns true when the mode changed and path state was reset.
+    pub(crate) fn set_ordered(&mut self, ordered: bool) -> bool {
         if !cfg!(feature = "tsm") || self.cfg.catchup == ordered {
-            return;
+            return false;
         }
         self.cfg.catchup = ordered;
         // Hold must outlast a TCP stall; the resync bound must cover a full hold
@@ -283,6 +284,7 @@ impl JitterBuffer {
         };
         self.held = 0;
         self.on_path_changed();
+        true
     }
 
     /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
