@@ -584,6 +584,7 @@ func TestStateStoreChunkAndSessionUpdates(t *testing.T) {
 		s.MarkResyncNeeded()
 		s.ApplyAttachedSession(1, "sess-2", nil)
 		require.Equal(t, uint32(0), s.Version())
+		require.Equal(t, uint32(0), s.Snapshot().Version)
 		ep, ver = s.Cursor()
 		require.Equal(t, uint32(0), ep)
 		require.Equal(t, uint32(0), ver)
@@ -591,6 +592,43 @@ func TestStateStoreChunkAndSessionUpdates(t *testing.T) {
 		require.False(t, hasSnap)
 		require.False(t, needsResync)
 	})
+}
+
+func TestResolveSSRCMediaEnforcesRTXFlag(t *testing.T) {
+	s := NewCallStateStore()
+	s.ApplyAttachedSession(1, "sess-1", &piccolopb.InboundTracks{
+		Tracks: []*piccolopb.InboundTrack{
+			{ReceiverId: 1, ParticipantId: 2, TrackId: 10, Ssrc: 1001, RtxSsrc: 1002},
+		},
+	})
+	res, _ := s.ApplyWithResult(&piccolopb.CallState{
+		Epoch: 1, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "bob", SessionId: "sb",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 10, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:          piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType:    111,
+					RtxPayloadType: 97,
+					RedPayloadType: 63,
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: 1001}},
+			}}},
+		}},
+	})
+	require.Equal(t, ApplyCommitted, res)
+	// Primary SSRC must reject RTX PT; RTX SSRC must reject primary and RED PTs.
+	_, ok := s.ResolveSSRCMedia(1001, 97)
+	require.False(t, ok)
+	_, ok = s.ResolveSSRCMedia(1002, 111)
+	require.False(t, ok)
+	_, ok = s.ResolveSSRCMedia(1002, 63)
+	require.False(t, ok)
+	r, ok := s.ResolveSSRCMedia(1002, 97)
+	require.True(t, ok)
+	require.True(t, r.IsRTX)
+	require.False(t, r.IsRED)
 }
 
 func TestPartialUpdateAfterRemovalNeedsResync(t *testing.T) {

@@ -246,10 +246,12 @@ impl QASignal {
                 "\"type\":\"state_snapshot\"",
                 "\"type\":\"state_changed\"",
             ];
-            let victim = DROP_ORDER
+            let Some(victim) = DROP_ORDER
                 .iter()
                 .find_map(|tag| self.event_queue.iter().position(|e| e.contains(tag)))
-                .unwrap_or(0);
+            else {
+                return;
+            };
             let _ = self.event_queue.remove(victim);
         }
         self.event_queue.push_back(formatted);
@@ -257,7 +259,26 @@ impl QASignal {
 
     fn push_cmd(&mut self, cmd: FfiCmd) {
         if self.cmd_queue.len() >= MAX_PENDING_EVENTS {
-            self.cmd_queue.pop_front();
+            let droppable = match &cmd {
+                FfiCmd::CustomEvent(_) => true,
+                FfiCmd::Engine(c) => c.is_droppable(),
+            };
+            if droppable {
+                return;
+            }
+            let Some(victim) = self
+                .cmd_queue
+                .iter()
+                .position(|c| matches!(c, FfiCmd::CustomEvent(_)))
+                .or_else(|| {
+                    self.cmd_queue
+                        .iter()
+                        .position(|c| matches!(c, FfiCmd::Engine(e) if e.is_droppable()))
+                })
+            else {
+                return;
+            };
+            let _ = self.cmd_queue.remove(victim);
         }
         self.cmd_queue.push_back(cmd);
     }
@@ -606,7 +627,16 @@ pub unsafe extern "C" fn qa_signal_network_path(
         eng.network_path(online, network, addresses, now_ms);
         h.sync_queues();
     } else {
-        h.pending_path = Some((online, String::from(network), addresses.map(String::from)));
+        let stale_offline = !online
+            && !network.is_empty()
+            && h.pending_path
+                .as_ref()
+                .is_some_and(|(prev_online, prev_net, _)| {
+                    *prev_online && !prev_net.is_empty() && prev_net != network
+                });
+        if !stale_offline {
+            h.pending_path = Some((online, String::from(network), addresses.map(String::from)));
+        }
     }
 }
 
@@ -1896,5 +1926,78 @@ mod tests {
             .event_queue
             .iter()
             .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+    }
+
+    #[test]
+    fn push_cmd_evicts_custom_event_before_lifecycle_cmd() {
+        let mut sig = QASignal {
+            cfg_template: EngineConfig::default(),
+            eng: None,
+            last_tracks: Vec::new(),
+            pending_subs: None,
+            pending_path: None,
+            cmd_queue: VecDeque::new(),
+            event_queue: VecDeque::new(),
+            last_cmd_buf: Vec::new(),
+        };
+        sig.push_cmd(FfiCmd::Engine(EngineCommand::CloseLink { link_id: 7 }));
+        for i in 0..(MAX_PENDING_EVENTS + 8) {
+            sig.push_cmd(FfiCmd::CustomEvent(vec![1, b'x', i as u8]));
+        }
+        assert_eq!(sig.cmd_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .cmd_queue
+            .iter()
+            .any(|c| matches!(c, FfiCmd::Engine(EngineCommand::CloseLink { link_id: 7 }))));
+
+        sig.push_cmd(FfiCmd::Engine(EngineCommand::CloseLink { link_id: 8 }));
+        assert_eq!(sig.cmd_queue.len(), MAX_PENDING_EVENTS);
+        assert!(sig
+            .cmd_queue
+            .iter()
+            .any(|c| matches!(c, FfiCmd::Engine(EngineCommand::CloseLink { link_id: 7 }))));
+        assert!(sig
+            .cmd_queue
+            .iter()
+            .any(|c| matches!(c, FfiCmd::Engine(EngineCommand::CloseLink { link_id: 8 }))));
+    }
+
+    #[test]
+    fn pre_join_network_path_ignores_stale_offline_for_other_network() {
+        let cfg = QASignalConfig {
+            struct_size: core::mem::size_of::<QASignalConfig>() as u32,
+            transport_mode: 0,
+            include_metadata: false,
+            e2ee: false,
+            allow_cross_host_migrate: false,
+            has_token_provider: false,
+            wants_state_snapshots: true,
+            wants_state_deltas: false,
+            _pad: [0; 2],
+            reconnect_backoff_ms: 100,
+            max_backoff_ms: 500,
+            max_retries: 0,
+            attach_timeout_ms: 1000,
+            token_timeout_ms: 1000,
+            _pad2: 0,
+            codecs: core::ptr::null(),
+            codecs_len: 0,
+        };
+        // SAFETY: `cfg` is a valid initialized struct for the call duration.
+        let h = unsafe { qa_signal_new(&cfg) };
+        assert!(!h.is_null());
+        let net_new = c"101";
+        let net_old = c"100";
+        // SAFETY: `h` is live and C strings are valid NUL-terminated literals.
+        unsafe {
+            qa_signal_network_path(h, true, net_new.as_ptr(), core::ptr::null(), 10);
+            qa_signal_network_path(h, false, net_old.as_ptr(), core::ptr::null(), 11);
+            let st = &*h;
+            assert_eq!(
+                st.pending_path.as_ref().map(|(o, n, _)| (*o, n.as_str())),
+                Some((true, "101"))
+            );
+            qa_signal_free(h);
+        }
     }
 }

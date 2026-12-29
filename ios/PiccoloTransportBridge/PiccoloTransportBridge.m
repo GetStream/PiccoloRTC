@@ -126,6 +126,7 @@ struct PiccoloFloatRing {
     _Alignas(64) _Atomic uint64_t write_idx;
     _Alignas(64) _Atomic uint64_t read_idx;
     _Alignas(64) _Atomic uint32_t overflow_count;
+    _Alignas(64) _Atomic uint32_t max_read_frames;
 };
 
 static size_t PiccoloNextPow2(size_t v) {
@@ -165,6 +166,7 @@ PiccoloFloatRing * _Nullable PiccoloFloatRingCreate(size_t minCapacity) {
     atomic_init(&ring->write_idx, 0);
     atomic_init(&ring->read_idx, 0);
     atomic_init(&ring->overflow_count, 0);
+    atomic_init(&ring->max_read_frames, 0);
     return ring;
 }
 
@@ -183,6 +185,7 @@ void PiccoloFloatRingReset(PiccoloFloatRing *ring) {
     atomic_store_explicit(&ring->write_idx, 0, memory_order_release);
     atomic_store_explicit(&ring->read_idx, 0, memory_order_release);
     atomic_store_explicit(&ring->overflow_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&ring->max_read_frames, 0, memory_order_relaxed);
 }
 
 size_t PiccoloFloatRingWrite(PiccoloFloatRing *ring,
@@ -229,6 +232,11 @@ size_t PiccoloFloatRingRead(PiccoloFloatRing *ring, float *dst, size_t count) {
     if (ring == NULL || dst == NULL || count == 0) {
         return 0;
     }
+    uint32_t clamped = count > ring->capacity ? (uint32_t)ring->capacity : (uint32_t)count;
+    uint32_t curMax = atomic_load_explicit(&ring->max_read_frames, memory_order_relaxed);
+    if (clamped > curMax) {
+        atomic_store_explicit(&ring->max_read_frames, clamped, memory_order_relaxed);
+    }
     uint64_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
     if (w <= r || (w - r) > ring->capacity) {
@@ -264,4 +272,11 @@ uint32_t PiccoloFloatRingTakeOverflowCount(PiccoloFloatRing *ring) {
         return 0;
     }
     return atomic_exchange_explicit(&ring->overflow_count, 0, memory_order_relaxed);
+}
+
+size_t PiccoloFloatRingMaxRead(const PiccoloFloatRing *ring) {
+    if (ring == NULL) {
+        return 0;
+    }
+    return (size_t)atomic_load_explicit(&ring->max_read_frames, memory_order_relaxed);
 }

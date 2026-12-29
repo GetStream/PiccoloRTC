@@ -713,11 +713,12 @@ func TestCallBuildStatsReportIncludesPerTrackPlayedMs(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 
 	// Send 3 packets on receiver 10 (with 1 duplicate) and 1 on receiver 20; both share TrackId 1.
-	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x01})))
-	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x01})))
-	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 2, 1920, false, []byte{0x02})))
-	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 3, 2880, false, []byte{0x03})))
-	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x3333, 1, 960, false, []byte{0x04})))
+	// TOC 0x48 is a valid 20 ms Opus frame (960 samples at 48 kHz).
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x48, 0x01})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 1, 960, false, []byte{0x48, 0x01})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 2, 1920, false, []byte{0x48, 0x02})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x2222, 3, 2880, false, []byte{0x48, 0x03})))
+	require.True(t, srv.mc.SendRTP(makeAudioRTP(0x3333, 1, 960, false, []byte{0x48, 0x04})))
 
 	require.Eventually(t, func() bool {
 		st := call.Stats()
@@ -1319,8 +1320,9 @@ func TestCallBuildStatsReportShedsTrailingTracksToFitMaxStatsFrame(t *testing.T)
 		c.rxTracks[id] = &callRxTrack{
 			trackID:       id,
 			sourceEpoch:   0xffffffff,
-			packets:       0x03333334, // *20 = 0x40000010 (8-byte quicvarint)
-			recovered:     0x40000000, // 8-byte quicvarint
+			packets:       0x03333334,
+			playedSamples: 0x03333334 * 960, // 20 ms/packet -> 0x40000010 ms (8-byte quicvarint)
+			recovered:     0x40000000,       // 8-byte quicvarint
 			baseExtSeq:    0,
 			maxExtSeq:     0x7fffffff, // lost = 0x7fffffff - packets (8-byte quicvarint)
 			participantID: uint32(i + 1),
@@ -1659,4 +1661,92 @@ func TestCallSourceRestartProbationDoesNotBlackhole(t *testing.T) {
 	delMu.Lock()
 	require.Equal(t, []uint16{10, 11, 4012}, delivered)
 	delMu.Unlock()
+}
+
+func TestCallCustomEventClonesForEarlierSubscribers(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:ce-clone",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: false},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 40, nil)
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	var secondSeen []byte
+	call.OnEvent("ping", func(data []byte) {
+		data[0] = 0xff
+	})
+	call.OnEvent("ping", func(data []byte) {
+		secondSeen = append([]byte(nil), data...)
+	})
+	call.handleCustomEvent(CustomEvent{Name: "ping", Data: []byte{1, 2, 3}})
+	require.Equal(t, []byte{1, 2, 3}, secondSeen)
+}
+
+func TestCallQST1AccumulatesActualOpusDuration(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:qst1-dur",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: false},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(ctx) }()
+	srv.acceptJoin(t, 41, nil)
+	require.NoError(t, <-joinErr)
+	defer call.Leave(context.Background())
+
+	const ssrc uint32 = 0x11223344
+	sendEv(t, srv.fc, &testSfuEvent{CallState: &piccolopb.CallState{
+		Epoch: 41, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: 2, UserId: "bob", SessionId: "s-bob",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: uint32(quicmedia.DefaultPayloadType),
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: ssrc}},
+			}}},
+		}},
+	}})
+	require.Eventually(t, func() bool {
+		_, ok := call.Client().ResolveSSRCMedia(ssrc, quicmedia.DefaultPayloadType)
+		return ok
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Opus TOC 0x40 (config 8, code 0) = 10ms SILK/WB frame (480 samples at 48 kHz).
+	for i := range 10 {
+		pkt := make([]byte, quicmedia.MinRTP+3)
+		pkt[0], pkt[1] = 0x80, quicmedia.DefaultPayloadType
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(i+1))
+		binary.BigEndian.PutUint32(pkt[4:8], uint32(i*480))
+		binary.BigEndian.PutUint32(pkt[8:12], ssrc)
+		pkt[12] = 0x40
+		pkt[13] = 0xaa
+		pkt[14] = 0xbb
+		call.handleRTP(pkt)
+	}
+	report := call.buildStatsReport(false)
+	require.Len(t, report.Tracks, 1)
+	require.Equal(t, uint32(100), report.Tracks[0].PlayedMs)
 }

@@ -229,7 +229,7 @@ export function packRedPacket(opts: PackRedOptions): Uint8Array | null {
     return null;
   }
   const tsOffset = (opts.ts - opts.prevTs) >>> 0;
-  if (tsOffset >= 16384) {
+  if (tsOffset === 0 || tsOffset >= 16384) {
     return null;
   }
   const redPt = (opts.redPt ?? RED_PAYLOAD_TYPE) & 0x7f;
@@ -282,15 +282,22 @@ export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null
     opts.maxBytes !== undefined && opts.maxBytes > 0
       ? Math.min(opts.maxBytes, MAX_RTP_DATAGRAM)
       : MAX_RTP_DATAGRAM;
-  let start = Math.max(0, opts.prev.length - 3);
-  for (let i = start; i < opts.prev.length; i++) {
+  const minIdx = Math.max(0, opts.prev.length - 3);
+  let chosenStart = opts.prev.length;
+  let prevOffset = 0;
+  for (let i = opts.prev.length - 1; i >= minIdx; i--) {
     const p = opts.prev[i]!;
     const offset = (opts.ts - p.ts) >>> 0;
-    if (p.payload.length === 0 || p.payload.length > 1023 || offset >= 16384) {
-      start = i + 1;
+    if (p.payload.length === 0 || p.payload.length > 1023 || offset === 0 || offset >= 16384) {
+      break;
     }
+    if (chosenStart < opts.prev.length && offset <= prevOffset) {
+      break;
+    }
+    chosenStart = i;
+    prevOffset = offset;
   }
-  let chosen = opts.prev.slice(start);
+  let chosen = opts.prev.slice(chosenStart);
   let total = 0;
   while (true) {
     if (chosen.length === 0) return null;
@@ -884,7 +891,7 @@ export class RtxHistory {
       seq: s,
       ts: ts >>> 0,
       marker,
-      payload: payload.slice(),
+      payload: new Uint8Array(payload),
       nacked: false,
     };
   }

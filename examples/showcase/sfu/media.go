@@ -629,11 +629,19 @@ func (h *Hub) emitTelemetryTick() {
 			}
 			continue
 		}
-		// QUIC and WebSocket links are probed; raw TCP has no ping, so go by the client's 1 s stats reports.
+		// QUIC and WebSocket links are probed; raw TCP has no ping, so track inbound bytes or stats reports.
 		if s.conn != nil && s.conn.transport == "tcp" {
-			if s.lastStatsAt.IsZero() {
+			last := s.lastStatsAt
+			if s.conn.lastRead != nil {
+				if ns := s.conn.lastRead.Load(); ns > 0 {
+					if lr := time.Unix(0, ns); lr.After(last) {
+						last = lr
+					}
+				}
+			}
+			if last.IsZero() {
 				s.lastStatsAt = now
-			} else if now.Sub(s.lastStatsAt) > peerTimeout {
+			} else if now.Sub(last) > peerTimeout {
 				go s.conn.closeNow()
 			}
 		}

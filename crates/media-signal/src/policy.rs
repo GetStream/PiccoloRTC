@@ -199,7 +199,9 @@ pub fn lookup_track_type(store: &CallStateStore, participant_id: u32, track_id: 
 /// Resolve `(desired_track_id, desired_track_type)` on `p`.
 ///
 /// Prefers exact `track_id` match and falls back to `track_type`. When `p.tracks`
-/// is `None` (no track list delivered yet), preserves a non-zero `desired_track_id`.
+/// is `None` (no track list delivered yet or cleared to empty), returns `(0, desired_track_type)`
+/// when `desired_track_type` is specified so cleared tracks stay unresolved; otherwise
+/// preserves a non-zero `desired_track_id`.
 /// When `p.tracks` is `Some` and contains no matching track, returns `(0, desired_track_type)`
 /// so missing tracks remain unresolved rather than falsely bound.
 pub fn resolve_track_on_participant(
@@ -223,6 +225,9 @@ pub fn resolve_track_on_participant(
                 return (t.track_id, desired_track_type);
             }
         }
+        return (0, desired_track_type);
+    }
+    if desired_track_type != TrackType::Unspecified {
         return (0, desired_track_type);
     }
     (desired_track_id, desired_track_type)
@@ -419,12 +424,13 @@ impl SubscriptionTracker {
                 && store
                     .participant(resolved_pid)
                     .is_none_or(|p| p.session_id != sub.session_id);
-            if pid_session_conflict && !in_cross_epoch_gap {
+            if pid_session_conflict {
                 resolved_pid = 0;
                 if track_type != TrackType::Unspecified {
                     resolved_tid = 0;
                 }
-            } else if has_snap && !resync && !session_id.is_empty() && resolved_pid == 0 {
+            }
+            if has_snap && !resync && !session_id.is_empty() && resolved_pid == 0 {
                 if let Some(p) = store.participant_by_session(&session_id) {
                     let (tid, tt) = resolve_track_on_participant(&p, resolved_tid, track_type);
                     if tid != 0 {
@@ -455,6 +461,11 @@ impl SubscriptionTracker {
                         track_type = tt;
                     } else {
                         resolved_pid = 0;
+                    }
+                } else {
+                    resolved_pid = 0;
+                    if track_type != TrackType::Unspecified {
+                        resolved_tid = 0;
                     }
                 }
             }
@@ -528,7 +539,7 @@ impl SubscriptionTracker {
                         || i.track_type != TrackType::Unspecified
                         || store
                             .participant_by_session(&i.session_id)
-                            .is_some_and(|p| p.participant_id != i.sub.participant_id)))
+                            .is_none_or(|p| p.participant_id != i.sub.participant_id)))
                     || (i.sub.participant_id != 0
                         && i.sub.track_id == 0
                         && i.track_type != TrackType::Unspecified)
@@ -590,25 +601,32 @@ impl SubscriptionTracker {
                             changed = true;
                             resolved_changed = true;
                         } else if track_type != TrackType::Unspecified {
-                            // Same-epoch camera/track replacement: if the bound track_id disappeared
-                            // from the publisher's TrackList, rebind to the replacement track of the
-                            // same track_type (or park track_id = 0 until republished).
-                            if let Some(tracks) = p.tracks.as_ref() {
-                                if !tracks.iter().any(|t| t.track_id == sub.track_id) {
-                                    let (new_tid, new_tt) =
-                                        resolve_track_on_participant(&p, 0, track_type);
-                                    if new_tid != 0 {
-                                        sub.participant_id = p.participant_id;
-                                        sub.track_id = new_tid;
-                                        track_type = new_tt;
-                                    } else {
-                                        sub.track_id = 0;
-                                    }
-                                    changed = true;
-                                    resolved_changed = true;
+                            // Same-epoch camera/track replacement or unpublish: if the bound
+                            // track_id disappeared from the publisher's TrackList (including when
+                            // cleared to empty/None), rebind to the replacement track of the same
+                            // track_type (or park track_id = 0 until republished).
+                            let tracks = p.tracks.as_deref().unwrap_or(&[]);
+                            if !tracks.iter().any(|t| t.track_id == sub.track_id) {
+                                let (new_tid, new_tt) =
+                                    resolve_track_on_participant(&p, 0, track_type);
+                                if new_tid != 0 {
+                                    sub.participant_id = p.participant_id;
+                                    sub.track_id = new_tid;
+                                    track_type = new_tt;
+                                } else {
+                                    sub.track_id = 0;
                                 }
+                                changed = true;
+                                resolved_changed = true;
                             }
                         }
+                    } else {
+                        sub.participant_id = 0;
+                        if track_type != TrackType::Unspecified {
+                            sub.track_id = 0;
+                        }
+                        changed = true;
+                        resolved_changed = true;
                     }
                 } else if can_resolve
                     && sub.participant_id != 0
@@ -1221,5 +1239,180 @@ mod tests {
             .wire_subs()
             .iter()
             .any(|s| s.participant_id == 10 && s.track_id == 3));
+    }
+
+    #[test]
+    fn set_desired_handles_conflict_and_cross_epoch_gap() {
+        let mut store = CallStateStore::new();
+        assert!(
+            store
+                .apply(snap(
+                    1,
+                    1,
+                    alloc::vec![participant(
+                        10,
+                        "sess-alice",
+                        Some(alloc::vec![Track {
+                            track_id: 2,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }]),
+                    )],
+                ))
+                .committed
+        );
+        let mut tr = SubscriptionTracker::new();
+        // Force pending_sub_remap = true (cross-epoch gap) with an unresolved intent.
+        tr.set_desired(
+            alloc::vec![TrackSubscription {
+                session_id: "sess-bob".into(),
+                track_type: TrackType::Video,
+                ..Default::default()
+            }],
+            &store,
+        );
+        assert!(tr.is_pending_remap());
+
+        // Stale pid 10 (now Alice) + absent sess-bob must NOT subscribe to Alice.
+        tr.set_desired(
+            alloc::vec![TrackSubscription {
+                participant_id: 10,
+                track_id: 2,
+                session_id: "sess-bob".into(),
+                track_type: TrackType::Video,
+                ..Default::default()
+            }],
+            &store,
+        );
+        assert!(tr.wire_subs().is_empty());
+
+        // Same-epoch conflict where sess-bob IS present at pid 42 resolves immediately.
+        assert!(
+            store
+                .apply(snap(
+                    1,
+                    2,
+                    alloc::vec![
+                        participant(
+                            10,
+                            "sess-alice",
+                            Some(alloc::vec![Track {
+                                track_id: 2,
+                                track_type: TrackType::Video,
+                                ..Default::default()
+                            }]),
+                        ),
+                        participant(
+                            42,
+                            "sess-bob",
+                            Some(alloc::vec![Track {
+                                track_id: 9,
+                                track_type: TrackType::Video,
+                                ..Default::default()
+                            }]),
+                        ),
+                    ],
+                ))
+                .committed
+        );
+        tr.set_desired(
+            alloc::vec![TrackSubscription {
+                participant_id: 10,
+                track_id: 2,
+                session_id: "sess-bob".into(),
+                track_type: TrackType::Video,
+                ..Default::default()
+            }],
+            &store,
+        );
+        assert_eq!(tr.wire_subs().len(), 1);
+        assert_eq!(tr.wire_subs()[0].participant_id, 42);
+        assert_eq!(tr.wire_subs()[0].track_id, 9);
+    }
+
+    #[test]
+    fn remap_on_commit_prunes_departed_and_cleared_tracks() {
+        let mut store = CallStateStore::new();
+        assert!(
+            store
+                .apply(snap(
+                    1,
+                    1,
+                    alloc::vec![participant(
+                        10,
+                        "sess-bob",
+                        Some(alloc::vec![Track {
+                            track_id: 5,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }]),
+                    )],
+                ))
+                .committed
+        );
+        let mut tr = SubscriptionTracker::new();
+        tr.set_desired(
+            alloc::vec![TrackSubscription {
+                session_id: "sess-bob".into(),
+                track_type: TrackType::Video,
+                ..Default::default()
+            }],
+            &store,
+        );
+        assert_eq!(tr.wire_subs().len(), 1);
+
+        // Publisher clears tracks with an empty TrackList.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 2,
+                    participants: alloc::vec![Participant {
+                        participant_id: 10,
+                        tracks: Some(TrackList::default()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert!(tr.wire_subs().is_empty());
+
+        // Republish then depart.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 3,
+                    participants: alloc::vec![Participant {
+                        participant_id: 10,
+                        tracks: Some(TrackList {
+                            tracks: alloc::vec![Track {
+                                track_id: 6,
+                                track_type: TrackType::Video,
+                                ..Default::default()
+                            }],
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert_eq!(tr.wire_subs().len(), 1);
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 4,
+                    removed_participant_ids: alloc::vec![10],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert!(tr.wire_subs().is_empty());
     }
 }

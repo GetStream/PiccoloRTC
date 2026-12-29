@@ -35,6 +35,11 @@ impl Packetizer {
         self.in_silence = true;
     }
 
+    /// Mark the packetizer as entering silence so the next sent packet sets the marker bit.
+    pub fn set_silence(&mut self) {
+        self.in_silence = true;
+    }
+
     /// Header for the frame at the current media clock; marker set on talkspurt start.
     /// Call [`Packetizer::commit`] after sending, or [`Packetizer::skip_frame`] if not sent.
     pub fn next_header(&self) -> RtpHeader {

@@ -267,13 +267,13 @@ fn dispatch_media_flow(
             }
         }
         FLOW_STATS => {
-            if let Ok((seq, is_final, tracks, health)) = decode_stats_report(payload) {
-                if allow_stats(seq, is_final) {
-                    let target = {
-                        let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.sink.clone()
-                    };
-                    if let Some(s) = target {
+            let target = {
+                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                guard.sink.clone()
+            };
+            if let Some(s) = target {
+                if let Ok((seq, is_final, tracks, health)) = decode_stats_report(payload) {
+                    if allow_stats(seq, is_final) {
                         s.on_stats(seq, is_final, &tracks, health);
                     }
                 }
@@ -1549,6 +1549,7 @@ pub async fn dial_ws(
 struct QuicStreamWriter {
     inner: VarintAsyncWriter<quinn::SendStream>,
     conn: quinn::Connection,
+    closed: bool,
 }
 
 impl QuicStreamWriter {
@@ -1556,6 +1557,16 @@ impl QuicStreamWriter {
         Self {
             inner: VarintAsyncWriter::new(send),
             conn,
+            closed: false,
+        }
+    }
+}
+
+impl Drop for QuicStreamWriter {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.inner.inner_mut().reset(0u32.into());
+            self.conn.close(0u32.into(), b"cancelled");
         }
     }
 }
@@ -1567,6 +1578,7 @@ impl ReliableWriter for QuicStreamWriter {
 
     fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            self.closed = true;
             let _ = self.inner.inner_mut().finish();
             self.conn.close(0u32.into(), b"closed");
         })

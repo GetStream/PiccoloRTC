@@ -65,6 +65,9 @@ size_t PiccoloFloatRingAvailable(const PiccoloFloatRing *ring);
 /// Atomically reads and resets the overflow counter.
 uint32_t PiccoloFloatRingTakeOverflowCount(PiccoloFloatRing *ring);
 
+/// Returns the largest read request size observed since creation or reset.
+size_t PiccoloFloatRingMaxRead(const PiccoloFloatRing *ring);
+
 NS_ASSUME_NONNULL_END
 
 #endif

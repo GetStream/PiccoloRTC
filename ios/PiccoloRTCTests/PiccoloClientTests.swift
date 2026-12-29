@@ -523,4 +523,84 @@ final class PiccoloClientTests: XCTestCase {
         XCTAssertNotNil(evIdx)
         XCTAssertLessThan(attIdx ?? .max, evIdx ?? -1, "Attached must be delivered before coalesced CustomEvent; got \(order)")
     }
+
+    func testResolvePublisherSessionScopesDrainingLookupsToDrainingGeneration() throws {
+        let client = try PiccoloClient(options: ClientOptions(transportMode: .tcp))
+        client.engineQueue.sync {
+            let core = client.core
+            core.activeGeneration = 3
+            core.drainingGeneration = 2
+            core.sessionByPID = [10: "new-epoch-peer"]
+            core.drainingSessionByPID = [10: "prev-gen-peer"]
+
+            XCTAssertEqual(core.resolvePublisherSession(10, generation: 3), "new-epoch-peer")
+            XCTAssertEqual(core.resolvePublisherSession(10, generation: 2), "prev-gen-peer")
+            XCTAssertEqual(core.resolvePublisherSession(10, generation: 1), "", "Stale non-draining generation must not fall back to active or draining maps")
+            XCTAssertEqual(core.resolvePublisherSession(99, generation: 2), "", "Missing draining PID must not fall back to active epoch map")
+            XCTAssertEqual(core.resolvePublisherSession(99, generation: 3), "", "Missing active PID must not fall back to draining map")
+        }
+    }
+
+    func testPreAttachUniFrameBufferedAndClearedOnLinkClose() throws {
+        let client = try PiccoloClient(options: ClientOptions(transportMode: .quic))
+        client.engineQueue.sync {
+            let core = client.core
+            for i in 0..<20 {
+                core.bufferPreAttachUniFrame(linkID: 7, data: Data([UInt8(i)]))
+            }
+            XCTAssertEqual(core.pendingUniFrames[7]?.count, PiccoloClient.Core.maxPreAttachUniFramesPerLink)
+            XCTAssertEqual(core.pendingUniFrames[7]?.first, Data([4]), "Pre-attach uni-stream buffer must drop oldest past bound")
+            core.transport.onClosed?(7, .unavailable)
+            XCTAssertNil(core.pendingUniFrames[7], "Link close must clear buffered pre-attach uni-stream frames")
+        }
+    }
+
+    func testInboundMediaQueueDropsOldestWhenBounded() throws {
+        let receivedSeqs = ClientTestBox<[UInt8]>([])
+        let gate = DispatchSemaphore(value: 0)
+        let firstEntered = expectation(description: "first RTP callback entered")
+        let allDone = expectation(description: "all retained RTP callbacks drained")
+        let client = try PiccoloClient(
+            options: ClientOptions(transportMode: .tcp),
+            callbacks: ClientCallbacks(onInboundRTP: { pkt in
+                let seq = pkt.data[3]
+                let count = receivedSeqs.withValue { arr -> Int in
+                    arr.append(seq)
+                    return arr.count
+                }
+                if count == 1 {
+                    firstEntered.fulfill()
+                    gate.wait()
+                } else if count == 257 {
+                    allDone.fulfill()
+                }
+            })
+        )
+        for i in 0..<300 {
+            let pkt = InboundRTPPacket(
+                generation: 1,
+                ssrc: 1,
+                payloadType: 111,
+                participantID: 1,
+                trackID: 1,
+                receiverID: 1,
+                layerIndex: 0,
+                trackType: .audio,
+                codec: .opus,
+                isRTX: false,
+                isRED: false,
+                data: Data([0x80, 111, 0, UInt8(i & 0xFF)])
+            )
+            client.core.enqueueInboundRTP(pkt)
+            if i == 0 {
+                wait(for: [firstEntered], timeout: 2.0)
+            }
+        }
+        gate.signal()
+        wait(for: [allDone], timeout: 5.0)
+        let seqs = receivedSeqs.value
+        XCTAssertEqual(seqs.count, 257, "Expected 1 in-flight + 256 newest buffered packets")
+        XCTAssertEqual(seqs.first, 0)
+        XCTAssertEqual(seqs.last, UInt8(299 & 0xFF))
+    }
 }

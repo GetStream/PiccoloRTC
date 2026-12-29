@@ -460,7 +460,7 @@ export class PiccoloPeer {
       if (!last || last.seq !== ((seq - 1) & 0xffff)) {
         this.prevOpus.length = 0;
       }
-      this.prevOpus.push({ seq, ts, payload: opusPayload.slice() });
+      this.prevOpus.push({ seq, ts, payload: new Uint8Array(opusPayload) });
       if (this.prevOpus.length > 3) {
         this.prevOpus.shift();
       }

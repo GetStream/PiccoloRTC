@@ -35,16 +35,18 @@ fn mean_sq(x: &[f32]) -> f32 {
 
 /// Signed squared normalized correlation of `a` and `b` (same length).
 fn corr_sq(a: &[f32], b: &[f32]) -> f32 {
-    let (mut num, mut ea, mut eb) = (0f32, 0f32, 0f32);
-    for (x, y) in a.iter().zip(b) {
+    let (mut num, mut ea, mut eb) = (0f64, 0f64, 0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (x as f64, y as f64);
         num += x * y;
         ea += x * x;
         eb += y * y;
     }
-    if ea <= 0.0 || eb <= 0.0 {
+    let denom = ea * eb;
+    if denom <= 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    num * num.abs() / (ea * eb)
+    (num * num.abs() / denom) as f32
 }
 
 fn decimate(x: &[f32], out: &mut [f32]) {
@@ -296,6 +298,30 @@ mod tests {
         let (lag, score) = period(&x).unwrap();
         assert_eq!(lag, MAX_PERIOD);
         assert!(score < 0.0);
+    }
+
+    #[test]
+    fn corr_sq_avoids_f32_underflow_and_overflow() {
+        let tiny_a = [2e-13f32; MIN_PERIOD];
+        let tiny_b = [2e-13f32; MIN_PERIOD];
+        let c = corr_sq(&tiny_a, &tiny_b);
+        assert!(c.is_finite() && (c - 1.0).abs() < 1e-5, "tiny corr={c}");
+
+        let mut alt = [2e-13f32; MIN_PERIOD];
+        for (i, s) in alt.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                *s = -*s;
+            }
+        }
+        let c_uncorr = corr_sq(&tiny_a, &alt);
+        assert!(c_uncorr.is_finite() && c_uncorr.abs() < 1e-5, "{c_uncorr}");
+
+        let huge = [1e12f32; MIN_PERIOD];
+        let c_huge = corr_sq(&huge, &huge);
+        assert!(
+            c_huge.is_finite() && (c_huge - 1.0).abs() < 1e-5,
+            "{c_huge}"
+        );
     }
 
     #[test]

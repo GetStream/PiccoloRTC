@@ -552,19 +552,26 @@ function resolveSSRCMediaIn(
   if (track && track.encodings.length > 0) {
     let matched = false;
     for (const e of track.encodings) {
+      if (route.isRtx) {
+        if (e.rtxPayloadType && e.rtxPayloadType === pt) {
+          codec = e.codec;
+          isRtx = true;
+          isRed = false;
+          matched = true;
+          break;
+        }
+        continue;
+      }
       if (e.payloadType === pt && (pt !== 0 || e.codec === CodecId.Pcmu)) {
         codec = e.codec;
-        matched = true;
-        break;
-      }
-      if (e.rtxPayloadType && e.rtxPayloadType === pt) {
-        codec = e.codec;
-        isRtx = true;
+        isRtx = false;
+        isRed = false;
         matched = true;
         break;
       }
       if (e.redPayloadType && e.redPayloadType === pt) {
         codec = e.codec;
+        isRtx = false;
         isRed = true;
         matched = true;
         break;

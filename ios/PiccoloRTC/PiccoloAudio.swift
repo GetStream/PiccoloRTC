@@ -77,11 +77,10 @@ public final class AudioEngine: @unchecked Sendable {
         func takeOverflowCount() -> UInt32 {
             PiccoloFloatRingTakeOverflowCount(raw)
         }
-    }
 
-    private final class ResampleInput: @unchecked Sendable {
-        var buffer: AVAudioPCMBuffer?
-        var fed = false
+        func maxRead() -> Int {
+            PiccoloFloatRingMaxRead(raw)
+        }
     }
 
     private struct StatsSnapshot: Sendable {
@@ -145,7 +144,7 @@ public final class AudioEngine: @unchecked Sendable {
         }
     )
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
     private var sinkNode: AVAudioSinkNode?
     let workQueue = DispatchQueue(label: "io.getstream.piccolo.audio", qos: .userInteractive)
@@ -206,6 +205,26 @@ public final class AudioEngine: @unchecked Sendable {
             head = 0
             count = 0
         }
+
+        mutating func removeAll(where predicate: (Element) -> Bool) {
+            guard count > 0 else { return }
+            var kept: [Element] = []
+            kept.reserveCapacity(count)
+            for i in 0..<count {
+                let idx = (head + i) % capacity
+                if let item = buffer[idx] {
+                    if !predicate(item) {
+                        kept.append(item)
+                    }
+                    buffer[idx] = nil
+                }
+            }
+            head = 0
+            count = kept.count
+            for (i, item) in kept.enumerated() {
+                buffer[i] = item
+            }
+        }
     }
 
     private static let maxInboundRTPQueue = 256
@@ -238,7 +257,15 @@ public final class AudioEngine: @unchecked Sendable {
     var pendingConfigChange = false
     private var muted = false
     private var outputMuted = false
+    private var voiceProcessingEnabled = false
     var sessionActivated = false
+    var configChangeDebounceMs: UInt64 = 120
+    var restartRetryDelaysMs: [UInt64] = [150, 300, 600]
+    private var configChangeWorkItem: DispatchWorkItem?
+    private var restartRetryWorkItem: DispatchWorkItem?
+    private var lastInputSampleRate: Double = 0
+    private var lastInputChannels: AVAudioChannelCount = 0
+    private var lastRouteSnapshot: AudioRoute = .unknown
     #if os(iOS)
     var activateSession: () throws -> Void = {
         try AVAudioSession.sharedInstance().setActive(true)
@@ -268,7 +295,6 @@ public final class AudioEngine: @unchecked Sendable {
     private var resampler: AVAudioConverter?
     private var resampleInBuf: AVAudioPCMBuffer?
     private var resampleOutBuf: AVAudioPCMBuffer?
-    private let resampleInput = ResampleInput()
     private var captureReadScratch = [Float](repeating: 0, count: 4_800)
     private var frameFIFO = [Float]()
     private var frameFIFOReadOffset: Int = 0
@@ -348,9 +374,29 @@ public final class AudioEngine: @unchecked Sendable {
 
     public func setMuted(_ muted: Bool) {
         workQueue.async {
+            let unmuting = self.muted && !muted
             self.muted = muted
+            if unmuting {
+                self.discardCaptureBuffered()
+            }
             qa_signal_media_set_muted(self.media, muted)
         }
+    }
+
+    private func discardCaptureBuffered() {
+        _ = captureRing.takeOverflowCount()
+        let maxDrain = captureRing.capacity + captureReadScratch.count
+        var drained = 0
+        while drained < maxDrain {
+            let got = captureReadScratch.withUnsafeMutableBufferPointer { ptr -> Int in
+                captureRing.read(into: ptr.baseAddress!, count: ptr.count)
+            }
+            if got == 0 { break }
+            drained += got
+        }
+        frameFIFO.removeAll(keepingCapacity: true)
+        frameFIFOReadOffset = 0
+        resampler?.reset()
     }
 
     public func setOutputMuted(_ muted: Bool) {
@@ -363,14 +409,42 @@ public final class AudioEngine: @unchecked Sendable {
     #if os(iOS)
     private static func audioSessionOptions(includeDefaultToSpeaker: Bool) -> AVAudioSession.CategoryOptions {
         #if compiler(>=6.2)
-        var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
         #else
-        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth]
         #endif
         if includeDefaultToSpeaker {
             opts.insert(.defaultToSpeaker)
         }
         return opts
+    }
+
+    private func applySpeakerRouteLocked(_ session: AVAudioSession) {
+        preferredRoute = .speaker
+        if captureEnabled && started {
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: Self.audioSessionOptions(includeDefaultToSpeaker: true)
+            )
+        }
+        if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
+    }
+
+    private func applyEarpieceRouteLocked(_ session: AVAudioSession, updateCategory: Bool) {
+        preferredRoute = .earpiece
+        if updateCategory && captureEnabled && started {
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: Self.audioSessionOptions(includeDefaultToSpeaker: false)
+            )
+        }
+        try? session.overrideOutputAudioPort(.none)
+        let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic })
+        try? session.setPreferredInput(builtInMic)
     }
 
     private static func route(for portType: AVAudioSession.Port) -> AudioRoute {
@@ -451,21 +525,9 @@ public final class AudioEngine: @unchecked Sendable {
             let session = AVAudioSession.sharedInstance()
             switch id {
             case "speaker":
-                self.preferredRoute = .speaker
-                if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
-                    try? session.overrideOutputAudioPort(.speaker)
-                }
+                self.applySpeakerRouteLocked(session)
             case "earpiece", nil:
-                self.preferredRoute = .earpiece
-                if self.captureEnabled && self.started {
-                    try? session.setCategory(
-                        .playAndRecord,
-                        mode: .voiceChat,
-                        options: Self.audioSessionOptions(includeDefaultToSpeaker: false)
-                    )
-                }
-                try? session.overrideOutputAudioPort(.none)
-                try? session.setPreferredInput(nil)
+                self.applyEarpieceRouteLocked(session, updateCategory: true)
             case let uid?:
                 self.preferredRoute = nil
                 try? session.overrideOutputAudioPort(.none)
@@ -486,17 +548,10 @@ public final class AudioEngine: @unchecked Sendable {
             self.preferredRoute = route
             switch route {
             case .speaker:
-                if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
-                    try? session.overrideOutputAudioPort(.speaker)
-                }
-            case .earpiece, .unknown:
-                if route == .earpiece && self.captureEnabled && self.started {
-                    try? session.setCategory(
-                        .playAndRecord,
-                        mode: .voiceChat,
-                        options: Self.audioSessionOptions(includeDefaultToSpeaker: false)
-                    )
-                }
+                self.applySpeakerRouteLocked(session)
+            case .earpiece:
+                self.applyEarpieceRouteLocked(session, updateCategory: true)
+            case .unknown:
                 try? session.overrideOutputAudioPort(.none)
                 try? session.setPreferredInput(nil)
             case .bluetooth:
@@ -628,7 +683,11 @@ public final class AudioEngine: @unchecked Sendable {
                     onRTP: onRTP
                 )
             } catch {
-                stopLocked()
+                if upgrading {
+                    stopLocked(deactivateSession: false, preserveReceivers: true)
+                } else {
+                    stopLocked()
+                }
                 throw error
             }
         }
@@ -748,7 +807,13 @@ public final class AudioEngine: @unchecked Sendable {
 
     public func dropReceiver(sessionID: String) {
         guard !sessionID.isEmpty else { return }
+        os_unfair_lock_lock(&inboundRTPLock)
+        inboundRTPQueue.removeAll { $0.1.publisherSessionID == sessionID }
+        os_unfair_lock_unlock(&inboundRTPLock)
         workQueue.async {
+            os_unfair_lock_lock(&self.inboundRTPLock)
+            self.inboundRTPQueue.removeAll { $0.1.publisherSessionID == sessionID }
+            os_unfair_lock_unlock(&self.inboundRTPLock)
             sessionID.withCString { qa_signal_media_drop_session(self.media, $0) }
             self.publishStatsSnapshot(force: true)
         }
@@ -820,6 +885,7 @@ public final class AudioEngine: @unchecked Sendable {
                 try input.setVoiceProcessingEnabled(echoCancellation)
                 #endif
             }
+            voiceProcessingEnabled = input.isVoiceProcessingEnabled
             #endif
             let fmt = input.outputFormat(forBus: 0)
             guard fmt.sampleRate > 0, fmt.channelCount > 0, fmt.commonFormat == .pcmFormatFloat32 else {
@@ -827,7 +893,19 @@ public final class AudioEngine: @unchecked Sendable {
             }
             inputNode = input
             hwFormat = fmt
+            lastInputSampleRate = fmt.sampleRate
+            lastInputChannels = fmt.channelCount
+        } else {
+            #if os(iOS)
+            if voiceProcessingEnabled {
+                try? engine.inputNode.setVoiceProcessingEnabled(false)
+                voiceProcessingEnabled = false
+            }
+            #endif
+            lastInputSampleRate = 0
+            lastInputChannels = 0
         }
+        lastRouteSnapshot = currentRoute
 
         self.sendSSRC = ssrc
         self.sendPT = payloadType
@@ -857,34 +935,9 @@ public final class AudioEngine: @unchecked Sendable {
         self.interrupted = false
 
         if let hwFormat, hwFormat.sampleRate != Self.sampleRate || hwFormat.channelCount != 1 {
-            let outCap = AVAudioFrameCount(
-                Int(Double(captureReadScratch.count) * (Self.sampleRate / hwFormat.sampleRate)) + 32
-            )
-            guard let hwMono = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: hwFormat.sampleRate,
-                channels: 1,
-                interleaved: false
-            ), let conv = AVAudioConverter(from: hwMono, to: monoFormat),
-                  let inBuf = AVAudioPCMBuffer(
-                      pcmFormat: hwMono,
-                      frameCapacity: AVAudioFrameCount(captureReadScratch.count)
-                  ),
-                  let outBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: outCap) else {
-                throw PiccoloError.audioStartFailed("failed to create AVAudioConverter resampler")
-            }
-            conv.sampleRateConverterQuality = AVAudioQuality.medium.rawValue
-            self.resampler = conv
-            self.resampleInBuf = inBuf
-            self.resampleOutBuf = outBuf
-            self.resampleInput.buffer = inBuf
-            self.resampleInput.fed = false
+            try installResampler(for: hwFormat)
         } else {
-            self.resampler = nil
-            self.resampleInBuf = nil
-            self.resampleOutBuf = nil
-            self.resampleInput.buffer = nil
-            self.resampleInput.fed = false
+            clearResampler()
         }
 
         let outRing = self.playoutRing
@@ -907,21 +960,21 @@ public final class AudioEngine: @unchecked Sendable {
         engine.connect(node, to: engine.mainMixerNode, format: monoFormat)
         engine.mainMixerNode.outputVolume = outputMuted ? 0.0 : 1.0
 
-        // Follow the device clock. Maintain at least 2 frames (or hwBuffer + 1 frame) buffered.
+        // Follow the device clock. Dynamically expand target playout when CoreAudio uses larger slices (e.g. lock screen).
         let hwBufferFrames: Int
         #if os(iOS)
         hwBufferFrames = max(0, Int((AVAudioSession.sharedInstance().ioBufferDuration * Self.sampleRate).rounded(.up)))
         #else
         hwBufferFrames = 0
         #endif
-        let targetPlayoutSamples = min(
-            self.playoutRing.capacity - Self.frameSamples,
-            max(2 * Self.frameSamples, hwBufferFrames + Self.frameSamples)
-        )
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             guard let self, self.started, !self.interrupted, self.sessionGen == activeGen else { return }
+            let targetPlayoutSamples = self.computeTargetPlayoutSamples(
+                hwBufferFrames: hwBufferFrames,
+                observedMaxFrames: self.playoutRing.maxRead()
+            )
             while self.started, self.sessionGen == activeGen,
                   self.playoutRing.available() < targetPlayoutSamples,
                   self.playoutRing.freeSpace() >= Self.frameSamples {
@@ -964,7 +1017,47 @@ public final class AudioEngine: @unchecked Sendable {
         publishStatsSnapshot(force: true)
     }
 
-    private func stopLocked(deactivateSession: Bool = true, preserveReceivers: Bool = false) {
+    func computeTargetPlayoutSamples(hwBufferFrames: Int, observedMaxFrames: Int) -> Int {
+        min(
+            playoutRing.capacity - Self.frameSamples,
+            max(2 * Self.frameSamples, max(hwBufferFrames, observedMaxFrames) + Self.frameSamples)
+        )
+    }
+
+    func installResampler(for hwFormat: AVAudioFormat) throws {
+        let outCap = AVAudioFrameCount(
+            Int(Double(captureReadScratch.count) * (Self.sampleRate / hwFormat.sampleRate)) + 128
+        )
+        guard let hwMono = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ), let conv = AVAudioConverter(from: hwMono, to: monoFormat),
+              let inBuf = AVAudioPCMBuffer(
+                  pcmFormat: hwMono,
+                  frameCapacity: AVAudioFrameCount(captureReadScratch.count)
+              ),
+              let outBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: outCap) else {
+            throw PiccoloError.audioStartFailed("failed to create AVAudioConverter resampler")
+        }
+        conv.sampleRateConverterQuality = AVAudioQuality.medium.rawValue
+        self.resampler = conv
+        self.resampleInBuf = inBuf
+        self.resampleOutBuf = outBuf
+    }
+
+    private func clearResampler() {
+        self.resampler = nil
+        self.resampleInBuf = nil
+        self.resampleOutBuf = nil
+    }
+
+    func stopLocked(
+        deactivateSession: Bool = true,
+        preserveReceivers: Bool = false,
+        cancelRetries: Bool = true
+    ) {
         sessionGen &+= 1
         if !preserveReceivers {
             receiverGen &+= 1
@@ -976,9 +1069,17 @@ public final class AudioEngine: @unchecked Sendable {
         _receiverGenSnapshot = stoppedReceiverGen
         os_unfair_lock_unlock(&sessionGenLock)
         let wasStarted = started
+        let hadGraph = wasStarted || engine.isRunning || sinkNode != nil || sourceNode != nil
         started = false
         interrupted = false
         pendingConfigChange = false
+
+        configChangeWorkItem?.cancel()
+        configChangeWorkItem = nil
+        if cancelRetries {
+            restartRetryWorkItem?.cancel()
+            restartRetryWorkItem = nil
+        }
 
         removeSessionObservers()
         audioTimer?.cancel()
@@ -997,12 +1098,17 @@ public final class AudioEngine: @unchecked Sendable {
             engine.detach(node)
             sourceNode = nil
         }
+        #if os(iOS)
+        if voiceProcessingEnabled {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+            voiceProcessingEnabled = false
+        }
+        #endif
+        if hadGraph {
+            engine.reset()
+        }
 
-        resampler = nil
-        resampleInBuf = nil
-        resampleOutBuf = nil
-        resampleInput.buffer = nil
-        resampleInput.fed = false
+        clearResampler()
         if !preserveReceivers {
             qa_signal_media_clear_receivers(media)
             maxSeenGeneration = 0
@@ -1012,25 +1118,26 @@ public final class AudioEngine: @unchecked Sendable {
             os_unfair_lock_lock(&inboundRTCPLock)
             inboundRTCPQueue.clear()
             os_unfair_lock_unlock(&inboundRTCPLock)
+            var offTx = QAMediaTxConfig(
+                struct_size: UInt32(MemoryLayout<QAMediaTxConfig>.size),
+                ssrc: 0,
+                rtx_ssrc: 0,
+                payload_type: sendPT,
+                rtx_pt: 0,
+                red_pt: 0,
+                red: false,
+                rtx: false,
+                publish: false,
+                dtx: dtxEnabled,
+                preserve_clock: true,
+                bitrate_bps: 0,
+                initial_seq: 0,
+                initial_rtx_seq: 0,
+                initial_ts: 0
+            )
+            _ = qa_signal_media_configure_tx(media, &offTx)
+            onRTP = nil
         }
-        var offTx = QAMediaTxConfig(
-            struct_size: UInt32(MemoryLayout<QAMediaTxConfig>.size),
-            ssrc: 0,
-            rtx_ssrc: 0,
-            payload_type: sendPT,
-            rtx_pt: 0,
-            red_pt: 0,
-            red: false,
-            rtx: false,
-            publish: false,
-            dtx: dtxEnabled,
-            preserve_clock: true,
-            bitrate_bps: 0,
-            initial_seq: 0,
-            initial_rtx_seq: 0,
-            initial_ts: 0
-        )
-        _ = qa_signal_media_configure_tx(media, &offTx)
         frameFIFO.removeAll(keepingCapacity: true)
         frameFIFOReadOffset = 0
         lastStatsPublishMs = 0
@@ -1038,7 +1145,6 @@ public final class AudioEngine: @unchecked Sendable {
         if !engine.isRunning {
             playoutRing.reset()
         }
-        onRTP = nil
         os_unfair_lock_lock(&levelsLock)
         _levels = .zero
         os_unfair_lock_unlock(&levelsLock)
@@ -1059,10 +1165,6 @@ public final class AudioEngine: @unchecked Sendable {
         if captureEnabled {
             let opts = Self.audioSessionOptions(includeDefaultToSpeaker: preferredRoute != .earpiece)
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
-            if preferredRoute == .speaker,
-               !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
-                try? session.overrideOutputAudioPort(.speaker)
-            }
         } else {
             try session.setCategory(.playback, mode: .default, options: [])
         }
@@ -1070,6 +1172,10 @@ public final class AudioEngine: @unchecked Sendable {
         try session.setPreferredIOBufferDuration(0.020)
         try session.setActive(true)
         sessionActivated = true
+        if captureEnabled && preferredRoute == .speaker,
+           !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
         #endif
     }
 
@@ -1083,14 +1189,24 @@ public final class AudioEngine: @unchecked Sendable {
         }
         let intObs = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
             guard let self,
-                  let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let info = note.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-            self.workQueue.async { self.handleInterruption(began: type == .began, expectedGen: activeGen) }
+            let rawReason = info[AVAudioSessionInterruptionReasonKey] as? UInt
+            let reason = rawReason.flatMap { AVAudioSession.InterruptionReason(rawValue: $0) }
+            let wasSuspended = (reason == .appWasSuspended)
+            self.workQueue.async {
+                self.handleInterruption(began: type == .began, wasSuspended: wasSuspended, expectedGen: activeGen)
+            }
         }
         let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
             self?.onRouteChange?()
         }
-        observerTokens = [cfgObs, intObs, routeObs]
+        let resetObs = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
+            guard let self else { return }
+            self.workQueue.async { self.handleMediaServicesWereReset(expectedGen: activeGen) }
+        }
+        observerTokens = [cfgObs, intObs, routeObs, resetObs]
         #endif
     }
 
@@ -1100,26 +1216,91 @@ public final class AudioEngine: @unchecked Sendable {
         let pt = sendPT
         let cb = onRTP
         let capture = captureEnabled
-        stopLocked(deactivateSession: false, preserveReceivers: true)
+        stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
         qa_signal_media_reset_rebuffer(media)
         guard let cb else {
             stopLocked()
             return
         }
+        attemptRestartLocked(
+            ssrc: ssrc,
+            payloadType: pt,
+            captureEnabled: capture,
+            reconfigureSession: reconfigureSession,
+            onRTP: cb,
+            attempt: 0
+        )
+    }
+
+    private func attemptRestartLocked(
+        ssrc: UInt32,
+        payloadType: UInt8,
+        captureEnabled: Bool,
+        reconfigureSession: Bool,
+        onRTP: @escaping @Sendable (Data) -> Bool,
+        attempt: Int
+    ) {
         do {
             try startLocked(
                 ssrc: ssrc,
-                payloadType: pt,
+                payloadType: payloadType,
                 preserveClock: true,
+                preserveReceivers: true,
                 reconfigureSession: reconfigureSession,
-                captureEnabled: capture,
-                onRTP: cb
+                captureEnabled: captureEnabled,
+                onRTP: onRTP
             )
+            restartRetryWorkItem = nil
         } catch {
+            if attempt < restartRetryDelaysMs.count {
+                let delayMs = restartRetryDelaysMs[attempt]
+                stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: false)
+                let retryGen = sessionGen
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.restartRetryWorkItem = nil
+                    guard self.sessionGen == retryGen, !self.interrupted else { return }
+                    self.attemptRestartLocked(
+                        ssrc: ssrc,
+                        payloadType: payloadType,
+                        captureEnabled: captureEnabled,
+                        reconfigureSession: reconfigureSession,
+                        onRTP: onRTP,
+                        attempt: attempt + 1
+                    )
+                }
+                restartRetryWorkItem = item
+                workQueue.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs)), execute: item)
+                return
+            }
             let failCB = onEngineFailure
             stopLocked()
             failCB?(error)
         }
+    }
+
+    func handleMediaServicesWereReset(expectedGen: UInt64) {
+        guard started, sessionGen == expectedGen else { return }
+        let ssrc = sendSSRC
+        let pt = sendPT
+        let cb = onRTP
+        let capture = captureEnabled
+        stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+        engine = AVAudioEngine()
+        voiceProcessingEnabled = false
+        qa_signal_media_reset_rebuffer(media)
+        guard let cb else {
+            stopLocked()
+            return
+        }
+        attemptRestartLocked(
+            ssrc: ssrc,
+            payloadType: pt,
+            captureEnabled: capture,
+            reconfigureSession: managesAudioSession,
+            onRTP: cb,
+            attempt: 0
+        )
     }
 
     func handleConfigurationChange(expectedGen: UInt64) {
@@ -1128,12 +1309,35 @@ public final class AudioEngine: @unchecked Sendable {
             pendingConfigChange = true
             return
         }
-        restartLocked(reconfigureSession: false)
+        configChangeWorkItem?.cancel()
+        if configChangeDebounceMs == 0 {
+            configChangeWorkItem = nil
+            restartLocked(reconfigureSession: false)
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.configChangeWorkItem = nil
+            guard self.started, self.sessionGen == expectedGen, !self.interrupted else { return }
+            self.restartLocked(reconfigureSession: false)
+        }
+        configChangeWorkItem = item
+        workQueue.asyncAfter(deadline: .now() + .milliseconds(Int(configChangeDebounceMs)), execute: item)
     }
 
-    func handleInterruption(began: Bool, expectedGen: UInt64) {
+    func handleInterruption(began: Bool, wasSuspended: Bool = false, expectedGen: UInt64) {
         guard started, sessionGen == expectedGen else { return }
         if began {
+            if wasSuspended {
+                if !engine.isRunning && !interrupted {
+                    restartLocked(reconfigureSession: managesAudioSession)
+                }
+                return
+            }
+            configChangeWorkItem?.cancel()
+            configChangeWorkItem = nil
+            restartRetryWorkItem?.cancel()
+            restartRetryWorkItem = nil
             interrupted = true
             if engine.isRunning { engine.stop() }
             if !engine.isRunning {
@@ -1143,6 +1347,9 @@ public final class AudioEngine: @unchecked Sendable {
                 frameFIFOReadOffset = 0
                 resampler?.reset()
             }
+            os_unfair_lock_lock(&levelsLock)
+            _levels = .zero
+            os_unfair_lock_unlock(&levelsLock)
             qa_signal_media_reset_rebuffer(media)
             publishStatsSnapshot(force: true)
             return
@@ -1150,11 +1357,23 @@ public final class AudioEngine: @unchecked Sendable {
         if engine.isRunning { engine.stop() }
         if !engine.isRunning { playoutRing.reset() }
         qa_signal_media_reset_rebuffer(media)
-        if pendingConfigChange {
+        let routeChanged = currentRoute != lastRouteSnapshot
+        let formatChanged: Bool
+        if captureEnabled && lastInputSampleRate > 0 {
+            let fmt = engine.inputNode.outputFormat(forBus: 0)
+            formatChanged = fmt.sampleRate != lastInputSampleRate || fmt.channelCount != lastInputChannels
+        } else {
+            formatChanged = false
+        }
+        if pendingConfigChange || ((routeChanged || formatChanged) && onRTP != nil) {
             pendingConfigChange = false
             restartLocked(reconfigureSession: managesAudioSession)
             return
         }
+        attemptResumeFromInterruption(expectedGen: expectedGen, attempt: 0)
+    }
+
+    private func attemptResumeFromInterruption(expectedGen: UInt64, attempt: Int) {
         do {
             if !engine.isRunning {
                 if managesAudioSession {
@@ -1164,8 +1383,25 @@ public final class AudioEngine: @unchecked Sendable {
                 try startEngine(engine)
             }
             interrupted = false
+            restartRetryWorkItem = nil
             publishStatsSnapshot(force: true)
         } catch {
+            if attempt < restartRetryDelaysMs.count {
+                let delayMs = restartRetryDelaysMs[attempt]
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.restartRetryWorkItem = nil
+                    guard self.started, self.sessionGen == expectedGen else { return }
+                    self.attemptResumeFromInterruption(expectedGen: expectedGen, attempt: attempt + 1)
+                }
+                restartRetryWorkItem = item
+                workQueue.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs)), execute: item)
+                return
+            }
+            if onRTP != nil {
+                restartLocked(reconfigureSession: managesAudioSession)
+                return
+            }
             let failCB = onEngineFailure
             stopLocked()
             failCB?(error)
@@ -1218,38 +1454,76 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    private func resampleAndAppend(samples: Int, resampler: AVAudioConverter) {
+    func resampleAndAppend(samples: Int, resampler: AVAudioConverter) {
         guard let inBuf = resampleInBuf,
               let outBuf = resampleOutBuf,
               samples <= Int(inBuf.frameCapacity),
+              samples <= captureReadScratch.count,
               let inPtr = inBuf.floatChannelData?[0] else {
             qa_signal_media_note_uplink_drops(media, 1)
             return
         }
         captureReadScratch.withUnsafeBufferPointer { src in
-            inPtr.update(from: src.baseAddress!, count: samples)
-        }
-        inBuf.frameLength = AVAudioFrameCount(samples)
-        outBuf.frameLength = 0
-        let inputBox = resampleInput
-        inputBox.buffer = inBuf
-        inputBox.fed = false
-        var err: NSError?
-        let status = resampler.convert(to: outBuf, error: &err) { _, outStatus in
-            if inputBox.fed {
-                outStatus.pointee = .noDataNow
-                return nil
+            guard let srcBase = src.baseAddress else { return }
+            var offset = 0
+            var drainedAfterEOF = false
+            while offset < samples || !drainedAfterEOF {
+                let prevOffset = offset
+                outBuf.frameLength = 0
+                var err: NSError?
+                let status = resampler.convert(to: outBuf, error: &err) { inNumberOfPackets, outStatus in
+                    let remaining = samples - offset
+                    if remaining <= 0 {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    let take = min(remaining, max(1, Int(inNumberOfPackets)), Int(inBuf.frameCapacity))
+                    inPtr.update(from: srcBase + offset, count: take)
+                    inBuf.frameLength = AVAudioFrameCount(take)
+                    offset += take
+                    outStatus.pointee = .haveData
+                    return inBuf
+                }
+                if (status == .haveData || status == .inputRanDry) && outBuf.frameLength > 0,
+                   let outPtr = outBuf.floatChannelData?[0] {
+                    frameFIFO.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: Int(outBuf.frameLength)))
+                }
+                if err != nil || status == .error || status == .endOfStream {
+                    if err != nil {
+                        qa_signal_media_note_uplink_drops(media, 1)
+                    }
+                    break
+                }
+                if offset >= samples {
+                    if status == .inputRanDry || outBuf.frameLength == 0 {
+                        drainedAfterEOF = true
+                    }
+                } else if offset == prevOffset && outBuf.frameLength == 0 {
+                    break
+                }
             }
-            inputBox.fed = true
-            outStatus.pointee = .haveData
-            return inputBox.buffer
         }
-        if (status == .haveData || status == .inputRanDry) && outBuf.frameLength > 0,
-           let outPtr = outBuf.floatChannelData?[0] {
-            frameFIFO.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: Int(outBuf.frameLength)))
-        } else if err != nil {
-            qa_signal_media_note_uplink_drops(media, 1)
+    }
+
+    func feedCaptureSamplesForTesting(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        var pos = 0
+        while pos < samples.count {
+            let take = min(samples.count - pos, captureReadScratch.count)
+            for i in 0..<take {
+                captureReadScratch[i] = samples[pos + i]
+            }
+            if let resampler {
+                resampleAndAppend(samples: take, resampler: resampler)
+            } else {
+                frameFIFO.append(contentsOf: captureReadScratch[0..<take])
+            }
+            pos += take
         }
+    }
+
+    func bufferedCaptureSampleCountForTesting() -> Int {
+        max(0, frameFIFO.count - frameFIFOReadOffset)
     }
 
     func encodeFrame() {

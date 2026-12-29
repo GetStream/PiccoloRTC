@@ -37,12 +37,69 @@ public final class PiccoloClient: @unchecked Sendable {
         var isDraining = false
         var drainPending = false
         var onTerminal: (@Sendable () -> Void)?
+        var onNetworkChange: (@Sendable () -> Void)?
         var pendingUniCompletion: ((Error?) -> Void)?
         var sessionByPID: [UInt32: String] = [:]
         var drainingSessionByPID: [UInt32: String] = [:]
         var activeLinkID: UInt32 = 0
         var drainingLinkID: UInt32 = 0
         var activeGeneration: UInt32 = 0
+        var drainingGeneration: UInt32 = 0
+        var activeEpoch: UInt32 = 0
+
+        static let maxPreAttachUniFramesPerLink = 16
+        var pendingUniFrames: [UInt32: [Data]] = [:]
+
+        private struct MediaRing<Element> {
+            private var buffer: [Element?]
+            private var head = 0
+            private var count = 0
+            let capacity: Int
+
+            init(capacity: Int) {
+                self.capacity = max(1, capacity)
+                self.buffer = Array(repeating: nil, count: self.capacity)
+            }
+
+            mutating func pushOverwriteOldest(_ element: Element) {
+                if count == capacity {
+                    buffer[head] = element
+                    head = (head + 1) % capacity
+                } else {
+                    buffer[(head + count) % capacity] = element
+                    count += 1
+                }
+            }
+
+            mutating func pop() -> Element? {
+                guard count > 0 else { return nil }
+                let item = buffer[head]
+                buffer[head] = nil
+                head = (head + 1) % capacity
+                count -= 1
+                return item
+            }
+
+            var isEmpty: Bool { count == 0 }
+
+            mutating func clear() {
+                for i in 0..<count {
+                    buffer[(head + i) % capacity] = nil
+                }
+                head = 0
+                count = 0
+            }
+        }
+
+        private static let maxInboundRTPQueue = 256
+        private static let maxInboundRTCPQueue = 64
+        private static let maxInboundMediaBatch = 64
+        private var inboundMediaLock = os_unfair_lock()
+        private var inboundRTPQueue = MediaRing<InboundRTPPacket>(capacity: maxInboundRTPQueue)
+        private var inboundRTCPQueue = MediaRing<Data>(capacity: maxInboundRTCPQueue)
+        private var inboundMediaDrainScheduled = false
+        private var mediaRTPCallback: ((InboundRTPPacket) -> Void)?
+        private var mediaRTCPCallback: ((Data) -> Void)?
 
         struct TransportSnapshot: Sendable {
             var transport: TransportKind?
@@ -85,9 +142,86 @@ public final class PiccoloClient: @unchecked Sendable {
 
         func resolvePublisherSession(_ participantID: UInt32, generation: UInt32) -> String {
             if generation != 0, activeGeneration != 0, generation < activeGeneration {
-                return drainingSessionByPID[participantID] ?? sessionByPID[participantID] ?? ""
+                guard drainingGeneration != 0, generation == drainingGeneration else {
+                    return ""
+                }
+                return drainingSessionByPID[participantID] ?? ""
             }
-            return sessionByPID[participantID] ?? drainingSessionByPID[participantID] ?? ""
+            return sessionByPID[participantID] ?? ""
+        }
+
+        func bufferPreAttachUniFrame(linkID: UInt32, data: Data) {
+            var queue = pendingUniFrames[linkID] ?? []
+            if queue.count >= Self.maxPreAttachUniFramesPerLink {
+                queue.removeFirst()
+            }
+            queue.append(data)
+            pendingUniFrames[linkID] = queue
+        }
+
+        func enqueueInboundRTP(_ pkt: InboundRTPPacket) {
+            os_unfair_lock_lock(&inboundMediaLock)
+            guard mediaRTPCallback != nil else {
+                os_unfair_lock_unlock(&inboundMediaLock)
+                return
+            }
+            inboundRTPQueue.pushOverwriteOldest(pkt)
+            let shouldSchedule = !inboundMediaDrainScheduled
+            if shouldSchedule {
+                inboundMediaDrainScheduled = true
+            }
+            os_unfair_lock_unlock(&inboundMediaLock)
+            if shouldSchedule {
+                callbackQueue.async { [weak self] in self?.drainInboundMediaBatch() }
+            }
+        }
+
+        func enqueueInboundRTCP(_ data: Data) {
+            os_unfair_lock_lock(&inboundMediaLock)
+            guard mediaRTCPCallback != nil else {
+                os_unfair_lock_unlock(&inboundMediaLock)
+                return
+            }
+            inboundRTCPQueue.pushOverwriteOldest(data)
+            let shouldSchedule = !inboundMediaDrainScheduled
+            if shouldSchedule {
+                inboundMediaDrainScheduled = true
+            }
+            os_unfair_lock_unlock(&inboundMediaLock)
+            if shouldSchedule {
+                callbackQueue.async { [weak self] in self?.drainInboundMediaBatch() }
+            }
+        }
+
+        private func drainInboundMediaBatch() {
+            var processed = 0
+            while processed < Self.maxInboundMediaBatch {
+                os_unfair_lock_lock(&inboundMediaLock)
+                if let rtcp = inboundRTCPQueue.pop() {
+                    let cb = mediaRTCPCallback
+                    os_unfair_lock_unlock(&inboundMediaLock)
+                    processed += 1
+                    cb?(rtcp)
+                } else if let rtp = inboundRTPQueue.pop() {
+                    let cb = mediaRTPCallback
+                    os_unfair_lock_unlock(&inboundMediaLock)
+                    processed += 1
+                    cb?(rtp)
+                } else {
+                    inboundMediaDrainScheduled = false
+                    os_unfair_lock_unlock(&inboundMediaLock)
+                    return
+                }
+            }
+            os_unfair_lock_lock(&inboundMediaLock)
+            let hasMore = !inboundRTCPQueue.isEmpty || !inboundRTPQueue.isEmpty
+            if !hasMore {
+                inboundMediaDrainScheduled = false
+            }
+            os_unfair_lock_unlock(&inboundMediaLock)
+            if hasMore {
+                callbackQueue.async { [weak self] in self?.drainInboundMediaBatch() }
+            }
         }
 
         init(
@@ -104,6 +238,8 @@ public final class PiccoloClient: @unchecked Sendable {
             self.callbackQueue = callbackQueue
             self.continuation = continuation
             self.requireMediaCapable = requireMediaCapable
+            self.mediaRTPCallback = callbacks.onInboundRTP
+            self.mediaRTCPCallback = callbacks.onInboundRTCP
             let start = DispatchTime.now().uptimeNanoseconds
             nowMs = { (DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000 }
         }
@@ -117,8 +253,17 @@ public final class PiccoloClient: @unchecked Sendable {
             tickTimer?.cancel()
             tickTimer = nil
             transport.stopAll()
+            pendingUniFrames.removeAll()
+            os_unfair_lock_lock(&inboundMediaLock)
+            inboundRTPQueue.clear()
+            inboundRTCPQueue.clear()
+            mediaRTPCallback = nil
+            mediaRTCPCallback = nil
+            inboundMediaDrainScheduled = false
+            os_unfair_lock_unlock(&inboundMediaLock)
             let terminal = onTerminal
             onTerminal = nil
+            onNetworkChange = nil
             callbacks = ClientCallbacks()
             let cont = continuation
             callbackQueue.async {
@@ -177,9 +322,11 @@ public final class PiccoloClient: @unchecked Sendable {
                 }
             case Int32(QA_SIGNAL_CMD_CLOSE_LINK.rawValue):
                 closedLinkIDs.insert(linkID)
+                pendingUniFrames.removeValue(forKey: linkID)
                 if drainingLinkID != 0, linkID == drainingLinkID {
                     drainingSessionByPID.removeAll(keepingCapacity: true)
                     drainingLinkID = 0
+                    drainingGeneration = 0
                 }
                 transport.closeLink(linkID: linkID)
                 if linkID == activeLinkID {
@@ -285,21 +432,43 @@ public final class PiccoloClient: @unchecked Sendable {
                     for ev in events {
                         if case let .attached(info) = ev {
                             let nextActiveID = qa_signal_active_link_id(handle)
+                            let epochChanged = activeEpoch != 0 && info.epoch != 0 && info.epoch != activeEpoch
                             if activeLinkID != 0, nextActiveID != 0, activeLinkID != nextActiveID {
-                                if !closedLinkIDs.contains(activeLinkID) {
+                                if !closedLinkIDs.contains(activeLinkID) && !epochChanged {
                                     drainingLinkID = activeLinkID
+                                    drainingGeneration = activeGeneration
                                     drainingSessionByPID = sessionByPID
                                 } else {
                                     drainingLinkID = 0
+                                    drainingGeneration = 0
                                     drainingSessionByPID.removeAll(keepingCapacity: true)
                                 }
                             }
+                            if epochChanged {
+                                sessionByPID.removeAll(keepingCapacity: true)
+                            }
                             activeLinkID = nextActiveID
                             activeGeneration = info.generation
+                            if info.epoch != 0 {
+                                activeEpoch = info.epoch
+                            }
                             updateTransportSnapshot()
+                            if nextActiveID != 0, let buffered = pendingUniFrames.removeValue(forKey: nextActiveID) {
+                                for frame in buffered {
+                                    frame.withUnsafeBytes { raw in
+                                        qa_signal_on_uni_frame(
+                                            handle, nextActiveID,
+                                            raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                                            nowMs()
+                                        )
+                                    }
+                                }
+                                drainPending = true
+                            }
                         }
                         if case let .stateChanged(_, to) = ev, to == .reconnecting {
                             drainingLinkID = 0
+                            drainingGeneration = 0
                             drainingSessionByPID.removeAll(keepingCapacity: true)
                             updateTransportSnapshot()
                         }
@@ -328,9 +497,12 @@ public final class PiccoloClient: @unchecked Sendable {
                         if case .closed = ev {
                             drainingSessionByPID.removeAll(keepingCapacity: true)
                             sessionByPID.removeAll(keepingCapacity: true)
+                            pendingUniFrames.removeAll()
                             activeLinkID = 0
                             drainingLinkID = 0
                             activeGeneration = 0
+                            drainingGeneration = 0
+                            activeEpoch = 0
                             os_unfair_lock_lock(&transportSnapshotLock)
                             _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
                             os_unfair_lock_unlock(&transportSnapshotLock)
@@ -388,7 +560,7 @@ public final class PiccoloClient: @unchecked Sendable {
             let kind = qa_signal_classify_datagram(handle, linkID, base, count, &dgRes)
             switch kind {
             case Int32(QA_SIGNAL_DG_RTP.rawValue):
-                if let cb = callbacks.onInboundRTP, let ptr = dgRes.payload, dgRes.payload_len > 0 {
+                if callbacks.onInboundRTP != nil, let ptr = dgRes.payload, dgRes.payload_len > 0 {
                     let pktBytes: Data
                     if let sourceData {
                         let offset = base.distance(to: ptr)
@@ -416,11 +588,11 @@ public final class PiccoloClient: @unchecked Sendable {
                         publisherSessionID: dgRes.has_route ? resolvePublisherSession(dgRes.route.participant_id, generation: dgRes.generation) : "",
                         data: pktBytes
                     )
-                    callbackQueue.async { cb(pkt) }
+                    enqueueInboundRTP(pkt)
                 }
                 return false
             case Int32(QA_SIGNAL_DG_RTCP.rawValue):
-                if let cb = callbacks.onInboundRTCP, let ptr = dgRes.payload, dgRes.payload_len > 0 {
+                if callbacks.onInboundRTCP != nil, let ptr = dgRes.payload, dgRes.payload_len > 0 {
                     let rtcpBytes: Data
                     if let sourceData {
                         let offset = base.distance(to: ptr)
@@ -433,7 +605,7 @@ public final class PiccoloClient: @unchecked Sendable {
                     } else {
                         rtcpBytes = Data(bytes: ptr, count: dgRes.payload_len)
                     }
-                    callbackQueue.async { cb(rtcpBytes) }
+                    enqueueInboundRTCP(rtcpBytes)
                 }
                 return false
             case Int32(QA_SIGNAL_DG_CUSTOM_EVENT.rawValue):
@@ -556,6 +728,7 @@ public final class PiccoloClient: @unchecked Sendable {
         }
         transport.onClosed = { [weak core] linkID, code in
             guard let core, !core.closed else { return }
+            core.pendingUniFrames.removeValue(forKey: linkID)
             qa_signal_on_link_failed(core.handle, linkID, code.rawValue, core.nowMs())
             core.drain(engineQueue: eq)
             core.updateTransportSnapshot()
@@ -567,11 +740,15 @@ public final class PiccoloClient: @unchecked Sendable {
                     core.handle, linkID, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, core.nowMs()
                 )
             }
-            core.drainTunneledMedia()
             core.drain(engineQueue: eq)
+            core.drainTunneledMedia()
         }
         transport.onUniFrame = { [weak core] linkID, data in
             guard let core, !core.closed else { return }
+            if (qa_signal_state(core.handle) != ConnectionState.attached.rawValue || linkID != core.activeLinkID) && linkID != core.drainingLinkID {
+                core.bufferPreAttachUniFrame(linkID: linkID, data: data)
+                return
+            }
             data.withUnsafeBytes { raw in
                 qa_signal_on_uni_frame(
                     core.handle, linkID, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, core.nowMs()
@@ -629,6 +806,7 @@ public final class PiccoloClient: @unchecked Sendable {
         }
         transport.onBetterPath = { [weak core] in
             guard let core, !core.closed else { return }
+            core.onNetworkChange?()
             qa_signal_network_changed(core.handle, core.nowMs())
             core.drain(engineQueue: eq)
         }
@@ -991,10 +1169,14 @@ public final class PiccoloClient: @unchecked Sendable {
                     cont.resume(throwing: PiccoloError.invalidState)
                     return
                 }
-                c.drain(engineQueue: eq)
+                let res = c.drain(engineQueue: eq)
                 if let leftover = c.pendingUniCompletion {
                     c.pendingUniCompletion = nil
-                    leftover(nil)
+                    if case let .dropped(err) = res {
+                        leftover(err)
+                    } else {
+                        leftover(nil)
+                    }
                 }
             }
         }
@@ -1032,8 +1214,7 @@ public final class PiccoloClient: @unchecked Sendable {
                 let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
                 return .dropped(.mediaUnavailable(transport: tr))
             }
-            core.drain(engineQueue: engineQueue)
-            return .accepted
+            return core.drain(engineQueue: engineQueue)
         }
     }
 

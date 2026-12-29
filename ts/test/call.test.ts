@@ -1995,7 +1995,8 @@ describe("PiccoloCall", () => {
       internal.micTapLoaded = true;
 
       await adapter.startMic(() => {}, () => false, () => {});
-      assert.deepEqual(encSampleRates, [44_100]);
+      // Opus WebCodecs does not accept 44.1 kHz; BrowserAudioAdapter resamples to 48 kHz.
+      assert.deepEqual(encSampleRates, [48_000]);
 
       internal.workletReady = true;
       const st = { playedMs: 320, basePlayedMs: 0, underruns: 0, bufferMs: 40, reorder: [], level: 0, smoothedRms: 0 };
@@ -2183,13 +2184,76 @@ describe("PiccoloCall", () => {
       statsIntervalMs: 0,
     });
     const dedup = (call.audio as unknown as { rxSeqDedup: Map<string, unknown> }).rxSeqDedup;
-    dedup.set("sfu-a:sess-1:1:1", {});
-    dedup.set("sfu-b:sess-old:1:1", {});
+    dedup.set("sfu-a:sess-1:1", {});
+    dedup.set("sfu-b:sess-old:1", {});
     (call.audio as unknown as { pruneParticipants: (s: Set<string>) => void }).pruneParticipants(
       new Set(["sfu-a:sess-1"]),
     );
-    assert.equal(dedup.has("sfu-a:sess-1:1:1"), true);
-    assert.equal(dedup.has("sfu-b:sess-old:1:1"), false);
+    assert.equal(dedup.has("sfu-a:sess-1:1"), true);
+    assert.equal(dedup.has("sfu-b:sess-old:1"), false);
+    call.close();
+  });
+
+  it("keeps mic active when setSource(null) is called and vice versa", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    let micCb!: (b: Uint8Array) => void;
+    let srcCb!: (b: Uint8Array) => void;
+    audio.startMic = async (cb) => { micCb = cb; audio.micRunning = true; };
+    audio.stopMic = () => { audio.micRunning = false; };
+    audio.startSource = async (_s, cb) => { srcCb = cb; audio.sourceRunning = true; };
+    audio.stopSource = () => { audio.sourceRunning = false; };
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:capture-gen",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+    await call.join();
+    await call.audio.setMic(true);
+    await call.audio.setSource(null);
+    const beforeMic = link.sentRTP.length;
+    micCb(new Uint8Array([0x48, 0x01, 0x02]));
+    assert.equal(link.sentRTP.length, beforeMic + 1);
+    await call.audio.setSource({
+      sampleRate: 48_000,
+      frameSamples: 480,
+      nextFrame(out) { out.fill(0); },
+    });
+    await call.audio.setMic(false);
+    const beforeSrc = link.sentRTP.length;
+    srcCb(new Uint8Array([0x40, 0x01, 0x02]));
+    assert.equal(link.sentRTP.length, beforeSrc + 1);
+    call.close();
+  });
+
+  it("unpublishes when setMic(false) races with ensurePublished", async () => {
+    const link = new FakeLink();
+    const audio = new MockAudioAdapter();
+    const call = new PiccoloCall({
+      url: "wss://127.0.0.1:14543/signal/v2",
+      callCid: "default:cancel-publish",
+      connector: { connect: async () => link },
+      auth: "tok",
+      statsIntervalMs: 0,
+      audio: { adapter: audio },
+    });
+    await call.join();
+    let releasePublish!: () => void;
+    const origSend = link.sendFrame.bind(link);
+    link.sendFrame = async (frame) => {
+      if (frame[0] === 0x04) {
+        await new Promise<void>((r) => { releasePublish = r; });
+      }
+      return origSend(frame);
+    };
+    const pMic = call.audio.setMic(true);
+    const pStop = call.audio.setMic(false);
+    releasePublish?.();
+    await Promise.all([pMic, pStop]);
+    assert.equal((call.audio as unknown as { _published: boolean })._published, false);
     call.close();
   });
 });

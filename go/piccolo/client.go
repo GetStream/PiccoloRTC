@@ -289,6 +289,7 @@ type clientLink struct {
 	attachedSubsRev  uint64 // userSubsRev included in Attach.subscribe
 	attachSentSubs   bool   // true when Attach.subscribe was actually transmitted
 	pubSubMu         sync.Mutex
+	sentTracksRev    uint64     // highest tracksRev transmitted on this link (guarded by pubSubMu)
 	fragMu           sync.Mutex // serializes FrameFragment sequences on TCP/WSS
 	customMsgID      atomic.Uint32
 	readDone         chan struct{}
@@ -1091,8 +1092,11 @@ func (c *Client) Join(ctx context.Context) error {
 
 	err := c.attachWithRetry(joinCtx, c.cfg.URL, nil, true, 0, true, true, ownerAttempt)
 	if err != nil {
-		if c.State() == StateClosed {
-			return ErrClosed
+		if c.isClosedOrLostOwnership(ownerAttempt) {
+			if c.State() == StateClosed {
+				return ErrClosed
+			}
+			return nil
 		}
 		code, _ := closeCodeAndAction(err)
 		c.finishClose(code)
@@ -1219,8 +1223,6 @@ func (c *Client) installLink(
 		prevDrain.stopMedia()
 		c.retireLink(prevDrain, piccolopb.CloseCode_CLOSE_CODE_REPLACED)
 	}
-	c.flushTransitions()
-
 	cleanupAborted := func() {
 		lnk.closeNonBlocking()
 		if useOverlap && old != nil {
@@ -1242,8 +1244,8 @@ func (c *Client) installLink(
 		}
 	}
 
-	// Commit routing state and emit OnAttached/OnSessionUpdate/staged CallState
-	// serialized with OnClosed and BEFORE enabling the new media sink.
+	// Commit routing state before emitting StateAttached so synchronous
+	// callbacks (including Subscribe) never see stale participant IDs.
 	if !c.beginDispatch(lnk) {
 		cleanupAborted()
 		return nil, "", false
@@ -1251,6 +1253,16 @@ func (c *Client) installLink(
 	c.store.ApplyAttachedSession(att.Epoch, att.SessionId, att.SessionUpdate.GetInboundTracks())
 	if stagedOverflow {
 		c.store.MarkResyncNeeded()
+	}
+	c.endDispatch()
+
+	c.flushTransitions()
+
+	// Emit OnAttached/OnSessionUpdate/staged CallState serialized with OnClosed
+	// and BEFORE enabling the new media sink.
+	if !c.beginDispatch(lnk) {
+		cleanupAborted()
+		return nil, "", false
 	}
 	c.listener.OnAttached(AttachedInfo{
 		SessionID:         att.SessionId,
@@ -1480,9 +1492,28 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 			continue
 		}
 		if d.sessionID == "" {
-			if d.originEpoch == newEpoch && d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
-				kept = append(kept, d)
-				wire = append(wire, d.sub)
+			if d.originEpoch == newEpoch && d.sub.ParticipantId != 0 {
+				if d.sub.TrackId != 0 {
+					kept = append(kept, d)
+					wire = append(wire, d.sub)
+				} else if d.trackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
+					if p, ok := c.store.Participant(d.sub.ParticipantId); ok {
+						if rtid, rtt := resolveTrackOnParticipant(p, 0, d.trackType); rtid != 0 {
+							sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
+							sc.TrackId = rtid
+							sc.SessionId = ""
+							sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
+							kept = append(kept, desiredSub{
+								trackType:   rtt,
+								originEpoch: d.originEpoch,
+								sub:         sc,
+							})
+							wire = append(wire, sc)
+							continue
+						}
+					}
+					kept = append(kept, d)
+				}
 			}
 			continue
 		}
@@ -1564,15 +1595,34 @@ func (c *Client) resolveDesiredSubs(desired []desiredSub, remapBySession bool) (
 			continue
 		}
 		if d.sessionID == "" {
-			if d.originEpoch != 0 && d.originEpoch == c.store.Epoch() && d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
-				sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
-				sc.SessionId = ""
-				sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
-				wire = append(wire, sc)
-				remapped = append(remapped, desiredSub{
-					originEpoch: d.originEpoch,
-					sub:         proto.Clone(sc).(*piccolopb.TrackSubscription),
-				})
+			if d.originEpoch != 0 && d.originEpoch == c.store.Epoch() && d.sub.ParticipantId != 0 {
+				if d.sub.TrackId != 0 {
+					sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
+					sc.SessionId = ""
+					sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
+					wire = append(wire, sc)
+					remapped = append(remapped, desiredSub{
+						originEpoch: d.originEpoch,
+						sub:         proto.Clone(sc).(*piccolopb.TrackSubscription),
+					})
+				} else if d.trackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
+					if p, ok := c.store.Participant(d.sub.ParticipantId); ok {
+						if resolvedTrackID, rtt := resolveTrackOnParticipant(p, 0, d.trackType); resolvedTrackID != 0 {
+							sc := proto.Clone(d.sub).(*piccolopb.TrackSubscription)
+							sc.TrackId = resolvedTrackID
+							sc.SessionId = ""
+							sc.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
+							wire = append(wire, sc)
+							remapped = append(remapped, desiredSub{
+								trackType:   rtt,
+								originEpoch: d.originEpoch,
+								sub:         proto.Clone(sc).(*piccolopb.TrackSubscription),
+							})
+							continue
+						}
+					}
+					remapped = append(remapped, d)
+				}
 			}
 			continue
 		}
@@ -1815,14 +1865,15 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 	defer lnk.pubSubMu.Unlock()
 	c.mu.Lock()
 	latest := c.tracks
+	latestRev := c.tracksRev
 	isCurrent := c.lnk == lnk && c.state != StateClosed
 	c.mu.Unlock()
-	if !isCurrent {
+	if !isCurrent || lnk.sentTracksRev >= myRev {
 		return nil
 	}
 	restore := func() {
 		c.mu.Lock()
-		if c.tracksRev == myRev {
+		if c.tracksRev == myRev && lnk.sentTracksRev < myRev {
 			c.tracks = prevTracks
 			c.tracksSet = prevTracksSet
 		}
@@ -1838,8 +1889,12 @@ func (c *Client) Publish(ctx context.Context, tracks []*piccolopb.Track) error {
 		if !errors.Is(err, ErrInvalid) {
 			c.retireAndReconnect(lnk)
 		}
+		return err
 	}
-	return err
+	if latestRev > lnk.sentTracksRev {
+		lnk.sentTracksRev = latestRev
+	}
+	return nil
 }
 
 // Subscribe declaratively replaces the desired video/screenshare subscription set.
@@ -1936,14 +1991,21 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 		}
 		resolvedPID := s.ParticipantId
 		resolvedTID := s.TrackId
-		if hasSnap && !resync && sessID != "" && resolvedPID == 0 {
+		if hasSnap && !resync && sessID != "" {
 			if ps, ok := c.store.ParticipantBySession(sessID); ok {
+				if resolvedPID != 0 && resolvedPID != ps.ParticipantID {
+					resolvedPID = 0
+				}
 				tid, rtt := resolveTrackOnParticipant(ps, resolvedTID, tt)
 				if tid != 0 {
 					resolvedPID = ps.ParticipantID
 					resolvedTID = tid
 					tt = rtt
+				} else {
+					resolvedPID = 0
 				}
+			} else if resolvedPID != 0 {
+				resolvedPID = 0
 			}
 		} else if hasSnap && !resync && resolvedPID != 0 && resolvedTID == 0 && tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 			if hasP {
@@ -1963,6 +2025,8 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 				} else {
 					resolvedPID = 0
 				}
+			} else if resolvedPID != 0 {
+				resolvedPID = 0
 			}
 		}
 		compact := &piccolopb.TrackSubscription{
@@ -1987,10 +2051,32 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 	crossEpochDefer := inCrossEpochGap && len(cp) > 0 && !snapshotValid
 	deferSend := crossEpochDefer || (hasUnresolved && (wireCount == 0 || !snapshotValid))
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.state == StateClosed {
 		c.mu.Unlock()
 		return ErrClosed
+	}
+	prevSubs := c.subs
+	prevSubsSet := c.subsSet
+	prevSubsEpoch := c.subsEpoch
+	prevSubsNeedRemap := c.subsNeedRemap
+	prevLastSentValid := c.lastSentValid
+	prevLastSentWireSubs := c.lastSentWireSubs
+	prevHadActive := c.lastSentValid && len(c.lastSentWireSubs) > 0
+	if !prevHadActive {
+		for _, d := range c.subs {
+			if d.sub != nil && d.sub.ParticipantId != 0 && d.sub.TrackId != 0 {
+				prevHadActive = true
+				break
+			}
+		}
+	}
+	clearActiveWithUnresolved := snapshotValid && hasUnresolved && wireCount == 0 && prevHadActive
+	if clearActiveWithUnresolved {
+		deferSend = false
 	}
 	c.subs = desired
 	c.subsRev++
@@ -2020,6 +2106,16 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
+		c.mu.Lock()
+		if c.subsRev == sendRev {
+			c.subs = prevSubs
+			c.subsSet = prevSubsSet
+			c.subsEpoch = prevSubsEpoch
+			c.subsNeedRemap = prevSubsNeedRemap
+			c.lastSentValid = prevLastSentValid
+			c.lastSentWireSubs = prevLastSentWireSubs
+		}
+		c.mu.Unlock()
 		return err
 	}
 	wire, _ := c.resolveDesiredSubs(latest, false)
@@ -2199,11 +2295,11 @@ func (c *Client) acceptUniStreams(lnk *clientLink) {
 		}
 		innerWG.Add(1)
 		go func(rs *quic.ReceiveStream) {
-			defer innerWG.Done()
+			defer func() {
+				<-sem
+				innerWG.Done()
+			}()
 			raw, rErr := ReadUniFrame(c.ctx, rs, MaxUniStreamMessageBytes)
-			// Release stream slot before invoking user callback so QUIC stream credit
-			// restored at EOF cannot starve subsequent valid uni-streams.
-			<-sem
 			if rErr != nil || len(raw) == 0 || raw[0] != FrameServerEvent {
 				return
 			}

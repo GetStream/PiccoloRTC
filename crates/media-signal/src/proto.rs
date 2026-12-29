@@ -835,6 +835,9 @@ impl SfuRequest {
                 m.encode_into(dst);
             }
             Self::CustomEvent(m) => {
+                if m.name.len() > u8::MAX as usize {
+                    return;
+                }
                 dst.push(FRAME_CLIENT_EVENT);
                 dst.push(m.name.len() as u8);
                 dst.extend_from_slice(m.name.as_bytes());
@@ -847,6 +850,13 @@ impl SfuRequest {
     /// On error, `dst` is left empty.
     pub fn encode_frame_into(&self, dst: &mut Vec<u8>) -> Result<(), SignalError> {
         dst.clear();
+        if let Self::CustomEvent(m) = self {
+            if !validate_custom_event(&m.name, &m.data, true)
+                || m.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA
+            {
+                return Err(SignalError::Invalid("invalid custom event"));
+            }
+        }
         self.encode_into(dst);
         finish_frame(dst)
     }
@@ -1004,6 +1014,9 @@ impl SfuEvent {
                 m.encode_into(dst);
             }
             Self::CustomEvent(m) => {
+                if m.name.len() > u8::MAX as usize {
+                    return;
+                }
                 dst.push(FRAME_SERVER_EVENT);
                 dst.push(m.name.len() as u8);
                 dst.extend_from_slice(m.name.as_bytes());
@@ -1016,6 +1029,13 @@ impl SfuEvent {
     /// On error, `dst` is left empty.
     pub fn encode_frame_into(&self, dst: &mut Vec<u8>) -> Result<(), SignalError> {
         dst.clear();
+        if let Self::CustomEvent(m) = self {
+            if !validate_custom_event(&m.name, &m.data, true)
+                || m.data.len() > MAX_CUSTOM_EVENT_SINGLE_DATA
+            {
+                return Err(SignalError::Invalid("invalid custom event"));
+            }
+        }
         self.encode_into(dst);
         finish_frame(dst)
     }
@@ -3509,5 +3529,32 @@ mod tests {
         let mut budget2 = MAX_DECODED_BYTES_PER_FRAME;
         let round = PublishOption::decode_at(&encoded, 0, &mut budget2).unwrap();
         assert_eq!(round.degradation_preference, (-2i32) as u32);
+    }
+
+    #[test]
+    fn custom_event_rejects_name_len_over_u8_max() {
+        let name = "a".repeat(256);
+        let req = SfuRequest::CustomEvent(CustomEvent {
+            name: name.clone(),
+            data: b"ok".to_vec(),
+        });
+        let mut raw = Vec::new();
+        req.encode_into(&mut raw);
+        assert!(raw.is_empty());
+        assert!(matches!(
+            req.encode_frame_into(&mut raw),
+            Err(SignalError::Invalid(_))
+        ));
+
+        let ev = SfuEvent::CustomEvent(CustomEvent {
+            name,
+            data: b"ok".to_vec(),
+        });
+        ev.encode_into(&mut raw);
+        assert!(raw.is_empty());
+        assert!(matches!(
+            ev.encode_frame_into(&mut raw),
+            Err(SignalError::Invalid(_))
+        ));
     }
 }

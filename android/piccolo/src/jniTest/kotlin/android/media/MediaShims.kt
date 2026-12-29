@@ -22,6 +22,8 @@ object AudioFaults {
     var modeWrites = 0
     var preferredInputDeviceId: Int? = null
     var setPreferredDeviceCalls = 0
+    var startBluetoothScoCalls = 0
+    var stopBluetoothScoCalls = 0
 
     fun reset() {
         throwOnTrackPlay = false
@@ -43,6 +45,8 @@ object AudioFaults {
         modeWrites = 0
         preferredInputDeviceId = null
         setPreferredDeviceCalls = 0
+        startBluetoothScoCalls = 0
+        stopBluetoothScoCalls = 0
     }
 }
 
@@ -106,6 +110,7 @@ class AudioManager {
             AudioFaults.modeWrites++
         }
     @Deprecated("legacy") var isSpeakerphoneOn: Boolean = false
+    @Deprecated("legacy") var isBluetoothScoOn: Boolean = false
     var communicationDevice: AudioDeviceInfo? = null
     var availableCommunicationDevices: List<AudioDeviceInfo> = listOf(
         AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
@@ -145,6 +150,16 @@ class AudioManager {
     fun clearCommunicationDevice() {
         communicationDevice = null
         AudioFaults.clearCommDeviceCalls++
+    }
+
+    @Deprecated("legacy")
+    fun startBluetoothSco() {
+        AudioFaults.startBluetoothScoCalls++
+    }
+
+    @Deprecated("legacy")
+    fun stopBluetoothSco() {
+        AudioFaults.stopBluetoothScoCalls++
     }
 
     fun getDevices(flags: Int): Array<AudioDeviceInfo> = when (flags) {

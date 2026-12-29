@@ -186,7 +186,7 @@ impl ClientInner {
     ) {
         let mut shutdown = self.shutdown_rx.clone();
         let mut retry_delay = MIGRATE_RETRY_BASE;
-        let mut use_fresh = false;
+        let mut use_fresh = tok.is_empty();
         let mut immediate = true;
         let mut terminal_code: Option<CloseCode> = None;
         let mut unauth_rejected = false;
@@ -561,7 +561,7 @@ impl ClientInner {
     async fn reconnect_loop(
         self: &Arc<Self>,
         initial_code: CloseCode,
-        primary_url: String,
+        mut primary_url: String,
         primary_allow_fresh_on_unauth: bool,
         seed: Option<ReconnectSeed>,
     ) {
@@ -579,7 +579,7 @@ impl ClientInner {
             ),
         };
         let entrypoint_url = self.cfg.url.clone();
-        let has_distinct_entrypoint = primary_url != entrypoint_url;
+        let mut has_distinct_entrypoint = primary_url != entrypoint_url;
         let mut primary_failures = 0usize;
         let mut try_entrypoint = false;
         let mut shutdown = self.shutdown_rx.clone();
@@ -651,7 +651,7 @@ impl ClientInner {
                 return;
             }
 
-            let mut on_entrypoint = has_distinct_entrypoint && try_entrypoint;
+            let mut on_entrypoint = !has_distinct_entrypoint || try_entrypoint;
             let primary_allows_fresh = primary_allow_fresh_on_unauth;
             // Recheck destination authorization before EVERY fresh Join: never
             // forward a fresh JWT to an unapproved/rejected cross-host target.
@@ -714,6 +714,9 @@ impl ClientInner {
                                 // Do not forward a fresh JWT to an unapproved cross-host target;
                                 // advance so fallback reaches the original entrypoint.
                                 if has_distinct_entrypoint {
+                                    has_distinct_entrypoint = false;
+                                    primary_url = entrypoint_url.clone();
+                                    primary_resume_tok.clear();
                                     try_entrypoint = true;
                                     continue;
                                 }
@@ -807,6 +810,9 @@ impl ClientInner {
                     }
                     self.drain_transitions();
                     if has_distinct_entrypoint && !on_entrypoint {
+                        has_distinct_entrypoint = false;
+                        primary_url = entrypoint_url.clone();
+                        primary_resume_tok.clear();
                         try_entrypoint = true;
                     } else {
                         self.finish_close(CloseCode::Unauthorized);

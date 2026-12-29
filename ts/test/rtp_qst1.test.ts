@@ -537,7 +537,7 @@ describe("RTP & QST1", () => {
   });
 
   it("rejects overlapping RED redundant blocks, non-minimal varints, and unsafe QST1 seq", () => {
-    // RED redundant block with ts_offset=0 (same ts as primary) must be rejected.
+    // RED redundant block with ts_offset=0 (same ts as primary) must be rejected by packer.
     const sameTs = packRedPacket({
       primaryPt: 111,
       seq: 10,
@@ -547,8 +547,32 @@ describe("RTP & QST1", () => {
       prevPayload: new Uint8Array([0xf8, 1, 2]),
       currPayload: new Uint8Array([0xf8, 3, 4]),
     });
-    assert.ok(sameTs);
-    assert.equal(unpackRedPacket(sameTs, 111), null);
+    assert.equal(sameTs, null);
+
+    // Multi-block packer keeps only strictly decreasing, nonzero offset suffix.
+    const multiNonDec = packRedMultiPacket({
+      primaryPt: 111,
+      seq: 12,
+      ts: 9600,
+      ssrc: 1,
+      prev: [
+        { ts: 7680, payload: new Uint8Array([0xf8, 1]) },
+        { ts: 8640, payload: new Uint8Array([0xf8, 2]) },
+        { ts: 8000, payload: new Uint8Array([0xf8, 3]) },
+      ],
+      currPayload: new Uint8Array([0xf8, 4]),
+    });
+    assert.ok(multiNonDec);
+    const unpackedMulti = unpackRedPacket(multiNonDec, 111);
+    assert.ok(unpackedMulti);
+    assert.equal(unpackedMulti.length, 2);
+
+    // RtxHistory copies Node Buffer backing memory instead of aliasing.
+    const hist = new RtxHistory();
+    const buf = Buffer.from([10, 20, 30]);
+    hist.store(7, 9600, false, buf);
+    buf[0] = 99;
+    assert.deepEqual(Array.from(hist.lookup(7)!.payload), [10, 20, 30]);
 
     // RED redundant block with 20ms Opus duration (960) and ts_offset=480 (10ms) overlaps.
     const overlap = packRedPacket({

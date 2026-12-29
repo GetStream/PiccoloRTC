@@ -624,7 +624,7 @@ func TestHandleEphemeralRejectsOversizedFrames(t *testing.T) {
 	require.Empty(t, sink.activities)
 }
 
-func TestNackTrackerTracksFull64SlotWindow(t *testing.T) {
+func TestNackTrackerTracksFull63SlotWindow(t *testing.T) {
 	var nt NackTracker
 	now := time.Now()
 	nt.Record(1)
@@ -633,7 +633,108 @@ func TestNackTrackerTracksFull64SlotWindow(t *testing.T) {
 	var out [DefaultNackMaxPerBurst]uint16
 	got := nt.CollectInto(out[:0], now)
 	require.NotEmpty(t, got)
-	require.Equal(t, uint16(2), got[0], "oldest missing seq at full 64-slot distance must remain tracked")
+	require.Equal(t, uint16(3), got[0], "oldest NACKable seq at age 63 must remain tracked while age 64 is skipped")
+}
+
+type retainingEphemSink struct {
+	mu     sync.Mutex
+	frames [][]byte
+	onMsg  func([]byte)
+}
+
+func (s *retainingEphemSink) OnRTP([]byte)         {}
+func (s *retainingEphemSink) OnRTCP([]rtcp.Packet) {}
+func (s *retainingEphemSink) OnStats(StatsSnapshot) {
+}
+
+func (s *retainingEphemSink) OnEphemeral(frame []byte) {
+	s.mu.Lock()
+	s.frames = append(s.frames, frame)
+	fn := s.onMsg
+	s.mu.Unlock()
+	if fn != nil {
+		fn(frame)
+	}
+}
+
+func TestEphemLoopTransfersOwnedBuffers(t *testing.T) {
+	var sink retainingEphemSink
+	ctx, cancel := context.WithCancel(context.Background())
+	cc := &Conn{
+		ctx:         ctx,
+		cancel:      cancel,
+		doneCh:      make(chan struct{}),
+		ephemNotify: make(chan struct{}, 1),
+		sink:        &sink,
+	}
+	cc.wg.Add(1)
+	go cc.ephemLoop()
+	cc.handleEphemeral([]byte{42})
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.frames) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	cc.handleEphemeral([]byte{99})
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.frames) == 2
+	}, 2*time.Second, 5*time.Millisecond)
+	cc.Close()
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Equal(t, [][]byte{{42}, {99}}, sink.frames)
+}
+
+func TestCloseFromEphemCallbackDoesNotDeadlock(t *testing.T) {
+	closed := make(chan struct{})
+	cc := &Conn{
+		ctx:         context.Background(),
+		doneCh:      make(chan struct{}),
+		ephemNotify: make(chan struct{}, 1),
+	}
+	cc.ctx, cc.cancel = context.WithCancel(context.Background())
+	cc.sink = &retainingEphemSink{
+		onMsg: func([]byte) {
+			cc.Close()
+			close(closed)
+		},
+	}
+	cc.wg.Add(1)
+	go cc.ephemLoop()
+	cc.handleEphemeral([]byte{1})
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() deadlocked when called from ephemLoop callback")
+	}
+	cc.Wait()
+}
+
+func TestPackREDMultiIntoCapRejectsZeroAndNonDecreasingOffsets(t *testing.T) {
+	var dst [MaxRTPDatagram]byte
+	// prevTS == ts must be rejected.
+	_, ok := PackREDMultiIntoCap(dst[:0], REDPayloadType, DefaultPayloadType, false, 1, 9600, 1, []REDBlock{{TS: 9600, Payload: []byte{1, 2}}}, []byte{3, 4}, MaxRTPDatagram)
+	require.False(t, ok)
+	// Non-decreasing offset keeps only the valid trailing suffix.
+	pkt, ok := PackREDMultiIntoCap(dst[:0], REDPayloadType, DefaultPayloadType, false, 2, 9600, 1, []REDBlock{
+		{TS: 7680, Payload: []byte{1}},
+		{TS: 8640, Payload: []byte{2}},
+		{TS: 8000, Payload: []byte{3}},
+	}, []byte{4}, MaxRTPDatagram)
+	require.True(t, ok)
+	blocks := SplitREDInto(nil, nil, pkt, DefaultPayloadType)
+	require.Len(t, blocks, 2)
+}
+
+func TestSendRTCPAndFlowSenderRejectOversizedQUIC(t *testing.T) {
+	_, cliQC := testQUICPair(t)
+	mc := NewConn(cliQC)
+	defer mc.Close()
+	oversized := make([]byte, mc.MaxRTPSize()+1)
+	require.False(t, mc.SendRTCP(oversized))
+	require.ErrorIs(t, mc.EphemeralSender().SendDatagram(oversized), ErrTooLong)
 }
 
 func TestSendStatsNilQUICReturnsCanceledBeforeQueueError(t *testing.T) {

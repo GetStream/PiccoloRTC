@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 import os
 import PiccoloOpusCore
@@ -1405,30 +1406,63 @@ final class AudioEngineTests: XCTestCase {
         #if os(iOS)
         let audioA = AudioEngine()
         audioA.managesAudioSession = true
+        let expA = expectation(description: "audioA failed after retries")
+        var failCountA = 0
+        var activateAttempts = 0
+        audioA.onEngineFailure = { _ in
+            failCountA += 1
+            expA.fulfill()
+        }
         audioA.workQueue.sync {
             audioA.started = true
             audioA.interrupted = true
             audioA.sessionGen = 5
-            audioA.activateSession = { throw PiccoloError.audioStartFailed("session denied") }
+            audioA.restartRetryDelaysMs = [5, 5, 5]
+            audioA.activateSession = {
+                activateAttempts += 1
+                throw PiccoloError.audioStartFailed("session denied")
+            }
             audioA.startEngine = { _ in }
             audioA.handleInterruption(began: false, expectedGen: 5)
+            XCTAssertTrue(audioA.started, "Should stay alive while retrying transient interruption failure")
+        }
+        wait(for: [expA], timeout: 2.0)
+        audioA.workQueue.sync {
             XCTAssertFalse(audioA.started)
             XCTAssertFalse(audioA.interrupted)
             XCTAssertEqual(audioA.sessionGen, 6)
         }
+        XCTAssertEqual(activateAttempts, 4, "Expected 1 initial attempt + 3 retries")
+        XCTAssertEqual(failCountA, 1)
 
+        // Transient failure that succeeds on retry 2 must NOT fire onEngineFailure.
         let audioB = AudioEngine()
         audioB.managesAudioSession = false
+        var startAttempts = 0
+        var failCountB = 0
+        let recoveredB = expectation(description: "audioB recovered on retry")
+        audioB.onEngineFailure = { _ in failCountB += 1 }
         audioB.workQueue.sync {
             audioB.started = true
             audioB.interrupted = true
             audioB.sessionGen = 7
-            audioB.startEngine = { _ in throw PiccoloError.audioStartFailed("engine failed") }
+            audioB.restartRetryDelaysMs = [5, 5, 5]
+            audioB.startEngine = { _ in
+                startAttempts += 1
+                if startAttempts < 3 {
+                    throw PiccoloError.audioStartFailed("transient error")
+                }
+                recoveredB.fulfill()
+            }
             audioB.handleInterruption(began: false, expectedGen: 7)
-            XCTAssertFalse(audioB.started)
-            XCTAssertFalse(audioB.interrupted)
-            XCTAssertEqual(audioB.sessionGen, 8)
         }
+        wait(for: [recoveredB], timeout: 2.0)
+        audioB.workQueue.sync {
+            XCTAssertTrue(audioB.started)
+            XCTAssertFalse(audioB.interrupted)
+        }
+        XCTAssertEqual(startAttempts, 3)
+        XCTAssertEqual(failCountB, 0)
         #else
         throw XCTSkip("AVAudioSession interruption handling is iOS-only")
         #endif
@@ -1556,5 +1590,174 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertEqual(rx.playoutRing.available(), cap)
             XCTAssertEqual(rx.playoutRing.takeOverflowCount(), 0)
         }
+    }
+
+    func testTargetPlayoutSamplesTracksMaxObservedRenderFrames() {
+        let rx = AudioEngine()
+        var out = [Float](repeating: 0, count: 4096)
+        XCTAssertEqual(rx.playoutRing.maxRead(), 0)
+        XCTAssertEqual(rx.computeTargetPlayoutSamples(hwBufferFrames: 960, observedMaxFrames: 0), 1920)
+        _ = rx.playoutRing.read(into: &out, count: 4096)
+        XCTAssertEqual(rx.playoutRing.maxRead(), 4096)
+        XCTAssertEqual(
+            rx.computeTargetPlayoutSamples(hwBufferFrames: 960, observedMaxFrames: rx.playoutRing.maxRead()),
+            5056
+        )
+        rx.playoutRing.reset()
+        XCTAssertEqual(rx.playoutRing.maxRead(), 0)
+    }
+
+    func testResamplerHandlesBurstRatesWithoutDroppingSamples() throws {
+        let rates: [Double] = [8_000, 16_000, 24_000, 44_100]
+        for rate in rates {
+            let audio = AudioEngine()
+            let fmt = try XCTUnwrap(AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: rate,
+                channels: 1,
+                interleaved: false
+            ))
+            let burst = (0..<4_800).map { i in
+                Float(sin(2.0 * .pi * 440.0 * Double(i) / rate))
+            }
+            var got = 0
+            try audio.workQueue.sync {
+                try audio.installResampler(for: fmt)
+                for _ in 0..<10 {
+                    audio.feedCaptureSamplesForTesting(burst)
+                }
+                got = audio.bufferedCaptureSampleCountForTesting()
+            }
+            let expected = Int((48_000.0 * (48_000.0 / rate)).rounded())
+            XCTAssertGreaterThan(got, expected - 200, "rate \(rate) dropped samples: got \(got) vs expected \(expected)")
+            XCTAssertLessThan(got, expected + 200, "rate \(rate) produced unexpected extra samples: got \(got) vs expected \(expected)")
+        }
+    }
+
+    func testUnmuteDiscardsBufferedCaptureSamples() throws {
+        let tx = AudioEngine()
+        defer { tx.stop() }
+        let sink = PacketSink()
+        configureTx(tx, ssrc: 0x5555, red: false, rtx: false, sink: sink)
+        tx.setMuted(true)
+        tx.workQueue.sync {
+            let mutedSamples = [Float](repeating: 0.4, count: 1_200)
+            tx.feedCaptureSamplesForTesting(mutedSamples)
+            XCTAssertEqual(tx.bufferedCaptureSampleCountForTesting(), 1_200)
+        }
+        tx.setMuted(false)
+        tx.workQueue.sync {
+            XCTAssertEqual(tx.bufferedCaptureSampleCountForTesting(), 0)
+        }
+    }
+
+    func testDropReceiverPurgesQueuedPacketsPastSingleDrainBatch() throws {
+        let frames = try encodeSineOpusFrames(count: 2, dtx: false)
+        let rx = AudioEngine()
+        defer { rx.stop() }
+        rx.workQueue.sync {
+            rx.started = true
+        }
+        // Enqueue 120 packets (> maxInboundDrainBatch 64) for muted session, plus 1 for kept session.
+        for i in 0..<120 {
+            rx.enqueueInboundRTP(makeInbound(
+                ssrc: 0x1111,
+                participantID: 1,
+                trackID: 1,
+                receiverID: 1,
+                sessionID: "sess-muted",
+                data: makeRTPBytes(seq: UInt16(i), ts: UInt32(i) * Self.frameTS, ssrc: 0x1111, payload: frames[i % 2])
+            ))
+        }
+        rx.enqueueInboundRTP(makeInbound(
+            ssrc: 0x2222,
+            participantID: 2,
+            trackID: 2,
+            receiverID: 2,
+            sessionID: "sess-keep",
+            data: makeRTPBytes(seq: 0, ts: 0, ssrc: 0x2222, payload: frames[0])
+        ))
+        rx.dropReceiver(sessionID: "sess-muted")
+        let drained = expectation(description: "inbound queue drained")
+        rx.workQueue.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2.0)
+        // Wait for any rescheduled drain batches too.
+        let flushed = expectation(description: "stats flushed")
+        rx.workQueue.asyncAfter(deadline: .now() + .milliseconds(30)) { flushed.fulfill() }
+        wait(for: [flushed], timeout: 2.0)
+        rx.flushStatsSnapshot()
+        let ids = rx.qst1Snapshot().0.map(\.trackID)
+        XCTAssertEqual(ids, [2], "Muted session packets past batch size must not recreate receiver")
+    }
+
+    func testInterruptionBeganZeroesLevelsAndAppWasSuspendedDoesNotFreeze() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = false
+        let sink = PacketSink()
+        configureTx(audio, ssrc: 0x7777, red: false, rtx: false, sink: sink)
+        audio.workQueue.sync {
+            audio.started = true
+            audio.captureEnabled = false
+            audio.sessionGen = 9
+            audio.startEngine = { _ in }
+            fillSine(&audio.encodeScratch, frameIndex: 0, amplitude: 0.5)
+            audio.encodeFrame()
+            XCTAssertGreaterThan(audio.levels.tx, 0.05)
+
+            // appWasSuspended must NOT freeze interrupted = true and recovers the engine.
+            audio.handleInterruption(began: true, wasSuspended: true, expectedGen: 9)
+            XCTAssertFalse(audio.interrupted)
+            XCTAssertTrue(audio.started)
+
+            // Real interruption zeroes levels and sets interrupted = true.
+            let activeGen = audio.sessionGen
+            fillSine(&audio.encodeScratch, frameIndex: 1, amplitude: 0.5)
+            audio.encodeFrame()
+            XCTAssertGreaterThan(audio.levels.tx, 0.05)
+            audio.handleInterruption(began: true, wasSuspended: false, expectedGen: activeGen)
+            XCTAssertTrue(audio.interrupted)
+            XCTAssertEqual(audio.levels, .zero)
+        }
+        #else
+        throw XCTSkip("iOS-only interruption test")
+        #endif
+    }
+
+    func testRestartPreservesCaptureClockAcrossPause() throws {
+        #if os(iOS)
+        let tx = AudioEngine()
+        defer { tx.stop() }
+        let sink = PacketSink()
+        let clock = TestClock(1_000)
+        configureTx(tx, ssrc: 0x8888, red: false, rtx: false, sink: sink)
+        tx.workQueue.sync {
+            tx.nowMsProvider = { clock.get() }
+            tx.startEngine = { _ in }
+            fillSine(&tx.encodeScratch, frameIndex: 0)
+            tx.encodeFrame()
+
+            // Simulate temporary restart across a 200 ms pause.
+            tx.stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+            clock.set(1_200)
+            try? tx.startLocked(
+                ssrc: 0x8888,
+                payloadType: AudioEngine.defaultPayloadType,
+                preserveClock: true,
+                preserveReceivers: true,
+                reconfigureSession: false,
+                captureEnabled: true,
+                onRTP: { sink.append($0); return true }
+            )
+            fillSine(&tx.encodeScratch, frameIndex: 1)
+            tx.encodeFrame()
+        }
+        let packets = sink.all().compactMap(parseRTP)
+        XCTAssertEqual(packets.count, 2)
+        guard packets.count == 2 else { return }
+        XCTAssertEqual(packets[1].ts &- packets[0].ts, 9600, "RTP timestamp must advance across temporary restart pause")
+        #else
+        throw XCTSkip("iOS-only restart test")
+        #endif
     }
 }

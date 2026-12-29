@@ -190,6 +190,33 @@ pub enum EngineCommand {
     },
 }
 
+impl EngineCommand {
+    /// Returns `true` when this command carries droppable media traffic that
+    /// may be shed under queue pressure without breaking lifecycle state.
+    pub fn is_droppable(&self) -> bool {
+        match self {
+            Self::SendDatagram { .. } => true,
+            Self::SendStream {
+                transport, bytes, ..
+            } => match transport {
+                TransportKind::Quic => false,
+                TransportKind::Ws => bytes.first().is_some_and(|&b| b < 0x08),
+                TransportKind::Tcp => {
+                    let mut i = 0usize;
+                    while i < bytes.len() && (bytes[i] & 0x80) != 0 && i < 9 {
+                        i += 1;
+                    }
+                    bytes.get(i + 1).is_some_and(|&b| b < 0x08)
+                }
+            },
+            Self::Dial { .. }
+            | Self::SendUniStream { .. }
+            | Self::CloseLink { .. }
+            | Self::RequestToken { .. } => false,
+        }
+    }
+}
+
 /// Zero-copy classified inbound QUIC datagram returned by [`SignalEngine::classify_datagram`].
 ///
 /// For RTP and RTCP, `payload` borrows directly from the caller's datagram buffer with zero
@@ -729,6 +756,9 @@ impl SignalEngine {
             }
             let url = self.cfg.url.clone();
             self.start_primary_link(url, true, true, true, tok, now_ms);
+        } else if !self.cfg.has_token_provider {
+            self.force_close(CloseCode::Unauthorized);
+            return Err(SignalError::Unauthorized);
         } else {
             self.request_token(TokenWaiter::InitialJoin, 0, "initial_join", now_ms);
         }
@@ -1215,6 +1245,18 @@ impl SignalEngine {
         if self.state == ClientState::Closed || payload.is_empty() {
             return;
         }
+        if payload.len() > MAX_MESSAGE_BYTES {
+            self.push_event(EngineEvent::Error {
+                code: "stream_decode_failed",
+                message: SignalError::InvalidFrameLength(payload.len()).to_string(),
+            });
+            self.push_cmd(EngineCommand::CloseLink { link_id });
+            if self.attached_primary_id() == Some(link_id) {
+                self.store.mark_resync_needed();
+            }
+            self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
+            return;
+        }
         let is_attached_media = self.is_attached_media_link(link_id);
         let step = {
             let link = if self.primary.as_ref().is_some_and(|l| l.id == link_id) {
@@ -1248,6 +1290,9 @@ impl SignalEngine {
                     message: e.to_string(),
                 });
                 self.push_cmd(EngineCommand::CloseLink { link_id });
+                if self.attached_primary_id() == Some(link_id) {
+                    self.store.mark_resync_needed();
+                }
                 self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
             }
         }
@@ -1273,6 +1318,9 @@ impl SignalEngine {
                 message: e.to_string(),
             });
             self.push_cmd(EngineCommand::CloseLink { link_id });
+            if self.attached_primary_id() == Some(link_id) {
+                self.store.mark_resync_needed();
+            }
             self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
             return;
         }
@@ -1320,6 +1368,9 @@ impl SignalEngine {
                         message: e.to_string(),
                     });
                     self.push_cmd(EngineCommand::CloseLink { link_id });
+                    if self.attached_primary_id() == Some(link_id) {
+                        self.store.mark_resync_needed();
+                    }
                     self.handle_link_failure(link_id, CloseCode::Unavailable, false, now_ms);
                     break;
                 }
@@ -1645,7 +1696,7 @@ impl SignalEngine {
                 } else {
                     mig.url
                 };
-                if !is_valid_migrate_url(&self.cfg.url, &target) {
+                if !is_valid_migrate_url(&self.active_url, &target) {
                     self.push_event(EngineEvent::Error {
                         code: "invalid_migrate_url",
                         message: "rejected invalid or downgraded migrate url".into(),
@@ -2235,6 +2286,8 @@ impl SignalEngine {
                     if !p.is_fresh_join && p.allow_fresh_on_unauth {
                         r.need_fresh = true;
                     } else if has_distinct_entry {
+                        r.primary_url = self.cfg.url.clone();
+                        r.primary_resume_tok.clear();
                         r.try_entrypoint = true;
                         r.need_fresh = true;
                     } else {
@@ -2652,16 +2705,55 @@ impl SignalEngine {
 
     fn push_cmd(&mut self, cmd: EngineCommand) {
         if self.commands.len() >= MAX_QUEUED_COMMANDS {
-            let _ = self.commands.pop_front();
+            if cmd.is_droppable() {
+                return;
+            }
+            let Some(pos) = self.commands.iter().position(EngineCommand::is_droppable) else {
+                return;
+            };
+            let _ = self.commands.remove(pos);
         }
         self.commands.push_back(cmd);
     }
 
     fn push_event(&mut self, ev: EngineEvent) {
         if self.events.len() >= MAX_QUEUED_EVENTS {
-            let _ = self.events.pop_front();
+            if matches!(ev, EngineEvent::CustomEvent(_)) {
+                return;
+            }
+            let mut best: Option<(usize, u8)> = None;
+            for (idx, existing) in self.events.iter().enumerate() {
+                let Some(rank) = event_eviction_rank(existing) else {
+                    continue;
+                };
+                if best.is_none_or(|(_, best_rank)| rank < best_rank) {
+                    best = Some((idx, rank));
+                    if rank == 0 {
+                        break;
+                    }
+                }
+            }
+            let Some((pos, _)) = best else {
+                return;
+            };
+            let _ = self.events.remove(pos);
         }
         self.events.push_back(ev);
+    }
+}
+
+fn event_eviction_rank(ev: &EngineEvent) -> Option<u8> {
+    match ev {
+        EngineEvent::CustomEvent(_) => Some(0),
+        EngineEvent::CallState { snapshot: None, .. } => Some(1),
+        EngineEvent::CallState {
+            snapshot: Some(_), ..
+        } => Some(2),
+        EngineEvent::Error { .. } => Some(3),
+        EngineEvent::Attached(_)
+        | EngineEvent::SessionUpdate(_)
+        | EngineEvent::ConnectionState { .. }
+        | EngineEvent::Closed(_) => None,
     }
 }
 
@@ -4806,5 +4898,145 @@ mod tests {
                 "flow 0x{flow:02x} must not emit error on on_link_stream_bytes"
             );
         }
+    }
+
+    #[test]
+    fn queue_overflow_preserves_lifecycle_commands_and_events() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.push_cmd(EngineCommand::CloseLink { link_id: 99 });
+        for i in 0..(MAX_QUEUED_COMMANDS + 16) {
+            eng.push_cmd(EngineCommand::SendDatagram {
+                link_id: 1,
+                bytes: vec![0, i as u8],
+            });
+        }
+        assert_eq!(eng.commands.len(), MAX_QUEUED_COMMANDS);
+        assert!(eng
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id: 99 })));
+
+        let info = AttachedInfo {
+            session_id: "s1".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            started_at_unix: 0,
+            e2ee_enabled: false,
+            generation: 1,
+            url: "wss://sfu.example/signal/v2".into(),
+            transport: "quic",
+            media_capable: true,
+            session_update: None,
+        };
+        eng.push_event(EngineEvent::Attached(info));
+        for i in 0..(MAX_QUEUED_EVENTS + 16) {
+            eng.push_event(EngineEvent::CustomEvent(CustomEvent {
+                name: "x".into(),
+                data: vec![i as u8],
+            }));
+        }
+        assert_eq!(eng.events.len(), MAX_QUEUED_EVENTS);
+        assert!(eng
+            .events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Attached(_))));
+    }
+
+    #[test]
+    fn on_link_message_rejects_oversized_and_marks_resync() {
+        let mut cfg = test_cfg();
+        cfg.url = "wss://sfu.example/signal/v2".into();
+        cfg.transport_mode = TransportMode::Ws;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"tok".to_vec()), 0).unwrap();
+        let link_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(link_id, 1);
+        let _ = eng.drain_commands();
+        let _ = eng.drain_events();
+        let mut att = Vec::new();
+        attached(1, b"r1").encode_into(&mut att);
+        eng.on_link_message(link_id, &att, 2);
+        let _ = eng.drain_commands();
+        let _ = eng.drain_events();
+
+        let huge = vec![FRAME_SERVER_EVENT; MAX_MESSAGE_BYTES + 1];
+        eng.on_link_message(link_id, &huge, 3);
+        assert!(eng.store.needs_resync());
+        assert!(eng.drain_events().iter().any(|e| matches!(
+            e,
+            EngineEvent::Error {
+                code: "stream_decode_failed",
+                ..
+            }
+        )));
+        assert!(eng
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id: id } if *id == link_id)));
+    }
+
+    #[test]
+    fn join_without_token_or_provider_fails_fast() {
+        let mut cfg = test_cfg();
+        cfg.url = "wss://sfu.example/signal/v2".into();
+        cfg.has_token_provider = false;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        assert!(matches!(eng.join(None, 0), Err(SignalError::Unauthorized)));
+        assert_eq!(eng.state(), ClientState::Closed);
+        assert!(eng
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::Closed(CloseCode::Unauthorized))));
+    }
+
+    #[test]
+    fn migrate_blocks_tls_downgrade_relative_to_active_url() {
+        let mut cfg = test_cfg();
+        cfg.url = "ws://127.0.0.1:8080/signal/v2".into();
+        cfg.allow_cross_host_migrate = true;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"tok".to_vec()), 0).unwrap();
+        let link_id = eng
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::Dial { link_id, .. } => Some(link_id),
+                _ => None,
+            })
+            .unwrap();
+        eng.on_link_connected(link_id, 1);
+        let _ = eng.drain_commands();
+        let mut att = Vec::new();
+        attached(1, b"r1").encode_into(&mut att);
+        eng.on_link_message(link_id, &att, 2);
+        let _ = eng.drain_commands();
+        let _ = eng.drain_events();
+
+        // Simulate having migrated to wss:// edge.
+        eng.active_url = "wss://edge.example/signal/v2".into();
+        let mut mig = Vec::new();
+        SfuEvent::Migrate(Migrate {
+            url: "ws://edge.example/signal/v2".into(),
+            resume_token: b"r2".to_vec(),
+            deadline_ms: 2_000,
+            ..Default::default()
+        })
+        .encode_into(&mut mig);
+        eng.on_link_message(link_id, &mig, 3);
+        assert!(eng.drain_events().iter().any(|e| matches!(
+            e,
+            EngineEvent::Error {
+                code: "invalid_migrate_url",
+                ..
+            }
+        )));
+        assert!(eng.handover.is_none());
     }
 }

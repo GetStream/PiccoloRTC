@@ -317,6 +317,21 @@ func resolveMediaFromMaps(bySSRC map[uint32]TrackRoute, byID map[uint32]Particip
 			if enc == nil {
 				continue
 			}
+			if route.IsRTX {
+				if enc.RtxPayloadType != 0 && pt32 == enc.RtxPayloadType {
+					return ResolvedMediaRoute{
+						ParticipantID: route.ParticipantID,
+						TrackID:       route.TrackID,
+						ReceiverID:    route.ReceiverID,
+						LayerIndex:    route.LayerIndex,
+						IsRTX:         true,
+						TrackType:     track.TrackType,
+						Codec:         enc.Codec,
+						PayloadType:   payloadType,
+					}, true
+				}
+				continue
+			}
 			if (enc.PayloadType != 0 || enc.Codec == piccolopb.CodecId_CODEC_ID_PCMU) && pt32 == enc.PayloadType {
 				return ResolvedMediaRoute{
 					ParticipantID: route.ParticipantID,
@@ -328,25 +343,12 @@ func resolveMediaFromMaps(bySSRC map[uint32]TrackRoute, byID map[uint32]Particip
 					PayloadType:   payloadType,
 				}, true
 			}
-			if enc.RtxPayloadType != 0 && pt32 == enc.RtxPayloadType {
-				return ResolvedMediaRoute{
-					ParticipantID: route.ParticipantID,
-					TrackID:       route.TrackID,
-					ReceiverID:    route.ReceiverID,
-					LayerIndex:    route.LayerIndex,
-					IsRTX:         true,
-					TrackType:     track.TrackType,
-					Codec:         enc.Codec,
-					PayloadType:   payloadType,
-				}, true
-			}
 			if enc.RedPayloadType != 0 && pt32 == enc.RedPayloadType {
 				return ResolvedMediaRoute{
 					ParticipantID: route.ParticipantID,
 					TrackID:       route.TrackID,
 					ReceiverID:    route.ReceiverID,
 					LayerIndex:    route.LayerIndex,
-					IsRTX:         route.IsRTX,
 					IsRED:         true,
 					TrackType:     track.TrackType,
 					Codec:         enc.Codec,
@@ -476,6 +478,7 @@ func (s *CallStateStore) ApplyAttachedSession(epoch uint32, sessionID string, up
 			s.ver = 0
 			s.hasSnapshot = false
 			s.needsResync = false
+			s.snapDirty = true
 			if len(s.inbound) > 0 {
 				clear(s.inbound)
 				routesDirty = true
@@ -608,12 +611,13 @@ func (s *CallStateStore) ParticipantSessionID(participantID uint32) string {
 // ResolveTrackPrimary returns the primary SSRC and payload type for the given
 // (participantID, trackID) without cloning tracks or metadata.
 func (s *CallStateStore) ResolveTrackPrimary(participantID, trackID uint32) (primarySSRC uint32, primaryPT uint8) {
-	return s.resolveTrackPrimaryRoute(participantID, trackID, 0, piccolopb.CodecId_CODEC_ID_UNSPECIFIED)
+	primarySSRC, primaryPT, _ = s.resolveTrackPrimaryRoute(participantID, trackID, 0, piccolopb.CodecId_CODEC_ID_UNSPECIFIED)
+	return primarySSRC, primaryPT
 }
 
-func (s *CallStateStore) resolveTrackPrimaryRoute(participantID, trackID, layerIndex uint32, codec piccolopb.CodecId) (primarySSRC uint32, primaryPT uint8) {
+func (s *CallStateStore) resolveTrackPrimaryRoute(participantID, trackID, layerIndex uint32, codec piccolopb.CodecId) (primarySSRC uint32, primaryPT uint8, hasPT bool) {
 	if participantID == 0 || trackID == 0 {
-		return 0, 0
+		return 0, 0, false
 	}
 	s.mu.RLock()
 	if p, ok := s.byID[participantID]; ok {
@@ -634,8 +638,9 @@ func (s *CallStateStore) resolveTrackPrimaryRoute(participantID, trackID, layerI
 				if enc == nil {
 					continue
 				}
-				if enc.PayloadType != 0 && (enc.Codec == codec || primaryPT == 0) {
+				if (enc.PayloadType != 0 || enc.Codec == piccolopb.CodecId_CODEC_ID_PCMU) && (enc.Codec == codec || !hasPT) {
 					primaryPT = uint8(enc.PayloadType & 0x7f)
+					hasPT = true
 					if enc.Codec == codec {
 						break
 					}
@@ -645,7 +650,7 @@ func (s *CallStateStore) resolveTrackPrimaryRoute(participantID, trackID, layerI
 		}
 	}
 	s.mu.RUnlock()
-	return primarySSRC, primaryPT
+	return primarySSRC, primaryPT, hasPT
 }
 
 // ParticipantBySession looks up a participant by SFU sessionID in O(1).

@@ -38,7 +38,7 @@ class PcmPlayout extends AudioWorkletProcessor {
   process(_, outputs) {
     const out = outputs[0]?.[0];
     if (!out) return true;
-    if (!this.active && this.count >= 2880) {
+    if (!this.active && (this.count >= 2880 || (this.dtx && this.count > 0))) {
       this.active = true;
       this.phase = this.fade = 0;
     }
@@ -84,6 +84,7 @@ const MIC_TAP_WORKLET = `class PcmTap extends AudioWorkletProcessor{process(i){c
 const REORDER_BUFFER_FRAMES = 3;
 const MAX_TS_JUMP = 240_000;
 const REORDER_FLUSH_MS = 50;
+const OPUS_SAMPLE_RATES = new Set([8_000, 12_000, 16_000, 24_000, 48_000]);
 
 function isOpusDtx(payload: Uint8Array): boolean {
   return (
@@ -503,7 +504,10 @@ export class BrowserAudioAdapter implements AudioAdapter {
     }
     this.micStream = stream;
     try {
-      this.micEncoder = this.createOpusEncoder(ctx.sampleRate, onOpus, onError);
+      const encRate = OPUS_SAMPLE_RATES.has(ctx.sampleRate) ? ctx.sampleRate : 48_000;
+      this.micResamplePhase = 0;
+      this.micResamplePrev = 0;
+      this.micEncoder = this.createOpusEncoder(encRate, onOpus, onError);
       this.micSource = ctx.createMediaStreamSource(stream);
       const enc = (s: Float32Array, sr: number) => {
         if (!this.micEncoder || this.micEncoder.state !== "configured") return;
@@ -511,7 +515,10 @@ export class BrowserAudioAdapter implements AudioAdapter {
           this.setTxLevel(0);
           return;
         }
-        this.encodePcm(this.micEncoder, s, sr);
+        const pcm = sr === this.encoderSampleRate ? s : this.resampleMicPcm(s, sr);
+        if (pcm.length > 0) {
+          this.encodePcm(this.micEncoder, pcm, this.encoderSampleRate);
+        }
       };
       if (ctx.audioWorklet) {
         if (!this.micTapLoaded) {
@@ -570,6 +577,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.micEncoder = undefined;
     this.micStream?.getTracks().forEach((t) => t.stop());
     this.micStream = undefined;
+    this.micResamplePhase = 0;
+    this.micResamplePrev = 0;
     this.setTxLevel(0);
   }
 
@@ -701,6 +710,34 @@ export class BrowserAudioAdapter implements AudioAdapter {
     } catch {
       enc.configure(baseConfig);
     }
+  }
+
+  private micResamplePhase = 0;
+  private micResamplePrev = 0;
+
+  private resampleMicPcm(src: Float32Array, inRate: number): Float32Array {
+    const outRate = this.encoderSampleRate;
+    if (inRate === outRate || src.length === 0) return src;
+    const step = inRate / outRate;
+    const out: number[] = [];
+    let pos = this.micResamplePhase;
+    while (pos < src.length - 1) {
+      let sample: number;
+      if (pos < 0) {
+        const frac = pos + 1;
+        sample = this.micResamplePrev + (src[0]! - this.micResamplePrev) * frac;
+      } else {
+        const i = Math.floor(pos);
+        const frac = pos - i;
+        const a = src[i]!;
+        sample = a + (src[i + 1]! - a) * frac;
+      }
+      out.push(sample);
+      pos += step;
+    }
+    this.micResamplePhase = pos - src.length;
+    this.micResamplePrev = src[src.length - 1]!;
+    return Float32Array.from(out);
   }
 
   private encodePcm(enc: AudioEncoder, pcm: Float32Array, sampleRate: number): void {

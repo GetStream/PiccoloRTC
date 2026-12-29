@@ -48,6 +48,13 @@ function normalizeCa(
   return Array.isArray(ca) ? ca.map(one) : one(ca as string | Uint8Array);
 }
 
+interface DialedTls {
+  socket: tls.TLSSocket;
+  takeError(): Error | undefined;
+  isClosed(): boolean;
+  detach(): void;
+}
+
 function connectTls(
   host: string,
   port: number,
@@ -56,12 +63,14 @@ function connectTls(
   ca: string | Buffer | Array<string | Buffer> | undefined,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<tls.TLSSocket> {
+): Promise<DialedTls> {
   if (signal.aborted) {
     return Promise.reject(new PiccoloError("closed", "dial aborted"));
   }
   return new Promise((resolve, reject) => {
     let settled = false;
+    let earlyErr: Error | undefined;
+    let earlyClosed = false;
     const opts: tls.ConnectionOptions = {
       host,
       port,
@@ -74,6 +83,16 @@ function connectTls(
     const socket = tls.connect(opts);
     socket.setNoDelay(true);
 
+    const onEarlyErr = (err: Error): void => {
+      earlyErr ??= new PiccoloError("transport", err.message, { cause: err });
+    };
+    const onEarlyClose = (): void => {
+      earlyClosed = true;
+    };
+    const detach = (): void => {
+      socket.removeListener("error", onEarlyErr);
+      socket.removeListener("close", onEarlyClose);
+    };
     const cleanup = (): void => {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
@@ -84,6 +103,7 @@ function connectTls(
       if (settled) return;
       settled = true;
       cleanup();
+      detach();
       socket.destroy();
       reject(err);
     };
@@ -93,7 +113,14 @@ function connectTls(
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(socket);
+      socket.on("error", onEarlyErr);
+      socket.once("close", onEarlyClose);
+      resolve({
+        socket,
+        takeError: () => earlyErr,
+        isClosed: () => earlyClosed || socket.destroyed,
+        detach,
+      });
     };
     const timer = setTimeout(
       () => fail(new PiccoloError("timeout", `TLS dial timed out after ${timeoutMs}ms`)),
@@ -107,8 +134,8 @@ function connectTls(
 
 function writeAll(socket: tls.TLSSocket, data: Uint8Array): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (socket.destroyed) {
-      reject(new PiccoloError("closed", "socket destroyed"));
+    if (socket.destroyed || !socket.writable) {
+      reject(new PiccoloError("closed", "socket not writable"));
       return;
     }
     socket.write(data, (err) => {
@@ -258,8 +285,16 @@ export class NodeConnector implements Connector {
     serverName: string,
     signal: AbortSignal,
   ): Promise<TransportLink> {
-    const socket = await connectTls(host, port, [ALPN], serverName, this.ca, this.dialTimeoutMs, signal);
+    const dialed = await connectTls(host, port, [ALPN], serverName, this.ca, this.dialTimeoutMs, signal);
+    const { socket } = dialed;
+    if (dialed.isClosed()) {
+      const earlyErr = dialed.takeError();
+      dialed.detach();
+      socket.destroy();
+      throw earlyErr ?? new PiccoloError("transport", "socket closed after TLS handshake");
+    }
     if (socket.alpnProtocol !== ALPN) {
+      dialed.detach();
       socket.destroy();
       throw new PiccoloError("protocol", `unexpected ALPN "${socket.alpnProtocol}"`);
     }
@@ -278,9 +313,17 @@ export class NodeConnector implements Connector {
         return writeAll(socket, encodeVarintFrame(frame, MAX_MESSAGE_BYTES));
       },
       close(): void {
-        if (!closed) {
-          closed = true;
-          socket.destroy();
+        if (closed) return;
+        closed = true;
+        if (!socket.destroyed) {
+          if (socket.writable) {
+            socket.end();
+            const timer = setTimeout(() => socket.destroy(), 250);
+            timer.unref?.();
+            socket.once("close", () => clearTimeout(timer));
+          } else {
+            socket.destroy();
+          }
         }
       },
     };
@@ -301,6 +344,7 @@ export class NodeConnector implements Connector {
     });
     socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
     socket.on("close", () => emitClose());
+    dialed.detach();
     return link;
   }
 
@@ -313,7 +357,7 @@ export class NodeConnector implements Connector {
   ): Promise<TransportLink> {
     const u = new URL(wsUrl);
     const path = `${u.pathname}${u.search}`;
-    const socket = await connectTls(
+    const dialed = await connectTls(
       host,
       port,
       ["http/1.1"],
@@ -322,6 +366,13 @@ export class NodeConnector implements Connector {
       this.dialTimeoutMs,
       signal,
     );
+    const { socket } = dialed;
+    if (dialed.isClosed()) {
+      const earlyErr = dialed.takeError();
+      dialed.detach();
+      socket.destroy();
+      throw earlyErr ?? new PiccoloError("transport", "socket closed after TLS handshake");
+    }
     const wsKey = randomBytes(16).toString("base64");
     const expectedAccept = createHash("sha1").update(wsKey + WS_GUID).digest("base64");
     const req =
@@ -332,6 +383,19 @@ export class NodeConnector implements Connector {
       `Sec-WebSocket-Key: ${wsKey}\r\n` +
       `Sec-WebSocket-Version: 13\r\n\r\n`;
 
+    let postErr: Error | undefined;
+    let postClosed = false;
+    const onPostErr = (err: Error): void => {
+      postErr ??= new PiccoloError("transport", err.message, { cause: err });
+    };
+    const onPostClose = (): void => {
+      postClosed = true;
+    };
+    const detachPost = (): void => {
+      socket.removeListener("error", onPostErr);
+      socket.removeListener("close", onPostClose);
+    };
+
     const leftover = await new Promise<Buffer>((resolve, reject) => {
       let headerBuf: Buffer = Buffer.alloc(0);
       let settled = false;
@@ -339,6 +403,7 @@ export class NodeConnector implements Connector {
         if (settled) return;
         settled = true;
         cleanup();
+        detachPost();
         socket.destroy();
         reject(err);
       };
@@ -388,6 +453,8 @@ export class NodeConnector implements Connector {
         }
         settled = true;
         cleanup();
+        socket.on("error", onPostErr);
+        socket.once("close", onPostClose);
         resolve(rest);
       };
       const onErr = (err: Error): void => fail(new PiccoloError("transport", err.message, { cause: err }));
@@ -408,8 +475,14 @@ export class NodeConnector implements Connector {
       socket.on("data", onData);
       socket.once("error", onErr);
       socket.once("close", onClose);
+      dialed.detach();
       socket.write(req);
     });
+    if (postClosed || socket.destroyed) {
+      detachPost();
+      socket.destroy();
+      throw postErr ?? new PiccoloError("transport", "socket closed after ws upgrade");
+    }
 
     const decoder = new WsFrameDecoder();
     let partial: Uint8Array | undefined;
@@ -433,8 +506,8 @@ export class NodeConnector implements Connector {
       close(): void {
         if (closed) return;
         closed = true;
-        if (!socket.destroyed) {
-          socket.write(encodeClientWsFrame(0x8, new Uint8Array([0x03, 0xe8])));
+        if (!socket.destroyed && socket.writable) {
+          socket.write(encodeClientWsFrame(0x8, new Uint8Array([0x03, 0xe8])), () => {});
           socket.end();
         }
       },
@@ -504,6 +577,7 @@ export class NodeConnector implements Connector {
     socket.on("data", handleChunk);
     socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
     socket.on("close", () => emitClose());
+    detachPost();
     if (leftover.length > 0) handleChunk(leftover);
     return link;
   }

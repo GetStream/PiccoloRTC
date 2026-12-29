@@ -298,6 +298,7 @@ type quicStreamConn struct {
 	r          *bufio.Reader
 	writeMu    sync.Mutex
 	closed     bool
+	closing    atomic.Bool
 	writeErr   error
 	remoteAddr net.Addr
 	onClose    func() error
@@ -334,8 +335,13 @@ func NewQUICStreamConn(qc *quic.Conn, stream *quic.Stream, dgram EphemeralSender
 	return base
 }
 
-func (c *quicStreamConn) Transport() string    { return "quic" }
-func (c *quicStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *quicStreamConn) Transport() string { return "quic" }
+func (c *quicStreamConn) RemoteAddr() net.Addr {
+	if c.qc != nil {
+		return c.qc.RemoteAddr()
+	}
+	return c.remoteAddr
+}
 
 func (c *quicStreamConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	if ctx.Done() == nil {
@@ -350,20 +356,39 @@ func (c *quicStreamConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, err
 }
 
 func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.closed {
+	if c.closed || c.closing.Load() {
 		return ErrClosed
 	}
 	if c.writeErr != nil {
 		return c.writeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	dl := time.Now().Add(writeTimeout)
 	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
 		dl = ctxDL
 	}
 	_ = c.stream.SetWriteDeadline(dl)
-	if err := WriteVarintFrame(c.stream, frame); err != nil {
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = c.stream.SetWriteDeadline(time.Unix(1, 0))
+	})
+	err := WriteVarintFrame(c.stream, frame)
+	if !stopCancel() {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if err == nil {
+				return ctxErr
+			}
+			c.writeErr = err
+			return ctxErr
+		}
+	}
+	if err != nil {
 		c.writeErr = err
 		return err
 	}
@@ -372,14 +397,21 @@ func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
 
 func (c *quicStreamConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.closing.Store(true)
 		c.stream.CancelRead(0)
+		// Expire any flow-control-stalled WriteVarintFrame before taking writeMu.
+		_ = c.stream.SetWriteDeadline(time.Unix(1, 0))
 		// Half-close write side cleanly (FIN) before falling back to CancelWrite
 		// so final Close frames are delivered reliably instead of being reset.
 		c.writeMu.Lock()
 		c.closed = true
-		_ = c.stream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-		if err := c.stream.Close(); err != nil {
+		if c.writeErr != nil {
 			c.stream.CancelWrite(0)
+		} else {
+			_ = c.stream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			if err := c.stream.Close(); err != nil {
+				c.stream.CancelWrite(0)
+			}
 		}
 		c.writeMu.Unlock()
 		if c.onClose != nil {
@@ -493,6 +525,7 @@ type gobwasWSConn struct {
 	conn         net.Conn
 	br           *bufio.Reader
 	state        ws.State
+	transport    string
 	writeMu      sync.Mutex
 	writeErr     error
 	ctrlWinStart time.Time
@@ -500,10 +533,18 @@ type gobwasWSConn struct {
 }
 
 func newGobwasWSConn(conn net.Conn, br *bufio.Reader, state ws.State) ReliableConn {
+	transport := "ws"
+	if state == ws.StateServerSide {
+		transport = "wss"
+	}
+	return newGobwasWSConnWithTransport(conn, br, state, transport)
+}
+
+func newGobwasWSConnWithTransport(conn net.Conn, br *bufio.Reader, state ws.State, transport string) ReliableConn {
 	if br == nil {
 		br = bufio.NewReaderSize(conn, 8192)
 	}
-	return &gobwasWSConn{conn: conn, br: br, state: state}
+	return &gobwasWSConn{conn: conn, br: br, state: state, transport: transport}
 }
 
 // NewGobwasWSConn wraps a client-side WebSocket net.Conn (dialed with gobwas/ws)
@@ -519,6 +560,9 @@ func NewGobwasWSServerConn(conn net.Conn, br *bufio.Reader) ReliableConn {
 }
 
 func (c *gobwasWSConn) Transport() string {
+	if c.transport != "" {
+		return c.transport
+	}
 	if c.state == ws.StateServerSide {
 		return "wss"
 	}
@@ -1183,5 +1227,5 @@ func DialWS(ctx context.Context, urlStr string, tlsCfg *tls.Config) (*ClientConn
 		}
 		ws.PutReader(br)
 	}
-	return NewClientConn(NewGobwasWSConn(conn, r)), nil
+	return NewClientConn(newGobwasWSConnWithTransport(conn, r, ws.StateClientSide, scheme)), nil
 }

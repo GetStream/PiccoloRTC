@@ -1681,3 +1681,33 @@ func TestDedupLRUEvictionAndNACKIsolationAndUnboundBinding(t *testing.T) {
 		t.Fatalf("expected 2 forwarded NACKs (one per subscriber), got %d", forwarded)
 	}
 }
+
+func TestEmitTelemetryTickKeepsActiveTCPLinkAliveWithoutStats(t *testing.T) {
+	h := &Hub{
+		callCID:  "test:tcp-live",
+		sessions: make(map[string]*Session),
+	}
+	var lastRead atomic.Int64
+	lastRead.Store(time.Now().UnixNano())
+	ac := &activeConn{
+		id:        1,
+		transport: "tcp",
+		writeCh:   make(chan []byte, 4),
+		doneCh:    make(chan struct{}),
+		lastRead:  &lastRead,
+	}
+	sess := &Session{
+		sessionID:     "tcp-s1",
+		participantID: 1,
+		conn:          ac,
+		lastStatsAt:   time.Now().Add(-10 * time.Second),
+	}
+	h.sessions[sess.sessionID] = sess
+	h.emitTelemetryTick()
+	h.mu.Lock()
+	closed := ac.closed
+	h.mu.Unlock()
+	if closed {
+		t.Fatal("expected active TCP session with recent read to stay open without QST1 stats")
+	}
+}
