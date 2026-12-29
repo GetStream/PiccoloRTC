@@ -50,7 +50,7 @@ Enable `UIBackgroundModes: audio` for background calls. For custom audio pipelin
 
 ### Android (Kotlin)
 
-Requires Android 8+ (`minSdk 26`). Releases are published to the Stream repository:
+Requires Android 7+ (`minSdk 24`). Releases are published to the Stream repository:
 
 ```kotlin
 repositories {
