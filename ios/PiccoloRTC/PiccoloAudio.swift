@@ -1715,7 +1715,7 @@ public final class AudioEngine: @unchecked Sendable {
         guard pkt.receiverID != 0 || pkt.trackID != 0 else { return }
         let now = nowMsProvider()
         let arrival = (pkt.arrivalMs > 0 && pkt.arrivalMs <= now && (now - pkt.arrivalMs) < 60_000) ? pkt.arrivalMs : now
-        let ingressIsQUIC = pkt.isQUIC ?? isQUICTransport()
+        let ingressIsQUIC = isQUICTransport()
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         withExtendedLifetime(self) {
             inEmitCallback = true
