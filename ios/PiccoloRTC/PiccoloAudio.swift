@@ -1455,6 +1455,24 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     func resampleAndAppend(samples: Int, resampler: AVAudioConverter) {
+        final class ResampleCursor: @unchecked Sendable {
+            let inBuf: AVAudioPCMBuffer
+            let inPtr: UnsafeMutablePointer<Float>
+            let srcBase: UnsafePointer<Float>
+            let samples: Int
+            var offset = 0
+            init(
+                inBuf: AVAudioPCMBuffer,
+                inPtr: UnsafeMutablePointer<Float>,
+                srcBase: UnsafePointer<Float>,
+                samples: Int
+            ) {
+                self.inBuf = inBuf
+                self.inPtr = inPtr
+                self.srcBase = srcBase
+                self.samples = samples
+            }
+        }
         guard let inBuf = resampleInBuf,
               let outBuf = resampleOutBuf,
               samples <= Int(inBuf.frameCapacity),
@@ -1465,24 +1483,24 @@ public final class AudioEngine: @unchecked Sendable {
         }
         captureReadScratch.withUnsafeBufferPointer { src in
             guard let srcBase = src.baseAddress else { return }
-            var offset = 0
+            let cursor = ResampleCursor(inBuf: inBuf, inPtr: inPtr, srcBase: srcBase, samples: samples)
             var drainedAfterEOF = false
-            while offset < samples || !drainedAfterEOF {
-                let prevOffset = offset
+            while cursor.offset < samples || !drainedAfterEOF {
+                let prevOffset = cursor.offset
                 outBuf.frameLength = 0
                 var err: NSError?
                 let status = resampler.convert(to: outBuf, error: &err) { inNumberOfPackets, outStatus in
-                    let remaining = samples - offset
+                    let remaining = cursor.samples - cursor.offset
                     if remaining <= 0 {
                         outStatus.pointee = .noDataNow
                         return nil
                     }
-                    let take = min(remaining, max(1, Int(inNumberOfPackets)), Int(inBuf.frameCapacity))
-                    inPtr.update(from: srcBase + offset, count: take)
-                    inBuf.frameLength = AVAudioFrameCount(take)
-                    offset += take
+                    let take = min(remaining, max(1, Int(inNumberOfPackets)), Int(cursor.inBuf.frameCapacity))
+                    cursor.inPtr.update(from: cursor.srcBase + cursor.offset, count: take)
+                    cursor.inBuf.frameLength = AVAudioFrameCount(take)
+                    cursor.offset += take
                     outStatus.pointee = .haveData
-                    return inBuf
+                    return cursor.inBuf
                 }
                 if (status == .haveData || status == .inputRanDry) && outBuf.frameLength > 0,
                    let outPtr = outBuf.floatChannelData?[0] {
@@ -1494,11 +1512,11 @@ public final class AudioEngine: @unchecked Sendable {
                     }
                     break
                 }
-                if offset >= samples {
+                if cursor.offset >= samples {
                     if status == .inputRanDry || outBuf.frameLength == 0 {
                         drainedAfterEOF = true
                     }
-                } else if offset == prevOffset && outBuf.frameLength == 0 {
+                } else if cursor.offset == prevOffset && outBuf.frameLength == 0 {
                     break
                 }
             }
