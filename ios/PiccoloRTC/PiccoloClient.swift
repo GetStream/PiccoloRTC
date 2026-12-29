@@ -745,7 +745,10 @@ public final class PiccoloClient: @unchecked Sendable {
         }
         transport.onUniFrame = { [weak core] linkID, data in
             guard let core, !core.closed else { return }
-            if (qa_signal_state(core.handle) != ConnectionState.attached.rawValue || linkID != core.activeLinkID) && linkID != core.drainingLinkID {
+            let st = qa_signal_state(core.handle)
+            let isLiveActive = linkID == core.activeLinkID
+                && (st == ConnectionState.attached.rawValue || st == ConnectionState.handover.rawValue)
+            if !isLiveActive && linkID != core.drainingLinkID {
                 core.bufferPreAttachUniFrame(linkID: linkID, data: data)
                 return
             }

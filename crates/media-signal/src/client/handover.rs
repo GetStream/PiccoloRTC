@@ -669,7 +669,7 @@ impl ClientInner {
             } else {
                 primary_url.as_str()
             };
-            let active_resume_tok = if on_entrypoint {
+            let active_resume_tok = if has_distinct_entrypoint && on_entrypoint {
                 &entrypoint_resume_tok
             } else {
                 &primary_resume_tok

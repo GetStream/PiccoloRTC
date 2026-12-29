@@ -396,7 +396,12 @@ export class PiccoloAudioController {
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
       if (!g.canPublishAudio) {
-        this.stopLocalState();
+        this.micGen++;
+        this.sourceGen++;
+        this.adapter?.stopMic();
+        this.adapter?.stopSource();
+        this._micEnabled = false;
+        this._sourceEnabled = false;
       }
       this.invalidate();
     });
@@ -640,7 +645,6 @@ export class PiccoloAudioController {
       if (kind === "mic") {
         await this.adapter.startMic(onOpus, isMuted, onError);
         if (!isCurrent()) {
-          this.adapter.stopMic();
           await this.maybeUnpublish().catch(() => {});
           return;
         }
@@ -648,7 +652,6 @@ export class PiccoloAudioController {
       } else {
         await this.adapter.startSource(source!, onOpus, isMuted, onError);
         if (!isCurrent()) {
-          this.adapter.stopSource();
           await this.maybeUnpublish().catch(() => {});
           return;
         }

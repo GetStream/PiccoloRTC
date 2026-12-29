@@ -2733,7 +2733,18 @@ impl SignalEngine {
                     }
                 }
             }
-            let Some((pos, _)) = best else {
+            let pos = if let Some((pos, _)) = best {
+                pos
+            } else if matches!(ev, EngineEvent::Closed(_)) {
+                let Some(pos) = self
+                    .events
+                    .iter()
+                    .position(|e| !matches!(e, EngineEvent::Closed(_)))
+                else {
+                    return;
+                };
+                pos
+            } else {
                 return;
             };
             let _ = self.events.remove(pos);
