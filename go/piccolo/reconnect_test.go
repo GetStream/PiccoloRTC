@@ -337,3 +337,145 @@ func TestClientReconnectsOnCallStateResyncAndStagedOverflow(t *testing.T) {
 		}, 2*time.Second, 5*time.Millisecond)
 	})
 }
+
+func TestParseConnectorTargetRejectsControlChars(t *testing.T) {
+	for _, bad := range []string{
+		"wss://sfu.example\x00/signal/v2",
+		"wss://sfu.example\r\n/signal/v2",
+		"wss://sfu.example/signal v2",
+		"sfu.example:443\x7f",
+		"sfu.example\x01:443",
+	} {
+		_, _, _, _, err := parseConnectorTarget(bad, "/signal/v2")
+		require.ErrorIs(t, err, ErrInvalid, "expected rejection for %q", bad)
+	}
+}
+
+func TestAttachWithRetryStopsOnFreshUnauthorized(t *testing.T) {
+	var dials atomic.Int32
+	cli := NewClient(ClientConfig{
+		URL:              "wss://entry.example/signal/v2",
+		Tokens:           staticToken("jwt"),
+		Listener:         NopListener{},
+		ReconnectBackoff: 5 * time.Millisecond,
+		MaxBackoff:       10 * time.Millisecond,
+		MaxRetries:       0,
+		Connector: funcConnector(func(_ context.Context, _ string) (ReliableConn, *quicmedia.Conn, error) {
+			dials.Add(1)
+			c, s := newPipePair()
+			go func() {
+				defer func() { _ = s.Close() }()
+				_ = readMockReq(t, s)
+				sendMockEv(t, s, &testSfuEvent{
+					Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
+				})
+			}()
+			return c, nil, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := cli.attachWithRetry(ctx, "wss://entry.example/signal/v2", nil, true, 0, true, true, 0)
+	var ce closeErr
+	require.ErrorAs(t, err, &ce)
+	require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED, ce.code)
+	require.Equal(t, int32(1), dials.Load())
+}
+
+func TestAttachWithRetryRedirectsOnceToEntryOnFreshUnauthorized(t *testing.T) {
+	var targetDials atomic.Int32
+	var entryDials atomic.Int32
+	cli := NewClient(ClientConfig{
+		URL:              "wss://entry.example/signal/v2",
+		Tokens:           staticToken("jwt"),
+		Listener:         NopListener{},
+		ReconnectBackoff: 5 * time.Millisecond,
+		MaxBackoff:       10 * time.Millisecond,
+		MaxRetries:       0,
+		Connector: funcConnector(func(_ context.Context, target string) (ReliableConn, *quicmedia.Conn, error) {
+			c, s := newPipePair()
+			if target == "wss://sfu-b.example/signal/v2" {
+				targetDials.Add(1)
+				go func() {
+					defer func() { _ = s.Close() }()
+					_ = readMockReq(t, s)
+					sendMockEv(t, s, &testSfuEvent{
+						Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
+					})
+				}()
+			} else {
+				entryDials.Add(1)
+				go func() {
+					defer func() { _ = s.Close() }()
+					_ = readMockReq(t, s)
+					sendMockEv(t, s, &testSfuEvent{
+						Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED},
+					})
+				}()
+			}
+			return c, nil, nil
+		}),
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := cli.attachWithRetry(ctx, "wss://sfu-b.example/signal/v2", nil, true, 0, true, true, 0)
+	var ce closeErr
+	require.ErrorAs(t, err, &ce)
+	require.Equal(t, piccolopb.CloseCode_CLOSE_CODE_UNAUTHORIZED, ce.code)
+	require.Equal(t, int32(1), targetDials.Load())
+	require.Equal(t, int32(1), entryDials.Load())
+}
+
+func TestWithWriteDeadlineCancelsBlockedWrite(t *testing.T) {
+	// Pre-canceled context returns entered=false without touching deadline or fn.
+	canceledCtx, cancelEarly := context.WithCancel(context.Background())
+	cancelEarly()
+	var fnCalled, dlCalled bool
+	entered, err := withWriteDeadline(canceledCtx, func(time.Time) error {
+		dlCalled = true
+		return nil
+	}, func() error {
+		fnCalled = true
+		return nil
+	})
+	require.False(t, entered)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, dlCalled)
+	require.False(t, fnCalled)
+
+	// Mid-write cancellation returns entered=true and context.Canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	expired := make(chan struct{})
+	started := make(chan struct{})
+	type res struct {
+		entered bool
+		err     error
+	}
+	done := make(chan res, 1)
+
+	go func() {
+		en, wErr := withWriteDeadline(ctx, func(dl time.Time) error {
+			if dl.Equal(time.Unix(1, 0)) {
+				close(expired)
+			}
+			return nil
+		}, func() error {
+			close(started)
+			<-expired
+			return context.DeadlineExceeded
+		})
+		done <- res{entered: en, err: wErr}
+	}()
+
+	<-started
+	cancel()
+	select {
+	case r := <-done:
+		require.True(t, r.entered)
+		require.ErrorIs(t, r.err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("withWriteDeadline did not unblock on context cancel")
+	}
+}

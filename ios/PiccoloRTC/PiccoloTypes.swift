@@ -82,7 +82,7 @@ public enum CloseCode: UInt32, Sendable, Equatable {
     case unavailable = 13
 }
 
-public enum PiccoloError: Error, Sendable, Equatable {
+public enum PiccoloError: Error, LocalizedError, Sendable, Equatable {
     case e2eeUnsupported
     case initializationFailed
     case invalidArgument(String)
@@ -93,6 +93,8 @@ public enum PiccoloError: Error, Sendable, Equatable {
     case transportFailed(String)
     case audioStartFailed(String)
     case micPermissionDenied
+
+    public var errorDescription: String? { eventMessage }
 
     var eventCode: String {
         switch self {
@@ -905,5 +907,70 @@ public struct ClientCallbacks: Sendable {
         self.onInboundRTCP = onInboundRTCP
         self.onDatagramDropped = onDatagramDropped
         self.tokenProvider = tokenProvider
+    }
+}
+
+struct BoundedRing<Element> {
+    private var buffer: [Element?]
+    private var head = 0
+    private var count = 0
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = max(1, capacity)
+        self.buffer = Array(repeating: nil, count: self.capacity)
+    }
+
+    mutating func pushOverwriteOldest(_ element: Element) {
+        if count == capacity {
+            buffer[head] = element
+            head = (head + 1) % capacity
+        } else {
+            buffer[(head + count) % capacity] = element
+            count += 1
+        }
+    }
+
+    mutating func pop() -> Element? {
+        guard count > 0 else { return nil }
+        let element = buffer[head]
+        buffer[head] = nil
+        head = (head + 1) % capacity
+        count -= 1
+        return element
+    }
+
+    var isEmpty: Bool { count == 0 }
+
+    mutating func clear() {
+        guard count > 0 else {
+            head = 0
+            return
+        }
+        for i in 0..<count {
+            buffer[(head + i) % capacity] = nil
+        }
+        head = 0
+        count = 0
+    }
+
+    mutating func removeAll(where predicate: (Element) -> Bool) {
+        guard count > 0 else { return }
+        var kept: [Element] = []
+        kept.reserveCapacity(count)
+        for i in 0..<count {
+            let idx = (head + i) % capacity
+            if let item = buffer[idx] {
+                if !predicate(item) {
+                    kept.append(item)
+                }
+                buffer[idx] = nil
+            }
+        }
+        head = 0
+        count = kept.count
+        for (i, item) in kept.enumerated() {
+            buffer[i] = item
+        }
     }
 }

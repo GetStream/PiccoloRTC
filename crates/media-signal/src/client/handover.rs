@@ -108,7 +108,6 @@ impl ClientInner {
         let Some(rt_handle) = rt_handle else {
             return;
         };
-        let allow_fresh_on_unauth = true;
 
         let (handover_id, prev_task, cancel_rx) = {
             let mut st = lock_mu(&self.mu);
@@ -144,7 +143,6 @@ impl ClientInner {
                     expected_link_id,
                     target,
                     tok,
-                    allow_fresh_on_unauth,
                     supersede,
                     abs_deadline,
                     cancel_rx,
@@ -179,7 +177,6 @@ impl ClientInner {
         old_link_id: u64,
         target: String,
         tok: Vec<u8>,
-        allow_fresh_on_unauth: bool,
         from_server: bool,
         mut abs_deadline: tokio::time::Instant,
         mut cancel_rx: watch::Receiver<bool>,
@@ -275,7 +272,7 @@ impl ClientInner {
                 }
                 Err(SignalError::Closed(
                     code @ (CloseCode::ResumeExpired | CloseCode::Unauthorized),
-                )) if !use_fresh && allow_fresh_on_unauth && self.cfg.tokens.is_some() => {
+                )) if !use_fresh && self.cfg.tokens.is_some() => {
                     resume_expired = code == CloseCode::ResumeExpired;
                     use_fresh = true;
                     immediate = true;
@@ -307,7 +304,7 @@ impl ClientInner {
                 handover_id,
                 old_link_id,
                 target,
-                allow_fresh_on_unauth,
+                true,
                 terminal_code,
                 unauth_rejected,
                 ReconnectSeed {
@@ -353,7 +350,7 @@ impl ClientInner {
                         handover_id,
                         old_link_id,
                         target,
-                        allow_fresh_on_unauth,
+                        true,
                         None,
                         false,
                         ReconnectSeed {

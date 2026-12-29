@@ -36,8 +36,8 @@ public final class PiccoloClient: @unchecked Sendable {
         var closed = false
         var isDraining = false
         var drainPending = false
-        var onTerminal: (@Sendable () -> Void)?
-        var onNetworkChange: (@Sendable () -> Void)?
+        let onTerminal: (@Sendable () -> Void)?
+        let onNetworkChange: (@Sendable () -> Void)?
         var pendingUniCompletion: ((Error?) -> Void)?
         var sessionByPID: [UInt32: String] = [:]
         var drainingSessionByPID: [UInt32: String] = [:]
@@ -50,53 +50,12 @@ public final class PiccoloClient: @unchecked Sendable {
         static let maxPreAttachUniFramesPerLink = 16
         var pendingUniFrames: [UInt32: [Data]] = [:]
 
-        private struct MediaRing<Element> {
-            private var buffer: [Element?]
-            private var head = 0
-            private var count = 0
-            let capacity: Int
-
-            init(capacity: Int) {
-                self.capacity = max(1, capacity)
-                self.buffer = Array(repeating: nil, count: self.capacity)
-            }
-
-            mutating func pushOverwriteOldest(_ element: Element) {
-                if count == capacity {
-                    buffer[head] = element
-                    head = (head + 1) % capacity
-                } else {
-                    buffer[(head + count) % capacity] = element
-                    count += 1
-                }
-            }
-
-            mutating func pop() -> Element? {
-                guard count > 0 else { return nil }
-                let item = buffer[head]
-                buffer[head] = nil
-                head = (head + 1) % capacity
-                count -= 1
-                return item
-            }
-
-            var isEmpty: Bool { count == 0 }
-
-            mutating func clear() {
-                for i in 0..<count {
-                    buffer[(head + i) % capacity] = nil
-                }
-                head = 0
-                count = 0
-            }
-        }
-
         private static let maxInboundRTPQueue = 256
         private static let maxInboundRTCPQueue = 64
         private static let maxInboundMediaBatch = 64
         private var inboundMediaLock = os_unfair_lock()
-        private var inboundRTPQueue = MediaRing<InboundRTPPacket>(capacity: maxInboundRTPQueue)
-        private var inboundRTCPQueue = MediaRing<Data>(capacity: maxInboundRTCPQueue)
+        private var inboundRTPQueue = BoundedRing<InboundRTPPacket>(capacity: maxInboundRTPQueue)
+        private var inboundRTCPQueue = BoundedRing<Data>(capacity: maxInboundRTCPQueue)
         private var inboundMediaDrainScheduled = false
         private var mediaRTPCallback: ((InboundRTPPacket) -> Void)?
         private var mediaRTCPCallback: ((Data) -> Void)?
@@ -230,7 +189,9 @@ public final class PiccoloClient: @unchecked Sendable {
             callbacks: ClientCallbacks,
             callbackQueue: DispatchQueue,
             continuation: AsyncStream<CallEvent>.Continuation,
-            requireMediaCapable: Bool
+            requireMediaCapable: Bool,
+            onTerminal: (@Sendable () -> Void)? = nil,
+            onNetworkChange: (@Sendable () -> Void)? = nil
         ) {
             self.handle = handle
             self.transport = transport
@@ -238,6 +199,8 @@ public final class PiccoloClient: @unchecked Sendable {
             self.callbackQueue = callbackQueue
             self.continuation = continuation
             self.requireMediaCapable = requireMediaCapable
+            self.onTerminal = onTerminal
+            self.onNetworkChange = onNetworkChange
             self.mediaRTPCallback = callbacks.onInboundRTP
             self.mediaRTCPCallback = callbacks.onInboundRTCP
             let start = DispatchTime.now().uptimeNanoseconds
@@ -262,8 +225,6 @@ public final class PiccoloClient: @unchecked Sendable {
             inboundMediaDrainScheduled = false
             os_unfair_lock_unlock(&inboundMediaLock)
             let terminal = onTerminal
-            onTerminal = nil
-            onNetworkChange = nil
             callbacks = ClientCallbacks()
             let cont = continuation
             callbackQueue.async {
@@ -666,9 +627,18 @@ public final class PiccoloClient: @unchecked Sendable {
         }
     }
 
-    public init(
+    public convenience init(
         options: ClientOptions = .init(),
         callbacks: ClientCallbacks = .init()
+    ) throws {
+        try self.init(options: options, callbacks: callbacks, onTerminal: nil, onNetworkChange: nil)
+    }
+
+    init(
+        options: ClientOptions,
+        callbacks: ClientCallbacks,
+        onTerminal: (@Sendable () -> Void)?,
+        onNetworkChange: (@Sendable () -> Void)?
     ) throws {
         if options.e2ee {
             throw PiccoloError.e2eeUnsupported
@@ -714,7 +684,9 @@ public final class PiccoloClient: @unchecked Sendable {
             callbacks: callbacks,
             callbackQueue: callbackQueue,
             continuation: streamCont,
-            requireMediaCapable: options.requireMediaCapable
+            requireMediaCapable: options.requireMediaCapable,
+            onTerminal: onTerminal,
+            onNetworkChange: onNetworkChange
         )
         self.core = core
         engineQueue.setSpecific(key: engineQueueKey, value: true)
@@ -1042,15 +1014,11 @@ public final class PiccoloClient: @unchecked Sendable {
 
     private func preflightMediaDatagram(
         core: Core,
-        payloadBytes: Int?,
-        requireDatagrams: Bool = false
+        payloadBytes: Int?
     ) -> PiccoloError? {
         guard !core.closed else { return .closed }
         let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
         guard qa_signal_media_capable(core.handle) else {
-            return .mediaUnavailable(transport: tr)
-        }
-        if requireDatagrams && tr != .quic {
             return .mediaUnavailable(transport: tr)
         }
         let activeLinkID = core.activeLinkID

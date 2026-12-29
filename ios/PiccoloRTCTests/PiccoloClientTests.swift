@@ -603,4 +603,42 @@ final class PiccoloClientTests: XCTestCase {
         XCTAssertEqual(seqs.first, 0)
         XCTAssertEqual(seqs.last, UInt8(299 & 0xFF))
     }
+
+    func testPiccoloErrorLocalizedDescription() {
+        let cases: [(PiccoloError, String)] = [
+            (.e2eeUnsupported, "end-to-end encryption is not supported"),
+            (.initializationFailed, "failed to initialize client"),
+            (.invalidArgument("bad arg"), "bad arg"),
+            (.invalidState, "invalid client state"),
+            (.closed, "client is closed"),
+            (.mediaUnavailable(transport: .ws), "media unavailable on ws"),
+            (.datagramTooLarge(size: 1401, max: 1400), "datagram too large (1401 > 1400)"),
+            (.transportFailed("lost"), "lost"),
+            (.audioStartFailed("busy"), "busy"),
+            (.micPermissionDenied, "microphone permission denied"),
+        ]
+        for (err, expected) in cases {
+            XCTAssertEqual(err.errorDescription, expected)
+            XCTAssertEqual((err as NSError).localizedDescription, expected)
+        }
+    }
+
+    func testBoundedRingOverwriteClearAndRemoveAll() {
+        var ring = BoundedRing<Int>(capacity: 3)
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertNil(ring.pop())
+        ring.pushOverwriteOldest(1)
+        ring.pushOverwriteOldest(2)
+        ring.pushOverwriteOldest(3)
+        ring.pushOverwriteOldest(4)
+        XCTAssertEqual(ring.pop(), 2)
+        ring.pushOverwriteOldest(5)
+        ring.removeAll { $0 % 2 == 1 }
+        XCTAssertEqual(ring.pop(), 4)
+        XCTAssertTrue(ring.isEmpty)
+        ring.pushOverwriteOldest(9)
+        ring.clear()
+        XCTAssertTrue(ring.isEmpty)
+        XCTAssertNil(ring.pop())
+    }
 }

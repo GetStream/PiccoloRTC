@@ -1074,6 +1074,13 @@ impl SignalEngine {
                 bytes: raw,
             });
         } else {
+            let chunks = raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD);
+            let total = chunks.len();
+            let free = MAX_QUEUED_COMMANDS.saturating_sub(self.commands.len());
+            let droppable = self.commands.iter().filter(|c| c.is_droppable()).count();
+            if free + droppable < total {
+                return Err(SignalError::Unavailable("command queue full".into()));
+            }
             let msg_id = {
                 let Some(p) = self.primary.as_mut() else {
                     return Err(SignalError::Unavailable("not attached".into()));
@@ -1081,8 +1088,6 @@ impl SignalEngine {
                 p.custom_msg_id = p.custom_msg_id.wrapping_add(1).max(1);
                 p.custom_msg_id
             };
-            let chunks = raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD);
-            let total = chunks.len();
             let mut frag = Vec::with_capacity(MAX_TUNNEL_FRAGMENT_PAYLOAD + 7);
             for (idx, slice) in chunks.enumerate() {
                 encode_fragment_into(msg_id, idx as u8, idx + 1 < total, slice, &mut frag);
@@ -2708,7 +2713,19 @@ impl SignalEngine {
             if cmd.is_droppable() {
                 return;
             }
-            let Some(pos) = self.commands.iter().position(EngineCommand::is_droppable) else {
+            let is_close = matches!(cmd, EngineCommand::CloseLink { .. });
+            let victim = self
+                .commands
+                .iter()
+                .position(EngineCommand::is_droppable)
+                .or_else(|| {
+                    is_close.then(|| {
+                        self.commands
+                            .iter()
+                            .position(|c| !matches!(c, EngineCommand::CloseLink { .. }))
+                    })?
+                });
+            let Some(pos) = victim else {
                 return;
             };
             let _ = self.commands.remove(pos);
@@ -2824,14 +2841,24 @@ fn decode_link_frame(
 }
 
 fn push_tunneled_into(queue: &mut VecDeque<(u32, Vec<u8>)>, link_id: u32, frame: &[u8]) {
-    if frame.is_empty()
+    if frame.len() < 2
         || frame[0] > FLOW_EPHEMERAL as u8
         || frame.len() - 1 > MAX_TUNNEL_MEDIA_FRAME
     {
         return;
     }
     if queue.len() >= MAX_INBOUND_TUNNELED {
-        let _ = queue.pop_front();
+        if frame[0] == FLOW_EPHEMERAL as u8 {
+            return;
+        }
+        let Some(pos) = queue
+            .iter()
+            .position(|(_, f)| f[0] == FLOW_EPHEMERAL as u8)
+            .or_else(|| queue.iter().position(|(_, f)| f[0] == FLOW_RTP as u8))
+        else {
+            return;
+        };
+        let _ = queue.remove(pos);
     }
     queue.push_back((link_id, frame.to_vec()));
 }
@@ -5104,5 +5131,94 @@ mod tests {
             count += 1;
         }
         assert_eq!((count, first_seq), (120, Some(0)));
+    }
+
+    #[test]
+    fn fragmented_send_event_rejects_without_truncating_when_queue_full() {
+        let mut cfg = test_cfg();
+        cfg.transport_mode = TransportMode::Ws;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial { link_id, .. } => link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let att = SfuEvent::Attached(Attached {
+            session_id: "s-frag".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            resume_token: b"r1".to_vec(),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+        let _ = eng.drain_commands();
+
+        // Fill command queue with non-droppable commands leaving only 1 slot free.
+        for i in 0..(MAX_QUEUED_COMMANDS - 1) {
+            eng.push_cmd(EngineCommand::RequestToken {
+                req_id: i as u64,
+                link_id: 1,
+                reason: "test",
+            });
+        }
+        let payload = vec![0x42u8; MAX_CUSTOM_EVENT_SINGLE_DATA + 4096];
+        let err = eng.send_event("big", &payload, true).unwrap_err();
+        assert!(matches!(err, SignalError::Unavailable(_)));
+        assert_eq!(eng.commands.len(), MAX_QUEUED_COMMANDS - 1);
+    }
+
+    #[test]
+    fn push_cmd_evicts_non_close_to_preserve_close_link() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        for i in 0..MAX_QUEUED_COMMANDS {
+            eng.push_cmd(EngineCommand::RequestToken {
+                req_id: i as u64,
+                link_id: 1,
+                reason: "test",
+            });
+        }
+        eng.push_cmd(EngineCommand::CloseLink { link_id: 42 });
+        assert_eq!(eng.commands.len(), MAX_QUEUED_COMMANDS);
+        assert!(eng
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id: 42 })));
+    }
+
+    #[test]
+    fn push_tunneled_rejects_short_and_sheds_ephemeral_before_rtp() {
+        let mut q = VecDeque::new();
+        push_tunneled_into(&mut q, 1, &[]);
+        push_tunneled_into(&mut q, 1, &[FLOW_RTP as u8]);
+        assert!(q.is_empty());
+
+        // Fill queue with RTCP/STATS, one RTP, and one EPHEMERAL.
+        push_tunneled_into(&mut q, 1, &[FLOW_RTCP as u8, 1]);
+        push_tunneled_into(&mut q, 1, &[FLOW_STATS as u8, 2]);
+        push_tunneled_into(&mut q, 1, &[FLOW_RTP as u8, 3]);
+        push_tunneled_into(&mut q, 1, &[FLOW_EPHEMERAL as u8, 4]);
+        while q.len() < MAX_INBOUND_TUNNELED {
+            push_tunneled_into(&mut q, 1, &[FLOW_RTCP as u8, 9]);
+        }
+
+        // Incoming EPHEMERAL is dropped immediately when full.
+        push_tunneled_into(&mut q, 1, &[FLOW_EPHEMERAL as u8, 99]);
+        assert!(!q
+            .iter()
+            .any(|(_, f)| f[0] == FLOW_EPHEMERAL as u8 && f[1] == 99));
+
+        // Incoming RTP evicts EPHEMERAL first, leaving RTP intact.
+        push_tunneled_into(&mut q, 1, &[FLOW_RTP as u8, 5]);
+        assert!(!q.iter().any(|(_, f)| f[0] == FLOW_EPHEMERAL as u8));
+        assert!(q.iter().any(|(_, f)| f[0] == FLOW_RTP as u8 && f[1] == 3));
+        assert!(q.iter().any(|(_, f)| f[0] == FLOW_RTP as u8 && f[1] == 5));
+
+        // Next RTP evicts oldest RTP (3), keeping RTCP and STATS untouched.
+        push_tunneled_into(&mut q, 1, &[FLOW_RTP as u8, 6]);
+        assert!(!q.iter().any(|(_, f)| f[0] == FLOW_RTP as u8 && f[1] == 3));
+        assert!(q.iter().any(|(_, f)| f[0] == FLOW_STATS as u8 && f[1] == 2));
+        assert!(q.iter().any(|(_, f)| f[0] == FLOW_RTCP as u8 && f[1] == 1));
     }
 }

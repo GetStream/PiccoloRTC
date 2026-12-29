@@ -161,83 +161,16 @@ public final class AudioEngine: @unchecked Sendable {
     private var cachedStats = StatsSnapshot(tracks: [], health: .init())
     private var levelsLock = os_unfair_lock()
     private var _levels: AudioLevels = .zero
-    private struct BoundedQueue<Element> {
-        private var buffer: [Element?]
-        private var head = 0
-        private var count = 0
-        let capacity: Int
-
-        init(capacity: Int) {
-            self.capacity = max(1, capacity)
-            self.buffer = Array(repeating: nil, count: self.capacity)
-        }
-
-        mutating func pushOverwriteOldest(_ element: Element) {
-            if count == capacity {
-                buffer[head] = element
-                head = (head + 1) % capacity
-            } else {
-                let tail = (head + count) % capacity
-                buffer[tail] = element
-                count += 1
-            }
-        }
-
-        mutating func pop() -> Element? {
-            guard count > 0 else { return nil }
-            let element = buffer[head]
-            buffer[head] = nil
-            head = (head + 1) % capacity
-            count -= 1
-            return element
-        }
-
-        var isEmpty: Bool { count == 0 }
-
-        mutating func clear() {
-            guard count > 0 else {
-                head = 0
-                return
-            }
-            for i in 0..<count {
-                buffer[(head + i) % capacity] = nil
-            }
-            head = 0
-            count = 0
-        }
-
-        mutating func removeAll(where predicate: (Element) -> Bool) {
-            guard count > 0 else { return }
-            var kept: [Element] = []
-            kept.reserveCapacity(count)
-            for i in 0..<count {
-                let idx = (head + i) % capacity
-                if let item = buffer[idx] {
-                    if !predicate(item) {
-                        kept.append(item)
-                    }
-                    buffer[idx] = nil
-                }
-            }
-            head = 0
-            count = kept.count
-            for (i, item) in kept.enumerated() {
-                buffer[i] = item
-            }
-        }
-    }
-
     private static let maxInboundRTPQueue = 256
     private static let maxInboundRTCPQueue = 64
     private static let maxInboundDrainBatch = 64
     private var inboundRTPLock = os_unfair_lock()
-    private var inboundRTPQueue = BoundedQueue<(UInt64, InboundRTPPacket)>(capacity: maxInboundRTPQueue)
+    private var inboundRTPQueue = BoundedRing<(UInt64, InboundRTPPacket)>(capacity: maxInboundRTPQueue)
     private var inboundRTPDrainScheduled = false
     private var inboundRTCPLock = os_unfair_lock()
-    private var inboundRTCPQueue = BoundedQueue<(UInt64, Data)>(capacity: maxInboundRTCPQueue)
+    private var inboundRTCPQueue = BoundedRing<(UInt64, Data)>(capacity: maxInboundRTCPQueue)
     private var inboundRTCPDrainScheduled = false
     private var sessionGenLock = os_unfair_lock()
-    private var _sessionGenSnapshot: UInt64 = 0
     private var _receiverGenSnapshot: UInt64 = 0
     private var configLock = os_unfair_lock()
     private var _managesAudioSession = true
@@ -436,6 +369,7 @@ public final class AudioEngine: @unchecked Sendable {
         if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
             try? session.overrideOutputAudioPort(.speaker)
         }
+        try? session.setPreferredInput(nil)
     }
 
     private func applyEarpieceRouteLocked(_ session: AVAudioSession, updateCategory: Bool) {
@@ -531,8 +465,12 @@ public final class AudioEngine: @unchecked Sendable {
             switch id {
             case "speaker":
                 self.applySpeakerRouteLocked(session)
-            case "earpiece", nil:
+            case "earpiece":
                 self.applyEarpieceRouteLocked(session, updateCategory: true)
+            case nil:
+                self.preferredRoute = nil
+                try? session.overrideOutputAudioPort(.none)
+                try? session.setPreferredInput(nil)
             case let uid?:
                 self.preferredRoute = nil
                 try? session.overrideOutputAudioPort(.none)
@@ -959,7 +897,6 @@ public final class AudioEngine: @unchecked Sendable {
         let activeGen = self.sessionGen
         let activeReceiverGen = self.receiverGen
         os_unfair_lock_lock(&sessionGenLock)
-        _sessionGenSnapshot = activeGen
         _receiverGenSnapshot = activeReceiverGen
         os_unfair_lock_unlock(&sessionGenLock)
         self.interrupted = false
@@ -1100,10 +1037,8 @@ public final class AudioEngine: @unchecked Sendable {
         if !preserveReceivers {
             receiverGen &+= 1
         }
-        let stoppedGen = sessionGen
         let stoppedReceiverGen = receiverGen
         os_unfair_lock_lock(&sessionGenLock)
-        _sessionGenSnapshot = stoppedGen
         _receiverGenSnapshot = stoppedReceiverGen
         os_unfair_lock_unlock(&sessionGenLock)
         let wasStarted = started
@@ -1237,8 +1172,13 @@ public final class AudioEngine: @unchecked Sendable {
                 self.handleInterruption(began: type == .began, wasSuspended: wasSuspended, expectedGen: activeGen)
             }
         }
-        let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.onRouteChange?()
+        let routeObs = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self else { return }
+            let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = rawReason.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+            self.workQueue.async {
+                self.handleRouteChange(reason: reason)
+            }
         }
         let resetObs = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
             guard let self else { return }
@@ -1316,8 +1256,17 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
+    func handleRouteChange(reason: AVAudioSession.RouteChangeReason?) {
+        if reason == .newDeviceAvailable, managesAudioSession, preferredRoute == .earpiece {
+            preferredRoute = nil
+            try? AVAudioSession.sharedInstance().setPreferredInput(nil)
+        }
+        onRouteChange?()
+    }
+
     func handleMediaServicesWereReset(expectedGen: UInt64) {
         guard started, sessionGen == expectedGen else { return }
+        let wasInterrupted = interrupted
         let ssrc = sendSSRC
         let pt = sendPT
         let cb = onRTP
@@ -1327,6 +1276,30 @@ public final class AudioEngine: @unchecked Sendable {
         voiceProcessingEnabled = false
         guard let cb else {
             stopLocked()
+            return
+        }
+        if wasInterrupted {
+            pendingConfigChange = true
+            do {
+                try startLocked(
+                    ssrc: ssrc,
+                    payloadType: pt,
+                    preserveClock: true,
+                    preserveReceivers: true,
+                    reconfigureSession: managesAudioSession,
+                    captureEnabled: capture,
+                    onRTP: cb
+                )
+                pendingConfigChange = false
+            } catch {
+                stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+                engine = AVAudioEngine()
+                voiceProcessingEnabled = false
+                started = true
+                interrupted = true
+                pendingConfigChange = true
+                installSessionObservers()
+            }
             return
         }
         attemptRestartLocked(
@@ -1339,27 +1312,31 @@ public final class AudioEngine: @unchecked Sendable {
         )
     }
 
-    func isBenignConfigurationChange() -> Bool {
-        guard engine.isRunning, currentRoute == lastRouteSnapshot else { return false }
+    func hasAudioHardwareChanged() -> Bool {
+        guard currentRoute == lastRouteSnapshot else { return true }
         let session = AVAudioSession.sharedInstance()
         if abs(session.ioBufferDuration - lastIOBufferDuration) > 0.001 {
-            return false
+            return true
         }
         if session.currentRoute.inputs.first?.uid != lastInputPortUID
             || session.currentRoute.outputs.first?.uid != lastOutputPortUID {
-            return false
+            return true
         }
         let outFmt = engine.outputNode.outputFormat(forBus: 0)
         if outFmt.sampleRate != lastOutputSampleRate || outFmt.channelCount != lastOutputChannels {
-            return false
+            return true
         }
         if captureEnabled && lastInputSampleRate > 0 {
             let inFmt = engine.inputNode.outputFormat(forBus: 0)
             if inFmt.sampleRate != lastInputSampleRate || inFmt.channelCount != lastInputChannels {
-                return false
+                return true
             }
         }
-        return true
+        return false
+    }
+
+    func isBenignConfigurationChange() -> Bool {
+        engine.isRunning && !hasAudioHardwareChanged()
     }
 
     func handleConfigurationChange(expectedGen: UInt64) {
@@ -1415,18 +1392,11 @@ public final class AudioEngine: @unchecked Sendable {
             publishStatsSnapshot(force: true)
             return
         }
+        guard interrupted else { return }
         if engine.isRunning { engine.stop() }
         if !engine.isRunning { playoutRing.reset() }
         qa_signal_media_reset_rebuffer(media)
-        let routeChanged = currentRoute != lastRouteSnapshot
-        let formatChanged: Bool
-        if captureEnabled && lastInputSampleRate > 0 {
-            let fmt = engine.inputNode.outputFormat(forBus: 0)
-            formatChanged = fmt.sampleRate != lastInputSampleRate || fmt.channelCount != lastInputChannels
-        } else {
-            formatChanged = false
-        }
-        if pendingConfigChange || ((routeChanged || formatChanged) && onRTP != nil) {
+        if pendingConfigChange || (hasAudioHardwareChanged() && onRTP != nil) {
             pendingConfigChange = false
             restartLocked(reconfigureSession: managesAudioSession)
             return

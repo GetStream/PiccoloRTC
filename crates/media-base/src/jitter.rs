@@ -227,6 +227,31 @@ impl JitterBuffer {
             .extend(self.buf.0.drain(..count).take(free).map(|p| p.payload));
     }
 
+    fn clear_growth_filter(&mut self) {
+        self.grow = false;
+        self.filtered_cushion_q3 = 0;
+        self.filtered_cushion_init = false;
+    }
+
+    fn resync_if_excess<'a>(&mut self, start: u64, slack: u32) -> Option<Playout<'a>> {
+        let newest = self.talkspurt_end_ts(start)?;
+        let level_ms = ((newest + FRAME_TS).saturating_sub(start) / 48) as u32;
+        if level_ms <= self.cfg.max_delay_ms.max(self.floor_ms) + slack {
+            return None;
+        }
+        let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
+        let anchor = self
+            .buf
+            .at_or_after(keep_from)
+            .filter(|p| p.timestamp <= newest)
+            .map_or(newest, |p| p.timestamp);
+        let i = self.buf.index(anchor).unwrap_or_else(|i| i);
+        self.discard(i);
+        self.stats.resyncs += 1;
+        self.clear_growth_filter();
+        Some(self.take(anchor))
+    }
+
     /// Forget everything (new source epoch, crypto reset, route change).
     pub fn reset(&mut self) {
         self.discard(self.buf.0.len());
@@ -241,9 +266,7 @@ impl JitterBuffer {
         self.target_ms = self.cfg.start_delay_ms;
         self.floor_ms = 0;
         self.last_stretch_ms = None;
-        self.grow = false;
-        self.filtered_cushion_q3 = 0;
-        self.filtered_cushion_init = false;
+        self.clear_growth_filter();
         self.played_mask = 0;
         self.delay.reset();
     }
@@ -259,9 +282,7 @@ impl JitterBuffer {
     pub fn on_path_changed(&mut self) {
         self.delay.reset();
         self.floor_ms = 0;
-        self.grow = false;
-        self.filtered_cushion_q3 = 0;
-        self.filtered_cushion_init = false;
+        self.clear_growth_filter();
     }
 
     /// An ordered stream can deliver a whole run of packets after a stall.
@@ -282,7 +303,6 @@ impl JitterBuffer {
         } else {
             (200, 600, 300)
         };
-        self.held = 0;
         self.on_path_changed();
         true
     }
@@ -569,24 +589,8 @@ impl JitterBuffer {
             100
         };
         if let Some(next_ts) = self.next_ts {
-            if let Some(newest) = self.talkspurt_end_ts(next_ts) {
-                let level_ms = ((newest + FRAME_TS).saturating_sub(next_ts) / 48) as u32;
-                if level_ms > self.cfg.max_delay_ms.max(self.floor_ms) + slack {
-                    let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
-                    let anchor = self
-                        .buf
-                        .at_or_after(keep_from)
-                        .filter(|p| p.timestamp <= newest)
-                        .map_or(newest, |p| p.timestamp);
-                    let i = self.buf.index(anchor).unwrap_or_else(|i| i);
-                    self.discard(i);
-                    self.stats.resyncs += 1;
-                    self.grow = false;
-                    self.filtered_cushion_q3 = 0;
-                    self.filtered_cushion_init = false;
-
-                    return (self.take(anchor), TimeScale::Normal);
-                }
+            if let Some(playout) = self.resync_if_excess(next_ts, slack) {
+                return (playout, TimeScale::Normal);
             }
         }
         let Some(next_ts) = self.next_ts else {
@@ -620,25 +624,8 @@ impl JitterBuffer {
                 return (waiting, TimeScale::Normal);
             }
             // Resolve excessive startup backlog before emitting the first frame.
-            if let Some(newest) = self.talkspurt_end_ts(first) {
-                let level_ms = ((newest + FRAME_TS).saturating_sub(first) / 48) as u32;
-                if level_ms > self.cfg.max_delay_ms.max(self.floor_ms) + slack {
-                    let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
-                    let anchor = self
-                        .buf
-                        .at_or_after(keep_from)
-                        .filter(|p| p.timestamp <= newest)
-                        .map_or(newest, |p| p.timestamp);
-                    let i = self.buf.index(anchor).unwrap_or_else(|i| i);
-                    self.discard(i);
-                    self.stats.resyncs += 1;
-                    self.grow = false;
-                    self.filtered_cushion_q3 = 0;
-                    self.filtered_cushion_init = false;
-                    self.next_ts = Some(anchor);
-                    self.in_silence = false;
-                    return (self.take(anchor), TimeScale::Normal);
-                }
+            if let Some(playout) = self.resync_if_excess(first, slack) {
+                return (playout, TimeScale::Normal);
             }
             self.next_ts = Some(first);
             self.in_silence = false;
@@ -738,9 +725,7 @@ impl JitterBuffer {
                 // next talkspurt so it plays out at the current target delay.
                 self.in_silence = true;
                 self.next_ts = None;
-                self.grow = false;
-                self.filtered_cushion_q3 = 0;
-                self.filtered_cushion_init = false;
+                self.clear_growth_filter();
                 self.started_at_ms = Some(now_ms);
                 self.held = 0;
                 return (Playout::Silence, TimeScale::Normal);
@@ -771,9 +756,7 @@ impl JitterBuffer {
         if self.in_silence {
             // Clear next_ts so late/jittered DTX packets cannot freeze playout position.
             self.next_ts = None;
-            self.grow = false;
-            self.filtered_cushion_q3 = 0;
-            self.filtered_cushion_init = false;
+            self.clear_growth_filter();
             self.started_at_ms = None;
             return (Playout::Silence, TimeScale::Normal);
         }
@@ -808,9 +791,7 @@ impl JitterBuffer {
             self.in_silence = true;
             self.starved = true;
             self.next_ts = None;
-            self.grow = false;
-            self.filtered_cushion_q3 = 0;
-            self.filtered_cushion_init = false;
+            self.clear_growth_filter();
             self.started_at_ms = None;
             self.held = 0;
             return (Playout::Silence, TimeScale::Normal);
@@ -1902,6 +1883,39 @@ mod tests {
         assert!(jb.stats.resyncs >= 1);
         assert_eq!(jb.level_ms(), fresh.level_ms());
         assert!(jb.level_ms() <= jb.cfg.max_delay_ms);
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn set_ordered_false_mid_stall_preserves_held_for_merge() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        assert!(jb.set_ordered(true));
+        for i in 0..5u64 {
+            jb.push(pkt(i, i), i * 20);
+            let _ = jb.pop_tsm(i * 20, 0);
+        }
+        // Stall: drain buffered packets until the jitter buffer starts holding.
+        let mut now = 100u64;
+        while jb.held < 3 {
+            let _ = jb.pop_tsm(now, 0);
+            now += 20;
+        }
+        let held_before = jb.held;
+        assert!(held_before >= 3);
+
+        // Switching ordered -> unordered mid-stall must keep held frames so the next
+        // arriving packet merges instead of concealing those slots again.
+        assert!(jb.set_ordered(false));
+        assert_eq!(jb.held, held_before);
+
+        let resume_idx = (jb.next_ts.unwrap() - 1_000_000) / FRAME_TS + held_before as u64;
+        jb.push(pkt(resume_idx, resume_idx), now);
+        let (p, _) = jb.pop_tsm(now, 0);
+        assert!(
+            matches!(p, Playout::Frame(_)),
+            "expected merged frame, got {p:?}"
+        );
+        assert_eq!(jb.stats.merged, held_before as u64);
     }
 
     #[test]

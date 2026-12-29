@@ -85,22 +85,25 @@ class DeviceAudio @JvmOverloads constructor(
         set(v) {
             _echoCancellation = v
             val run = currentRun ?: return
-            val aec = run.aec
-            if (aec != null) {
-                aecActive = runCatching {
-                    aec.enabled = v
-                    aec.enabled
-                }.getOrDefault(false)
-            } else {
-                aecActive = false
-            }
-            if (voiceProcessing && run.captureAvailable) {
-                if (v && !aecActive) {
-                    io.setSoftwareAec(true, SOFTWARE_AEC_DELAY_MS)
-                    softwareAecActive = true
+            synchronized(run.mediaLock) {
+                if (!running || currentRun !== run) return
+                val aec = run.aec
+                if (aec != null) {
+                    aecActive = runCatching {
+                        aec.enabled = v
+                        aec.enabled
+                    }.getOrDefault(false)
                 } else {
-                    io.setSoftwareAec(false)
-                    softwareAecActive = false
+                    aecActive = false
+                }
+                if (voiceProcessing && run.captureAvailable) {
+                    if (v && !aecActive) {
+                        io.setSoftwareAec(true, SOFTWARE_AEC_DELAY_MS)
+                        softwareAecActive = true
+                    } else {
+                        io.setSoftwareAec(false)
+                        softwareAecActive = false
+                    }
                 }
             }
         }
@@ -231,6 +234,17 @@ class DeviceAudio @JvmOverloads constructor(
         }
     }
 
+    private enum class StartResult {
+        STARTED,
+        BUSY_RETIRED,
+        STOPPED,
+        FAILED,
+    }
+
+    private val lifecycleLock = Any()
+    private val knownExternalOutputIds = HashSet<Int>()
+    private var stopEpoch: Long = 0
+    private var deadObjectRestarts = 0
     @Volatile private var currentRun: RunState? = null
     @Volatile private var startingRun: RunState? = null
     private var btScoStarted = false
@@ -239,11 +253,26 @@ class DeviceAudio @JvmOverloads constructor(
     private var focusRequest: AudioFocusRequest? = null
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            val hasNewExternal = synchronized(knownExternalOutputIds) {
+                var added = false
+                for (dev in addedDevices) {
+                    if (dev.type in EXTERNAL_DEVICE_TYPES && knownExternalOutputIds.add(dev.id)) {
+                        added = true
+                    }
+                }
+                added
+            }
+            if (!hasNewExternal) return
             if (preferredOutputDeviceId == null) explicitRoute = false
             routeChanged()
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            synchronized(knownExternalOutputIds) {
+                for (dev in removedDevices) {
+                    knownExternalOutputIds.remove(dev.id)
+                }
+            }
             val selectedId = preferredOutputDeviceId
             if (selectedId != null && Build.VERSION.SDK_INT >= 31 &&
                 am.availableCommunicationDevices.none { it.id.toString() == selectedId }
@@ -259,6 +288,7 @@ class DeviceAudio @JvmOverloads constructor(
         const val SOFTWARE_AEC_DELAY_MS = 40
         const val RATE = 48_000
         const val BLOCK = 480
+        private const val MAX_DEAD_OBJECT_RESTARTS = 2
         @Suppress("InlinedApi")
         private val EXTERNAL_DEVICE_TYPES = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
@@ -273,20 +303,39 @@ class DeviceAudio @JvmOverloads constructor(
 
     /** Starts capture and playout. Returns false (and reports "error") if playout or startup fails. */
     fun start(): Boolean {
-        if (running) return true
-        retiredRuns.removeAll { r ->
-            val done = !r.hasLiveWorkers()
-            if (done) r.releaseMedia()
-            done
+        val expectedEpoch = synchronized(lifecycleLock) {
+            if (running) return true
+            deadObjectRestarts = 0
+            stopEpoch
         }
-        if (retiredRuns.isNotEmpty()) {
+        return startInternal(allowCapture = true, expectedEpoch = expectedEpoch) == StartResult.STARTED
+    }
+
+    private fun startInternal(allowCapture: Boolean, expectedEpoch: Long): StartResult {
+        val run: RunState
+        var workersStillExiting = false
+        synchronized(lifecycleLock) {
+            if (stopEpoch != expectedEpoch) return StartResult.STOPPED
+            if (running) return StartResult.STARTED
+            retiredRuns.removeAll { r ->
+                val done = !r.hasLiveWorkers()
+                if (done) r.releaseMedia()
+                done
+            }
+            if (retiredRuns.isNotEmpty()) {
+                workersStillExiting = true
+                run = RunState()
+            } else {
+                focusLost = false
+                previousMode = am.mode
+                run = RunState()
+                startingRun = run
+            }
+        }
+        if (workersStillExiting) {
             emit("error", mapOf("error" to "previous audio worker still exiting"))
-            return false
+            return StartResult.BUSY_RETIRED
         }
-        focusLost = false
-        previousMode = am.mode
-        val run = RunState()
-        startingRun = run
         try {
             if (manageAudioFocus) {
                 requestFocus()
@@ -294,7 +343,7 @@ class DeviceAudio @JvmOverloads constructor(
             }
             val t = buildTrack()
             run.track = t
-            val r = if (recordPermissionGranted(ctx)) {
+            val r = if (allowCapture && recordPermissionGranted(ctx)) {
                 try {
                     buildRecord()
                 } catch (e: Exception) {
@@ -302,55 +351,89 @@ class DeviceAudio @JvmOverloads constructor(
                     null
                 }
             } else null
-            if (!run.token.get()) {
-                teardownRun(run)
-                return false
-            }
             run.record = r
-            run.captureAvailable = r != null
-            captureAvailable = run.captureAvailable
-            r?.let {
-                applyInputDevice(it)
-                enableEffects(it.audioSessionId, run)
-            }
-            am.registerAudioDeviceCallback(deviceCallback, main)
-            run.callbackRegistered = true
-            applyRoute()
-            t.play()
-            r?.startRecording()
-            currentRun = run
-            running = true
-            run.activeWorkers.incrementAndGet()
-            run.renderThread = Thread({ renderLoop(run, t) }, "piccolo-render").apply { start() }
-            if (r != null) {
+            synchronized(lifecycleLock) {
+                if (!run.token.get() || stopEpoch != expectedEpoch) {
+                    teardownRunLocked(run)
+                    return StartResult.STOPPED
+                }
+                run.captureAvailable = r != null
+                captureAvailable = run.captureAvailable
+                r?.let {
+                    applyInputDevice(it)
+                    enableEffects(it.audioSessionId, run)
+                }
+                synchronized(knownExternalOutputIds) {
+                    knownExternalOutputIds.clear()
+                    am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                        .filter { it.type in EXTERNAL_DEVICE_TYPES }
+                        .mapTo(knownExternalOutputIds) { it.id }
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        am.availableCommunicationDevices
+                            .filter { it.type in EXTERNAL_DEVICE_TYPES }
+                            .mapTo(knownExternalOutputIds) { it.id }
+                    }
+                }
+                am.registerAudioDeviceCallback(deviceCallback, main)
+                run.callbackRegistered = true
+                applyRoute()
+                t.play()
+                r?.startRecording()
+                currentRun = run
+                running = true
                 run.activeWorkers.incrementAndGet()
-                run.captureThread = Thread({ captureLoop(run, r) }, "piccolo-capture").apply { start() }
+                run.renderThread = Thread({ renderLoop(run, t) }, "piccolo-render").apply { start() }
+                if (r != null) {
+                    run.activeWorkers.incrementAndGet()
+                    run.captureThread = Thread({ captureLoop(run, r) }, "piccolo-capture").apply { start() }
+                }
             }
             emit("started", mapOf("capture" to captureAvailable, "aec" to aecActive, "software_aec" to softwareAecActive, "ns" to nsActive, "agc" to agcActive))
-            return true
+            return StartResult.STARTED
         } catch (e: Exception) {
-            teardownRun(run)
+            val stopped = synchronized(lifecycleLock) {
+                val raced = !run.token.get() || stopEpoch != expectedEpoch
+                teardownRunLocked(run)
+                raced
+            }
+            if (stopped) return StartResult.STOPPED
             emit("error", mapOf("error" to "start: ${e.message}"))
-            return false
+            return StartResult.FAILED
         } finally {
-            if (startingRun === run) startingRun = null
+            synchronized(lifecycleLock) {
+                if (startingRun === run) startingRun = null
+            }
         }
     }
 
     fun stop() {
-        val run = currentRun
-        if (run == null) {
-            startingRun?.token?.set(false)
-            return
+        val run: RunState?
+        synchronized(lifecycleLock) {
+            stopEpoch++
+            deadObjectRestarts = 0
+            run = currentRun
+            if (run == null) {
+                startingRun?.token?.set(false)
+                return
+            }
+            teardownRunLocked(run)
         }
-        teardownRun(run)
         emit("stopped", emptyMap())
     }
 
     private fun teardownRun(run: RunState) {
-        running = false
-        currentRun = null
+        synchronized(lifecycleLock) {
+            teardownRunLocked(run)
+        }
+    }
+
+    private fun teardownRunLocked(run: RunState) {
+        if (currentRun === run || startingRun === run) {
+            running = false
+            currentRun = null
+        }
         run.token.set(false)
+        if (!run.tornDown.compareAndSet(false, true)) return
         // Stopping first unblocks a read() or write() the audio threads are stuck in (a
         // stalled Bluetooth route, say); release only once they are out of it.
         runCatching { run.record?.stop() }
@@ -372,19 +455,23 @@ class DeviceAudio @JvmOverloads constructor(
             runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
             run.callbackRegistered = false
         }
+        synchronized(knownExternalOutputIds) {
+            knownExternalOutputIds.clear()
+        }
         val workersAlive = run.hasLiveWorkers()
-        run.tornDown.set(true)
+        synchronized(run.mediaLock) {
+            aecActive = false
+            softwareAecActive = false
+            io.setSoftwareAec(false)
+            nsActive = false
+            agcActive = false
+        }
         if (!workersAlive && run.activeWorkers.get() == 0) {
             run.releaseMedia()
         } else {
             retiredRuns += run
         }
         captureAvailable = false
-        aecActive = false
-        softwareAecActive = false
-        io.setSoftwareAec(false)
-        nsActive = false
-        agcActive = false
         focusLost = false
         if (!workersAlive) {
             levels.reset()
@@ -512,12 +599,53 @@ class DeviceAudio @JvmOverloads constructor(
         }
     }
 
-    private fun handleDeadObject(run: RunState, message: String) {
+    private fun handleDeadObject(run: RunState, message: String, isCapture: Boolean) {
         if (!run.token.compareAndSet(true, false)) return
         main.post {
-            if (currentRun === run) {
-                emit("error", mapOf("error" to message))
-                stop()
+            val expectedEpoch = synchronized(lifecycleLock) {
+                if (currentRun !== run) return@post
+                stopEpoch
+            }
+            emit("error", mapOf("error" to message))
+            val shouldRestart = synchronized(lifecycleLock) {
+                if (currentRun !== run || stopEpoch != expectedEpoch) return@post
+                val restart = if (deadObjectRestarts < MAX_DEAD_OBJECT_RESTARTS) {
+                    deadObjectRestarts++
+                    true
+                } else {
+                    false
+                }
+                teardownRunLocked(run)
+                restart
+            }
+            if (shouldRestart) {
+                when (startInternal(allowCapture = true, expectedEpoch = expectedEpoch)) {
+                    StartResult.STARTED, StartResult.STOPPED -> return@post
+                    StartResult.BUSY_RETIRED -> {
+                        val stopped = synchronized(lifecycleLock) {
+                            val raced = stopEpoch != expectedEpoch
+                            if (!raced) deadObjectRestarts = 0
+                            raced
+                        }
+                        if (!stopped) emit("stopped", emptyMap())
+                        return@post
+                    }
+                    StartResult.FAILED -> Unit
+                }
+            }
+            if (isCapture) {
+                when (startInternal(allowCapture = false, expectedEpoch = expectedEpoch)) {
+                    StartResult.STARTED, StartResult.STOPPED -> return@post
+                    StartResult.BUSY_RETIRED, StartResult.FAILED -> Unit
+                }
+            }
+            val stopped = synchronized(lifecycleLock) {
+                val raced = stopEpoch != expectedEpoch
+                if (!raced) deadObjectRestarts = 0
+                raced
+            }
+            if (!stopped) {
+                emit("stopped", emptyMap())
             }
         }
     }
@@ -541,14 +669,14 @@ class DeviceAudio @JvmOverloads constructor(
                 val n = r.read(buf, 0, BLOCK, AudioRecord.READ_BLOCKING)
                 if (n <= 0) {
                     if (n == AudioRecord.ERROR_DEAD_OBJECT) {
-                        handleDeadObject(run, "capture: ERROR_DEAD_OBJECT")
+                        handleDeadObject(run, "capture: ERROR_DEAD_OBJECT", isCapture = true)
                         break
                     }
                     if (n < 0) Thread.sleep(10)
                     continue
                 }
                 captureCallbacks++
-                if (inputMuted) {
+                if (inputMuted || focusLost) {
                     buf.fill(0f, 0, n)
                 } else {
                     tap?.process(false, buf, n)
@@ -608,7 +736,7 @@ class DeviceAudio @JvmOverloads constructor(
                     val w = t.write(out, offset, remaining, AudioTrack.WRITE_BLOCKING)
                     if (w <= 0) {
                         if (w == AudioTrack.ERROR_DEAD_OBJECT) {
-                            handleDeadObject(run, "playout: ERROR_DEAD_OBJECT")
+                            handleDeadObject(run, "playout: ERROR_DEAD_OBJECT", isCapture = false)
                         } else if (w < 0) {
                             Thread.sleep(10)
                         }

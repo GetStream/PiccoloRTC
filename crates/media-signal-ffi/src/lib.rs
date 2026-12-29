@@ -210,6 +210,65 @@ enum FfiCmd {
     CustomEvent(Vec<u8>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EventPriority {
+    Delta,
+    Snapshot,
+    StateChanged,
+    Critical,
+}
+
+fn push_event(
+    queue: &mut VecDeque<(EventPriority, String)>,
+    prio: EventPriority,
+    formatted: String,
+) {
+    if queue.len() >= MAX_PENDING_EVENTS {
+        if prio == EventPriority::Delta {
+            return;
+        }
+        const DROP_ORDER: [EventPriority; 3] = [
+            EventPriority::Delta,
+            EventPriority::Snapshot,
+            EventPriority::StateChanged,
+        ];
+        let Some(victim) = DROP_ORDER
+            .iter()
+            .filter(|&&p| p <= prio)
+            .find_map(|p| queue.iter().position(|(ep, _)| ep == p))
+        else {
+            return;
+        };
+        let _ = queue.remove(victim);
+    }
+    queue.push_back((prio, formatted));
+}
+
+fn push_cmd(queue: &mut VecDeque<FfiCmd>, cmd: FfiCmd) {
+    if queue.len() >= MAX_PENDING_EVENTS {
+        let droppable = match &cmd {
+            FfiCmd::CustomEvent(_) => true,
+            FfiCmd::Engine(c) => c.is_droppable(),
+        };
+        if droppable {
+            return;
+        }
+        let Some(victim) = queue
+            .iter()
+            .position(|c| matches!(c, FfiCmd::CustomEvent(_)))
+            .or_else(|| {
+                queue
+                    .iter()
+                    .position(|c| matches!(c, FfiCmd::Engine(e) if e.is_droppable()))
+            })
+        else {
+            return;
+        };
+        let _ = queue.remove(victim);
+    }
+    queue.push_back(cmd);
+}
+
 pub struct QASignal {
     cfg_template: EngineConfig,
     eng: Option<SignalEngine>,
@@ -218,7 +277,7 @@ pub struct QASignal {
     /// Last path reported before `qa_signal_join`: (online, network, addresses).
     pending_path: Option<(bool, String, Option<String>)>,
     cmd_queue: VecDeque<FfiCmd>,
-    event_queue: VecDeque<String>,
+    event_queue: VecDeque<(EventPriority, String)>,
     last_cmd_buf: Vec<u8>,
 }
 
@@ -239,101 +298,69 @@ impl QASignal {
         }))
     }
 
-    fn push_event(&mut self, formatted: String) {
-        if self.event_queue.len() >= MAX_PENDING_EVENTS {
-            const DROP_ORDER: [&str; 3] = [
-                "\"type\":\"state_delta\"",
-                "\"type\":\"state_snapshot\"",
-                "\"type\":\"state_changed\"",
-            ];
-            let Some(victim) = DROP_ORDER
-                .iter()
-                .find_map(|tag| self.event_queue.iter().position(|e| e.contains(tag)))
-            else {
-                return;
-            };
-            let _ = self.event_queue.remove(victim);
-        }
-        self.event_queue.push_back(formatted);
-    }
-
-    fn push_cmd(&mut self, cmd: FfiCmd) {
-        if self.cmd_queue.len() >= MAX_PENDING_EVENTS {
-            let droppable = match &cmd {
-                FfiCmd::CustomEvent(_) => true,
-                FfiCmd::Engine(c) => c.is_droppable(),
-            };
-            if droppable {
-                return;
-            }
-            let Some(victim) = self
-                .cmd_queue
-                .iter()
-                .position(|c| matches!(c, FfiCmd::CustomEvent(_)))
-                .or_else(|| {
-                    self.cmd_queue
-                        .iter()
-                        .position(|c| matches!(c, FfiCmd::Engine(e) if e.is_droppable()))
-                })
-            else {
-                return;
-            };
-            let _ = self.cmd_queue.remove(victim);
-        }
-        self.cmd_queue.push_back(cmd);
-    }
-
+    #[inline(never)]
     fn sync_queues(&mut self) {
         let Some(eng) = self.eng.as_mut() else {
             return;
         };
-        let mut drained = Vec::new();
         for cmd in eng.drain_commands_iter() {
-            drained.push(cmd);
+            push_cmd(&mut self.cmd_queue, FfiCmd::Engine(cmd));
         }
-        let mut pending_events = Vec::new();
-        let mut pending_custom = Vec::new();
         for ev in eng.drain_events_iter() {
             match ev {
-                EngineEvent::Attached(info) => pending_events.push(json::format_attached(&info)),
+                EngineEvent::Attached(info) => push_event(
+                    &mut self.event_queue,
+                    EventPriority::Critical,
+                    json::format_attached(&info),
+                ),
                 EngineEvent::CallState { snapshot, delta } => {
                     let had_snapshot = snapshot.is_some();
                     if let Some(s) = snapshot {
-                        pending_events.push(json::format_snapshot(&s, "state_snapshot"));
+                        push_event(
+                            &mut self.event_queue,
+                            EventPriority::Snapshot,
+                            json::format_snapshot(&s, "state_snapshot"),
+                        );
                     }
                     if let Some(d) = delta {
                         if !(d.is_snapshot && had_snapshot) {
-                            pending_events.push(json::format_state_delta(&d));
+                            let prio = if d.is_snapshot {
+                                EventPriority::Snapshot
+                            } else {
+                                EventPriority::Delta
+                            };
+                            push_event(&mut self.event_queue, prio, json::format_state_delta(&d));
                         }
                     }
                 }
-                EngineEvent::SessionUpdate(dir) => {
-                    pending_events.push(json::format_session_update(&dir))
-                }
+                EngineEvent::SessionUpdate(dir) => push_event(
+                    &mut self.event_queue,
+                    EventPriority::Critical,
+                    json::format_session_update(&dir),
+                ),
                 EngineEvent::CustomEvent(ev) => {
                     let mut raw = Vec::with_capacity(1 + ev.name.len() + ev.data.len());
                     if encode_custom_event_payload_into(&ev.name, &ev.data, true, &mut raw).is_ok()
                     {
-                        pending_custom.push(raw);
+                        push_cmd(&mut self.cmd_queue, FfiCmd::CustomEvent(raw));
                     }
                 }
-                EngineEvent::ConnectionState { from, to } => {
-                    pending_events.push(json::format_state_changed(from.as_str(), to.as_str()));
-                }
-                EngineEvent::Closed(code) => pending_events.push(json::format_closed(code)),
-                EngineEvent::Error { code, message } => {
-                    pending_events.push(json::format_error(code, &message));
-                }
+                EngineEvent::ConnectionState { from, to } => push_event(
+                    &mut self.event_queue,
+                    EventPriority::StateChanged,
+                    json::format_state_changed(from.as_str(), to.as_str()),
+                ),
+                EngineEvent::Closed(code) => push_event(
+                    &mut self.event_queue,
+                    EventPriority::Critical,
+                    json::format_closed(code),
+                ),
+                EngineEvent::Error { code, message } => push_event(
+                    &mut self.event_queue,
+                    EventPriority::Critical,
+                    json::format_error(code, &message),
+                ),
             }
-        }
-        for cmd in drained {
-            self.push_cmd(FfiCmd::Engine(cmd));
-        }
-        for raw in pending_custom {
-            self.push_cmd(FfiCmd::CustomEvent(raw));
-        }
-        for formatted in pending_events {
-            self.push_event(formatted);
         }
     }
 }
@@ -1406,7 +1433,7 @@ pub unsafe extern "C" fn qa_signal_poll_event(
     let Some(h) = (unsafe { signal_mut(h) }) else {
         return 0;
     };
-    let Some(ev) = h.event_queue.front() else {
+    let Some((_, ev)) = h.event_queue.front() else {
         return 0;
     };
     let len = ev.len();
@@ -1816,7 +1843,10 @@ mod tests {
         // cmd_queue stays bounded at MAX_PENDING_EVENTS.
         for _ in 0..(MAX_PENDING_EVENTS + 50) {
             // SAFETY: The test owns the handle exclusively between calls.
-            unsafe { &mut *h }.push_cmd(FfiCmd::CustomEvent(Vec::new()));
+            push_cmd(
+                &mut unsafe { &mut *h }.cmd_queue,
+                FfiCmd::CustomEvent(Vec::new()),
+            );
         }
         // SAFETY: The test still owns the live handle.
         assert_eq!(unsafe { &*h }.cmd_queue.len(), MAX_PENDING_EVENTS);
@@ -1875,57 +1905,132 @@ mod tests {
             event_queue: VecDeque::new(),
             last_cmd_buf: Vec::new(),
         };
-        sig.push_event("{\"type\":\"attached\",\"session_id\":\"s1\"}".into());
-        sig.push_event("{\"type\":\"state_snapshot\",\"epoch\":1}".into());
+        push_event(
+            &mut sig.event_queue,
+            EventPriority::Critical,
+            "{\"type\":\"attached\",\"session_id\":\"s1\"}".into(),
+        );
+        push_event(
+            &mut sig.event_queue,
+            EventPriority::Snapshot,
+            "{\"type\":\"state_snapshot\",\"epoch\":1}".into(),
+        );
         for i in 0..(MAX_PENDING_EVENTS - 2) {
-            sig.push_event(alloc::format!(
-                "{{\"type\":\"state_delta\",\"version\":{i}}}"
-            ));
+            push_event(
+                &mut sig.event_queue,
+                EventPriority::Delta,
+                alloc::format!("{{\"type\":\"state_delta\",\"version\":{i}}}"),
+            );
         }
         assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
 
         // Overflow must evict state_delta first, leaving attached and state_snapshot intact.
-        sig.push_event("{\"type\":\"state_changed\",\"to\":\"attached\"}".into());
+        push_event(
+            &mut sig.event_queue,
+            EventPriority::StateChanged,
+            "{\"type\":\"state_changed\",\"to\":\"attached\"}".into(),
+        );
         assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
         assert!(sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"attached\"")));
+            .any(|(_, e)| e.contains("\"type\":\"attached\"")));
         assert!(sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+            .any(|(_, e)| e.contains("\"type\":\"state_snapshot\"")));
 
         // Drain all state_delta entries by pushing non-evictable events, then confirm
         // state_snapshot is evicted before attached.
         for _ in 0..(MAX_PENDING_EVENTS - 3) {
-            sig.push_event("{\"type\":\"closed\",\"code\":0}".into());
+            push_event(
+                &mut sig.event_queue,
+                EventPriority::Critical,
+                "{\"type\":\"closed\",\"code\":0}".into(),
+            );
         }
         assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
         assert!(sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"attached\"")));
+            .any(|(_, e)| e.contains("\"type\":\"attached\"")));
         assert!(sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+            .any(|(_, e)| e.contains("\"type\":\"state_snapshot\"")));
         assert!(!sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"state_delta\"")));
+            .any(|(_, e)| e.contains("\"type\":\"state_delta\"")));
 
         // One more overflow with no state_delta left must evict state_snapshot, not attached.
-        sig.push_event("{\"type\":\"closed\",\"code\":1}".into());
+        push_event(
+            &mut sig.event_queue,
+            EventPriority::Critical,
+            "{\"type\":\"closed\",\"code\":1}".into(),
+        );
         assert_eq!(sig.event_queue.len(), MAX_PENDING_EVENTS);
         assert!(sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"attached\"")));
+            .any(|(_, e)| e.contains("\"type\":\"attached\"")));
         assert!(!sig
             .event_queue
             .iter()
-            .any(|e| e.contains("\"type\":\"state_snapshot\"")));
+            .any(|(_, e)| e.contains("\"type\":\"state_snapshot\"")));
+    }
+
+    #[test]
+    fn push_event_drops_delta_when_full_and_uses_explicit_priority() {
+        let mut queue = VecDeque::new();
+        // Error payload containing "\"type\":\"state_delta\"" must stay Critical.
+        push_event(
+            &mut queue,
+            EventPriority::Critical,
+            "{\"type\":\"error\",\"message\":\"saw \\\"type\\\":\\\"state_delta\\\"\"}".into(),
+        );
+        for i in 1..MAX_PENDING_EVENTS {
+            push_event(
+                &mut queue,
+                EventPriority::StateChanged,
+                alloc::format!("{{\"type\":\"state_changed\",\"seq\":{i}}}"),
+            );
+        }
+        assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+
+        // Incoming Delta is dropped immediately without evicting StateChanged or Critical.
+        push_event(
+            &mut queue,
+            EventPriority::Delta,
+            "{\"type\":\"state_delta\",\"version\":999}".into(),
+        );
+        assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+        assert!(queue.iter().any(|(p, _)| *p == EventPriority::Critical));
+        assert!(!queue.iter().any(|(p, _)| *p == EventPriority::Delta));
+
+        // Incoming Snapshot must not evict higher-priority StateChanged.
+        push_event(
+            &mut queue,
+            EventPriority::Snapshot,
+            "{\"type\":\"state_snapshot\",\"epoch\":2}".into(),
+        );
+        assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+        assert!(!queue.iter().any(|(p, _)| *p == EventPriority::Snapshot));
+
+        // Critical overflow evicts StateChanged, never the Critical error message.
+        push_event(
+            &mut queue,
+            EventPriority::Critical,
+            "{\"type\":\"closed\",\"code\":0}".into(),
+        );
+        assert_eq!(
+            queue
+                .iter()
+                .filter(|(p, _)| *p == EventPriority::Critical)
+                .count(),
+            2
+        );
+        assert!(queue.iter().any(|(_, e)| e.contains("\"type\":\"error\"")));
     }
 
     #[test]
@@ -1940,9 +2045,15 @@ mod tests {
             event_queue: VecDeque::new(),
             last_cmd_buf: Vec::new(),
         };
-        sig.push_cmd(FfiCmd::Engine(EngineCommand::CloseLink { link_id: 7 }));
+        push_cmd(
+            &mut sig.cmd_queue,
+            FfiCmd::Engine(EngineCommand::CloseLink { link_id: 7 }),
+        );
         for i in 0..(MAX_PENDING_EVENTS + 8) {
-            sig.push_cmd(FfiCmd::CustomEvent(vec![1, b'x', i as u8]));
+            push_cmd(
+                &mut sig.cmd_queue,
+                FfiCmd::CustomEvent(vec![1, b'x', i as u8]),
+            );
         }
         assert_eq!(sig.cmd_queue.len(), MAX_PENDING_EVENTS);
         assert!(sig
@@ -1950,7 +2061,10 @@ mod tests {
             .iter()
             .any(|c| matches!(c, FfiCmd::Engine(EngineCommand::CloseLink { link_id: 7 }))));
 
-        sig.push_cmd(FfiCmd::Engine(EngineCommand::CloseLink { link_id: 8 }));
+        push_cmd(
+            &mut sig.cmd_queue,
+            FfiCmd::Engine(EngineCommand::CloseLink { link_id: 8 }),
+        );
         assert_eq!(sig.cmd_queue.len(), MAX_PENDING_EVENTS);
         assert!(sig
             .cmd_queue
@@ -1996,6 +2110,102 @@ mod tests {
             assert_eq!(
                 st.pending_path.as_ref().map(|(o, n, _)| (*o, n.as_str())),
                 Some((true, "101"))
+            );
+            qa_signal_free(h);
+        }
+    }
+
+    #[test]
+    fn snapshot_delta_without_snapshot_gets_snapshot_priority() {
+        let cfg = QASignalConfig {
+            struct_size: core::mem::size_of::<QASignalConfig>() as u32,
+            transport_mode: 3, // WS
+            include_metadata: false,
+            e2ee: false,
+            allow_cross_host_migrate: false,
+            has_token_provider: false,
+            wants_state_snapshots: false,
+            wants_state_deltas: true,
+            _pad: [0; 2],
+            reconnect_backoff_ms: 100,
+            max_backoff_ms: 500,
+            max_retries: 0,
+            attach_timeout_ms: 1000,
+            token_timeout_ms: 1000,
+            _pad2: 0,
+            codecs: core::ptr::null(),
+            codecs_len: 0,
+        };
+        // SAFETY: `cfg` is a valid initialized struct for the call duration.
+        let h = unsafe { qa_signal_new(&cfg) };
+        let url = CString::new("wss://sfu.example:443").unwrap();
+        let cid = CString::new("default:snap-delta").unwrap();
+        let tok = b"jwt";
+        // SAFETY: `h` and all arguments remain live for the duration of each FFI call.
+        unsafe {
+            assert_eq!(
+                qa_signal_join(
+                    h,
+                    url.as_ptr(),
+                    cid.as_ptr(),
+                    tok.as_ptr(),
+                    tok.len(),
+                    core::ptr::null(),
+                    0
+                ),
+                0
+            );
+            let mut cmd = core::mem::MaybeUninit::<QASignalCommand>::uninit();
+            let mut link_id = 0u32;
+            while qa_signal_poll_command(h, cmd.as_mut_ptr()) != QA_SIGNAL_CMD_NONE {
+                let c = cmd.assume_init_ref();
+                if c.kind == QA_SIGNAL_CMD_DIAL {
+                    link_id = c.link_id;
+                }
+            }
+            qa_signal_on_link_connected(h, link_id, 5);
+            let mut att = Vec::new();
+            media_signal::proto::SfuEvent::Attached(media_signal::proto::Attached {
+                session_id: "s-sd".into(),
+                self_participant_id: 1,
+                epoch: 1,
+                ..Default::default()
+            })
+            .encode_frame_into(&mut att)
+            .unwrap();
+            qa_signal_on_ws_message(h, link_id, att.as_ptr(), att.len(), 10);
+
+            // Fill event_queue to capacity with regular deltas.
+            let st = &mut *h;
+            st.event_queue.clear();
+            for i in 0..MAX_PENDING_EVENTS {
+                push_event(
+                    &mut st.event_queue,
+                    EventPriority::Delta,
+                    alloc::format!("{{\"type\":\"state_delta\",\"version\":{i}}}"),
+                );
+            }
+
+            // Deliver a CallState snapshot (snapshot: None, delta: Some(d) with d.is_snapshot == true).
+            let mut cs = Vec::new();
+            media_signal::proto::SfuEvent::CallState(media_signal::proto::CallState {
+                epoch: 1,
+                version: 1,
+                is_snapshot: true,
+                ..Default::default()
+            })
+            .encode_frame_into(&mut cs)
+            .unwrap();
+            qa_signal_on_ws_message(h, link_id, cs.as_ptr(), cs.len(), 20);
+
+            let st = &*h;
+            assert_eq!(st.event_queue.len(), MAX_PENDING_EVENTS);
+            assert!(
+                st.event_queue
+                    .iter()
+                    .any(|(p, e)| *p == EventPriority::Snapshot
+                        && e.contains("\"is_snapshot\":true")),
+                "is_snapshot state_delta must be classified as EventPriority::Snapshot and evict a Delta"
             );
             qa_signal_free(h);
         }

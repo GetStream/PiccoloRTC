@@ -694,10 +694,10 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 		eph := []byte{0x03, 'e', 'p', 'h'}
 		require.NoError(t, mc.SendDatagram(eph))
 
-		const controlCount = 3
+		const controlCount = 2
 		const rtpSlots = tunnelMediaQueueCap - controlCount
 		const overflow = 20
-		for i := 1; i <= rtpSlots+overflow; i++ {
+		for i := 1; i <= rtpSlots+overflow-1; i++ {
 			require.True(t, mc.SendRTP(makeRTP(byte(i))))
 		}
 
@@ -713,17 +713,15 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 		// Frame 0 is the blocked initial RTP(0).
 		require.Equal(t, byte(quicmedia.FlowRTP), inner.written[0][0])
 		require.Equal(t, byte(0), inner.written[0][4])
-		// Control frames stay intact at the head in FIFO order.
+		// Control frames stay intact at the head in FIFO order; FlowEphemeral is shed first.
 		require.Equal(t, byte(quicmedia.FlowRTCP), inner.written[1][0])
 		require.Equal(t, rr, inner.written[1][1:])
 		require.Equal(t, byte(quicmedia.FlowStats), inner.written[2][0])
-		require.Equal(t, byte(quicmedia.FlowEphemeral), inner.written[3][0])
-		require.Equal(t, eph, inner.written[3][1:])
-		// Oldest overflow RTP packets were evicted; newest rtpSlots remain in FIFO order.
+		// FlowEphemeral was evicted first, then overflow-1 oldest RTP packets.
 		for i := 0; i < rtpSlots; i++ {
 			got := inner.written[1+controlCount+i]
 			require.Equal(t, byte(quicmedia.FlowRTP), got[0])
-			require.Equal(t, byte(overflow+1+i), got[4])
+			require.Equal(t, byte(overflow+i), got[4])
 		}
 	})
 
@@ -778,7 +776,7 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 		rr, err := rtcp.Marshal([]rtcp.Packet{&rtcp.ReceiverReport{SSRC: 0x11223344}})
 		require.NoError(t, err)
 		require.True(t, mc.SendRTCP(rr))
-		require.True(t, mc.SendEphemeral([]byte{0x42}))
+		require.False(t, mc.SendEphemeral([]byte{0x42}))
 
 		close(inner.releaseWrite)
 		require.Eventually(t, func() bool {
@@ -799,7 +797,7 @@ func TestMediaTunnelOverflowEvictsOnlyRTP(t *testing.T) {
 			}
 		}
 		require.Equal(t, 1, rtcpN)
-		require.Equal(t, 1, ephN)
+		require.Equal(t, 0, ephN)
 	})
 }
 
@@ -898,4 +896,58 @@ func TestTunnelRejectsEmptyFrameAndPreservesPendingFinalOrder(t *testing.T) {
 	require.True(t, snap.Final)
 	require.Equal(t, uint64(12), snap.Seq)
 	tc.putBuf(pending[0])
+}
+
+func TestTunnelEnqueueSheddingAndPopPriority(t *testing.T) {
+	inner := newBlockingWriteReliableConn()
+	fc, _ := WrapMediaTunnel(context.Background(), inner)
+	tc := fc.(*tunnelConn)
+	defer func() {
+		close(inner.releaseWrite)
+		_ = fc.Close()
+	}()
+
+	// Hold writerLoop busy so mediaBuf does not drain during assertions.
+	go func() {
+		_ = fc.WriteFrame(context.Background(), []byte{FramePublish})
+	}()
+	<-inner.writeStarted
+
+	// Fill queue: EPHEMERAL, RTP, RTCP, STATS, then remaining RTCP.
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowEphemeral, 1}))
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTP, 2}))
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTCP, 3}))
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowStats, 4}))
+	for i := 4; i < tunnelMediaQueueCap; i++ {
+		require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTCP, 10}))
+	}
+
+	// Incoming ephemeral is dropped immediately when full.
+	require.False(t, tc.enqueueMedia([]byte{quicmedia.FlowEphemeral, 99}))
+
+	// Incoming RTP evicts oldest ephemeral first.
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTP, 5}))
+
+	// Next incoming RTP evicts oldest RTP (2), keeping RTCP and STATS.
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTP, 6}))
+
+	// Pop order must be ctrl (RTCP/STATS) > RTP > EPHEMERAL.
+	var popped [][]byte
+	for {
+		item, ok := tc.popMedia()
+		if !ok {
+			break
+		}
+		popped = append(popped, append([]byte(nil), (*item.bp)...))
+		tc.putBuf(item.bp)
+	}
+	require.Len(t, popped, tunnelMediaQueueCap)
+	// First tunnelMediaQueueCap-2 items must be ctrl (FlowRTCP or FlowStats).
+	ctrlCount := tunnelMediaQueueCap - 2
+	for i := 0; i < ctrlCount; i++ {
+		f := popped[i][0]
+		require.True(t, f == quicmedia.FlowRTCP || f == quicmedia.FlowStats, "idx %d flow %d", i, f)
+	}
+	require.Equal(t, []byte{quicmedia.FlowRTP, 5}, popped[ctrlCount])
+	require.Equal(t, []byte{quicmedia.FlowRTP, 6}, popped[ctrlCount+1])
 }
