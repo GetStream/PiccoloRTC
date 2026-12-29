@@ -266,6 +266,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var muteLock = os_unfair_lock()
     private var outputMuteLock = os_unfair_lock()
     private var _canPublish = false
+    private var _attachedStartupFailed = false
     private var _isMuted: Bool
     private var _isOutputMuted: Bool
     private var _isEchoCancellationEnabled: Bool
@@ -273,7 +274,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var _captureRunning = false
     private var _isPublished = false
     private(set) var _lifecycleEpoch: UInt64 = 0
-    private var _startupTask: Task<Void, Never>?
+    private var _startupTask: Task<PiccoloError?, Never>?
     private var _muteTask: Task<Void, Never>?
     private var _playedMs: UInt32 = 0
     private var _underruns: UInt32 = 0
@@ -518,7 +519,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func resetForJoin() {
-        let (oldTask, oldMuteTask, rtxSSRC) = withLock { () -> (Task<Void, Never>?, Task<Void, Never>?, UInt32) in
+        let (oldTask, oldMuteTask, rtxSSRC) = withLock { () -> (Task<PiccoloError?, Never>?, Task<Void, Never>?, UInt32) in
             _lifecycleEpoch &+= 1
             let t = _startupTask
             _startupTask = nil
@@ -528,6 +529,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _captureRunning = false
             _isPublished = false
             _canPublish = false
+            _attachedStartupFailed = false
             _playedMs = 0
             _underruns = 0
             let primary = UInt32.random(in: 1...UInt32.max)
@@ -542,7 +544,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     func stopAndReset() {
-        let (oldTask, oldMuteTask) = withLock { () -> (Task<Void, Never>?, Task<Void, Never>?) in
+        let (oldTask, oldMuteTask) = withLock { () -> (Task<PiccoloError?, Never>?, Task<Void, Never>?) in
             _lifecycleEpoch &+= 1
             let t = _startupTask
             _startupTask = nil
@@ -552,6 +554,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _captureRunning = false
             _isPublished = false
             _canPublish = false
+            _attachedStartupFailed = false
             _playedMs = 0
             _underruns = 0
             _mutedParticipants.removeAll()
@@ -569,9 +572,13 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _canPublish = g.canPublishAudio
             if !g.canPublishAudio {
                 _isPublished = false
+                _attachedStartupFailed = false
             }
             let becameAllowed = g.canPublishAudio && !prev
-            return (prev != g.canPublishAudio, g.canPublishAudio && (becameAllowed || !_isRunning))
+            return (
+                prev != g.canPublishAudio,
+                g.canPublishAudio && !_attachedStartupFailed && (becameAllowed || !_isRunning)
+            )
         }
         if !g.canPublishAudio {
             syncAdapterMute()
@@ -639,6 +646,29 @@ public final class PiccoloAudioController: @unchecked Sendable {
         !Task.isCancelled && withLock { _lifecycleEpoch == epoch }
     }
 
+    func startAttachedFullDuplex() async -> PiccoloError? {
+        let task = withLock { () -> Task<PiccoloError?, Never>? in
+            _canPublish = true
+            _attachedStartupFailed = false
+            if _isRunning && _captureRunning && _isPublished {
+                return nil
+            }
+            let prev = _startupTask
+            let next = Task<PiccoloError?, Never> { [weak self] in
+                prev?.cancel()
+                guard let self else { return nil }
+                return await self.ensureStartedAndPublished(emitErrors: false)
+            }
+            _startupTask = next
+            return next
+        }
+        let err = await task?.value
+        if err != nil {
+            withLock { _attachedStartupFailed = true }
+        }
+        return err
+    }
+
     func beginStartup(allowPermissionPrompt: Bool = true) {
         let (shouldPrompt, running) = withLock {
             (_canPublish || allowPermissionPrompt, _isRunning)
@@ -649,11 +679,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
             }
             return
         }
-        let prev = withLock { () -> Task<Void, Never>? in
+        let prev = withLock { () -> Task<PiccoloError?, Never>? in
             let old = _startupTask
-            _startupTask = Task { [weak self] in
-                guard let self else { return }
-                await self.ensureStartedAndPublished()
+            _startupTask = Task<PiccoloError?, Never> { [weak self] in
+                guard let self else { return nil }
+                return await self.ensureStartedAndPublished()
             }
             return old
         }
@@ -716,23 +746,24 @@ public final class PiccoloAudioController: @unchecked Sendable {
         }
     }
 
-    func ensureStartedAndPublished() async {
+    @discardableResult
+    func ensureStartedAndPublished(emitErrors: Bool = true) async -> PiccoloError? {
         let (epoch, running, captureRunning, ssrc, rtxSSRC) = withLock {
             (_lifecycleEpoch, _isRunning, _captureRunning, _localSSRC, _localRTXSSRC)
         }
         configureAdapterRedundancy(rtxSSRC: rtxSSRC)
         if !running || !captureRunning {
             let ok = await requestRecordPermission()
-            guard isCurrentEpoch(epoch) else { return }
+            guard isCurrentEpoch(epoch) else { return nil }
             let cli = client
             if !ok {
-                onError(.micPermissionDenied)
+                if emitErrors { onError(.micPermissionDenied) }
                 if !running {
                     startListening(epoch: epoch, ssrc: ssrc)
                 }
-                return
+                return .micPermissionDenied
             }
-            guard isCurrentEpoch(epoch) else { return }
+            guard isCurrentEpoch(epoch) else { return nil }
             do {
                 try adapter.start(
                     ssrc: ssrc,
@@ -747,7 +778,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 }
                 if stale {
                     adapter.stop()
-                    return
+                    return nil
                 }
                 syncAdapterMute()
             } catch {
@@ -757,35 +788,39 @@ public final class PiccoloAudioController: @unchecked Sendable {
                         _captureRunning = false
                     }
                 }
-                onError(.audioStartFailed(error.localizedDescription))
+                let startErr = PiccoloError.audioStartFailed(error.localizedDescription)
+                if emitErrors { onError(startErr) }
                 if running && !captureRunning && isCurrentEpoch(epoch) {
                     restorePlayoutOnly(epoch: epoch, ssrc: ssrc)
                 }
-                return
+                return startErr
             }
         }
-        guard isCurrentEpoch(epoch), config.autoPublishWhenGranted else { return }
+        guard isCurrentEpoch(epoch), config.autoPublishWhenGranted else { return nil }
         let shouldPublish = withLock { _lifecycleEpoch == epoch && _canPublish && !_isPublished }
-        guard shouldPublish else { return }
+        guard shouldPublish else { return nil }
         var spec = makePublishTrackSpec()
         do {
             while true {
                 try await client.publish(tracks: [spec])
-                guard isCurrentEpoch(epoch) else { return }
+                guard isCurrentEpoch(epoch) else { return nil }
                 let nextSpec = withLock { () -> TrackSpec? in
                     guard _lifecycleEpoch == epoch && _canPublish else { return nil }
                     _isPublished = true
                     return _isMuted != spec.muted ? makePublishTrackSpecLocked() : nil
                 }
                 syncAdapterMute()
-                guard let nextSpec else { return }
+                guard let nextSpec else { return nil }
                 spec = nextSpec
             }
         } catch PiccoloError.closed {
             // Terminal .closed event is already in flight on eventBridge.
+            return nil
         } catch {
-            guard isCurrentEpoch(epoch) else { return }
-            onError(.transportFailed("publish failed: \(error.localizedDescription)"))
+            guard isCurrentEpoch(epoch) else { return nil }
+            let pubErr = PiccoloError.transportFailed("publish failed: \(error.localizedDescription)")
+            if emitErrors { onError(pubErr) }
+            return pubErr
         }
     }
 }
@@ -1021,7 +1056,7 @@ public final class PiccoloCall: @unchecked Sendable {
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var leaveTask: Task<Void, Never>?
-    private let eventBridge = PrioritizedEventBridge()
+    let eventBridge = PrioritizedEventBridge()
     private var customHandlers: [String: [EventHandlerEntry]] = [:]
     private var stateHandlers: [StateHandlerEntry] = []
     private var _sessionID = ""
@@ -1341,8 +1376,9 @@ public final class PiccoloCall: @unchecked Sendable {
         eventTask = Task { [weak self] in
             while let ev = await bridge.next() {
                 guard let self else { break }
-                await self.handle(ev)
-                self.continuation.yield(ev)
+                if await self.handle(ev) {
+                    self.continuation.yield(ev)
+                }
             }
             self?.continuation.finish()
             self?.stateContinuation.finish()
@@ -1373,7 +1409,9 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     /// Dispatches a `CallEvent` through call state, audio controls, and custom event handlers.
-    func handle(_ ev: CallEvent) async {
+    /// Returns false when the caller must suppress forwarding the event (e.g. failed attached startup).
+    @discardableResult
+    func handle(_ ev: CallEvent) async -> Bool {
         switch ev {
         case .stateChanged:
             notifyStateChange()
@@ -1387,8 +1425,13 @@ public final class PiccoloCall: @unchecked Sendable {
                 audio.adapter.onPathChanged()
             }
             notifyStateChange()
-            // Defer engine startup to the immediately following .grantsChanged when attach already grants publish and permission is already granted.
-            if !(info.hasInitialPublishGrant && audio.isRecordPermissionGranted()) {
+            // Match WebRTC startup order: bring up full-duplex VPIO and publish before subscribing or returning from join.
+            if info.hasInitialPublishGrant && audio.isRecordPermissionGranted() {
+                if let err = await audio.startAttachedFullDuplex() {
+                    continuation.yield(.error(code: err.eventCode, message: err.eventMessage))
+                    return false
+                }
+            } else {
                 audio.beginStartup(allowPermissionPrompt: false)
             }
         case let .callState(cs):
@@ -1428,6 +1471,7 @@ public final class PiccoloCall: @unchecked Sendable {
         case .error:
             break
         }
+        return true
     }
 
     private func cancelStatsTask() {

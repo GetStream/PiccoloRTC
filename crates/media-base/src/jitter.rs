@@ -609,6 +609,27 @@ impl JitterBuffer {
             {
                 return (waiting, TimeScale::Normal);
             }
+            // Resolve excessive startup backlog before emitting the first frame.
+            if let Some(newest) = self.talkspurt_end_ts(first) {
+                let level_ms = ((newest + FRAME_TS).saturating_sub(first) / 48) as u32;
+                if level_ms > self.cfg.max_delay_ms.max(self.floor_ms) + slack {
+                    let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
+                    let anchor = self
+                        .buf
+                        .at_or_after(keep_from)
+                        .filter(|p| p.timestamp <= newest)
+                        .map_or(newest, |p| p.timestamp);
+                    let i = self.buf.index(anchor).unwrap_or_else(|i| i);
+                    self.discard(i);
+                    self.stats.resyncs += 1;
+                    self.grow = false;
+                    self.filtered_cushion_q3 = 0;
+                    self.filtered_cushion_init = false;
+                    self.next_ts = Some(anchor);
+                    self.in_silence = false;
+                    return (self.take(anchor), TimeScale::Normal);
+                }
+            }
             self.next_ts = Some(first);
             self.in_silence = false;
             return (self.take(first), TimeScale::Normal);
@@ -1574,11 +1595,13 @@ mod tests {
             start_delay_ms: 40,
             ..JitterConfig::default()
         });
-        // Prime talkspurt 1: frames 0..=11 (240 ms > max_delay_ms 100 + slack 100 = 200 ms).
-        for i in 0..=11u64 {
+        // Prime talkspurt 1 within the 200 ms hard bound, then exceed it before talkspurt 2.
+        for i in 0..=9u64 {
             jb.push(pkt(i, i), 0);
         }
         assert!(matches!(jb.pop(40), Playout::Frame(p) if p.ext_seq == 0));
+        jb.push(pkt(10, 10), 0);
+        jb.push(pkt(11, 11), 0);
 
         // Append talkspurt 2 after a contiguous-sequence DTX timestamp jump (+1000 ms = 50 frames).
         let future_ts = 11 + 50;
@@ -2107,6 +2130,29 @@ mod tests {
         jb.push_retransmit(first_concealed, 260);
         assert_eq!(jb.pop(260), Playout::Silence);
         assert_eq!(jb.stats.late, 1);
+    }
+
+    #[test]
+    fn startup_burst_resolves_backlog_before_first_frame() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        for seq in 0..17u64 {
+            jb.push(pkt(seq, seq), 0);
+        }
+        let first_seq = match jb.pop(0) {
+            Playout::Frame(f) => f.ext_seq,
+            _ => panic!("expected first frame"),
+        };
+        assert_eq!(jb.stats.resyncs, 1);
+        jb.push(pkt(17, 17), 20);
+        let second_seq = match jb.pop(20) {
+            Playout::Frame(f) => f.ext_seq,
+            _ => panic!("expected second frame"),
+        };
+        assert_eq!(
+            second_seq,
+            first_seq + 1,
+            "startup burst must not emit frame 0 then skip ahead on pop 2"
+        );
     }
 
     #[test]

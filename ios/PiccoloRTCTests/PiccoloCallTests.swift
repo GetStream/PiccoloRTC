@@ -1480,6 +1480,7 @@ final class PiccoloCallTests: XCTestCase {
             config: .init(
                 options: ClientOptions(e2ee: false, requireMediaCapable: false),
                 auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
                 autoSubscribe: .none,
                 watchNetwork: false
             ),
@@ -1496,14 +1497,79 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertTrue(info.hasInitialPublishGrant)
 
         await call.handle(.attached(info))
-        XCTAssertFalse(adapter.started, "must wait for initial grantsChanged instead of starting playout-only")
+        XCTAssertTrue(adapter.started, "attached with initial publish grant and permission must start full-duplex before yielding")
+        XCTAssertEqual(adapter.captureEnabledHistory, [true], "engine must start immediately in capture-enabled mode")
 
         await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
-        let deadline = Date().addingTimeInterval(2.0)
-        while adapter.captureEnabledHistory != [true] && Date() < deadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(adapter.captureEnabledHistory, [true], "subsequent grantsChanged must not restart the engine")
+    }
+
+    func testAttachedEventWaitsForFullDuplexAudioStartWhenGranted() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        let parsed = CallEvent.parseEvents(
+            json: #"{"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,"e2ee_enabled":false,"generation":1,"url":"127.0.0.1:4433","transport":"quic","media_capable":true,"has_session_update":true,"can_publish_audio":true}"#
+        )
+        guard case let .attached(info)? = parsed.first else {
+            return XCTFail("expected attached event")
         }
-        XCTAssertEqual(adapter.captureEnabledHistory, [true], "engine must start once in capture-enabled mode")
+        call.eventBridge.yield(.attached(info))
+        for await ev in call.events {
+            if case .attached = ev {
+                XCTAssertTrue(adapter.started, "audio must already be started when .attached arrives on call.events")
+                XCTAssertEqual(adapter.captureEnabledHistory, [true])
+                return
+            }
+        }
+        XCTFail("expected .attached event on call.events")
+    }
+
+    func testAttachedStartupFailureEmitsErrorWithoutAttached() async throws {
+        let adapter = MockAudioAdapter()
+        adapter.startError = PiccoloError.audioStartFailed("device busy")
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        let parsed = CallEvent.parseEvents(
+            json: #"{"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,"e2ee_enabled":false,"generation":1,"url":"127.0.0.1:4433","transport":"quic","media_capable":true,"has_session_update":true,"can_publish_audio":true}"#
+        )
+        guard case let .attached(info)? = parsed.first else {
+            return XCTFail("expected attached event")
+        }
+        call.eventBridge.yield(.attached(info))
+        for await ev in call.events {
+            switch ev {
+            case .attached:
+                return XCTFail("must not yield .attached when full-duplex startup fails")
+            case let .error(code, _):
+                XCTAssertEqual(code, "audio_start_failed")
+                return
+            default:
+                continue
+            }
+        }
+        XCTFail("expected .error event when attached startup fails")
     }
 
     func testPrioritizedEventBridgeDropsLowerPriorityWhenFullOfHigherPriority() async throws {

@@ -263,9 +263,14 @@ public final class AudioEngine: @unchecked Sendable {
     var restartRetryDelaysMs: [UInt64] = [150, 300, 600]
     private var configChangeWorkItem: DispatchWorkItem?
     private var restartRetryWorkItem: DispatchWorkItem?
-    private var lastInputSampleRate: Double = 0
-    private var lastInputChannels: AVAudioChannelCount = 0
-    private var lastRouteSnapshot: AudioRoute = .unknown
+    var lastInputSampleRate: Double = 0
+    var lastInputChannels: AVAudioChannelCount = 0
+    var lastOutputSampleRate: Double = 0
+    var lastOutputChannels: AVAudioChannelCount = 0
+    var lastIOBufferDuration: TimeInterval = 0
+    var lastInputPortUID: String?
+    var lastOutputPortUID: String?
+    var lastRouteSnapshot: AudioRoute = .unknown
     #if os(iOS)
     var activateSession: () throws -> Void = {
         try AVAudioSession.sharedInstance().setActive(true)
@@ -669,7 +674,6 @@ public final class AudioEngine: @unchecked Sendable {
             if started {
                 if upgrading {
                     stopLocked(deactivateSession: false, preserveReceivers: true)
-                    qa_signal_media_reset_rebuffer(media)
                 } else {
                     return
                 }
@@ -733,9 +737,27 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
+    private func triggerInboundRTPDrain() {
+        os_unfair_lock_lock(&inboundRTPLock)
+        let shouldSchedule = !inboundRTPQueue.isEmpty && !inboundRTPDrainScheduled
+        if shouldSchedule {
+            inboundRTPDrainScheduled = true
+        }
+        os_unfair_lock_unlock(&inboundRTPLock)
+        if shouldSchedule {
+            scheduleInboundRTPDrain()
+        }
+    }
+
     private func drainInboundRTPBatch() {
         var processed = 0
         while processed < Self.maxInboundDrainBatch {
+            guard started else {
+                os_unfair_lock_lock(&inboundRTPLock)
+                inboundRTPDrainScheduled = false
+                os_unfair_lock_unlock(&inboundRTPLock)
+                return
+            }
             os_unfair_lock_lock(&inboundRTPLock)
             guard let item = inboundRTPQueue.pop() else {
                 inboundRTPDrainScheduled = false
@@ -744,7 +766,7 @@ public final class AudioEngine: @unchecked Sendable {
             }
             os_unfair_lock_unlock(&inboundRTPLock)
             processed += 1
-            guard started, receiverGen == item.0 else { continue }
+            guard receiverGen == item.0 else { continue }
             handleInboundRTP(item.1)
         }
         os_unfair_lock_lock(&inboundRTPLock)
@@ -905,6 +927,15 @@ public final class AudioEngine: @unchecked Sendable {
             lastInputSampleRate = 0
             lastInputChannels = 0
         }
+        let outFmt = engine.outputNode.outputFormat(forBus: 0)
+        lastOutputSampleRate = outFmt.sampleRate
+        lastOutputChannels = outFmt.channelCount
+        #if os(iOS)
+        let curSession = AVAudioSession.sharedInstance()
+        lastIOBufferDuration = curSession.ioBufferDuration
+        lastInputPortUID = curSession.currentRoute.inputs.first?.uid
+        lastOutputPortUID = curSession.currentRoute.outputs.first?.uid
+        #endif
         lastRouteSnapshot = currentRoute
 
         self.sendSSRC = ssrc
@@ -913,7 +944,6 @@ public final class AudioEngine: @unchecked Sendable {
         if !preserveClock && !preserveReceivers {
             qa_signal_media_clear_receivers(media)
             self.maxSeenGeneration = 0
-            self.receiverGen &+= 1
         }
         guard syncTxConfig(preserveClock: preserveClock) else {
             throw PiccoloError.audioStartFailed("invalid media configuration or encoder initialization failed")
@@ -961,16 +991,15 @@ public final class AudioEngine: @unchecked Sendable {
         engine.mainMixerNode.outputVolume = outputMuted ? 0.0 : 1.0
 
         // Follow the device clock. Dynamically expand target playout when CoreAudio uses larger slices (e.g. lock screen).
-        let hwBufferFrames: Int
-        #if os(iOS)
-        hwBufferFrames = max(0, Int((AVAudioSession.sharedInstance().ioBufferDuration * Self.sampleRate).rounded(.up)))
-        #else
-        hwBufferFrames = 0
-        #endif
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             guard let self, self.started, !self.interrupted, self.sessionGen == activeGen else { return }
+            #if os(iOS)
+            let hwBufferFrames = max(0, Int((AVAudioSession.sharedInstance().ioBufferDuration * Self.sampleRate).rounded(.up)))
+            #else
+            let hwBufferFrames = 0
+            #endif
             let targetPlayoutSamples = self.computeTargetPlayoutSamples(
                 hwBufferFrames: hwBufferFrames,
                 observedMaxFrames: self.playoutRing.maxRead()
@@ -1007,6 +1036,14 @@ public final class AudioEngine: @unchecked Sendable {
             engine.connect(input, to: sink, format: hwFormat)
         }
 
+        // Seed one silent frame and prepare the graph so VPIO initializes its render/AEC buffers cleanly.
+        if playoutRing.available() == 0 && playoutRing.freeSpace() >= Self.frameSamples {
+            let zeros = [Float](repeating: 0, count: Self.frameSamples)
+            zeros.withUnsafeBufferPointer { ptr in
+                _ = playoutRing.write(from: ptr.baseAddress!, count: Self.frameSamples)
+            }
+        }
+        engine.prepare()
         installSessionObservers()
         #if os(iOS)
         try startEngine(engine)
@@ -1014,6 +1051,7 @@ public final class AudioEngine: @unchecked Sendable {
         try engine.start()
         #endif
         self.started = true
+        triggerInboundRTPDrain()
         publishStatsSnapshot(force: true)
     }
 
@@ -1217,7 +1255,6 @@ public final class AudioEngine: @unchecked Sendable {
         let cb = onRTP
         let capture = captureEnabled
         stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
-        qa_signal_media_reset_rebuffer(media)
         guard let cb else {
             stopLocked()
             return
@@ -1288,7 +1325,6 @@ public final class AudioEngine: @unchecked Sendable {
         stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
         engine = AVAudioEngine()
         voiceProcessingEnabled = false
-        qa_signal_media_reset_rebuffer(media)
         guard let cb else {
             stopLocked()
             return
@@ -1303,6 +1339,29 @@ public final class AudioEngine: @unchecked Sendable {
         )
     }
 
+    func isBenignConfigurationChange() -> Bool {
+        guard engine.isRunning, currentRoute == lastRouteSnapshot else { return false }
+        let session = AVAudioSession.sharedInstance()
+        if abs(session.ioBufferDuration - lastIOBufferDuration) > 0.001 {
+            return false
+        }
+        if session.currentRoute.inputs.first?.uid != lastInputPortUID
+            || session.currentRoute.outputs.first?.uid != lastOutputPortUID {
+            return false
+        }
+        let outFmt = engine.outputNode.outputFormat(forBus: 0)
+        if outFmt.sampleRate != lastOutputSampleRate || outFmt.channelCount != lastOutputChannels {
+            return false
+        }
+        if captureEnabled && lastInputSampleRate > 0 {
+            let inFmt = engine.inputNode.outputFormat(forBus: 0)
+            if inFmt.sampleRate != lastInputSampleRate || inFmt.channelCount != lastInputChannels {
+                return false
+            }
+        }
+        return true
+    }
+
     func handleConfigurationChange(expectedGen: UInt64) {
         guard started, sessionGen == expectedGen else { return }
         if interrupted {
@@ -1310,8 +1369,9 @@ public final class AudioEngine: @unchecked Sendable {
             return
         }
         configChangeWorkItem?.cancel()
-        if configChangeDebounceMs == 0 {
+        if !engine.isRunning || configChangeDebounceMs == 0 {
             configChangeWorkItem = nil
+            if isBenignConfigurationChange() { return }
             restartLocked(reconfigureSession: false)
             return
         }
@@ -1319,6 +1379,7 @@ public final class AudioEngine: @unchecked Sendable {
             guard let self else { return }
             self.configChangeWorkItem = nil
             guard self.started, self.sessionGen == expectedGen, !self.interrupted else { return }
+            if self.isBenignConfigurationChange() { return }
             self.restartLocked(reconfigureSession: false)
         }
         configChangeWorkItem = item

@@ -1404,13 +1404,27 @@ final class AudioEngineTests: XCTestCase {
 
     func testFailedInterruptionRestartRollsBackStarted() throws {
         #if os(iOS)
+        final class IntBox: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            private var value = 0
+            func increment() {
+                os_unfair_lock_lock(&lock)
+                value += 1
+                os_unfair_lock_unlock(&lock)
+            }
+            func get() -> Int {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return value
+            }
+        }
         let audioA = AudioEngine()
         audioA.managesAudioSession = true
         let expA = expectation(description: "audioA failed after retries")
-        var failCountA = 0
-        var activateAttempts = 0
+        let failCountA = IntBox()
+        let activateAttempts = IntBox()
         audioA.onEngineFailure = { _ in
-            failCountA += 1
+            failCountA.increment()
             expA.fulfill()
         }
         audioA.workQueue.sync {
@@ -1419,7 +1433,7 @@ final class AudioEngineTests: XCTestCase {
             audioA.sessionGen = 5
             audioA.restartRetryDelaysMs = [5, 5, 5]
             audioA.activateSession = {
-                activateAttempts += 1
+                activateAttempts.increment()
                 throw PiccoloError.audioStartFailed("session denied")
             }
             audioA.startEngine = { _ in }
@@ -1432,24 +1446,24 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertFalse(audioA.interrupted)
             XCTAssertEqual(audioA.sessionGen, 6)
         }
-        XCTAssertEqual(activateAttempts, 4, "Expected 1 initial attempt + 3 retries")
-        XCTAssertEqual(failCountA, 1)
+        XCTAssertEqual(activateAttempts.get(), 4, "Expected 1 initial attempt + 3 retries")
+        XCTAssertEqual(failCountA.get(), 1)
 
         // Transient failure that succeeds on retry 2 must NOT fire onEngineFailure.
         let audioB = AudioEngine()
         audioB.managesAudioSession = false
-        var startAttempts = 0
-        var failCountB = 0
+        let startAttempts = IntBox()
+        let failCountB = IntBox()
         let recoveredB = expectation(description: "audioB recovered on retry")
-        audioB.onEngineFailure = { _ in failCountB += 1 }
+        audioB.onEngineFailure = { _ in failCountB.increment() }
         audioB.workQueue.sync {
             audioB.started = true
             audioB.interrupted = true
             audioB.sessionGen = 7
             audioB.restartRetryDelaysMs = [5, 5, 5]
             audioB.startEngine = { _ in
-                startAttempts += 1
-                if startAttempts < 3 {
+                startAttempts.increment()
+                if startAttempts.get() < 3 {
                     throw PiccoloError.audioStartFailed("transient error")
                 }
                 recoveredB.fulfill()
@@ -1461,10 +1475,34 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertTrue(audioB.started)
             XCTAssertFalse(audioB.interrupted)
         }
-        XCTAssertEqual(startAttempts, 3)
-        XCTAssertEqual(failCountB, 0)
+        XCTAssertEqual(startAttempts.get(), 3)
+        XCTAssertEqual(failCountB.get(), 0)
         #else
         throw XCTSkip("AVAudioSession interruption handling is iOS-only")
+        #endif
+    }
+
+    func testBenignConfigurationChangeSkipsRestartWhenStoppedFalseAndRouteFormatMatch() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = false
+        let failed = expectation(description: "restart invoked")
+        audio.onEngineFailure = { _ in failed.fulfill() }
+        audio.workQueue.sync {
+            audio.started = true
+            audio.captureEnabled = false
+            audio.configChangeDebounceMs = 0
+            audio.restartRetryDelaysMs = []
+            audio.sessionGen = 2
+            audio.onRTP = { _ in true }
+            audio.startEngine = { _ in throw PiccoloError.audioStartFailed("forced") }
+            audio.lastRouteSnapshot = audio.currentRoute
+            XCTAssertFalse(audio.isBenignConfigurationChange(), "Stopped engine is never benign")
+            audio.handleConfigurationChange(expectedGen: 2)
+        }
+        wait(for: [failed], timeout: 2.0)
+        #else
+        throw XCTSkip("AVAudioSession configuration change handling is iOS-only")
         #endif
     }
 

@@ -459,7 +459,16 @@ impl VarJitter {
                 let Some((&first_ts, _)) = self.buf.first_key_value() else {
                     break;
                 };
-                let ready = self.buffered_samples() >= VAR_JITTER_TARGET_SAMPLES
+                let mut contig = 0usize;
+                let mut expected = first_ts;
+                for (&ts, p) in &self.buf {
+                    if ts != expected {
+                        break;
+                    }
+                    contig += p.samples;
+                    expected += p.samples as u64;
+                }
+                let ready = contig >= VAR_JITTER_TARGET_SAMPLES
                     || self
                         .started_at_ms
                         .is_some_and(|s| now_ms.saturating_sub(s) >= VAR_JITTER_TARGET_DELAY_MS);
@@ -3532,5 +3541,46 @@ mod tests {
         let tr = &engine.rx_tracks[&42];
         assert!(tr.pcm_fifo.is_empty());
         assert_eq!(tr.jitter.level_ms(), 40);
+    }
+
+    #[test]
+    fn var_jitter_early_startup_requires_contiguous_samples() {
+        let mut vj = VarJitter::new(480);
+        let mut codec = MockCodec::new();
+        codec.open_decoder(1);
+        let mut scratch = vec![0.0f32; MAX_OPUS_PACKET_SAMPLES];
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        // 10 ms packets 0, 2, 3, 4 total 40 ms but are not contiguous from packet 0.
+        for (seq, ts) in [(0u64, 0u64), (2, 960), (3, 1440), (4, 1920)] {
+            vj.push(
+                VarPacket {
+                    ext_seq: seq,
+                    timestamp: ts,
+                    samples: 480,
+                    payload: vec![1, 2, 3],
+                    dtx: false,
+                },
+                0,
+            );
+        }
+        assert!(matches!(
+            vj.render_20ms(0, 1, &mut codec, &mut scratch, &mut out),
+            VarPlayout::Silence
+        ));
+        // Supplying missing packet 1 makes 50 ms contiguous so playback starts cleanly.
+        vj.push(
+            VarPacket {
+                ext_seq: 1,
+                timestamp: 480,
+                samples: 480,
+                payload: vec![1, 2, 3],
+                dtx: false,
+            },
+            5,
+        );
+        assert!(matches!(
+            vj.render_20ms(5, 1, &mut codec, &mut scratch, &mut out),
+            VarPlayout::Played
+        ));
     }
 }
