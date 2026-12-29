@@ -124,8 +124,9 @@ public final class PiccoloClient: @unchecked Sendable {
             } else {
                 let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
                 let engineMediaCap = qa_signal_media_capable(handle)
-                let usable = (engineMediaCap && activeLinkID != 0)
-                    ? transport.usableDatagramSize(for: activeLinkID)
+                let mediaLinkID = qa_signal_active_link_id(handle)
+                let usable = (engineMediaCap && mediaLinkID != 0)
+                    ? transport.usableDatagramSize(for: mediaLinkID)
                     : 0
                 // MediaEngine::encode_frame accounts for the 1-byte QUIC flow prefix itself.
                 let maxMedia = usable
@@ -1053,7 +1054,7 @@ public final class PiccoloClient: @unchecked Sendable {
         if requireDatagrams && tr != .quic {
             return .mediaUnavailable(transport: tr)
         }
-        let activeLinkID = core.activeLinkID
+        let activeLinkID = qa_signal_active_link_id(core.handle)
         let usable = activeLinkID != 0 ? core.transport.usableDatagramSize(for: activeLinkID) : 0
         guard usable > 0 else {
             return .mediaUnavailable(transport: tr)

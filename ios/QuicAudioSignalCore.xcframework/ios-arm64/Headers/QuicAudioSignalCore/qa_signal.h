@@ -271,7 +271,8 @@ uint32_t qa_signal_state(const QASignal *h);
 uint32_t qa_signal_generation(const QASignal *h);
 /* Returns 0 if none/idle, else QA_SIGNAL_TRANSPORT_QUIC/TCP/WS. */
 uint32_t qa_signal_active_transport(const QASignal *h);
-/* Returns the active attached primary link_id (QUIC/TCP/WS), or 0 if not media-capable. */
+/* Returns the primary link_id (QUIC/TCP/WS) that accepts RTP, or 0: it is attached, or its Attach
+ * declared tracks and Attached is still on its way. RTCP and stats always need Attached. */
 uint32_t qa_signal_active_link_id(const QASignal *h);
 bool qa_signal_media_capable(const QASignal *h);
 size_t qa_signal_active_url(const QASignal *h, char *buf, size_t cap);

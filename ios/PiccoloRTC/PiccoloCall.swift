@@ -266,6 +266,10 @@ public final class PiccoloAudioController: @unchecked Sendable {
     private var muteLock = os_unfair_lock()
     private var outputMuteLock = os_unfair_lock()
     private var _canPublish = false
+    /// `startEarly` declared the track and the server has not answered yet.
+    private var _awaitingGrant = false
+    /// The server refuses a track declared by `startEarly` with a revocation, which is not a mute.
+    private var _ignoresRevocation = false
     private var _attachedStartupFailed = false
     private var _isMuted: Bool
     private var _isOutputMuted: Bool
@@ -346,7 +350,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         adapter.handleInboundRTCP(data)
     }
 
-    public var canPublish: Bool { withLock { _canPublish } }
+    public var canPublish: Bool { withLock { _canPublish && !_awaitingGrant } }
     public var isMuted: Bool { withLock { _isMuted } }
     public var isOutputMuted: Bool { withLock { _isOutputMuted } }
     public var isEchoCancellationEnabled: Bool { withLock { _isEchoCancellationEnabled } }
@@ -359,7 +363,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
 
     public var state: AudioState {
         let (canPub, muted, outMuted, mutedParts) = withLock {
-            (_canPublish, _isMuted, _isOutputMuted, _mutedParticipants)
+            (_canPublish && !_awaitingGrant, _isMuted, _isOutputMuted, _mutedParticipants)
         }
         return AudioState(
             canPublish: canPub,
@@ -384,7 +388,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         let (changed, needsReconcile) = withLock { () -> (Bool, Bool) in
             let didChange = _isMuted != muted
             _isMuted = muted
-            let shouldSync = _canPublish && _isRunning && (_isPublished || (!muted && config.autoPublishWhenGranted))
+            let shouldSync = _canPublish && (_isPublished || (_isRunning && !muted && config.autoPublishWhenGranted))
             return (didChange, shouldSync)
         }
         syncAdapterMute()
@@ -529,6 +533,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _captureRunning = false
             _isPublished = false
             _canPublish = false
+            _awaitingGrant = false
+            _ignoresRevocation = false
             _attachedStartupFailed = false
             _playedMs = 0
             _underruns = 0
@@ -554,6 +560,8 @@ public final class PiccoloAudioController: @unchecked Sendable {
             _captureRunning = false
             _isPublished = false
             _canPublish = false
+            _awaitingGrant = false
+            _ignoresRevocation = false
             _attachedStartupFailed = false
             _playedMs = 0
             _underruns = 0
@@ -595,6 +603,12 @@ public final class PiccoloAudioController: @unchecked Sendable {
     @discardableResult
     func applyRemoteMute(_ rm: RemoteMute) -> Bool {
         guard rm.trackID == config.trackID || rm.trackID == 0 else { return false }
+        let refusal = withLock { () -> Bool in
+            guard rm.reason == 2, _ignoresRevocation else { return false }
+            _ignoresRevocation = false
+            return true
+        }
+        if refusal { return false }
         let changed = withLock { () -> Bool in
             let didChange = !_isMuted || (rm.reason == 1 && _isPublished)
             _isMuted = true
@@ -646,8 +660,66 @@ public final class PiccoloAudioController: @unchecked Sendable {
         !Task.isCancelled && withLock { _lifecycleEpoch == epoch }
     }
 
+    /// Declares the mic track before `client.join`, so `Attach` carries it, and opens the mic
+    /// while the dial runs. Audio then follows `Attach` without waiting for `Attached`.
+    func startEarly() async {
+        guard config.autoPublishWhenGranted, isRecordPermissionGranted() else { return }
+        let (epoch, spec) = withLock { (_lifecycleEpoch, makePublishTrackSpecLocked()) }
+        guard (try? await client.publish(tracks: [spec])) != nil else { return }
+        let muteChanged = withLock { () -> Bool in
+            guard _lifecycleEpoch == epoch else { return false }
+            _canPublish = true
+            _isPublished = true
+            _awaitingGrant = true
+            _startupTask = Task<PiccoloError?, Never> { [weak self] in
+                guard let self else { return nil }
+                let err = await self.ensureStartedAndPublished(emitErrors: false)
+                if err != nil, self.isCurrentEpoch(epoch) {
+                    // Not on air after all. The attached startup tries again and reports errors.
+                    self.withLock { self._isPublished = false }
+                    try? await self.client.publish(tracks: [])
+                }
+                return err
+            }
+            return _isMuted != spec.muted
+        }
+        if muteChanged {
+            await enqueueMuteReconcile()
+        }
+    }
+
+    /// `Attached` came without the right to publish: closes the mic opened by `startEarly`.
+    /// Returns false if the call ended meanwhile.
+    func withdrawEarly() async -> Bool {
+        let (epoch, early, task) = withLock { () -> (UInt64, Bool, Task<PiccoloError?, Never>?) in
+            guard _awaitingGrant else { return (_lifecycleEpoch, false, nil) }
+            _awaitingGrant = false
+            _ignoresRevocation = true
+            _canPublish = false
+            _isPublished = false
+            let t = _startupTask
+            _startupTask = nil
+            return (_lifecycleEpoch, true, t)
+        }
+        guard early else { return true }
+        syncAdapterMute()
+        task?.cancel()
+        _ = await task?.value
+        try? await client.publish(tracks: [])
+        let current = withLock { () -> Bool in
+            guard _lifecycleEpoch == epoch else { return false }
+            _isRunning = false
+            _captureRunning = false
+            return true
+        }
+        if current { adapter.stop() }
+        return current
+    }
+
     func startAttachedFullDuplex() async -> PiccoloError? {
         let task = withLock { () -> Task<PiccoloError?, Never>? in
+            let early = _awaitingGrant
+            _awaitingGrant = false
             _canPublish = true
             _attachedStartupFailed = false
             if _isRunning && _captureRunning && _isPublished {
@@ -655,7 +727,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
             }
             let prev = _startupTask
             let next = Task<PiccoloError?, Never> { [weak self] in
-                prev?.cancel()
+                if early {
+                    _ = await prev?.value
+                } else {
+                    prev?.cancel()
+                }
                 guard let self else { return nil }
                 return await self.ensureStartedAndPublished(emitErrors: false)
             }
@@ -1224,6 +1300,7 @@ public final class PiccoloCall: @unchecked Sendable {
         }
         audio.resetForJoin()
         watcher?.start()
+        await audio.startEarly()
         do {
             try await client.join(url: url, callCID: callCID, token: initialToken)
             withLock {
@@ -1234,6 +1311,7 @@ public final class PiccoloCall: @unchecked Sendable {
         } catch {
             withLock { _isJoining = false }
             watcher?.stop()
+            audio.stopAndReset()
             throw error
         }
     }
@@ -1431,7 +1509,7 @@ public final class PiccoloCall: @unchecked Sendable {
                     continuation.yield(.error(code: err.eventCode, message: err.eventMessage))
                     return false
                 }
-            } else {
+            } else if await audio.withdrawEarly() {
                 audio.beginStartup(allowPermissionPrompt: false)
             }
         case let .callState(cs):
