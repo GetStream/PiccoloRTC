@@ -217,6 +217,8 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
     bitrate: jint,
     red: jboolean,
     rtx: jboolean,
+    dtx: jboolean,
+    max_retries: jint,
     allow_cross_host_migrate: jboolean,
 ) -> jlong {
     guard_throw(&mut env, 0, throw_illegal_argument, |env| {
@@ -249,6 +251,8 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
             bitrate,
             red: red == JNI_TRUE,
             rtx: rtx == JNI_TRUE,
+            dtx: dtx == JNI_TRUE,
+            max_retries: max_retries.max(0) as usize,
             allow_cross_host_migrate: allow_cross_host_migrate == JNI_TRUE,
         })?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);

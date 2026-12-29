@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "io.getstream.piccolo"
-version = "0.1.0"
+version = (findProperty("piccolo.version") as String?) ?: "0.1.0"
 
 /// ABIs built into the AAR (`-Ppiccolo.abis=arm64-v8a` for a faster local build).
 val abiList = (findProperty("piccolo.abis") as String? ?: "arm64-v8a,x86_64").split(",").map { it.trim() }
@@ -71,7 +71,7 @@ abstract class CargoNdk : DefaultTask() {
 
 val cargoNdk = tasks.register<CargoNdk>("cargoNdk") {
     abis.set(abiList)
-    minSdk.set(26)
+    minSdk.set(24)
     repoRoot.set(repoRootDir)
     outDir.set(layout.buildDirectory.dir("rustJniLibs"))
     val rustCrates = listOf(
@@ -97,10 +97,10 @@ val cargoNdk = tasks.register<CargoNdk>("cargoNdk") {
 android {
     namespace = "io.getstream.piccolo"
     compileSdk = 36
-    ndkVersion = "30.0.16248370"
+    (findProperty("piccolo.ndkVersion") as String?)?.takeIf { it.isNotBlank() }?.let { ndkVersion = it }
 
     defaultConfig {
-        minSdk = 26
+        minSdk = 24
         consumerProguardFiles("consumer-rules.pro")
     }
 

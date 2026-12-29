@@ -6,6 +6,7 @@ pub(super) fn default_audio_track(
     rtx_ssrc: u32,
     red: bool,
     rtx: bool,
+    dtx: bool,
     muted: bool,
 ) -> Track {
     let use_rtx = rtx && rtx_ssrc != 0 && rtx_ssrc != ssrc;
@@ -21,7 +22,7 @@ pub(super) fn default_audio_track(
             red_payload_type: if red { RED_PAYLOAD_TYPE as u32 } else { 0 },
             clock_rate: SAMPLE_RATE,
             channels: 1,
-            dtx: true,
+            dtx,
             fmtp: OPUS_FMTP.to_string(),
         }],
         layers: vec![Layer {

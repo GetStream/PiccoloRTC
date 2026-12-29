@@ -131,6 +131,10 @@ pub struct HostConfig {
     pub red: bool,
     /// Enable RFC 4588 RTX (`PT 112`, separate `rtx_ssrc`) retransmission on uplink audio.
     pub rtx: bool,
+    /// Enable Opus discontinuous transmission (DTX) on the default published audio track.
+    pub dtx: bool,
+    /// Maximum reconnect/join retry attempts (`0` means unlimited until `leave()` or terminal close).
+    pub max_retries: usize,
     /// Allow `Migrate` to target a different host than the configured entrypoint (default `false`).
     /// Plaintext `ws://` downgrades remain blocked regardless of this setting.
     pub allow_cross_host_migrate: bool,
@@ -150,6 +154,8 @@ impl Default for HostConfig {
             bitrate: DEFAULT_BITRATE,
             red: true,
             rtx: true,
+            dtx: true,
+            max_retries: 0,
             allow_cross_host_migrate: false,
         }
     }
@@ -456,6 +462,7 @@ impl Host {
         sig_cfg.tokens = Some(Arc::new(TokenProviderBroker(Arc::clone(&tokens))));
         sig_cfg.listener = Some(listener);
         sig_cfg.token_timeout = DEFAULT_TOKEN_TIMEOUT;
+        sig_cfg.max_retries = cfg.max_retries;
         if cfg.allow_cross_host_migrate {
             let entry_url = sig_cfg.url.clone();
             sig_cfg.migrate_policy = Some(Arc::new(move |target| {
@@ -484,6 +491,7 @@ impl Host {
             Arc::clone(&capture_dropped_samples),
         );
         audio.configure_red_rtx(local_rtx_ssrc, cfg.red, cfg.rtx, transport_is_quic);
+        audio.set_dtx(cfg.dtx);
         audio.set_base_bitrate(bitrate as u32);
         audio.set_inbound_auth_gen(inbound_auth_gen);
         audio.set_muted_participants_store(
@@ -504,6 +512,7 @@ impl Host {
         let publish_audio = cfg.publish_audio;
         let pub_red = cfg.red;
         let pub_rtx = cfg.rtx;
+        let pub_dtx = cfg.dtx;
         let shutdown_loop = shutdown.clone();
         let ctl_for_loop = ctl_tx.clone();
         let cap_notify_loop = Arc::clone(&capture_notify);
@@ -529,6 +538,7 @@ impl Host {
                         publish_audio,
                         pub_red,
                         pub_rtx,
+                        pub_dtx,
                         shutdown_loop,
                         ctl_for_loop,
                         ctl_rx,
@@ -1030,6 +1040,7 @@ async fn host_loop(
     publish_audio: bool,
     pub_red: bool,
     pub_rtx: bool,
+    pub_dtx: bool,
     shutdown: Arc<Notify>,
     ctl_tx: mpsc::Sender<Ctl>,
     mut ctl: mpsc::Receiver<Ctl>,
@@ -1090,6 +1101,7 @@ async fn host_loop(
                                 local_rtx_ssrc,
                                 pub_red,
                                 pub_rtx,
+                                pub_dtx,
                                 audio.muted,
                             )];
                             if client.publish(default_tracks.clone()).await.is_ok() {

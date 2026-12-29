@@ -51,6 +51,9 @@ data class PiccoloConfig(
     val bitrate: Int = 32_000,
     val red: Boolean = true,
     val rtx: Boolean = true,
+    val dtx: Boolean = true,
+    /** Maximum reconnect/join retry attempts (`0` means unlimited until `leave()` or terminal close). */
+    val maxRetries: Int = 0,
     val unifiedSessionId: String = "",
     /**
      * Allow `Migrate` to target a different host than [url] (default `false`, enforcing the
@@ -400,6 +403,8 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         bitrate = config.bitrate,
         red = config.red,
         rtx = config.rtx,
+        dtx = config.dtx,
+        maxRetries = config.maxRetries.coerceAtLeast(0),
         allowCrossHostMigrate = config.allowCrossHostMigrate,
     )
 

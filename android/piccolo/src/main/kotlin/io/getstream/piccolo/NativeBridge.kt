@@ -20,6 +20,8 @@ internal object NativeBridge {
         bitrate: Int,
         red: Boolean,
         rtx: Boolean,
+        dtx: Boolean,
+        maxRetries: Int,
         allowCrossHostMigrate: Boolean,
     ): Long
 
