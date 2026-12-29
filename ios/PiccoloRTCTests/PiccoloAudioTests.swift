@@ -1860,6 +1860,37 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertFalse(recovered.pendingConfigChange)
             XCTAssertEqual(recoveredStarts.get(), 1)
         }
+
+        // Deferred reset while interrupted fails to start, then recovers on pre-reset .ended.
+        let deferred = AudioEngine()
+        deferred.managesAudioSession = false
+        let shouldFail = TestClock(1)
+        let deferredStarts = TestClock(0)
+        deferred.workQueue.sync {
+            deferred.started = true
+            deferred.interrupted = true
+            deferred.sessionGen = 12
+            deferred.captureEnabled = false
+            deferred.onRTP = { _ in true }
+            deferred.startEngine = { _ in
+                if shouldFail.get() != 0 {
+                    throw PiccoloError.audioStartFailed("transient reset failure")
+                }
+                deferredStarts.set(deferredStarts.get() + 1)
+            }
+
+            deferred.handleMediaServicesWereReset(expectedGen: 12)
+            XCTAssertTrue(deferred.started)
+            XCTAssertTrue(deferred.interrupted)
+            XCTAssertTrue(deferred.pendingConfigChange)
+
+            shouldFail.set(0)
+            deferred.handleInterruption(began: false, expectedGen: 12)
+            XCTAssertTrue(deferred.started)
+            XCTAssertFalse(deferred.interrupted)
+            XCTAssertFalse(deferred.pendingConfigChange)
+            XCTAssertEqual(deferredStarts.get(), 1)
+        }
         #else
         throw XCTSkip("iOS-only media services reset test")
         #endif

@@ -1066,6 +1066,17 @@ impl SignalEngine {
         }
         let mut raw = Vec::with_capacity(2 + name.len() + data.len());
         encode_custom_event_into(FRAME_CLIENT_EVENT, name, data, &mut raw)?;
+        let need_cmds =
+            if data.len() <= MAX_CUSTOM_EVENT_SINGLE_DATA || transport == TransportKind::Quic {
+                1
+            } else {
+                raw.len().div_ceil(MAX_TUNNEL_FRAGMENT_PAYLOAD)
+            };
+        let free = MAX_QUEUED_COMMANDS.saturating_sub(self.commands.len());
+        let droppable = self.commands.iter().filter(|c| c.is_droppable()).count();
+        if free + droppable < need_cmds {
+            return Err(SignalError::Unavailable("command queue full".into()));
+        }
         if data.len() <= MAX_CUSTOM_EVENT_SINGLE_DATA {
             self.send_payload_on(link_id, transport, &raw);
         } else if transport == TransportKind::Quic {
@@ -1076,11 +1087,6 @@ impl SignalEngine {
         } else {
             let chunks = raw.chunks(MAX_TUNNEL_FRAGMENT_PAYLOAD);
             let total = chunks.len();
-            let free = MAX_QUEUED_COMMANDS.saturating_sub(self.commands.len());
-            let droppable = self.commands.iter().filter(|c| c.is_droppable()).count();
-            if free + droppable < total {
-                return Err(SignalError::Unavailable("command queue full".into()));
-            }
             let msg_id = {
                 let Some(p) = self.primary.as_mut() else {
                     return Err(SignalError::Unavailable("not attached".into()));
@@ -5167,6 +5173,47 @@ mod tests {
         let err = eng.send_event("big", &payload, true).unwrap_err();
         assert!(matches!(err, SignalError::Unavailable(_)));
         assert_eq!(eng.commands.len(), MAX_QUEUED_COMMANDS - 1);
+    }
+
+    #[test]
+    fn single_and_quic_send_event_reject_when_queue_full() {
+        for mode in [TransportMode::Ws, TransportMode::Quic] {
+            let mut cfg = test_cfg();
+            cfg.transport_mode = mode;
+            let mut eng = SignalEngine::new(cfg).unwrap();
+            eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+            let p_id = match eng.drain_commands().remove(0) {
+                EngineCommand::Dial { link_id, .. } => link_id,
+                other => panic!("expected Dial, got {other:?}"),
+            };
+            eng.on_link_connected(p_id, 10);
+            let _ = eng.drain_commands();
+            let att = SfuEvent::Attached(Attached {
+                session_id: "s-full".into(),
+                self_participant_id: 1,
+                epoch: 1,
+                resume_token: b"r1".to_vec(),
+                ..Default::default()
+            });
+            eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+            let _ = eng.drain_commands();
+
+            for i in 0..MAX_QUEUED_COMMANDS {
+                eng.push_cmd(EngineCommand::RequestToken {
+                    req_id: i as u64,
+                    link_id: 1,
+                    reason: "test",
+                });
+            }
+            let payload = if mode == TransportMode::Ws {
+                vec![0x42u8; 64]
+            } else {
+                vec![0x42u8; MAX_CUSTOM_EVENT_SINGLE_DATA + 128]
+            };
+            let err = eng.send_event("ev", &payload, true).unwrap_err();
+            assert!(matches!(err, SignalError::Unavailable(_)));
+            assert_eq!(eng.commands.len(), MAX_QUEUED_COMMANDS);
+        }
     }
 
     #[test]

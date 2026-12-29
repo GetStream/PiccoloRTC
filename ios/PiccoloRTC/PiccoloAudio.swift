@@ -186,6 +186,9 @@ public final class AudioEngine: @unchecked Sendable {
     private var pendingStop = false
     var captureEnabled = true
     var preferredRoute: AudioRoute?
+    private var explicitInputDeviceUID: String?
+    private var autoPinnedEarpieceInput = false
+    private var deferredInterruptionMinGen: UInt64?
     var interrupted = false
     var pendingConfigChange = false
     private var muted = false
@@ -357,6 +360,17 @@ public final class AudioEngine: @unchecked Sendable {
         return opts
     }
 
+    private func clearAutoPinnedInputLocked(_ session: AVAudioSession) {
+        guard autoPinnedEarpieceInput else { return }
+        autoPinnedEarpieceInput = false
+        if let uid = explicitInputDeviceUID,
+           let port = session.availableInputs?.first(where: { $0.uid == uid }) {
+            try? session.setPreferredInput(port)
+        } else {
+            try? session.setPreferredInput(nil)
+        }
+    }
+
     private func applySpeakerRouteLocked(_ session: AVAudioSession) {
         preferredRoute = .speaker
         if captureEnabled && started {
@@ -369,7 +383,7 @@ public final class AudioEngine: @unchecked Sendable {
         if !session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
             try? session.overrideOutputAudioPort(.speaker)
         }
-        try? session.setPreferredInput(nil)
+        clearAutoPinnedInputLocked(session)
     }
 
     private func applyEarpieceRouteLocked(_ session: AVAudioSession, updateCategory: Bool) {
@@ -383,6 +397,7 @@ public final class AudioEngine: @unchecked Sendable {
         }
         try? session.overrideOutputAudioPort(.none)
         let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic })
+        autoPinnedEarpieceInput = (builtInMic != nil)
         try? session.setPreferredInput(builtInMic)
     }
 
@@ -445,6 +460,8 @@ public final class AudioEngine: @unchecked Sendable {
         workQueue.async {
             guard self.managesAudioSession else { return }
             let session = AVAudioSession.sharedInstance()
+            self.explicitInputDeviceUID = id
+            self.autoPinnedEarpieceInput = false
             if let id {
                 if let port = session.availableInputs?.first(where: { $0.uid == id }) {
                     try? session.setPreferredInput(port)
@@ -469,8 +486,15 @@ public final class AudioEngine: @unchecked Sendable {
                 self.applyEarpieceRouteLocked(session, updateCategory: true)
             case nil:
                 self.preferredRoute = nil
+                if self.captureEnabled && self.started {
+                    try? session.setCategory(
+                        .playAndRecord,
+                        mode: .voiceChat,
+                        options: Self.audioSessionOptions(includeDefaultToSpeaker: true)
+                    )
+                }
                 try? session.overrideOutputAudioPort(.none)
-                try? session.setPreferredInput(nil)
+                self.clearAutoPinnedInputLocked(session)
             case let uid?:
                 self.preferredRoute = nil
                 try? session.overrideOutputAudioPort(.none)
@@ -1031,7 +1055,8 @@ public final class AudioEngine: @unchecked Sendable {
     func stopLocked(
         deactivateSession: Bool = true,
         preserveReceivers: Bool = false,
-        cancelRetries: Bool = true
+        cancelRetries: Bool = true,
+        removeObservers: Bool = true
     ) {
         sessionGen &+= 1
         if !preserveReceivers {
@@ -1046,6 +1071,7 @@ public final class AudioEngine: @unchecked Sendable {
         started = false
         interrupted = false
         pendingConfigChange = false
+        deferredInterruptionMinGen = nil
 
         configChangeWorkItem?.cancel()
         configChangeWorkItem = nil
@@ -1054,7 +1080,9 @@ public final class AudioEngine: @unchecked Sendable {
             restartRetryWorkItem = nil
         }
 
-        removeSessionObservers()
+        if removeObservers {
+            removeSessionObservers()
+        }
         audioTimer?.cancel()
         audioTimer = nil
 
@@ -1184,7 +1212,11 @@ public final class AudioEngine: @unchecked Sendable {
             guard let self else { return }
             self.workQueue.async { self.handleMediaServicesWereReset(expectedGen: activeGen) }
         }
+        let oldTokens = observerTokens
         observerTokens = [cfgObs, intObs, routeObs, resetObs]
+        for token in oldTokens {
+            nc.removeObserver(token)
+        }
         #endif
     }
 
@@ -1259,19 +1291,25 @@ public final class AudioEngine: @unchecked Sendable {
     func handleRouteChange(reason: AVAudioSession.RouteChangeReason?) {
         if reason == .newDeviceAvailable, managesAudioSession, preferredRoute == .earpiece {
             preferredRoute = nil
-            try? AVAudioSession.sharedInstance().setPreferredInput(nil)
+            clearAutoPinnedInputLocked(AVAudioSession.sharedInstance())
         }
         onRouteChange?()
     }
 
     func handleMediaServicesWereReset(expectedGen: UInt64) {
         guard started, sessionGen == expectedGen else { return }
+        let preResetGen = expectedGen
         let wasInterrupted = interrupted
         let ssrc = sendSSRC
         let pt = sendPT
         let cb = onRTP
         let capture = captureEnabled
-        stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+        stopLocked(
+            deactivateSession: false,
+            preserveReceivers: true,
+            cancelRetries: true,
+            removeObservers: !wasInterrupted
+        )
         engine = AVAudioEngine()
         voiceProcessingEnabled = false
         guard let cb else {
@@ -1292,12 +1330,18 @@ public final class AudioEngine: @unchecked Sendable {
                 )
                 pendingConfigChange = false
             } catch {
-                stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+                stopLocked(
+                    deactivateSession: false,
+                    preserveReceivers: true,
+                    cancelRetries: true,
+                    removeObservers: false
+                )
                 engine = AVAudioEngine()
                 voiceProcessingEnabled = false
                 started = true
                 interrupted = true
                 pendingConfigChange = true
+                deferredInterruptionMinGen = preResetGen
                 installSessionObservers()
             }
             return
@@ -1364,7 +1408,9 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     func handleInterruption(began: Bool, wasSuspended: Bool = false, expectedGen: UInt64) {
-        guard started, sessionGen == expectedGen else { return }
+        let matchesDeferredEnd = !began && interrupted
+            && deferredInterruptionMinGen.map { expectedGen >= $0 && expectedGen <= sessionGen } == true
+        guard started, sessionGen == expectedGen || matchesDeferredEnd else { return }
         if began {
             if wasSuspended {
                 if !engine.isRunning && !interrupted {
@@ -1393,6 +1439,7 @@ public final class AudioEngine: @unchecked Sendable {
             return
         }
         guard interrupted else { return }
+        deferredInterruptionMinGen = nil
         if engine.isRunning { engine.stop() }
         if !engine.isRunning { playoutRing.reset() }
         qa_signal_media_reset_rebuffer(media)
@@ -1401,7 +1448,7 @@ public final class AudioEngine: @unchecked Sendable {
             restartLocked(reconfigureSession: managesAudioSession)
             return
         }
-        attemptResumeFromInterruption(expectedGen: expectedGen, attempt: 0)
+        attemptResumeFromInterruption(expectedGen: sessionGen, attempt: 0)
     }
 
     private func attemptResumeFromInterruption(expectedGen: UInt64, attempt: Int) {

@@ -922,14 +922,17 @@ func TestTunnelEnqueueSheddingAndPopPriority(t *testing.T) {
 		require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTCP, 10}))
 	}
 
-	// Incoming ephemeral is dropped immediately when full.
-	require.False(t, tc.enqueueMedia([]byte{quicmedia.FlowEphemeral, 99}))
+	// Incoming ephemeral evicts the oldest queued ephemeral instead of dropping newer state.
+	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowEphemeral, 99}))
 
-	// Incoming RTP evicts oldest ephemeral first.
+	// Incoming RTP evicts oldest ephemeral (99) first.
 	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTP, 5}))
 
 	// Next incoming RTP evicts oldest RTP (2), keeping RTCP and STATS.
 	require.True(t, tc.enqueueMedia([]byte{quicmedia.FlowRTP, 6}))
+
+	// With no ephemeral queued, incoming ephemeral is dropped without evicting RTP/RTCP/STATS.
+	require.False(t, tc.enqueueMedia([]byte{quicmedia.FlowEphemeral, 100}))
 
 	// Pop order must be ctrl (RTCP/STATS) > RTP > EPHEMERAL.
 	var popped [][]byte

@@ -233,14 +233,15 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 		idx = (t.mediaHead + t.mediaCount) % tunnelMediaQueueCap
 		t.mediaCount++
 	} else {
-		if frame[0] == quicmedia.FlowEphemeral {
-			t.mediaMu.Unlock()
-			return false
-		}
-		// Evict oldest FlowEphemeral first, then oldest FlowRTP, preserving
-		// FlowRTCP and FlowStats under congestion.
+		// Evict oldest FlowEphemeral first; non-ephemeral frames may also evict
+		// oldest FlowRTP, preserving FlowRTCP and FlowStats under congestion.
 		victim := -1
-		for _, targetFlow := range [2]byte{quicmedia.FlowEphemeral, quicmedia.FlowRTP} {
+		targets := [2]byte{quicmedia.FlowEphemeral, quicmedia.FlowRTP}
+		search := targets[:]
+		if frame[0] == quicmedia.FlowEphemeral {
+			search = targets[:1]
+		}
+		for _, targetFlow := range search {
 			for off := 0; off < t.mediaCount; off++ {
 				pos := (t.mediaHead + off) % tunnelMediaQueueCap
 				if (*t.mediaBuf[pos].bp)[0] == targetFlow {

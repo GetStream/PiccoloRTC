@@ -304,7 +304,7 @@ class DeviceAudio @JvmOverloads constructor(
     /** Starts capture and playout. Returns false (and reports "error") if playout or startup fails. */
     fun start(): Boolean {
         val expectedEpoch = synchronized(lifecycleLock) {
-            if (running) return true
+            if (running || startingRun != null) return true
             deadObjectRestarts = 0
             stopEpoch
         }
@@ -316,7 +316,7 @@ class DeviceAudio @JvmOverloads constructor(
         var workersStillExiting = false
         synchronized(lifecycleLock) {
             if (stopEpoch != expectedEpoch) return StartResult.STOPPED
-            if (running) return StartResult.STARTED
+            if (running || startingRun != null) return StartResult.STARTED
             retiredRuns.removeAll { r ->
                 val done = !r.hasLiveWorkers()
                 if (done) r.releaseMedia()
@@ -414,6 +414,7 @@ class DeviceAudio @JvmOverloads constructor(
             run = currentRun
             if (run == null) {
                 startingRun?.token?.set(false)
+                startingRun = null
                 return
             }
             teardownRunLocked(run)
@@ -421,16 +422,15 @@ class DeviceAudio @JvmOverloads constructor(
         emit("stopped", emptyMap())
     }
 
-    private fun teardownRun(run: RunState) {
-        synchronized(lifecycleLock) {
-            teardownRunLocked(run)
-        }
-    }
-
     private fun teardownRunLocked(run: RunState) {
-        if (currentRun === run || startingRun === run) {
+        val ownsSharedState =
+            currentRun === run || startingRun === run || (currentRun == null && startingRun == null)
+        if (currentRun === run) {
             running = false
             currentRun = null
+        }
+        if (startingRun === run) {
+            startingRun = null
         }
         run.token.set(false)
         if (!run.tornDown.compareAndSet(false, true)) return
@@ -455,44 +455,46 @@ class DeviceAudio @JvmOverloads constructor(
             runCatching { am.unregisterAudioDeviceCallback(deviceCallback) }
             run.callbackRegistered = false
         }
-        synchronized(knownExternalOutputIds) {
-            knownExternalOutputIds.clear()
-        }
         val workersAlive = run.hasLiveWorkers()
-        synchronized(run.mediaLock) {
-            aecActive = false
-            softwareAecActive = false
-            io.setSoftwareAec(false)
-            nsActive = false
-            agcActive = false
-        }
         if (!workersAlive && run.activeWorkers.get() == 0) {
             run.releaseMedia()
         } else {
             retiredRuns += run
         }
-        captureAvailable = false
-        focusLost = false
-        if (!workersAlive) {
-            levels.reset()
-        }
-        if (manageAudioFocus) {
-            abandonFocus()
-            runCatching {
-                if (Build.VERSION.SDK_INT >= 31) {
-                    am.clearCommunicationDevice()
-                } else {
-                    @Suppress("DEPRECATION")
-                    if (btScoStarted) {
-                        am.isBluetoothScoOn = false
-                        am.stopBluetoothSco()
-                        btScoStarted = false
-                    }
-                    @Suppress("DEPRECATION")
-                    am.isSpeakerphoneOn = false
-                }
+        if (ownsSharedState) {
+            synchronized(knownExternalOutputIds) {
+                knownExternalOutputIds.clear()
             }
-            runCatching { am.mode = previousMode }
+            synchronized(run.mediaLock) {
+                aecActive = false
+                softwareAecActive = false
+                io.setSoftwareAec(false)
+                nsActive = false
+                agcActive = false
+            }
+            captureAvailable = false
+            focusLost = false
+            if (!workersAlive) {
+                levels.reset()
+            }
+            if (manageAudioFocus) {
+                abandonFocus()
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        am.clearCommunicationDevice()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        if (btScoStarted) {
+                            am.isBluetoothScoOn = false
+                            am.stopBluetoothSco()
+                            btScoStarted = false
+                        }
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = false
+                    }
+                }
+                runCatching { am.mode = previousMode }
+            }
         }
         if (interrupted) {
             Thread.currentThread().interrupt()

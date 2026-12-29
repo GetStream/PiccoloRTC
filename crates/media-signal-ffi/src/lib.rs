@@ -224,9 +224,6 @@ fn push_event(
     formatted: String,
 ) {
     if queue.len() >= MAX_PENDING_EVENTS {
-        if prio == EventPriority::Delta {
-            return;
-        }
         const DROP_ORDER: [EventPriority; 3] = [
             EventPriority::Delta,
             EventPriority::Snapshot,
@@ -2031,6 +2028,31 @@ mod tests {
             2
         );
         assert!(queue.iter().any(|(_, e)| e.contains("\"type\":\"error\"")));
+    }
+
+    #[test]
+    fn push_event_delta_evicts_oldest_delta_when_queue_full_of_deltas() {
+        let mut queue = VecDeque::new();
+        for i in 0..MAX_PENDING_EVENTS {
+            push_event(
+                &mut queue,
+                EventPriority::Delta,
+                alloc::format!("{{\"type\":\"state_delta\",\"version\":{i}}}"),
+            );
+        }
+        assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+        push_event(
+            &mut queue,
+            EventPriority::Delta,
+            alloc::format!("{{\"type\":\"state_delta\",\"version\":{MAX_PENDING_EVENTS}}}"),
+        );
+        assert_eq!(queue.len(), MAX_PENDING_EVENTS);
+        assert!(queue
+            .front()
+            .is_some_and(|(_, e)| e.contains("\"version\":1}")));
+        assert!(queue.back().is_some_and(|(_, e)| {
+            e.contains(&alloc::format!("\"version\":{MAX_PENDING_EVENTS}}}"))
+        }));
     }
 
     #[test]
