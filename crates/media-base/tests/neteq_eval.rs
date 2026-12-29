@@ -90,7 +90,7 @@ fn eval_clean_lan() {
         jb.stats.late,
         jb.stats.resyncs
     );
-    assert_eq!(jb.target_ms(), 20);
+    assert_eq!(jb.target_ms(), 40);
     assert_eq!(played.len(), 500);
     assert_eq!((jb.stats.lost, jb.stats.late, jb.stats.resyncs), (0, 0, 0));
 }
@@ -238,7 +238,7 @@ fn eval_clock_skew_plus_and_minus_300ppm() {
             jb.stats.late_grows,
             jb.stats.lost
         );
-        assert_eq!(jb.target_ms(), 20, "skew {skew_ppm} inflated target");
+        assert_eq!(jb.target_ms(), 40, "skew {skew_ppm} inflated target");
         assert!(level <= 100, "skew {skew_ppm} level {level}ms");
         // Over 60 s at ±300 ppm, physical drift is 18 ms (~1 frame), well within [0, 5].
         let drift_events = jb.stats.trimmed + jb.stats.late_grows;
@@ -298,7 +298,7 @@ fn eval_gilbert_elliott_burst_loss() {
     );
     assert_eq!(
         jb.target_ms(),
-        20,
+        40,
         "packet loss must not inflate jitter target"
     );
     assert!(jb.stats.frames >= 800 - dropped - 2);

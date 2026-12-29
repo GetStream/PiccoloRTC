@@ -1058,8 +1058,8 @@ fn pt_96_and_111_accepted_mismatched_pt_rejected_and_qst1_roundtrips() {
 
         let tr = audio.rx_tracks.get_mut(&2001).unwrap();
         tr.note_played();
-        tr.note_concealed(true);
-        tr.note_concealed(false);
+        tr.note_concealed(true, true);
+        tr.note_concealed(false, false);
         assert_eq!(tr.played_ms, 60);
         assert_eq!(tr.concealed_ms, 40);
         tr.note_fec_recovered();

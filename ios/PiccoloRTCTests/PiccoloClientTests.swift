@@ -641,4 +641,80 @@ final class PiccoloClientTests: XCTestCase {
         XCTAssertTrue(ring.isEmpty)
         XCTAssertNil(ring.pop())
     }
+
+    func testInboundRTPPacketMetadataPreservesPublicEquatable() {
+        let data = Data([0x80, 111, 0, 1])
+        let a = InboundRTPPacket(
+            generation: 1, ssrc: 42, payloadType: 111,
+            participantID: 2, trackID: 3, receiverID: 4, layerIndex: 0,
+            trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+            publisherSessionID: "s1", data: data, arrivalMs: 100, isQUIC: true
+        )
+        let b = InboundRTPPacket(
+            generation: 1, ssrc: 42, payloadType: 111,
+            participantID: 2, trackID: 3, receiverID: 4, layerIndex: 0,
+            trackType: .audio, codec: .opus, isRTX: false, isRED: false,
+            publisherSessionID: "s1", data: data, arrivalMs: 250, isQUIC: false
+        )
+        XCTAssertEqual(a, b)
+        XCTAssertEqual(a.arrivalMs, 100)
+        XCTAssertEqual(a.isQUIC, true)
+        XCTAssertEqual(b.arrivalMs, 250)
+        XCTAssertEqual(b.isQUIC, false)
+    }
+
+    func testEnqueueRTPAsyncNonBlockingAndShedsStalePackets() throws {
+        let client = try PiccoloClient(options: .init(transportMode: .tcp))
+        let loopback = try makeLoopback(queue: client.engineQueue)
+        defer { loopback.close() }
+        defer { Task { await client.leave() } }
+
+        let linkID = attachLoopback(client: client, loopback: loopback, transport: .tcp, linkConnected: true)
+        let attachedFrame = encodeAttachedFrame()
+        client.engineQueue.sync {
+            attachedFrame.withUnsafeBytes { raw in
+                qa_signal_on_stream_bytes(
+                    client.core.handle, linkID,
+                    raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                    client.core.nowMs()
+                )
+            }
+            client.core.drain(engineQueue: client.engineQueue)
+            client.core.updateTransportSnapshot()
+        }
+
+        let dropCount = ClientTestBox<Int>(0)
+        let droppedExp = expectation(description: "stale RTP dropped")
+        droppedExp.assertForOverFulfill = false
+        client.setOutboundMediaDropHandler {
+            let n = dropCount.withValue { val -> Int in
+                val += 1
+                return val
+            }
+            if n >= 1 { droppedExp.fulfill() }
+        }
+
+        let blocked = expectation(description: "engineQueue occupied")
+        let release = DispatchSemaphore(value: 0)
+        client.engineQueue.async {
+            blocked.fulfill()
+            _ = release.wait(timeout: .now() + 2.0)
+        }
+        wait(for: [blocked], timeout: 2.0)
+
+        let pkt = Data([0x80, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0x68, 1, 2, 3])
+        let accepted = client.enqueueRTPAsync(pkt)
+        XCTAssertTrue(accepted, "enqueueRTPAsync must return immediately while engineQueue is busy")
+
+        // Keep engineQueue blocked past the 300 ms max outbound media age.
+        let pastAge = expectation(description: "age exceeded")
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(360)) {
+            pastAge.fulfill()
+        }
+        wait(for: [pastAge], timeout: 2.0)
+        release.signal()
+
+        wait(for: [droppedExp], timeout: 3.0)
+        XCTAssertGreaterThanOrEqual(dropCount.value, 1)
+    }
 }

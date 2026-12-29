@@ -528,6 +528,7 @@ final class AudioEngineTests: XCTestCase {
 
         var maxRMS: Float = 0
         rx.workQueue.sync {
+            rx.isQUICTransport = { true }
             rx.nowMsProvider = { clock.get() }
             // Interleave arrival and playout so WSOLA does not treat a 200 ms burst as excess backlog.
             for (i, pkt) in sent.enumerated() {
@@ -567,6 +568,7 @@ final class AudioEngineTests: XCTestCase {
         var firstPLCRMS: Float = 0
         var postCapZero = true
         rx.workQueue.sync {
+            rx.isQUICTransport = { true }
             rx.nowMsProvider = { clock.get() }
             for i in 0..<6 {
                 clock.set(1_000 + UInt64(i * 20))
@@ -1338,6 +1340,7 @@ final class AudioEngineTests: XCTestCase {
         let clock = TestClock(1_000)
 
         audio.workQueue.sync {
+            audio.isQUICTransport = { true }
             audio.nowMsProvider = { clock.get() }
             audio.started = true
             audio.sessionGen = 3
@@ -1963,5 +1966,41 @@ final class AudioEngineTests: XCTestCase {
         #else
         throw XCTSkip("iOS-only route change test")
         #endif
+    }
+
+    func testFloatRingUnderflowCountTracksShortReadsAndResets() {
+        let ring = AudioEngine.FloatRing(capacity: 1024)
+        let samples: [Float] = [1, 2, 3, 4]
+        samples.withUnsafeBufferPointer { src in
+            XCTAssertEqual(ring.write(from: src.baseAddress!, count: src.count), 4)
+        }
+        var out = [Float](repeating: 0, count: 8)
+        out.withUnsafeMutableBufferPointer { dst in
+            XCTAssertEqual(ring.read(into: dst.baseAddress!, count: 8), 4)
+            XCTAssertEqual(ring.read(into: dst.baseAddress!, count: 4), 0)
+        }
+        XCTAssertEqual(ring.takeUnderflowCount(), 2)
+        XCTAssertEqual(ring.takeUnderflowCount(), 0)
+        samples.withUnsafeBufferPointer { src in
+            XCTAssertEqual(ring.write(from: src.baseAddress!, count: src.count), 4)
+        }
+        out.withUnsafeMutableBufferPointer { dst in
+            XCTAssertEqual(ring.read(into: dst.baseAddress!, count: 4), 4)
+        }
+        XCTAssertEqual(ring.takeUnderflowCount(), 0)
+    }
+
+    func testPreserveReceiversRestartRetainsPlayoutRingSamples() throws {
+        let audio = AudioEngine()
+        audio.workQueue.sync {
+            let pcm = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+            pcm.withUnsafeBufferPointer { src in
+                XCTAssertEqual(audio.playoutRing.write(from: src.baseAddress!, count: pcm.count), pcm.count)
+            }
+            audio.stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+            XCTAssertEqual(audio.playoutRing.available(), AudioEngine.frameSamples)
+            audio.stopLocked(deactivateSession: false, preserveReceivers: false, cancelRetries: true)
+            XCTAssertEqual(audio.playoutRing.available(), 0)
+        }
     }
 }

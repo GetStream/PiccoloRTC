@@ -318,6 +318,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
         (adapter as? DefaultAudioAdapter)?.engine.onEngineFailure = { [weak self] error in
             self?.handleEngineFailure(error)
         }
+        if let engine = (adapter as? DefaultAudioAdapter)?.engine {
+            client.setOutboundMediaDropHandler { [weak engine] in
+                engine?.noteUplinkDrop()
+            }
+        }
     }
 
     private func configureAdapterRedundancy(rtxSSRC: UInt32) {
@@ -329,7 +334,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
             rtxPayloadType: AudioEngine.defaultRTXPayloadType,
             rtxSSRC: rtxSSRC,
             isQUIC: { [weak cli] in cli?.cachedIsQUIC() ?? false },
-            sendRTCP: { [weak cli] data in cli?.sendRTCP(data) == .accepted }
+            sendRTCP: { [weak cli] data in cli?.enqueueRTCPAsync(data) ?? false }
         )
     }
 
@@ -698,7 +703,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                 ssrc: ssrc,
                 payloadType: config.payloadType,
                 captureEnabled: false
-            ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
+            ) { [weak cli] pkt -> Bool in cli?.enqueueRTPAsync(pkt) ?? false }
             adapter.setMuted(true)
             let stale = withLock { () -> Bool in
                 if _lifecycleEpoch != epoch { return true }
@@ -748,7 +753,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
                     ssrc: ssrc,
                     payloadType: config.payloadType,
                     captureEnabled: true
-                ) { [weak cli] pkt -> Bool in cli?.sendRTP(pkt) == .accepted }
+                ) { [weak cli] pkt -> Bool in cli?.enqueueRTPAsync(pkt) ?? false }
                 let stale = withLock { () -> Bool in
                     if _lifecycleEpoch != epoch { return true }
                     _isRunning = true

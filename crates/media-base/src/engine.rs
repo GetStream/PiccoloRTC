@@ -318,8 +318,9 @@ pub struct VarPacket {
 
 pub enum VarPlayout {
     Played,
-    Concealed { lost: bool },
+    Concealed { lost: bool, underrun: bool },
     Silence,
+    StarvationSilence,
 }
 
 /// Variable-duration Opus jitter/playout queue (10 / 40 / 60 ms / <= 120 ms).
@@ -331,6 +332,9 @@ pub struct VarJitter {
     pub started_at_ms: Option<u64>,
     pub in_silence: bool,
     pub plc_run: u32,
+    pub ordered: bool,
+    pub held: u32,
+    pub merged: u64,
     pub pending_pcm: VecDeque<f32>,
     pub last_duration_samples: usize,
 }
@@ -345,8 +349,39 @@ impl VarJitter {
             started_at_ms: None,
             in_silence: false,
             plc_run: 0,
+            ordered: false,
+            held: 0,
+            merged: 0,
             pending_pcm: VecDeque::with_capacity(MAX_OPUS_PACKET_SAMPLES + FRAME_SAMPLES),
             last_duration_samples: initial_duration_samples,
+        }
+    }
+
+    pub fn set_ordered(&mut self, ordered: bool) {
+        self.ordered = ordered;
+    }
+
+    fn max_buffered_samples(&self) -> usize {
+        if self.ordered {
+            53 * FRAME_SAMPLES
+        } else {
+            VAR_JITTER_MAX_BUFFERED_SAMPLES
+        }
+    }
+
+    fn target_delay_ms(&self) -> u64 {
+        if self.ordered {
+            60
+        } else {
+            VAR_JITTER_TARGET_DELAY_MS
+        }
+    }
+
+    fn target_samples(&self) -> usize {
+        if self.ordered {
+            3 * FRAME_SAMPLES
+        } else {
+            VAR_JITTER_TARGET_SAMPLES
         }
     }
 
@@ -397,10 +432,10 @@ impl VarJitter {
     }
 
     fn trim_excess(&mut self, newest_samples: usize) {
-        if self.buffered_samples() <= VAR_JITTER_MAX_BUFFERED_SAMPLES {
+        if self.buffered_samples() <= self.max_buffered_samples() {
             return;
         }
-        let target = VAR_JITTER_TARGET_SAMPLES + newest_samples;
+        let target = self.target_samples() + newest_samples;
         let mut trimmed = false;
         while self.buffered_samples() > target && self.buf.len() > 1 {
             if let Some((&oldest, _)) = self.buf.first_key_value() {
@@ -445,6 +480,7 @@ impl VarJitter {
         let mut played_any = false;
         let mut concealed_any = false;
         let mut lost_any = false;
+        let mut underrun_any = false;
 
         while self.pending_pcm.len() < FRAME_SAMPLES {
             if let Some(next_ts) = self.next_ts {
@@ -468,10 +504,10 @@ impl VarJitter {
                     contig += p.samples;
                     expected += p.samples as u64;
                 }
-                let ready = contig >= VAR_JITTER_TARGET_SAMPLES
+                let ready = contig >= self.target_samples()
                     || self
                         .started_at_ms
-                        .is_some_and(|s| now_ms.saturating_sub(s) >= VAR_JITTER_TARGET_DELAY_MS);
+                        .is_some_and(|s| now_ms.saturating_sub(s) >= self.target_delay_ms());
                 if !ready {
                     break;
                 }
@@ -480,6 +516,7 @@ impl VarJitter {
 
             let next_ts = self.next_ts.unwrap();
             if let Some(p) = self.buf.remove(&next_ts) {
+                self.held = 0;
                 let n = p.samples.min(dec_scratch.len());
                 let buf = &mut dec_scratch[..n];
                 if codec.decode(id, Some(&p.payload), buf) {
@@ -507,11 +544,45 @@ impl VarJitter {
                 let contiguous = self
                     .last_seq
                     .is_some_and(|s| first_pkt.ext_seq == s.saturating_add(1));
+                if self.held > 0 && !contiguous && !self.in_silence {
+                    let skip =
+                        ((first_ts.saturating_sub(next_ts)) / FRAME_TS).min(self.held as u64);
+                    let carried_plc = self.held.min(VAR_JITTER_MAX_PLC_RUN);
+                    self.held = 0;
+                    self.plc_run = self.plc_run.saturating_add(carried_plc);
+                    self.merged = self.merged.saturating_add(skip);
+                    let resumed_ts = next_ts.saturating_add(skip * FRAME_TS);
+                    self.next_ts = Some(resumed_ts);
+                    if first_ts == resumed_ts {
+                        continue;
+                    }
+                    if self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
+                        self.in_silence = true;
+                        self.next_ts = None;
+                        self.started_at_ms = Some(now_ms);
+                        self.plc_run = 0;
+                        break;
+                    }
+                    let gap =
+                        usize::try_from(first_ts.saturating_sub(resumed_ts)).unwrap_or(usize::MAX);
+                    let step = self
+                        .last_duration_samples
+                        .min(gap)
+                        .min(dec_scratch.len())
+                        .min(FRAME_SAMPLES);
+                    self.conceal(codec, id, dec_scratch, resumed_ts, step);
+                    self.next_ts = Some(self.next_ts.unwrap_or(first_ts).min(first_ts));
+                    concealed_any = true;
+                    lost_any = true;
+                    underrun_any = true;
+                    continue;
+                }
                 if contiguous || self.in_silence || self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
                     self.in_silence = true;
                     self.next_ts = None;
                     self.started_at_ms = Some(now_ms);
                     self.plc_run = 0;
+                    self.held = 0;
                     break;
                 }
                 let gap = usize::try_from(first_ts.saturating_sub(next_ts)).unwrap_or(usize::MAX);
@@ -524,6 +595,7 @@ impl VarJitter {
                 self.next_ts = Some(self.next_ts.unwrap_or(first_ts).min(first_ts));
                 concealed_any = true;
                 lost_any = true;
+                underrun_any = true;
                 continue;
             }
 
@@ -531,19 +603,37 @@ impl VarJitter {
                 self.next_ts = None;
                 self.started_at_ms = None;
                 self.plc_run = 0;
+                self.held = 0;
                 break;
             }
-            if self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
-                if next_ts > 0 {
-                    let consumed = next_ts - 1;
-                    if self.last_played_ts.is_none_or(|l| consumed > l) {
-                        self.last_played_ts = Some(consumed);
-                    }
+            if self.ordered && self.held < 40 {
+                self.held += 1;
+                if self.held <= VAR_JITTER_MAX_PLC_RUN {
+                    let buf = &mut dec_scratch[..FRAME_SAMPLES];
+                    buf.fill(0.0);
+                    let _ = codec.decode(id, None, buf);
+                    self.pending_pcm.extend(buf.iter().copied());
+                    concealed_any = true;
+                    underrun_any = true;
+                }
+                break;
+            }
+            if self.plc_run >= VAR_JITTER_MAX_PLC_RUN || self.held > 0 {
+                let consumed = if self.held > 0 {
+                    next_ts.saturating_add(self.held.saturating_sub(1) as u64 * FRAME_TS)
+                } else {
+                    next_ts.saturating_sub(1)
+                };
+                if (next_ts > 0 || self.held > 0)
+                    && self.last_played_ts.is_none_or(|l| consumed > l)
+                {
+                    self.last_played_ts = Some(consumed);
                 }
                 self.in_silence = true;
                 self.next_ts = None;
                 self.started_at_ms = None;
                 self.plc_run = 0;
+                self.held = 0;
                 break;
             }
             let step = self
@@ -553,10 +643,15 @@ impl VarJitter {
             self.conceal(codec, id, dec_scratch, next_ts, step);
             concealed_any = true;
             lost_any = true;
+            underrun_any = true;
         }
 
         if self.pending_pcm.is_empty() && !played_any && !concealed_any {
-            return VarPlayout::Silence;
+            return if self.next_ts.is_some() && !self.in_silence {
+                VarPlayout::StarvationSilence
+            } else {
+                VarPlayout::Silence
+            };
         }
         let avail = self.pending_pcm.len().min(FRAME_SAMPLES);
         for slot in out.iter_mut().take(avail) {
@@ -569,7 +664,10 @@ impl VarJitter {
             out[avail..FRAME_SAMPLES].fill(0.0);
         }
         if concealed_any {
-            VarPlayout::Concealed { lost: lost_any }
+            VarPlayout::Concealed {
+                lost: lost_any,
+                underrun: underrun_any,
+            }
         } else {
             VarPlayout::Played
         }
@@ -676,6 +774,7 @@ impl RxTrack {
     pub fn promote_to_var_jitter(&mut self, initial_duration_samples: usize) -> &mut VarJitter {
         if self.var_jitter.is_none() {
             let mut vj = VarJitter::new(initial_duration_samples);
+            vj.ordered = self.jitter.is_ordered();
             let live_next_ts = self.jitter.next_ts();
             let live_started = self.jitter.started_at_ms();
             let live_in_silence = self.jitter.in_silence();
@@ -733,13 +832,23 @@ impl RxTrack {
         self.glitch_run_ms = 0;
     }
 
-    pub fn note_concealed(&mut self, lost: bool) {
+    pub fn note_concealed(&mut self, lost: bool, underrun: bool) {
         self.played_ms = self.played_ms.saturating_add(FRAME_MS as u32);
         self.concealed_ms = self.concealed_ms.saturating_add(FRAME_MS as u32);
         if lost {
             self.packets_lost = self.packets_lost.saturating_add(1);
+        }
+        if underrun {
             self.underruns = self.underruns.saturating_add(1);
         }
+        self.glitch_run_ms = self.glitch_run_ms.saturating_add(FRAME_MS as u32);
+        if self.glitch_run_ms > self.max_glitch_ms {
+            self.max_glitch_ms = self.glitch_run_ms;
+        }
+    }
+
+    pub fn note_starvation_silence(&mut self) {
+        self.underruns = self.underruns.saturating_add(1);
         self.glitch_run_ms = self.glitch_run_ms.saturating_add(FRAME_MS as u32);
         if self.glitch_run_ms > self.max_glitch_ms {
             self.max_glitch_ms = self.glitch_run_ms;
@@ -795,6 +904,16 @@ impl RxTrack {
         let ext_seq = self.seq_unwrap.unwrap(seq);
         let ext_ts = self.ts_unwrap.unwrap(ts);
         let dtx = opus_silence(payload);
+        if packet_samples == FRAME_SAMPLES
+            && self.var_jitter.as_ref().is_some_and(|vj| {
+                vj.next_ts.is_none() && vj.buf.is_empty() && vj.pending_pcm.is_empty()
+            })
+        {
+            if let Some(vj) = self.var_jitter.take() {
+                self.jitter = Self::new_jitter();
+                self.jitter.set_ordered(vj.ordered);
+            }
+        }
         if packet_samples != FRAME_SAMPLES && self.var_jitter.is_none() {
             self.promote_to_var_jitter(packet_samples);
         }
@@ -1878,6 +1997,9 @@ impl<C: AudioCodec> MediaEngine<C> {
             if tr.jitter.set_ordered(!is_quic) {
                 tr.active_floor_ms = 0;
             }
+            if let Some(vj) = tr.var_jitter.as_mut() {
+                vj.set_ordered(!is_quic);
+            }
             let restart = matches!(seq_update, SeqUpdate::Restart(_));
             if restart {
                 tr.seq_unwrap.last = None;
@@ -2027,28 +2149,40 @@ impl<C: AudioCodec> MediaEngine<C> {
                 continue;
             }
             if let Some(vj) = tr.var_jitter.as_mut() {
-                match vj.render_20ms(
+                let merged_before = vj.merged;
+                let res = vj.render_20ms(
                     now_ms,
                     id,
                     &mut self.codec,
                     &mut self.dec_scratch,
                     &mut self.dec_buf,
-                ) {
+                );
+                let merged_now = vj.merged;
+                if merged_now > merged_before {
+                    let lost_merged = (merged_now - merged_before).min(u32::MAX as u64) as u32;
+                    tr.packets_lost = tr.packets_lost.saturating_add(lost_merged);
+                }
+                match res {
                     VarPlayout::Played => {
                         self.mixer.add(&self.dec_buf, 1.0);
                         tr.note_played();
                     }
-                    VarPlayout::Concealed { lost } => {
+                    VarPlayout::Concealed { lost, underrun } => {
                         self.mixer.add(&self.dec_buf, 1.0);
-                        tr.note_concealed(lost);
+                        tr.note_concealed(lost, underrun);
+                    }
+                    VarPlayout::StarvationSilence => {
+                        tr.note_starvation_silence();
                     }
                     VarPlayout::Silence => {}
                 }
                 continue;
             }
 
+            let merged_before = tr.jitter.stats.merged;
             let mut concealed_this_tick = false;
             let mut lost_this_tick = false;
+            let mut underrun_this_tick = false;
             let mut fec_this_tick = false;
             let mut silence_hit = false;
             let mut pops = 0usize;
@@ -2133,10 +2267,11 @@ impl<C: AudioCodec> MediaEngine<C> {
                             continue;
                         }
                         lost_this_tick = true;
+                        underrun_this_tick = true;
                     }
                     Playout::Stretch | Playout::Hold => {
                         // A hold misses the render deadline even if speech arrives later.
-                        lost_this_tick |= matches!(playout, Playout::Hold);
+                        underrun_this_tick |= matches!(playout, Playout::Hold);
                     }
                     Playout::Silence | Playout::NotStarted => {
                         if matches!(playout, Playout::Silence) && tr.jitter.next_ts().is_none() {
@@ -2154,13 +2289,18 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
                 concealed_this_tick = true;
             }
+            if tr.jitter.stats.merged > merged_before {
+                let lost_merged =
+                    (tr.jitter.stats.merged - merged_before).min(u32::MAX as u64) as u32;
+                tr.packets_lost = tr.packets_lost.saturating_add(lost_merged);
+            }
             if tr.pcm_fifo.len() >= FRAME_SAMPLES {
                 for slot in self.dec_buf.iter_mut() {
                     *slot = tr.pcm_fifo.pop_front().unwrap_or(0.0);
                 }
                 self.mixer.add(&self.dec_buf, 1.0);
                 if concealed_this_tick {
-                    tr.note_concealed(lost_this_tick);
+                    tr.note_concealed(lost_this_tick, underrun_this_tick);
                 } else if fec_this_tick {
                     tr.note_fec_recovered();
                 } else {
@@ -2181,6 +2321,8 @@ impl<C: AudioCodec> MediaEngine<C> {
                 fade_tail_to_zero(&mut self.dec_buf[..avail]);
                 self.mixer.add(&self.dec_buf, 1.0);
                 tr.note_played();
+            } else if silence_hit && tr.jitter.next_ts().is_some() && !tr.jitter.in_silence() {
+                tr.note_starvation_silence();
             }
         }
         self.mixer.finish(out_pcm);
@@ -2509,8 +2651,113 @@ mod tests {
             assert!(engine.render_frame(t, &mut out, |_| false) > 0.1);
         }
         assert_eq!(engine.rx_tracks[&42].jitter.stats.frames, 8);
-        assert_eq!(engine.rx_tracks[&42].underruns, 4);
-        assert_eq!(engine.rx_tracks[&42].packets_lost, 4);
+        assert_eq!(engine.rx_tracks[&42].underruns, 3);
+        assert_eq!(engine.rx_tracks[&42].packets_lost, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn ordered_stall_reports_full_glitch_duration_and_merged_losses() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut out = [0.0; FRAME_SAMPLES];
+        let mut pkt = [0; 16];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "",
+        };
+        for seq in 0..4u16 {
+            let now = seq as u64 * FRAME_MS;
+            encode_rtp_into(
+                111,
+                false,
+                seq,
+                seq as u32 * 960,
+                77,
+                &[0x68, 1, 2, 3],
+                &mut pkt,
+            )
+            .unwrap();
+            engine.ingest_rtp(&pkt, meta, 1, false, None, now, now, None, |_| true);
+            engine.render_frame(now, &mut out, |_| false);
+        }
+        // Drain remaining buffered frames then stall for 400 ms (past 160 ms PLC cap).
+        for t in (80..540).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        let tr = &engine.rx_tracks[&77];
+        assert!(
+            tr.max_glitch_ms >= 320,
+            "expected full glitch duration, got {}",
+            tr.max_glitch_ms
+        );
+        assert!(
+            tr.underruns >= 16,
+            "expected underruns during silence, got {}",
+            tr.underruns
+        );
+        assert_eq!(tr.packets_lost, 0);
+
+        // Resume skipping 2 genuinely lost packets so hold merge reports real losses.
+        encode_rtp_into(111, false, 6, 6 * 960, 77, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt, meta, 1, false, None, 540, 540, None, |_| true);
+        engine.render_frame(540, &mut out, |_| false);
+        assert!(engine.rx_tracks[&77].packets_lost >= 2);
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn var_jitter_ordered_stall_and_demotion_to_fixed_jitter() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut out = [0.0; FRAME_SAMPLES];
+        let mut pkt = [0; 24];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "",
+        };
+        // One valid 40 ms Opus packet (TOC 0x50 = SILK WB 40 ms) promotes to VarJitter.
+        let n = encode_rtp_into(111, false, 0, 0, 88, &[0x50, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 0, 0, None, |_| true);
+        assert!(engine.rx_tracks[&88].var_jitter.is_some());
+        assert!(engine.rx_tracks[&88].var_jitter.as_ref().unwrap().ordered);
+
+        // Send 20 ms packets (TOC 0x68) then stall 200 ms.
+        let n = encode_rtp_into(111, false, 1, 1920, 88, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 20, 20, None, |_| true);
+        for t in (0..260).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        // Delayed packets arriving after 200 ms stall must still play (not be rejected).
+        let n = encode_rtp_into(111, false, 2, 2880, 88, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 260, 260, None, |_| true);
+        assert!(engine.render_frame(260, &mut out, |_| false) > 0.1);
+        assert_eq!(engine.rx_tracks[&88].packets_lost, 0);
+
+        // Drain through starvation so next 20 ms talkspurt demotes back to JitterBuffer.
+        for t in (280..1_200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&88]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .next_ts
+            .is_none());
+        let n = encode_rtp_into(111, false, 3, 28800, 88, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 1_200, 1_200, None, |_| {
+            true
+        });
+        assert!(engine.rx_tracks[&88].var_jitter.is_none());
+        assert!(engine.rx_tracks[&88].jitter.is_ordered());
     }
 
     #[test]
@@ -3244,7 +3491,13 @@ mod tests {
         let mut scratch = vec![0.0f32; MAX_OPUS_PACKET_SAMPLES];
         let mut out = [0.0f32; FRAME_SAMPLES];
         let res = vj.render_20ms(40, 7, &mut codec, &mut scratch, &mut out);
-        assert!(matches!(res, VarPlayout::Concealed { lost: true }));
+        assert!(matches!(
+            res,
+            VarPlayout::Concealed {
+                lost: true,
+                underrun: true
+            }
+        ));
         // The valid packet at 1060 must not be deleted by a rounded 120-sample conceal step.
         assert_eq!(vj.next_ts, Some(2_020));
         assert_eq!(vj.last_seq, Some(3));

@@ -78,6 +78,10 @@ public final class AudioEngine: @unchecked Sendable {
             PiccoloFloatRingTakeOverflowCount(raw)
         }
 
+        func takeUnderflowCount() -> UInt32 {
+            PiccoloFloatRingTakeUnderflowCount(raw)
+        }
+
         func maxRead() -> Int {
             PiccoloFloatRingMaxRead(raw)
         }
@@ -89,6 +93,8 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     private static let statsPublishIntervalMs: UInt64 = 200
+    private static let maxCaptureReadsPerTick = 2
+    private static let maxCaptureFramesPerTick = 4
     weak var mediaClient: PiccoloClient?
     private static let emitRTP: QAMediaEmitFn = { collectPacket($0, $1, $2, rtcp: false) }
     private static let emitRTCP: QAMediaEmitFn = { collectPacket($0, $1, $2, rtcp: true) }
@@ -159,6 +165,21 @@ public final class AudioEngine: @unchecked Sendable {
 
     private var statsLock = os_unfair_lock()
     private var cachedStats = StatsSnapshot(tracks: [], health: .init())
+    private var _playoutRingUnderflows: UInt64 = 0
+
+    var playoutRingUnderflows: UInt64 {
+        os_unfair_lock_lock(&statsLock)
+        let count = _playoutRingUnderflows
+        os_unfair_lock_unlock(&statsLock)
+        return count
+    }
+
+    func noteUplinkDrop() {
+        workQueue.async { [weak self] in
+            guard let self else { return }
+            qa_signal_media_note_uplink_drops(self.media, 1)
+        }
+    }
     private var levelsLock = os_unfair_lock()
     private var _levels: AudioLevels = .zero
     private static let maxInboundRTPQueue = 256
@@ -914,7 +935,7 @@ public final class AudioEngine: @unchecked Sendable {
         self.frameFIFOReadOffset = 0
         self.lastStatsPublishMs = 0
         self.captureRing.reset()
-        if sourceNode == nil && !engine.isRunning {
+        if !preserveReceivers && sourceNode == nil && !engine.isRunning {
             self.playoutRing.reset()
         }
         self.sessionGen &+= 1
@@ -956,22 +977,10 @@ public final class AudioEngine: @unchecked Sendable {
         timer.schedule(deadline: .now(), repeating: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             guard let self, self.started, !self.interrupted, self.sessionGen == activeGen else { return }
-            #if os(iOS)
-            let hwBufferFrames = max(0, Int((AVAudioSession.sharedInstance().ioBufferDuration * Self.sampleRate).rounded(.up)))
-            #else
-            let hwBufferFrames = 0
-            #endif
-            let targetPlayoutSamples = self.computeTargetPlayoutSamples(
-                hwBufferFrames: hwBufferFrames,
-                observedMaxFrames: self.playoutRing.maxRead()
-            )
-            while self.started, self.sessionGen == activeGen,
-                  self.playoutRing.available() < targetPlayoutSamples,
-                  self.playoutRing.freeSpace() >= Self.frameSamples {
-                self.mixAndQueuePlayoutFrame()
-            }
-            if captureEnabled, self.started, self.sessionGen == activeGen, self.captureRing.available() > 0 {
-                self.drainCaptureRing()
+            self.refillPlayoutRing(activeGen: activeGen)
+            if captureEnabled, self.started, self.sessionGen == activeGen,
+               self.captureRing.available() > 0 || (self.frameFIFO.count - self.frameFIFOReadOffset) >= Self.frameSamples {
+                self.drainCaptureRing(activeGen: activeGen)
             }
         }
         timer.resume()
@@ -1143,7 +1152,7 @@ public final class AudioEngine: @unchecked Sendable {
         frameFIFOReadOffset = 0
         lastStatsPublishMs = 0
         captureRing.reset()
-        if !engine.isRunning {
+        if !preserveReceivers && !engine.isRunning {
             playoutRing.reset()
         }
         os_unfair_lock_lock(&levelsLock)
@@ -1264,6 +1273,9 @@ public final class AudioEngine: @unchecked Sendable {
             if attempt < restartRetryDelaysMs.count {
                 let delayMs = restartRetryDelaysMs[attempt]
                 stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: false)
+                if !engine.isRunning {
+                    playoutRing.reset()
+                }
                 let retryGen = sessionGen
                 let item = DispatchWorkItem { [weak self] in
                     guard let self else { return }
@@ -1493,24 +1505,46 @@ public final class AudioEngine: @unchecked Sendable {
         observerTokens.removeAll()
     }
 
-    private func drainCaptureRing() {
+    private func refillPlayoutRing(activeGen: UInt64) {
+        guard started, !interrupted, sessionGen == activeGen else { return }
+        #if os(iOS)
+        let hwBufferFrames = max(0, Int((AVAudioSession.sharedInstance().ioBufferDuration * Self.sampleRate).rounded(.up)))
+        #else
+        let hwBufferFrames = 0
+        #endif
+        let targetPlayoutSamples = computeTargetPlayoutSamples(
+            hwBufferFrames: hwBufferFrames,
+            observedMaxFrames: playoutRing.maxRead()
+        )
+        while started, !interrupted, sessionGen == activeGen,
+              playoutRing.available() < targetPlayoutSamples,
+              playoutRing.freeSpace() >= Self.frameSamples {
+            mixAndQueuePlayoutFrame()
+        }
+    }
+
+    private func drainCaptureRing(activeGen: UInt64) {
         let overflow = captureRing.takeOverflowCount()
         if overflow > 0 {
             qa_signal_media_note_uplink_drops(media, overflow)
         }
-        while true {
+        var reads = 0
+        while reads < Self.maxCaptureReadsPerTick {
             let got = captureReadScratch.withUnsafeMutableBufferPointer { ptr -> Int in
                 captureRing.read(into: ptr.baseAddress!, count: ptr.count)
             }
             if got == 0 { break }
+            reads += 1
             if let resampler {
                 resampleAndAppend(samples: got, resampler: resampler)
             } else {
                 frameFIFO.append(contentsOf: captureReadScratch[0..<got])
             }
         }
-        let activeGen = sessionGen
-        while started, sessionGen == activeGen, (frameFIFO.count - frameFIFOReadOffset) >= Self.frameSamples {
+        var encoded = 0
+        while started, !interrupted, sessionGen == activeGen,
+              encoded < Self.maxCaptureFramesPerTick,
+              (frameFIFO.count - frameFIFOReadOffset) >= Self.frameSamples {
             let offset = frameFIFOReadOffset
             frameFIFO.withUnsafeBufferPointer { src in
                 encodeScratch.withUnsafeMutableBufferPointer { dst in
@@ -1526,6 +1560,8 @@ public final class AudioEngine: @unchecked Sendable {
                 frameFIFOReadOffset = 0
             }
             encodeFrame()
+            encoded += 1
+            refillPlayoutRing(activeGen: activeGen)
         }
         if started && sessionGen == activeGen {
             publishStatsSnapshot()
@@ -1677,7 +1713,9 @@ public final class AudioEngine: @unchecked Sendable {
         guard !interrupted else { return }
         guard pkt.codec == .opus || pkt.codec == .unspecified else { return }
         guard pkt.receiverID != 0 || pkt.trackID != 0 else { return }
-        let ts = nowMsProvider()
+        let now = nowMsProvider()
+        let arrival = (pkt.arrivalMs > 0 && pkt.arrivalMs <= now && (now - pkt.arrivalMs) < 60_000) ? pkt.arrivalMs : now
+        let ingressIsQUIC = pkt.isQUIC ?? isQUICTransport()
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         withExtendedLifetime(self) {
             inEmitCallback = true
@@ -1698,13 +1736,13 @@ public final class AudioEngine: @unchecked Sendable {
                         current_gen: currentGen,
                         is_rtx: pkt.isRTX,
                         is_red: pkt.isRED,
-                        is_quic: isQUICTransport(),
+                        is_quic: ingressIsQUIC,
                         _pad: 0,
                         rtt_ms: 0,
                         fallback_rtx_primary_ssrc: 0,
                         session_key: sidPtr
                     )
-                    qa_signal_media_ingest_rtp(media, base, raw.count, &meta, ts, ts, ctx, sendRTCP == nil ? nil : Self.emitRTCP)
+                    qa_signal_media_ingest_rtp(media, base, raw.count, &meta, arrival, now, ctx, sendRTCP == nil ? nil : Self.emitRTCP)
                 }
             }
         }
@@ -1730,6 +1768,14 @@ public final class AudioEngine: @unchecked Sendable {
         publishStatsSnapshot()
     }
 
+    private func recordPlayoutRingUnderflows() {
+        let delta = playoutRing.takeUnderflowCount()
+        guard delta > 0 else { return }
+        os_unfair_lock_lock(&statsLock)
+        _playoutRingUnderflows &+= UInt64(delta)
+        os_unfair_lock_unlock(&statsLock)
+    }
+
     private func updateLevels(rx: Float? = nil, tx: Float? = nil) {
         os_unfair_lock_lock(&levelsLock)
         _levels = AudioLevels(rx: rx ?? _levels.rx, tx: tx ?? _levels.tx)
@@ -1737,6 +1783,7 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     private func publishStatsSnapshot(force: Bool = false) {
+        recordPlayoutRingUnderflows()
         let nowMs = nowMsProvider()
         if !force && lastStatsPublishMs != 0 && (nowMs &- lastStatsPublishMs) < Self.statsPublishIntervalMs {
             return
