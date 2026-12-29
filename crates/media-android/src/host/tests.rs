@@ -2081,6 +2081,43 @@ fn assert_tunnel_media_roundtrip(transport: &'static str, url: &str) {
 }
 
 #[test]
+fn mic_audio_is_sent_before_attached() {
+    let url = "wss://sfu.example:4433";
+    let conn = Arc::new(TunnelMockConnector::new("tcp"));
+    let mut srv = conn.push(url);
+    let host = Host::new_with_connector(test_cfg(url, Some("jwt")), conn).unwrap();
+    host.join();
+    let SfuRequest::Attach(att) = wait_req(&mut srv.req_rx) else {
+        panic!("expected Attach");
+    };
+    let tracks = att.active_tracks.unwrap();
+    assert_eq!(tracks[0].layers[0].ssrc, host.local_ssrc());
+
+    let tone = vec![0.25f32; FRAME_SAMPLES];
+    let (_never, unused) = mpsc::unbounded_channel();
+    let mut media_rx = std::mem::replace(&mut srv.media_rx, unused);
+    let mut wait_rtp = |host: &Host| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            host.push_capture(&tone);
+            while let Ok(frame) = media_rx.try_recv() {
+                if frame[0] as u64 == media_signal::FLOW_RTP {
+                    return decode_rtp(&frame[1..]).unwrap().1;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no RTP");
+    };
+    // The server has not answered yet.
+    let early = wait_rtp(&host);
+    attach_ok_tunnel(&srv, 0x2233_4455);
+    wait_event(&host, Duration::from_secs(2), |v| v["type"] == "attached");
+    assert_eq!(wait_rtp(&host), early.wrapping_add(1), "sequence restarted");
+    host.close();
+}
+
+#[test]
 fn tunneled_tcp_reports_media_capable_and_carries_rtp_and_qst1() {
     assert_tunnel_media_roundtrip("tcp", "wss://sfu.example:4433");
 }

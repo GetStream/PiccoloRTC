@@ -729,6 +729,86 @@ impl MediaSink for LoopbackMediaSink {
 }
 
 #[tokio::test]
+async fn rtp_reaches_the_server_before_attached_when_attach_declares_tracks() {
+    let (roots, scfg) = loopback_tls();
+    let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();
+    let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
+    let ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = ep.local_addr().unwrap();
+
+    struct QuicConnector(Arc<rustls::RootCertStore>);
+    impl Connector for QuicConnector {
+        fn connect<'a>(
+            &'a self,
+            target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            Box::pin(async move {
+                let (link, media) = dial_quic(target, "localhost", &self.0).await?;
+                Ok((link, Some(media)))
+            })
+        }
+    }
+    let mut cfg = ClientConfig::new(
+        addr.to_string(),
+        "default:early-audio",
+        Arc::new(QuicConnector(roots)),
+    );
+    cfg.tokens = Some(Arc::new(FixedTokens::new("q")));
+    let client = Client::new(cfg);
+    client
+        .publish(vec![Track {
+            track_id: 1,
+            track_type: TrackType::Audio,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(!client.can_send_rtp());
+    let joining = tokio::spawn({
+        let client = client.clone();
+        async move { client.join().await }
+    });
+
+    let conn = ep.accept().await.unwrap().await.unwrap();
+    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+    let mut framer = VarintFrameReader::new();
+    let mut chunk = [0u8; 4096];
+    let mut frame = Vec::new();
+    while !framer.next_frame_into(&mut frame).unwrap() {
+        let n = recv.read(&mut chunk).await.unwrap().unwrap();
+        framer.push(&chunk[..n]);
+    }
+    let Some(SfuRequest::Attach(att)) = SfuRequest::decode(&frame).unwrap() else {
+        panic!("expected Attach");
+    };
+    assert_eq!(att.active_tracks.unwrap().len(), 1);
+
+    // `Attached` is withheld until the first RTP packet is here.
+    wait_for("RTP allowed after Attach", || client.can_send_rtp()).await;
+    let rtp = b"\x80\x60\x00\x01\x00\x00\x00\x01\x11\x22\x33\x44\xaa\xbb";
+    assert!(client.send_rtp(rtp));
+    assert!(!client.send_rtcp(b"\x80\xc9\x00\x01\x11\x22\x33\x44"));
+    let dg = tokio::time::timeout(Duration::from_secs(2), conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(decode_flow(&dg).unwrap(), (FLOW_RTP, &rtp[..]));
+    assert_eq!(client.state(), ClientState::Connecting);
+
+    let (mut out, mut tx) = (Vec::new(), Vec::new());
+    attached_ev(7, 1, b"quic-res")
+        .encode_frame_into(&mut out)
+        .unwrap();
+    write_varint_frame_into(&out, &mut tx).unwrap();
+    send.write_all(&tx).await.unwrap();
+    joining.await.unwrap().unwrap();
+    assert!(client.can_send_rtp());
+    client.leave(None).await.unwrap();
+    assert!(!client.can_send_rtp());
+}
+
+#[tokio::test]
 async fn loopback_quic_signal_and_flows_0_to_3() {
     let (roots, scfg) = loopback_tls();
     let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();

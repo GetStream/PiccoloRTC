@@ -621,6 +621,8 @@ struct MutableState {
     active_url: String,
     resume_token: Vec<u8>,
     lnk: Option<Arc<ClientLink>>,
+    /// A dial whose `Attach` declared tracks: RTP may follow it before `Attached`.
+    early: Weak<ClientLink>,
     flaps: FlapGuard,
     draining: Option<DrainingState>,
     media_sink: Option<Arc<dyn MediaSink>>,
@@ -639,6 +641,16 @@ struct MutableState {
     transition_custom_bytes: usize,
     transition_draining: bool,
     closed_queued: bool,
+}
+
+impl MutableState {
+    /// Media of the installed link, or of a dial that may already carry RTP.
+    fn rtp_media(&self) -> Option<MediaTransport> {
+        match &self.lnk {
+            Some(l) => l.media.clone(),
+            None => self.early.upgrade()?.media.clone(),
+        }
+    }
 }
 
 struct ClientInner {
@@ -1406,6 +1418,9 @@ impl ClientInner {
                 .await;
             return Err(e);
         }
+        if !tracks.is_empty() {
+            lock_mu(&self.mu).early = Arc::downgrade(&lnk);
+        }
         match self.wait_for_attached(&mut raw_link.reader, deadline).await {
             Ok((att, staged, staged_overflow)) => {
                 dial_guard.lnk = None;
@@ -1527,6 +1542,7 @@ impl ClientInner {
             st.flaps.on_attached(self.now_ms());
             self.rx_seen.store(true, Ordering::Relaxed);
             let old = st.lnk.replace(Arc::clone(&lnk));
+            st.early = Weak::new();
             let prev_gen = st.active_gen;
             if !active_url.is_empty() {
                 st.active_url = String::from(active_url);
@@ -2298,6 +2314,7 @@ impl Client {
                 active_url,
                 resume_token: Vec::new(),
                 lnk: None,
+                early: Weak::new(),
                 flaps: FlapGuard::default(),
                 draining: None,
                 media_sink: None,
@@ -2460,9 +2477,16 @@ impl Client {
             .and_then(|l| l.media.clone())
     }
 
+    /// Returns `true` when the server knows the published tracks on the current link: it is
+    /// attached, or its `Attach` declared them and `Attached` is still on its way.
+    pub fn can_send_rtp(&self) -> bool {
+        let st = lock_mu(&self.inner.mu);
+        st.state != ClientState::Closed && st.rtp_media().is_some()
+    }
+
     fn send_rtp_pair(&self) -> (Option<MediaTransport>, Option<MediaTransport>) {
         let mut st = lock_mu(&self.inner.mu);
-        let primary = st.lnk.as_ref().and_then(|l| l.media.clone());
+        let primary = st.rtp_media();
         let draining = st.draining.as_mut().and_then(|d| {
             if d.bicast_left > 0 {
                 d.bicast_left -= 1;
