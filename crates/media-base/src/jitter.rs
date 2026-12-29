@@ -334,6 +334,11 @@ impl JitterBuffer {
         self.last_played_ts
     }
 
+    pub(crate) fn set_last_played_ts(&mut self, ts: Option<u64>) {
+        self.last_played_ts = ts;
+        self.played_mask = 0;
+    }
+
     pub(crate) fn in_silence(&self) -> bool {
         self.in_silence
     }

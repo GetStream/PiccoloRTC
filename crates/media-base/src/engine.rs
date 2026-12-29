@@ -335,6 +335,10 @@ pub struct VarJitter {
     pub ordered: bool,
     pub held: u32,
     pub merged: u64,
+    #[cfg(feature = "tsm")]
+    last_tsm_ms: u64,
+    #[cfg(feature = "tsm")]
+    tsm_scratch: Vec<f32>,
     pub pending_pcm: VecDeque<f32>,
     pub last_duration_samples: usize,
 }
@@ -352,6 +356,10 @@ impl VarJitter {
             ordered: false,
             held: 0,
             merged: 0,
+            #[cfg(feature = "tsm")]
+            last_tsm_ms: 0,
+            #[cfg(feature = "tsm")]
+            tsm_scratch: Vec::new(),
             pending_pcm: VecDeque::with_capacity(MAX_OPUS_PACKET_SAMPLES + FRAME_SAMPLES),
             last_duration_samples: initial_duration_samples,
         }
@@ -514,13 +522,42 @@ impl VarJitter {
                 self.next_ts = Some(first_ts);
             }
 
-            let next_ts = self.next_ts.unwrap();
+            let mut next_ts = self.next_ts.unwrap();
             if let Some(p) = self.buf.remove(&next_ts) {
                 self.held = 0;
                 let n = p.samples.min(dec_scratch.len());
                 let buf = &mut dec_scratch[..n];
                 if codec.decode(id, Some(&p.payload), buf) {
-                    self.pending_pcm.extend(buf.iter().copied());
+                    #[cfg(feature = "tsm")]
+                    let compressed = if self.ordered
+                        && !p.dtx
+                        && n >= FRAME_SAMPLES
+                        && self.buffered_samples() > self.target_samples() + 2 * FRAME_SAMPLES
+                        && now_ms.saturating_sub(self.last_tsm_ms) >= 60
+                    {
+                        self.tsm_scratch.clear();
+                        let cut = tsm::compress(
+                            &buf[..FRAME_SAMPLES],
+                            tsm::MAX_PERIOD,
+                            &mut self.tsm_scratch,
+                        );
+                        if cut > 0 {
+                            self.last_tsm_ms = now_ms;
+                            self.pending_pcm.extend(self.tsm_scratch.iter().copied());
+                            self.pending_pcm
+                                .extend(buf[FRAME_SAMPLES..].iter().copied());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "tsm"))]
+                    let compressed = false;
+                    if !compressed {
+                        self.pending_pcm.extend(buf.iter().copied());
+                    }
                     played_any = true;
                     self.plc_run = 0;
                 } else {
@@ -551,31 +588,11 @@ impl VarJitter {
                     self.held = 0;
                     self.plc_run = self.plc_run.saturating_add(carried_plc);
                     self.merged = self.merged.saturating_add(skip);
-                    let resumed_ts = next_ts.saturating_add(skip * FRAME_TS);
-                    self.next_ts = Some(resumed_ts);
-                    if first_ts == resumed_ts {
+                    next_ts = next_ts.saturating_add(skip * FRAME_TS);
+                    self.next_ts = Some(next_ts);
+                    if first_ts == next_ts {
                         continue;
                     }
-                    if self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
-                        self.in_silence = true;
-                        self.next_ts = None;
-                        self.started_at_ms = Some(now_ms);
-                        self.plc_run = 0;
-                        break;
-                    }
-                    let gap =
-                        usize::try_from(first_ts.saturating_sub(resumed_ts)).unwrap_or(usize::MAX);
-                    let step = self
-                        .last_duration_samples
-                        .min(gap)
-                        .min(dec_scratch.len())
-                        .min(FRAME_SAMPLES);
-                    self.conceal(codec, id, dec_scratch, resumed_ts, step);
-                    self.next_ts = Some(self.next_ts.unwrap_or(first_ts).min(first_ts));
-                    concealed_any = true;
-                    lost_any = true;
-                    underrun_any = true;
-                    continue;
                 }
                 if contiguous || self.in_silence || self.plc_run >= VAR_JITTER_MAX_PLC_RUN {
                     self.in_silence = true;
@@ -905,13 +922,24 @@ impl RxTrack {
         let ext_ts = self.ts_unwrap.unwrap(ts);
         let dtx = opus_silence(payload);
         if packet_samples == FRAME_SAMPLES
+            && matches!(kind, RxFrameKind::Primary)
             && self.var_jitter.as_ref().is_some_and(|vj| {
-                vj.next_ts.is_none() && vj.buf.is_empty() && vj.pending_pcm.is_empty()
+                vj.next_ts.is_none()
+                    && vj.buf.is_empty()
+                    && vj.pending_pcm.is_empty()
+                    && vj.last_played_ts.is_none_or(|l| ext_ts > l)
             })
         {
             if let Some(vj) = self.var_jitter.take() {
-                self.jitter = Self::new_jitter();
+                self.jitter.reset();
                 self.jitter.set_ordered(vj.ordered);
+                self.jitter.set_last_played_ts(vj.last_played_ts);
+                let needed = JitterConfig::default().max_packets + 1;
+                while self.jitter.spare_payloads.len() < needed {
+                    self.jitter
+                        .spare_payloads
+                        .push(Vec::with_capacity(MAX_OPUS_FRAME_BYTES));
+                }
             }
         }
         if packet_samples != FRAME_SAMPLES && self.var_jitter.is_none() {
@@ -2752,12 +2780,120 @@ mod tests {
             .unwrap()
             .next_ts
             .is_none());
-        let n = encode_rtp_into(111, false, 3, 28800, 88, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        let n = encode_rtp_into(111, false, 3, 57_600, 88, &[0x68, 1, 2, 3], &mut pkt).unwrap();
         engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 1_200, 1_200, None, |_| {
             true
         });
         assert!(engine.rx_tracks[&88].var_jitter.is_none());
         assert!(engine.rx_tracks[&88].jitter.is_ordered());
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn var_jitter_demotion_preserves_last_played_ts_and_ignores_stale_red() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut out = [0.0; FRAME_SAMPLES];
+        let mut pkt = [0; 24];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "",
+        };
+        let n = encode_rtp_into(111, false, 0, 0, 91, &[0x50, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 0, 0, None, |_| true);
+        assert!(engine.rx_tracks[&91].var_jitter.is_some());
+        for t in (0..1_000).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        // Stale 20 ms RED block at consumed timestamp must neither demote nor replay.
+        let tr = engine.rx_tracks.get_mut(&91).unwrap();
+        let (kept, _) = tr.push_frame(
+            0,
+            0,
+            &[0x68, 1, 2, 3],
+            FRAME_SAMPLES,
+            1_000,
+            RxFrameKind::Redundant,
+        );
+        assert!(!kept);
+        assert!(tr.var_jitter.is_some());
+        // Fresh primary demotes VarJitter, preserving last_played_ts against subsequent stale 20 ms.
+        let (kept_fresh, _) = tr.push_frame(
+            2,
+            57_600,
+            &[0x68, 1, 2, 3],
+            FRAME_SAMPLES,
+            1_020,
+            RxFrameKind::Primary,
+        );
+        assert!(kept_fresh);
+        assert!(tr.var_jitter.is_none());
+        assert!(!tr.jitter.accepts(0));
+        tr.push_frame(
+            1,
+            960,
+            &[0x68, 1, 2, 3],
+            FRAME_SAMPLES,
+            1_040,
+            RxFrameKind::Primary,
+        );
+        assert_eq!(tr.jitter.stats.late, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn var_jitter_ordered_compresses_excess_backlog() {
+        struct SineCodec;
+        impl AudioCodec for SineCodec {
+            fn encode(&mut self, _: &[f32], _: &mut [u8]) -> Option<usize> {
+                None
+            }
+            fn open_decoder(&mut self, _: u32) {}
+            fn close_decoder(&mut self, _: u32) {}
+            fn reset_decoder(&mut self, _: u32) {}
+            fn decode(&mut self, _: u32, _: Option<&[u8]>, out: &mut [f32]) -> bool {
+                for (i, s) in out.iter_mut().enumerate() {
+                    *s = (i as f32 * 2.0 * core::f32::consts::PI * 220.0 / 48_000.0).sin() * 0.5;
+                }
+                true
+            }
+            fn decode_fec(&mut self, _: u32, _: &[u8], _: &mut [f32]) -> bool {
+                false
+            }
+            fn set_bitrate(&mut self, _: i32) {}
+            fn set_loss_hint(&mut self, _: u8) {}
+            fn set_dtx(&mut self, _: bool) {}
+        }
+        let mut vj = VarJitter::new(FRAME_SAMPLES);
+        vj.set_ordered(true);
+        // 15 frames (300 ms) buffered -> exceeds ordered target (60 ms) + 40 ms margin.
+        for i in 0..15u64 {
+            vj.push(
+                VarPacket {
+                    ext_seq: i,
+                    timestamp: i * FRAME_TS,
+                    samples: FRAME_SAMPLES,
+                    payload: vec![0x68, 1, 2, 3],
+                    dtx: false,
+                },
+                0,
+            );
+        }
+        let mut codec = SineCodec;
+        let mut scratch = vec![0.0f32; MAX_OPUS_PACKET_SAMPLES];
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        let before = vj.buffered_samples();
+        let res = vj.render_20ms(100, 1, &mut codec, &mut scratch, &mut out);
+        assert!(matches!(res, VarPlayout::Played));
+        assert!(
+            vj.buffered_samples() + FRAME_SAMPLES < before,
+            "expected WSOLA compression on excess ordered backlog: before={before} after={}",
+            vj.buffered_samples()
+        );
     }
 
     #[test]
