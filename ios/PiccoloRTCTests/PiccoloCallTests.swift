@@ -1002,7 +1002,7 @@ final class PiccoloCallTests: XCTestCase {
         let gate = Gate()
         call.audio.requestRecordPermission = { await gate.block() }
 
-        let startup = Task { await call.audio.ensureStartedAndPublished() }
+        let startup = Task { _ = await call.audio.ensureStartedAndPublished() }
         await gate.waitForEntry()
 
         // Leave fires while the OS permission dialog is still pending.
