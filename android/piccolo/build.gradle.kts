@@ -3,6 +3,7 @@ import javax.inject.Inject
 plugins {
     id("com.android.library")
     id("maven-publish")
+    signing
 }
 
 group = "io.getstream.piccolo"
@@ -135,6 +136,23 @@ publishing {
             pom {
                 name.set("PiccoloRTC")
                 description.set("PiccoloRTC client for Android: QUIC / TLS-TCP / WSS signaling and media with plain libopus")
+                url.set("https://github.com/GetStream/PiccoloRTC")
+                licenses {
+                    license {
+                        name.set("Apache-2.0")
+                        url.set("https://github.com/GetStream/PiccoloRTC/blob/main/LICENSE")
+                    }
+                }
+                developers {
+                    developer {
+                        name.set("Stream")
+                        url.set("https://getstream.io")
+                    }
+                }
+                scm {
+                    connection.set("scm:git:github.com/GetStream/PiccoloRTC.git")
+                    url.set("https://github.com/GetStream/PiccoloRTC")
+                }
             }
         }
     }
@@ -145,5 +163,22 @@ publishing {
             name = "build"
             url = uri(layout.buildDirectory.dir("repo"))
         }
+        // `publishReleasePublicationToStreamRepoStagingRepository`: the signed tree that
+        // release-android.yml uploads to the Stream repository (stream-io-repo.com).
+        maven {
+            name = "streamRepoStaging"
+            url = uri(layout.buildDirectory.dir("staged-repo"))
+        }
+    }
+}
+
+// Signs only when the release workflow passes the key, so local and CI builds stay unsigned.
+signing {
+    val keyId = providers.environmentVariable("SIGNING_KEY_ID").orNull
+    val key = providers.environmentVariable("SIGNING_KEY").orNull
+    val password = providers.environmentVariable("SIGNING_PASSWORD").orNull
+    if (keyId != null && key != null && password != null) {
+        useInMemoryPgpKeys(keyId, key, password)
+        sign(publishing.publications)
     }
 }
