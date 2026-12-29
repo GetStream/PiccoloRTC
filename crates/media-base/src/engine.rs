@@ -1866,7 +1866,6 @@ impl<C: AudioCodec> MediaEngine<C> {
                 return;
             };
             tr.last_used_ms = now_ms;
-            tr.jitter.set_ordered(!is_quic);
             let (seq_update, ext_max) = {
                 let ss = tr
                     .source_stats
@@ -1875,6 +1874,9 @@ impl<C: AudioCodec> MediaEngine<C> {
             };
             if matches!(seq_update, SeqUpdate::BadJump) {
                 return;
+            }
+            if tr.jitter.set_ordered(!is_quic) {
+                tr.active_floor_ms = 0;
             }
             let restart = matches!(seq_update, SeqUpdate::Restart(_));
             if restart {
@@ -3582,5 +3584,45 @@ mod tests {
             vj.render_20ms(5, 1, &mut codec, &mut scratch, &mut out),
             VarPlayout::Played
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn switching_quic_to_ordered_clears_active_floor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let mut pkt = [0u8; 20];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "p",
+        };
+        let n = encode_rtp_into(111, true, 0, 0, 0x4242, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 0, 0, None, |_| true);
+        engine.rx_tracks.get_mut(&0x4242).unwrap().active_floor_ms = 120;
+        engine
+            .rx_tracks
+            .get_mut(&0x4242)
+            .unwrap()
+            .jitter
+            .set_floor_ms(120);
+
+        let n = encode_rtp_into(
+            111,
+            false,
+            1,
+            FRAME_TS as u32,
+            0x4242,
+            &[0x68, 1, 2, 3],
+            &mut pkt,
+        )
+        .unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, false, None, 20, 20, None, |_| true);
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        let _ = engine.render_frame(2_000, &mut out, |_| false);
+        assert_eq!(engine.rx_tracks[&0x4242].active_floor_ms, 0);
     }
 }
