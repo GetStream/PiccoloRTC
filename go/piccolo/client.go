@@ -489,6 +489,7 @@ type Client struct {
 	tracks            []*piccolopb.Track
 	tracksSet         bool
 	tracksRev         uint64
+	earlyLnk          atomic.Pointer[clientLink] // sent an Attach that declares tracks, not installed yet
 	subs              []desiredSub
 	subsRev           uint64
 	userSubsRev       uint64
@@ -854,6 +855,9 @@ func (c *Client) SetMediaSink(s quicmedia.Sink) {
 func (c *Client) SendRTP(pkt []byte) bool {
 	c.mu.Lock()
 	lnk := c.lnk
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
 	var drain *clientLink
 	if c.drainingLnk != nil && c.overlapBicastLeft > 0 {
 		c.overlapBicastLeft--
@@ -867,6 +871,14 @@ func (c *Client) SendRTP(pkt []byte) bool {
 		}
 	}
 	return ok
+}
+
+// canSendAudio reports whether the server knows the published tracks on the current link: it is
+// attached, or its Attach declared them and Attached is still on its way.
+func (c *Client) canSendAudio() bool {
+	st := c.State()
+	return st == StateAttached || st == StateHandover ||
+		(st != StateClosed && c.earlyLnk.Load() != nil)
 }
 
 func (c *Client) detachDrainingLocked() (*clientLink, *time.Timer) {
@@ -1144,6 +1156,7 @@ func (c *Client) installLink(
 	expectedHandoverID uint64,
 	ownerAttempt uint64,
 ) (*clientLink, string, bool) {
+	defer c.earlyLnk.CompareAndSwap(lnk, nil)
 	c.mu.Lock()
 	if c.state == StateClosed || c.attempt != ownerAttempt {
 		c.mu.Unlock()

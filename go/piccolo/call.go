@@ -318,10 +318,10 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		durationSamples = defaultOpusFrameSamples
 	}
 	c := a.call
-	conn := c.client.State()
-	if conn != StateAttached && conn != StateHandover {
+	if !c.client.canSendAudio() {
 		return false
 	}
+	conn := c.client.State()
 	c.mu.Lock()
 	if !c.published || !c.canPublishLocked(conn) {
 		c.txPrevLen = 0
@@ -680,34 +680,44 @@ func NewCall(cfg CallConfig) *Call {
 	return c
 }
 
-// Join attaches to the call, publishes the configured Opus track if
-// Audio.Publish is true, and starts the periodic QST1 loop if enabled.
-// If publishing fails, Join leaves cleanly and returns the publish error.
+// Join attaches to the call and starts the periodic QST1 loop if enabled. With
+// Audio.Publish, Attach itself declares the Opus track, so WriteOpus works as soon
+// as Attach is sent, one round trip before Join returns.
 func (c *Call) Join(ctx context.Context) error {
+	if c.audio.Publish {
+		if err := c.declareAudio(ctx); err != nil {
+			return err
+		}
+	}
 	if err := c.client.Join(ctx); err != nil {
+		c.mu.Lock()
+		c.published = false
+		c.mu.Unlock()
 		return err
 	}
 	if c.audio.Publish {
-		for {
-			c.mu.Lock()
-			muted := c.muted
-			c.mu.Unlock()
-			if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
-				_ = c.client.Leave(ctx, nil)
-				return err
-			}
-			c.mu.Lock()
-			if c.muted == muted {
-				c.published = true
-				c.mu.Unlock()
-				break
-			}
-			c.mu.Unlock()
-		}
 		c.emitState()
 	}
 	c.startStatsLoop()
 	return nil
+}
+
+func (c *Call) declareAudio(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		muted := c.muted
+		c.mu.Unlock()
+		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		if c.muted == muted {
+			c.published = true
+			c.mu.Unlock()
+			return nil
+		}
+		c.mu.Unlock()
+	}
 }
 
 // Leave idempotently stops the periodic QST1 loop, sends a final QST1 report

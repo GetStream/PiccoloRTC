@@ -95,7 +95,6 @@ func TestCallREDToNACKOrderingAndRemoteMuteAndGrantGate(t *testing.T) {
 				},
 			},
 		})
-		_ = readReq(t, srvFC) // Publish
 		sendEv(t, srvFC, &testSfuEvent{
 			CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 1, IsSnapshot: true,

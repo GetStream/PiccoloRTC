@@ -182,10 +182,8 @@ func TestCallJoinPublishWriteOpusAndMute(t *testing.T) {
 	att := srv.acceptJoin(t, 10, &piccolopb.CallGrants{CanPublishAudio: true, CanPublishVideo: false})
 	require.Equal(t, []piccolopb.CodecId{piccolopb.CodecId_CODEC_ID_OPUS}, att.Codecs)
 
-	pub := srv.nextReq(t).GetPublish()
-	require.NotNil(t, pub)
-	require.Len(t, pub.Tracks, 1)
-	tr := pub.Tracks[0]
+	require.Len(t, att.GetActiveTracks().GetTracks(), 1)
+	tr := att.GetActiveTracks().GetTracks()[0]
 	require.Equal(t, uint32(1), tr.TrackId)
 	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_AUDIO, tr.TrackType)
 	require.False(t, tr.Muted)
@@ -621,6 +619,95 @@ func TestCallRemoteCloseStopsStatsLoopWithoutLeave(t *testing.T) {
 	require.NoError(t, call.Leave(ctx))
 }
 
+func TestCallSendsAudioBeforeAttached(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:early-audio",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	defer func() { _ = call.Leave(context.Background()) }()
+	require.False(t, call.Audio.WriteOpus([]byte{0x48, 0x01}, 960), "nothing to send on before Attach")
+
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(context.Background()) }()
+	att := srv.nextReq(t).GetAttach()
+	require.NotNil(t, att)
+	require.Len(t, att.GetActiveTracks().GetTracks(), 1)
+	ssrc := att.GetActiveTracks().GetTracks()[0].Layers[0].Ssrc
+
+	// The server has not answered: the mic frame must arrive while Join still waits.
+	require.Eventually(t, func() bool {
+		return call.Audio.WriteOpus([]byte{0x48, 0x02}, 960)
+	}, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 1
+	}, 2*time.Second, time.Millisecond)
+	require.Equal(t, StateConnecting, call.Connection())
+	srv.mu.Lock()
+	early := srv.rtps[0]
+	srv.mu.Unlock()
+	require.Equal(t, ssrc, binary.BigEndian.Uint32(early[8:12]))
+	earlySeq := binary.BigEndian.Uint16(early[2:4])
+
+	sendEv(t, srv.fc, &testSfuEvent{Attached: &piccolopb.Attached{
+		SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1,
+		SessionUpdate: &piccolopb.SessionUpdate{Grants: &piccolopb.CallGrants{CanPublishAudio: true}},
+	}})
+	require.NoError(t, <-joinErr)
+
+	// Sequence numbers continue across Attached.
+	require.True(t, call.Audio.WriteOpus([]byte{0x48, 0x03}, 960))
+	require.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return len(srv.rtps) == 2
+	}, 2*time.Second, time.Millisecond)
+	srv.mu.Lock()
+	require.Equal(t, earlySeq+1, binary.BigEndian.Uint16(srv.rtps[1][2:4]))
+	srv.mu.Unlock()
+}
+
+func TestCallMutedOrSubscribeOnlySendsNothingBeforeAttached(t *testing.T) {
+	for name, publish := range map[string]bool{"muted": true, "subscribe only": false} {
+		t.Run(name, func(t *testing.T) {
+			cliFC, cliMC, srv := newCallTestServer(t)
+			call := NewCall(CallConfig{
+				URL:           "wss://sfu.example/signal/v2",
+				CallCID:       "default:early-silent",
+				Tokens:        staticToken("tok"),
+				StatsInterval: -1,
+				Audio:         CallAudioConfig{Publish: publish},
+				Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+					return cliFC, cliMC, nil
+				}),
+			})
+			defer func() { _ = call.Leave(context.Background()) }()
+			if publish {
+				require.NoError(t, call.Audio.SetMuted(context.Background(), true))
+			}
+			joinErr := make(chan error, 1)
+			go func() { joinErr <- call.Join(context.Background()) }()
+			att := srv.acceptJoin(t, 1, &piccolopb.CallGrants{CanPublishAudio: true})
+			if publish {
+				require.True(t, att.GetActiveTracks().GetTracks()[0].Muted)
+			} else {
+				require.Empty(t, att.GetActiveTracks().GetTracks())
+			}
+			require.False(t, call.Audio.WriteOpus([]byte{0x48, 0x01}, 960))
+			require.NoError(t, <-joinErr)
+			require.False(t, call.Audio.WriteOpus([]byte{0x48, 0x01}, 960))
+		})
+	}
+}
+
 func TestCallSetMutedRollbackOnPublishFailure(t *testing.T) {
 	cliFC, cliMC, srv := newCallTestServer(t)
 	call := NewCall(CallConfig{
@@ -639,7 +726,6 @@ func TestCallSetMutedRollbackOnPublishFailure(t *testing.T) {
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
 	srv.acceptJoin(t, 10, nil)
-	require.NotNil(t, srv.nextReq(t).GetPublish())
 	require.NoError(t, <-joinErr)
 
 	var mu sync.Mutex
@@ -859,10 +945,9 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	defer cancel()
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
-	srv.acceptJoin(t, 20, &piccolopb.CallGrants{CanPublishAudio: true})
-	pub := srv.nextReq(t).GetPublish()
-	require.NotNil(t, pub)
-	tr := pub.Tracks[0]
+	att := srv.acceptJoin(t, 20, &piccolopb.CallGrants{CanPublishAudio: true})
+	require.Len(t, att.GetActiveTracks().GetTracks(), 1)
+	tr := att.GetActiveTracks().GetTracks()[0]
 	require.Equal(t, uint32(quicmedia.REDPayloadType), tr.Encodings[0].RedPayloadType)
 	require.Equal(t, uint32(quicmedia.RTXPayloadType), tr.Encodings[0].RtxPayloadType)
 	primarySSRC := tr.Layers[0].Ssrc
@@ -979,12 +1064,12 @@ func TestCallREDRTXDefaultsOptOutAndNACKRetransmit(t *testing.T) {
 	})
 	joinErr2 := make(chan error, 1)
 	go func() { joinErr2 <- call2.Join(ctx) }()
-	srv2.acceptJoin(t, 21, &piccolopb.CallGrants{CanPublishAudio: true})
-	pub2 := srv2.nextReq(t).GetPublish()
-	require.NotNil(t, pub2)
-	require.Zero(t, pub2.Tracks[0].Encodings[0].RedPayloadType)
-	require.Zero(t, pub2.Tracks[0].Encodings[0].RtxPayloadType)
-	require.Zero(t, pub2.Tracks[0].Layers[0].RtxSsrc)
+	att2 := srv2.acceptJoin(t, 21, &piccolopb.CallGrants{CanPublishAudio: true})
+	tracks2 := att2.GetActiveTracks().GetTracks()
+	require.Len(t, tracks2, 1)
+	require.Zero(t, tracks2[0].Encodings[0].RedPayloadType)
+	require.Zero(t, tracks2[0].Encodings[0].RtxPayloadType)
+	require.Zero(t, tracks2[0].Layers[0].RtxSsrc)
 	require.NoError(t, <-joinErr2)
 	defer call2.Leave(context.Background())
 	require.True(t, call2.Audio.WriteOpus([]byte{0x48, 0xaa, 0x01}, 960))
@@ -1371,7 +1456,6 @@ func TestCallMutedParticipantSkipsREDNackTracking(t *testing.T) {
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
 	srv.acceptJoin(t, 30, &piccolopb.CallGrants{CanPublishAudio: true})
-	_ = srv.nextReq(t)
 	require.NoError(t, <-joinErr)
 	defer call.Leave(context.Background())
 
@@ -1497,7 +1581,6 @@ func TestCallDTXSuppressesRepeatedOneByteFramesAndClearsRED(t *testing.T) {
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- call.Join(ctx) }()
 	srv.acceptJoin(t, 30, &piccolopb.CallGrants{CanPublishAudio: true})
-	require.NotNil(t, srv.nextReq(t).GetPublish())
 	require.NoError(t, <-joinErr)
 	defer call.Leave(context.Background())
 

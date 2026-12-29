@@ -97,6 +97,43 @@ func testQUICPair(t testing.TB) (*quic.Conn, *quic.Conn) {
 	return srv, cli
 }
 
+func TestConnKeepsDatagramsSentBeforeSink(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	const early = 10
+	for i := range early {
+		require.True(t, cliConn.SendRTP([]byte{0x80, DefaultPayloadType, 0, byte(i), 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}))
+	}
+	// The stream round trip proves the server has received the datagrams sent before it.
+	st, err := cliQC.OpenStream()
+	require.NoError(t, err)
+	_, err = st.Write([]byte{1})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	srvSt, err := srvQC.AcceptStream(ctx)
+	require.NoError(t, err)
+	_, err = srvSt.Read(make([]byte, 1))
+	require.NoError(t, err)
+
+	sink := &recordingSink{}
+	srvConn.SetSink(sink, 1)
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.rtps) == early
+	}, 2*time.Second, time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for i, pkt := range sink.rtps {
+		require.Equal(t, byte(i), pkt[3])
+	}
+}
+
 func TestConnMultiplexesAllFlowsAndRateLimitsStats(t *testing.T) {
 	srvQC, cliQC := testQUICPair(t)
 	srvConn := NewConn(srvQC)

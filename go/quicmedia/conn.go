@@ -321,6 +321,9 @@ type Conn struct {
 	readGID     atomic.Uint64
 	ephemGID    atomic.Uint64
 
+	sinkOnce  sync.Once
+	sinkBound chan struct{} // closed by the first non-nil SetSink
+
 	mu          sync.Mutex
 	sink        Sink
 	gen         uint32
@@ -346,6 +349,7 @@ func NewTunnelConn(ctx context.Context, send func(frame []byte) bool) *Conn {
 		ctx:        tCtx,
 		cancel:     cancel,
 		doneCh:     make(chan struct{}),
+		sinkBound:  make(chan struct{}),
 		stats:      newStatsGate(now),
 		rtcp:       newRTCPGate(now),
 	}
@@ -362,6 +366,7 @@ func NewConn(qc *quic.Conn) *Conn {
 		cancel:      cancel,
 		outNotify:   make(chan struct{}, 1),
 		doneCh:      make(chan struct{}),
+		sinkBound:   make(chan struct{}),
 		stats:       newStatsGate(now),
 		rtcp:        newRTCPGate(now),
 		ephemNotify: make(chan struct{}, 1),
@@ -427,6 +432,7 @@ func (c *Conn) recordDatagramErr(err error) {
 
 // SetSink binds or replaces the inbound consumer and resets per-attachment stats seq
 // while preserving the per-connection token bucket and single FINAL bypass budget.
+// QUIC datagrams received before the first sink is bound are delivered to it.
 func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.mu.Lock()
 	c.sink = s
@@ -434,6 +440,9 @@ func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.ephemQueue.reset()
 	c.stats.resetSeq()
 	c.mu.Unlock()
+	if s != nil {
+		c.sinkOnce.Do(func() { close(c.sinkBound) })
+	}
 }
 
 // MaxRTPSize returns the maximum outbound RTP packet size currently permitted
@@ -821,6 +830,13 @@ func (c *Conn) handleDatagram(d []byte, statsScratch []TrackRxStats) {
 func (c *Conn) readLoop() {
 	c.readGID.Store(currentGID())
 	defer c.wg.Done()
+	// A client sends audio right behind Attach, before the server has accepted it and bound a
+	// sink. Until then datagrams stay in quic-go's receive queue, which holds at most 128.
+	select {
+	case <-c.sinkBound:
+	case <-c.ctx.Done():
+		return
+	}
 	var statsScratch [MaxStatsTracks]TrackRxStats
 	for {
 		d, err := c.qc.ReceiveDatagram(c.ctx)
