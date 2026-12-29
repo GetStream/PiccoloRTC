@@ -52,7 +52,7 @@ const MAX_RETAINED_BUF: usize = 16 * 1024;
 const STATS_BUCKET_CAP: u64 = 4;
 const STATS_REFILL_INTERVAL: Duration = Duration::from_secs(1);
 const TUNNEL_MEDIA_QUEUE_CAP: usize = 64;
-const TUNNEL_MAX_RTP_AGE: Duration = Duration::from_millis(250);
+const TUNNEL_MAX_RTP_AGE: Duration = Duration::from_millis(800);
 const TUNNEL_SIG_QUEUE_CAP: usize = 64;
 const MAX_PRE_SINK_UNI_FRAMES: usize = 16;
 
@@ -714,7 +714,7 @@ impl TunnelMediaConn {
     /// Wrap a TCP or WSS [`ReliableLink`] so `FLOW_RTP`, `FLOW_RTCP`, and `FLOW_STATS`
     /// share the single connection. Signaling writes strictly preempt queued media
     /// frames; outbound media uses a bounded non-blocking queue (capacity 64, evicting
-    /// oldest RTP so control frames survive congestion, and dropping RTP older than 250 ms).
+    /// oldest RTP so control frames survive congestion, and dropping RTP older than 800 ms).
     pub fn wrap(link: ReliableLink) -> (ReliableLink, Arc<Self>) {
         let sink = Arc::new(Mutex::new(SinkSlot {
             sink: None,
