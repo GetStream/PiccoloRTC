@@ -159,9 +159,9 @@ type Session struct {
 	dedupSeq            uint64
 	inferredIngressSSRC map[uint32]uint32
 	nackCoalesce        map[nackKey]time.Time
-	meter        chan meterFrame
-	audioLevel   atomic.Uint32
-	lastAudioNs  atomic.Int64
+	meter               chan meterFrame
+	audioLevel          atomic.Uint32
+	lastAudioNs         atomic.Int64
 
 	txBytes   atomic.Uint64
 	txPackets atomic.Uint64

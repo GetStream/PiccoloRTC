@@ -411,6 +411,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     private val closeLock = Any()
     private val pendingEvents = ArrayDeque<Pair<Long, CallEvent>>()
     private var criticalOverflowNoticeNeeded = false
+    private var stateResyncNeeded = false
     private val drainScheduled = AtomicBoolean(false)
     private val lifecycleGen = AtomicLong(1L)
     private val latestTokenReqId = AtomicLong(0L)
@@ -467,7 +468,14 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             if (!accepted) return
             latestTokenReqId.set(reqId)
             val provider = config.tokenProvider
-            if (provider != null && !closing.get() && !tokenExecutor.isShutdown) {
+            if (provider == null) {
+                val stillValid = synchronized(closeLock) {
+                    !closing.get() && h != 0L && handle == h && lifecycleGen.get() == gen && latestTokenReqId.get() == reqId
+                }
+                if (stillValid) {
+                    NativeBridge.nativeSupplyToken(h, reqId, "")
+                }
+            } else if (!closing.get() && !tokenExecutor.isShutdown) {
                 runCatching {
                     tokenExecutor.execute {
                         val jwt = runCatching { provider.invoke() }.getOrDefault("")
@@ -593,10 +601,19 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 if (pendingEvents.size >= MAX_PENDING_EVENTS) {
                     val dropIdx = pendingEvents.indexOfFirst { it.second is CallEvent.CustomEvent }
                         .takeIf { it >= 0 }
-                        ?: pendingEvents.indexOfFirst { isDroppable(it.second) }.takeIf { it >= 0 }
-                        ?: pendingEvents.indexOfFirst { isReplaceable(it.second) }
+                        ?: if (event is CallEvent.CustomEvent) {
+                            return
+                        } else {
+                            pendingEvents.indexOfFirst { isDroppable(it.second) }.takeIf { it >= 0 }
+                                ?: pendingEvents.indexOfFirst { isReplaceable(it.second) }
+                        }
                     if (dropIdx >= 0) {
-                        pendingEvents.removeAt(dropIdx)
+                        val dropped = pendingEvents.removeAt(dropIdx)
+                        if (dropped.second is CallEvent.StateUpdated && event !is CallEvent.StateUpdated) {
+                            if (pendingEvents.none { it.second is CallEvent.StateUpdated }) {
+                                stateResyncNeeded = true
+                            }
+                        }
                     } else if (isDroppable(event) || isReplaceable(event)) {
                         return
                     } else {
@@ -615,11 +632,15 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
 
     private fun drainPendingEvents() {
         while (true) {
+            var resyncGen = 0L
             val next = synchronized(pendingEvents) {
                 val item = pendingEvents.removeFirstOrNull()
                 if (item != null) {
                     if (item.second is CallEvent.Closed) {
                         criticalOverflowNoticeNeeded = false
+                        stateResyncNeeded = false
+                    } else if (item.second is CallEvent.StateUpdated) {
+                        stateResyncNeeded = false
                     }
                     item
                 } else if (criticalOverflowNoticeNeeded) {
@@ -629,18 +650,30 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                         message = "event queue overflowed; fetch snapshot to resync state",
                         rawJson = "",
                     )
+                } else if (stateResyncNeeded) {
+                    stateResyncNeeded = false
+                    resyncGen = lifecycleGen.get()
+                    null
                 } else {
                     drainScheduled.set(false)
                     null
                 }
-            } ?: break
-            val (gen, event) = next
+            }
+            val eventPair = if (next != null) {
+                next
+            } else if (resyncGen != 0L) {
+                if (handle == 0L || lifecycleGen.get() != resyncGen) continue
+                resyncGen to CallEvent.StateUpdated(parseCallState(snapshot().rawJson))
+            } else {
+                break
+            }
+            val (gen, event) = eventPair
             if (lifecycleGen.get() != gen) continue
             try {
                 listener?.onEvent(event)
             } catch (t: Throwable) {
                 synchronized(pendingEvents) {
-                    if (pendingEvents.isEmpty() && !criticalOverflowNoticeNeeded) {
+                    if (pendingEvents.isEmpty() && !criticalOverflowNoticeNeeded && !stateResyncNeeded) {
                         drainScheduled.set(false)
                     } else {
                         main.post(::drainPendingEvents)
@@ -655,7 +688,9 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         try {
             drainPendingEvents()
         } catch (t: Throwable) {
-            val more = synchronized(pendingEvents) { pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded }
+            val more = synchronized(pendingEvents) {
+                pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded
+            }
             if (more) {
                 main.post { finishClosedDrain(expectedGen) }
             } else {
@@ -666,6 +701,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     synchronized(pendingEvents) {
                         pendingEvents.clear()
                         criticalOverflowNoticeNeeded = false
+                        stateResyncNeeded = false
                     }
                 }
             }
@@ -678,6 +714,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             synchronized(pendingEvents) {
                 pendingEvents.clear()
                 criticalOverflowNoticeNeeded = false
+                stateResyncNeeded = false
             }
         }
     }
@@ -1009,7 +1046,9 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             val h = synchronized(closeLock) {
                 val cur = handle
                 handle = 0L
-                val hasPending = !isMain && synchronized(pendingEvents) { pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded }
+                val hasPending = !isMain && synchronized(pendingEvents) {
+                    pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded
+                }
                 if (hasPending) {
                     // Fence further native/poll enqueues via handle == 0L while preserving
                     // already-queued events (including terminal StateChanged/Closed) until the
@@ -1020,6 +1059,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     synchronized(pendingEvents) {
                         pendingEvents.clear()
                         criticalOverflowNoticeNeeded = false
+                        stateResyncNeeded = false
                     }
                 }
                 cur

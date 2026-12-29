@@ -144,8 +144,10 @@ type dedupKey struct {
 type callRxTrack struct {
 	trackID       uint32
 	sourceEpoch   uint32
+	ssrc          uint32
 	packets       uint64
 	recovered     uint64
+	playedSamples uint64
 	lastSeen      uint64
 	baseExtSeq    int64
 	maxExtSeq     int64
@@ -193,6 +195,8 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	prev := c.muted
 	changed := prev != muted
 	c.muted = muted
+	c.muteRev++
+	myRev := c.muteRev
 	if muted {
 		c.txPrevLen = 0
 		c.inDTXSilence = false
@@ -204,7 +208,7 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	if pub {
 		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
 			c.mu.Lock()
-			if c.muted == muted {
+			if c.muteRev == myRev {
 				c.muted = prev
 			}
 			c.mu.Unlock()
@@ -549,6 +553,7 @@ type Call struct {
 	grants            *piccolopb.CallGrants
 	published         bool
 	muted             bool
+	muteRev           uint64
 	outputMuted       bool
 	mutedParticipants map[string]struct{}
 	rtpSeq            uint16
@@ -1014,7 +1019,7 @@ func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
 			tracks = append(tracks, quicmedia.TrackRxStats{
 				TrackID:          tr.trackID,
 				SourceEpoch:      tr.sourceEpoch,
-				PlayedMs:         uint32(tr.packets * 20),
+				PlayedMs:         uint32(tr.playedSamples / 48),
 				PacketsLost:      packetsLost,
 				PacketsRecovered: uint32(tr.recovered),
 			})
@@ -1049,15 +1054,37 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
 		changed = true
 	}
+	var hasSpecificOpt, specificPaused bool
+	var hasDefaultOpt, defaultPaused bool
 	for _, opt := range upd.GetPublishOptions().GetPublishOptions() {
-		if opt != nil && opt.TrackType == piccolopb.TrackType_TRACK_TYPE_AUDIO && c.muted != opt.Paused {
-			c.muted = opt.Paused
+		if opt == nil || opt.TrackType != piccolopb.TrackType_TRACK_TYPE_AUDIO {
+			continue
+		}
+		if opt.TrackId == c.audio.TrackID {
+			hasSpecificOpt = true
+			specificPaused = opt.Paused
+		} else if opt.TrackId == 0 {
+			hasDefaultOpt = true
+			defaultPaused = opt.Paused
+		}
+	}
+	if hasSpecificOpt {
+		if c.muted != specificPaused {
+			c.muted = specificPaused
+			c.muteRev++
+			changed = true
+		}
+	} else if hasDefaultOpt {
+		if c.muted != defaultPaused {
+			c.muted = defaultPaused
+			c.muteRev++
 			changed = true
 		}
 	}
 	for _, rm := range upd.GetRemoteMutes() {
 		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
 			c.muted = true
+			c.muteRev++
 			c.txPrevLen = 0
 			c.inDTXSilence = false
 			changed = true
@@ -1188,7 +1215,7 @@ func (c *Call) handleCustomEvent(ev CustomEvent) {
 
 	for i, s := range subs {
 		data := ev.Data
-		if i > 0 {
+		if i < len(subs)-1 {
 			data = bytes.Clone(ev.Data)
 		}
 		s.fn(data)
@@ -1295,17 +1322,17 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 	}
 }
 
-func (c *Call) resolvePrimaryForRoute(route ResolvedMediaRoute) (primarySSRC uint32, primaryPT uint8) {
+func (c *Call) resolvePrimaryForRoute(route ResolvedMediaRoute) (primarySSRC uint32, primaryPT uint8, hasPT bool) {
 	if route.ReceiverID != 0 {
 		if it, ok := c.client.InboundTrack(route.ReceiverID); ok && it.SSRC != 0 {
 			primarySSRC = it.SSRC
 		}
 	}
-	storeSSRC, storePT := c.client.store.resolveTrackPrimaryRoute(route.ParticipantID, route.TrackID, route.LayerIndex, route.Codec)
+	storeSSRC, storePT, storeHasPT := c.client.store.resolveTrackPrimaryRoute(route.ParticipantID, route.TrackID, route.LayerIndex, route.Codec)
 	if primarySSRC == 0 {
 		primarySSRC = storeSSRC
 	}
-	return primarySSRC, storePT
+	return primarySSRC, storePT, storeHasPT
 }
 
 func (c *Call) handleRTP(raw []byte) {
@@ -1326,11 +1353,11 @@ func (c *Call) handleRTP(raw []byte) {
 		return
 	}
 	if route.IsRTX {
-		primarySSRC, primaryPT := c.resolvePrimaryForRoute(route)
+		primarySSRC, primaryPT, hasPT := c.resolvePrimaryForRoute(route)
 		if primarySSRC == 0 {
 			return
 		}
-		if primaryPT == 0 {
+		if !hasPT {
 			primaryPT = quicmedia.DefaultPayloadType
 		}
 		var unpackedBuf [quicmedia.MaxRTPDatagram]byte
@@ -1346,7 +1373,7 @@ func (c *Call) handleRTP(raw []byte) {
 		return
 	}
 	if route.IsRED {
-		primarySSRC, primaryPT := c.resolvePrimaryForRoute(route)
+		primarySSRC, primaryPT, hasPT := c.resolvePrimaryForRoute(route)
 		if primarySSRC == 0 {
 			primarySSRC = ssrc
 		}
@@ -1366,7 +1393,7 @@ func (c *Call) handleRTP(raw []byte) {
 			}
 			spMarker := sp[1]&0x80 != 0
 			spPT := sp[1] & 0x7f
-			if primaryPT == 0 && (route.Codec == piccolopb.CodecId_CODEC_ID_OPUS || route.Codec == piccolopb.CodecId_CODEC_ID_UNSPECIFIED) && spPT != 96 && spPT != 111 {
+			if !hasPT && (route.Codec == piccolopb.CodecId_CODEC_ID_OPUS || route.Codec == piccolopb.CodecId_CODEC_ID_UNSPECIFIED) && spPT != 96 && spPT != 111 {
 				continue
 			}
 			spSeq := binary.BigEndian.Uint16(sp[2:4])
@@ -1388,14 +1415,13 @@ func (c *Call) handleRTP(raw []byte) {
 			outRoute.IsRTX = false
 			outRoute.IsRED = false
 			outRoute.PayloadType = spPT
-			if redCount < len(redSeqs) {
+			if c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true) && redCount < len(redSeqs) {
 				redSeqs[redCount] = spSeq
 				if !isRec {
 					primaryIdx = redCount
 				}
 				redCount++
 			}
-			c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true)
 		}
 		if c.client.Transport() == "quic" && primarySSRC != 0 && primaryIdx >= 0 {
 			sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
@@ -1458,7 +1484,7 @@ func (c *Call) deliverAudioRTPWithNack(
 	marker bool,
 	isRecovered bool,
 	skipNack bool,
-) {
+) bool {
 	sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
 	var key dedupKey
 	if sessionID != "" {
@@ -1481,12 +1507,20 @@ func (c *Call) deliverAudioRTPWithNack(
 	if sessionID != "" {
 		if _, muted := c.mutedParticipants[sessionID]; muted {
 			c.mu.Unlock()
-			return
+			return false
 		}
 	}
 	tr := c.rxTracks[rxID]
-	restart := false
+	sourceChanged := false
 	if tr != nil && tr.packets > 0 {
+		if (sessionID != "" && tr.sessionID != "" && tr.sessionID != sessionID) ||
+			(tr.participantID != 0 && route.ParticipantID != 0 && tr.participantID != route.ParticipantID) ||
+			(tr.ssrc != 0 && primarySSRC != 0 && tr.ssrc != primarySSRC) {
+			sourceChanged = true
+		}
+	}
+	restart := sourceChanged
+	if tr != nil && tr.packets > 0 && !sourceChanged {
 		delta := int16(seq - uint16(tr.maxExtSeq))
 		if delta > 3000 || delta < -3000 {
 			if tr.hasBadSeq && seq == tr.badSeq {
@@ -1496,13 +1530,26 @@ func (c *Call) deliverAudioRTPWithNack(
 				tr.hasBadSeq = true
 				tr.badSeq = seq + 1
 				c.mu.Unlock()
-				return
+				return false
 			}
 		} else {
 			tr.hasBadSeq = false
 		}
 	}
-	d := c.dedup[key]
+	var d *quicmedia.RTPSeqDedup
+	if sessionID != "" {
+		pidKey := dedupKey{participantID: route.ParticipantID, trackID: route.TrackID}
+		d = c.dedup[key]
+		if oldD, ok := c.dedup[pidKey]; ok {
+			delete(c.dedup, pidKey)
+			if d == nil {
+				d = oldD
+				c.dedup[key] = d
+			}
+		}
+	} else {
+		d = c.dedup[key]
+	}
 	if d == nil {
 		if len(c.dedup) >= maxDedupEntries {
 			// Evict one entry when the map is full so churning speakers cannot grow memory without bound.
@@ -1513,7 +1560,7 @@ func (c *Call) deliverAudioRTPWithNack(
 		}
 		d = &quicmedia.RTPSeqDedup{}
 		c.dedup[key] = d
-	} else if restart {
+	} else if restart && !sourceChanged {
 		*d = quicmedia.RTPSeqDedup{}
 	}
 	allowed := d.Allow(seq)
@@ -1522,10 +1569,10 @@ func (c *Call) deliverAudioRTPWithNack(
 		if !(skipNack && isRecovered) {
 			c.duplicatesDropped.Add(1)
 		}
-		return
+		return true
 	}
 	if !skipNack && isQUIC && primarySSRC != 0 {
-		if restart {
+		if restart && !sourceChanged {
 			delete(c.nackTrackers, primarySSRC)
 		}
 		nt := c.nackTrackers[primarySSRC]
@@ -1539,6 +1586,14 @@ func (c *Call) deliverAudioRTPWithNack(
 			} else {
 				missing = nt.RecordInto(missingBuf[:0], seq, time.Now())
 			}
+		}
+	}
+	frameSamples := uint32(960)
+	if payload, ok := quicmedia.RTPPayload(raw); ok {
+		if pt == 0 || pt == 8 || route.Codec == piccolopb.CodecId_CODEC_ID_PCMU || route.Codec == piccolopb.CodecId_CODEC_ID_PCMA {
+			frameSamples = uint32(len(payload)) * 6
+		} else if s, ok := opusPacketSamples(payload); ok {
+			frameSamples = s
 		}
 	}
 	if tr == nil {
@@ -1562,8 +1617,9 @@ func (c *Call) deliverAudioRTPWithNack(
 		if c.nextSourceEpoch == 0 {
 			c.nextSourceEpoch = 1
 		}
-		*tr = callRxTrack{trackID: rxID, sourceEpoch: c.nextSourceEpoch, baseExtSeq: int64(seq), maxExtSeq: int64(seq)}
+		*tr = callRxTrack{trackID: rxID, sourceEpoch: c.nextSourceEpoch, ssrc: primarySSRC, baseExtSeq: int64(seq), maxExtSeq: int64(seq)}
 		tr.packets++
+		tr.playedSamples += uint64(frameSamples)
 		if isRecovered {
 			tr.recovered++
 		}
@@ -1573,6 +1629,7 @@ func (c *Call) deliverAudioRTPWithNack(
 		tr.maxExtSeq = max(tr.maxExtSeq, ext)
 		tr.baseExtSeq = min(tr.baseExtSeq, ext)
 		tr.packets++
+		tr.playedSamples += uint64(frameSamples)
 		if isRecovered {
 			tr.recovered++
 		}
@@ -1598,7 +1655,7 @@ func (c *Call) deliverAudioRTPWithNack(
 
 	c.rxPackets.Add(1)
 	if len(subs) == 0 {
-		return
+		return true
 	}
 	var part *ParticipantView
 	if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
@@ -1630,6 +1687,7 @@ func (c *Call) deliverAudioRTPWithNack(
 			Raw:         pktRaw,
 		})
 	}
+	return true
 }
 
 type callListener struct {

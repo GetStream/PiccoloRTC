@@ -1002,7 +1002,7 @@ final class PiccoloCallTests: XCTestCase {
         let gate = Gate()
         call.audio.requestRecordPermission = { await gate.block() }
 
-        let startup = Task { await call.audio.ensureStartedAndPublished() }
+        let startup = Task { _ = await call.audio.ensureStartedAndPublished() }
         await gate.waitForEntry()
 
         // Leave fires while the OS permission dialog is still pending.
@@ -1480,6 +1480,7 @@ final class PiccoloCallTests: XCTestCase {
             config: .init(
                 options: ClientOptions(e2ee: false, requireMediaCapable: false),
                 auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
                 autoSubscribe: .none,
                 watchNetwork: false
             ),
@@ -1496,14 +1497,79 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertTrue(info.hasInitialPublishGrant)
 
         await call.handle(.attached(info))
-        XCTAssertFalse(adapter.started, "must wait for initial grantsChanged instead of starting playout-only")
+        XCTAssertTrue(adapter.started, "attached with initial publish grant and permission must start full-duplex before yielding")
+        XCTAssertEqual(adapter.captureEnabledHistory, [true], "engine must start immediately in capture-enabled mode")
 
         await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
-        let deadline = Date().addingTimeInterval(2.0)
-        while adapter.captureEnabledHistory != [true] && Date() < deadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(adapter.captureEnabledHistory, [true], "subsequent grantsChanged must not restart the engine")
+    }
+
+    func testAttachedEventWaitsForFullDuplexAudioStartWhenGranted() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        let parsed = CallEvent.parseEvents(
+            json: #"{"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,"e2ee_enabled":false,"generation":1,"url":"127.0.0.1:4433","transport":"quic","media_capable":true,"has_session_update":true,"can_publish_audio":true}"#
+        )
+        guard case let .attached(info)? = parsed.first else {
+            return XCTFail("expected attached event")
         }
-        XCTAssertEqual(adapter.captureEnabledHistory, [true], "engine must start once in capture-enabled mode")
+        call.eventBridge.yield(.attached(info))
+        for await ev in call.events {
+            if case .attached = ev {
+                XCTAssertTrue(adapter.started, "audio must already be started when .attached arrives on call.events")
+                XCTAssertEqual(adapter.captureEnabledHistory, [true])
+                return
+            }
+        }
+        XCTFail("expected .attached event on call.events")
+    }
+
+    func testAttachedStartupFailureEmitsErrorWithoutAttached() async throws {
+        let adapter = MockAudioAdapter()
+        adapter.startError = PiccoloError.audioStartFailed("device busy")
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        let parsed = CallEvent.parseEvents(
+            json: #"{"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,"e2ee_enabled":false,"generation":1,"url":"127.0.0.1:4433","transport":"quic","media_capable":true,"has_session_update":true,"can_publish_audio":true}"#
+        )
+        guard case let .attached(info)? = parsed.first else {
+            return XCTFail("expected attached event")
+        }
+        call.eventBridge.yield(.attached(info))
+        for await ev in call.events {
+            switch ev {
+            case .attached:
+                return XCTFail("must not yield .attached when full-duplex startup fails")
+            case let .error(code, _):
+                XCTAssertEqual(code, "audio_start_failed")
+                return
+            default:
+                continue
+            }
+        }
+        XCTFail("expected .error event when attached startup fails")
     }
 
     func testPrioritizedEventBridgeDropsLowerPriorityWhenFullOfHigherPriority() async throws {
@@ -1557,5 +1623,222 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertTrue(gotClosed, "closed must not be evicted by lower-priority events")
         XCTAssertEqual(errorCount, 252, "error events must not be evicted by lower-priority events")
         XCTAssertEqual(droppedTypeCount, 0, "lower-priority events must be dropped when queue is full of higher-priority events")
+    }
+
+    func testAutoPublishDisabledAndHardRemoteMuteGateOutboundRTPOnPublish() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(startMuted: false, autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.requestRecordPermission = { true }
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        let deadline = Date().addingTimeInterval(2.0)
+        while !adapter.captureEnabledHistory.contains(true) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(adapter.mutedHistory.last, true, "Unpublished caller must keep adapter muted")
+
+        await call.audio.setMuted(false)
+        XCTAssertEqual(adapter.mutedHistory.last, true, "setMuted(false) without a published track must keep adapter muted")
+
+        // Hard remote mute (reason 1) keeps adapter muted when user requests unmute before republish completes.
+        _ = call.audio.applyRemoteMute(RemoteMute(trackID: 1, reason: 1))
+        XCTAssertTrue(call.audio.isMuted)
+        XCTAssertEqual(adapter.mutedHistory.last, true)
+        await call.audio.setMuted(false)
+        XCTAssertEqual(adapter.mutedHistory.last, true)
+    }
+
+    func testDuplicateJoinRejectedWithoutMutatingActiveState() async throws {
+        final class SlowAuthGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Data?, Never>?
+            private var enteredCont: CheckedContinuation<Void, Never>?
+            private var entered = false
+
+            func waitEntered() async {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        c.resume()
+                    } else {
+                        enteredCont = c
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func wait() async -> Data? {
+                await withCheckedContinuation { c in
+                    lock.lock()
+                    entered = true
+                    let ec = enteredCont
+                    enteredCont = nil
+                    cont = c
+                    lock.unlock()
+                    ec?.resume()
+                }
+            }
+
+            func release(_ data: Data?) {
+                lock.lock()
+                let c = cont
+                cont = nil
+                lock.unlock()
+                c?.resume(returning: data)
+            }
+        }
+
+        let gate = SlowAuthGate()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .provider { _ in await gate.wait() },
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: MockAudioAdapter()
+        )
+        call.audio.setParticipantMuted(sessionID: "peer-keep", muted: true)
+        let ssrcBefore = call.audio.localSSRC
+
+        let firstJoin = Task {
+            try await call.join(url: "127.0.0.1:1", callCID: "default:dup")
+        }
+        await gate.waitEntered()
+
+        do {
+            try await call.join(url: "127.0.0.1:2", callCID: "default:dup2")
+            XCTFail("Expected duplicate join to throw invalidState")
+        } catch PiccoloError.invalidState {
+            // expected
+        }
+        XCTAssertEqual(call.audio.localSSRC, ssrcBefore, "Rejected duplicate join must not rotate SSRC")
+        XCTAssertTrue(call.audio.isParticipantMuted(sessionID: "peer-keep"), "Rejected duplicate join must not clear muted participants")
+
+        gate.release(Data("tok".utf8))
+        _ = try? await firstJoin.value
+        await call.leave()
+    }
+
+    func testCaptureUpgradeFailureRestoresPlayoutOnly() async throws {
+        final class UpgradeFailAdapter: PiccoloAudioAdapter, @unchecked Sendable {
+            var captureHistory: [Bool] = []
+            var failCapture = false
+            func setMuted(_ muted: Bool) {}
+            func setDTX(_ enabled: Bool) {}
+            func setOutputMuted(_ muted: Bool) {}
+            func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {}
+            func start(
+                ssrc: UInt32,
+                payloadType: UInt8,
+                captureEnabled: Bool,
+                onRTP: @escaping @Sendable (Data) -> Bool
+            ) throws {
+                captureHistory.append(captureEnabled)
+                if captureEnabled && failCapture {
+                    throw PiccoloError.audioStartFailed("mic unavailable")
+                }
+            }
+            func stop() {}
+            func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
+            func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
+        }
+
+        let adapter = UpgradeFailAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(autoPublishWhenGranted: false),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.requestRecordPermission = { true }
+
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "viewer",
+            selfParticipantID: 1,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        XCTAssertEqual(adapter.captureHistory, [false])
+        XCTAssertTrue(call.audio.isRunning)
+
+        adapter.failCapture = true
+        await call.audio.ensureStartedAndPublished()
+        XCTAssertEqual(adapter.captureHistory, [false, true, false])
+        XCTAssertTrue(call.audio.isRunning, "Failed capture upgrade must restore playout-only mode")
+
+        let errEvent = await nextEvent(from: call.events)
+        guard case let .error(code: code, message: _) = errEvent else {
+            return XCTFail("Expected audio_start_failed error, got \(String(describing: errEvent))")
+        }
+        XCTAssertEqual(code, "audio_start_failed")
+    }
+
+    func testAttachedHandoverGenerationCallsOnPathChanged() async throws {
+        final class PathSpyAdapter: PiccoloAudioAdapter, @unchecked Sendable {
+            var pathChangeCount = 0
+            func setMuted(_ muted: Bool) {}
+            func setDTX(_ enabled: Bool) {}
+            func setOutputMuted(_ muted: Bool) {}
+            func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {}
+            func stop() {}
+            func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
+            func onPathChanged() { pathChangeCount += 1 }
+            func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
+        }
+
+        let adapter = PathSpyAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "s1",
+            selfParticipantID: 1,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        XCTAssertEqual(adapter.pathChangeCount, 0)
+
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "s1",
+            selfParticipantID: 1,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 2,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        XCTAssertEqual(adapter.pathChangeCount, 1)
     }
 }

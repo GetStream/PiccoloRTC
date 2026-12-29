@@ -55,6 +55,8 @@ const MAX_MIGRATE_DEADLINE: Duration = Duration::from_secs(30);
 const MIGRATE_RETRY_BASE: Duration = Duration::from_millis(150);
 const MIGRATE_RETRY_MAX: Duration = Duration::from_millis(1200);
 const MAX_RETIRE_TASKS: usize = 8;
+const MAX_TRANSITION_QUEUE: usize = 1024;
+const MAX_TRANSITION_CUSTOM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Optional application policy authorizing migration destination hosts/URLs
 /// before forwarding resume credentials or fresh join JWTs.
@@ -389,6 +391,7 @@ impl Drop for JoinGuard {
 struct LeaveGuard {
     inner: Arc<ClientInner>,
     prev: ClientState,
+    lnk: Option<Arc<ClientLink>>,
     armed: bool,
 }
 
@@ -412,6 +415,10 @@ impl Drop for LeaveGuard {
                 d.retire_sync();
                 d.close_media_sync();
             }
+            if let Some(l) = self.lnk.take() {
+                l.retire_sync();
+                l.close_media_sync();
+            }
             if let Some(tx) = handover_cancel {
                 let _ = tx.send(true);
             }
@@ -427,6 +434,32 @@ impl Drop for LeaveGuard {
             }
             drop(sink);
             self.inner.drain_transitions();
+        }
+    }
+}
+
+struct DialLinkGuard {
+    lnk: Option<Arc<ClientLink>>,
+}
+
+impl Drop for DialLinkGuard {
+    fn drop(&mut self) {
+        if let Some(l) = self.lnk.take() {
+            l.retire_sync();
+            l.close_media_sync();
+        }
+    }
+}
+
+struct TransitionDrainGuard<'a> {
+    inner: &'a Arc<ClientInner>,
+    active: bool,
+}
+
+impl Drop for TransitionDrainGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            lock_mu(&self.inner.mu).transition_draining = false;
         }
     }
 }
@@ -459,6 +492,7 @@ impl Drop for ClientOwnerGuard {
             }
             st.state = ClientState::Closed;
             st.transition_queue.clear();
+            st.transition_custom_bytes = 0;
             (
                 st.lnk.take(),
                 ClientInner::take_draining_locked(&mut st),
@@ -552,10 +586,12 @@ enum TransitionEvent {
     },
     StateDelta {
         link_id: u64,
+        session_gen: u64,
         delta: StateDelta,
     },
     StateChanged {
         link_id: u64,
+        session_gen: u64,
         snap: CallSnapshot,
     },
     StartLink {
@@ -580,6 +616,7 @@ struct MutableState {
     state: ClientState,
     gen: u32,
     active_gen: u32,
+    session_gen: u64,
     next_link_id: u64,
     active_url: String,
     resume_token: Vec<u8>,
@@ -599,6 +636,7 @@ struct MutableState {
     handover_task: Option<JoinHandle<()>>,
     retire_tasks: Vec<JoinHandle<()>>,
     transition_queue: VecDeque<TransitionEvent>,
+    transition_custom_bytes: usize,
     transition_draining: bool,
     closed_queued: bool,
 }
@@ -652,6 +690,74 @@ impl ClientInner {
         lock_mu(&self.mu).state
     }
 
+    fn transition_eviction_rank(ev: &TransitionEvent) -> Option<u8> {
+        match ev {
+            TransitionEvent::CustomEvent { .. } => Some(0),
+            TransitionEvent::StateDelta { .. } => Some(1),
+            TransitionEvent::StateChanged { .. } => Some(2),
+            TransitionEvent::State(..)
+            | TransitionEvent::Attached { .. }
+            | TransitionEvent::SessionUpdate { .. }
+            | TransitionEvent::StartLink { .. }
+            | TransitionEvent::Closed(_) => None,
+        }
+    }
+
+    fn push_transition_locked(st: &mut MutableState, ev: TransitionEvent) {
+        if let TransitionEvent::CustomEvent { ev: ce, .. } = &ev {
+            let add = ce.data.len();
+            if st.transition_queue.len() >= MAX_TRANSITION_QUEUE
+                || st.transition_custom_bytes.saturating_add(add) > MAX_TRANSITION_CUSTOM_BYTES
+            {
+                return;
+            }
+            st.transition_custom_bytes = st.transition_custom_bytes.saturating_add(add);
+            st.transition_queue.push_back(ev);
+            return;
+        }
+        if st.transition_queue.len() >= MAX_TRANSITION_QUEUE {
+            let mut best: Option<(usize, u8)> = None;
+            for (idx, existing) in st.transition_queue.iter().enumerate() {
+                let Some(rank) = Self::transition_eviction_rank(existing) else {
+                    continue;
+                };
+                if best.is_none_or(|(_, best_rank)| rank < best_rank) {
+                    best = Some((idx, rank));
+                    if rank == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some((pos, _)) = best {
+                if let Some(TransitionEvent::CustomEvent { ev: ce, .. }) =
+                    st.transition_queue.remove(pos)
+                {
+                    st.transition_custom_bytes =
+                        st.transition_custom_bytes.saturating_sub(ce.data.len());
+                }
+            } else if matches!(
+                ev,
+                TransitionEvent::StateDelta { .. } | TransitionEvent::StateChanged { .. }
+            ) {
+                return;
+            }
+        }
+        st.transition_queue.push_back(ev);
+    }
+
+    fn is_current_state_event(&self, link_id: u64, session_gen: u64) -> bool {
+        if self.closed_once.load(Ordering::Acquire) {
+            return false;
+        }
+        let st = lock_mu(&self.mu);
+        st.lnk.as_ref().is_some_and(|l| l.id == link_id) || st.session_gen == session_gen
+    }
+
+    fn is_draining_link(&self, link_id: u64) -> bool {
+        let st = lock_mu(&self.mu);
+        st.state != ClientState::Closed && st.draining.as_ref().is_some_and(|d| d.lnk.id == link_id)
+    }
+
     fn transition_locked(st: &mut MutableState, to: ClientState) -> bool {
         let from = st.state;
         if from == to || !valid_client_transition(from, to) {
@@ -659,8 +765,7 @@ impl ClientInner {
         }
         st.state = to;
         if !st.closed_queued && to != ClientState::Closed {
-            st.transition_queue
-                .push_back(TransitionEvent::State(from, to));
+            Self::push_transition_locked(st, TransitionEvent::State(from, to));
         }
         true
     }
@@ -671,10 +776,9 @@ impl ClientInner {
         }
         st.closed_queued = true;
         if prev != ClientState::Closed {
-            st.transition_queue
-                .push_back(TransitionEvent::State(prev, ClientState::Closed));
+            Self::push_transition_locked(st, TransitionEvent::State(prev, ClientState::Closed));
         }
-        st.transition_queue.push_back(TransitionEvent::Closed(code));
+        Self::push_transition_locked(st, TransitionEvent::Closed(code));
     }
 
     /// Reentrancy-safe, strictly FIFO drainer for connection-state, attachment,
@@ -691,8 +795,16 @@ impl ClientInner {
                 let Some(ev) = st.transition_queue.pop_front() else {
                     return;
                 };
+                if let TransitionEvent::CustomEvent { ev: ce, .. } = &ev {
+                    st.transition_custom_bytes =
+                        st.transition_custom_bytes.saturating_sub(ce.data.len());
+                }
                 st.transition_draining = true;
                 ev
+            };
+            let mut drain_guard = TransitionDrainGuard {
+                inner: self,
+                active: true,
             };
             match ev {
                 TransitionEvent::State(from, to) => {
@@ -713,13 +825,21 @@ impl ClientInner {
                         self.listener.on_custom_event(ev);
                     }
                 }
-                TransitionEvent::StateDelta { link_id, delta } => {
-                    if self.is_current(link_id) {
+                TransitionEvent::StateDelta {
+                    link_id,
+                    session_gen,
+                    delta,
+                } => {
+                    if self.is_current_state_event(link_id, session_gen) {
                         self.listener.on_state_delta(delta);
                     }
                 }
-                TransitionEvent::StateChanged { link_id, snap } => {
-                    if self.is_current(link_id) {
+                TransitionEvent::StateChanged {
+                    link_id,
+                    session_gen,
+                    snap,
+                } => {
+                    if self.is_current_state_event(link_id, session_gen) {
                         self.listener.on_state_changed(snap);
                     }
                 }
@@ -729,41 +849,54 @@ impl ClientInner {
                     gen,
                     needs_resync_after_stage,
                 } => {
-                    let (old_task, media_to_bind) = {
-                        let mut st = lock_mu(&self.mu);
-                        if st.state == ClientState::Closed
-                            || st.lnk.as_ref().is_none_or(|l| l.id != lnk.id)
-                        {
-                            (None, None)
-                        } else {
-                            let handle = st
-                                .rt_handle
-                                .clone()
-                                .or_else(|| tokio::runtime::Handle::try_current().ok());
-                            let old = if let Some(h) = handle {
-                                let inner = Arc::clone(self);
-                                let loop_lnk = Arc::clone(&lnk);
-                                let task = h.spawn(async move {
-                                    inner.read_loop(loop_lnk, reader).await;
-                                });
-                                st.read_task.replace(task)
-                            } else {
-                                None
-                            };
-                            (old, lnk.media.clone())
-                        }
+                    let should_start = {
+                        let st = lock_mu(&self.mu);
+                        st.state != ClientState::Closed
+                            && st.lnk.as_ref().is_some_and(|l| l.id == lnk.id)
                     };
-                    // Bind the media sink outside self.mu so on_generation_changed never deadlocks.
-                    if let Some(m) = media_to_bind {
-                        let bridge = Arc::new(ClientMediaBridge {
-                            inner: Arc::downgrade(self),
-                            link_id: lnk.id,
-                        });
-                        m.set_sink(Some(bridge), gen);
-                    }
-                    drop(old_task);
-                    if needs_resync_after_stage {
-                        self.spawn_reconnect_if_current(lnk.id, CloseCode::Unavailable);
+                    if should_start {
+                        // Bind the media sink outside self.mu and before spawning read_loop
+                        // so on_generation_changed never deadlocks and early tunneled RTP is not dropped.
+                        if let Some(m) = lnk.media.as_ref() {
+                            let bridge = Arc::new(ClientMediaBridge {
+                                inner: Arc::downgrade(self),
+                                link_id: lnk.id,
+                            });
+                            m.set_sink(Some(bridge), gen);
+                        }
+                        let (old_task, clear_sink) = {
+                            let mut st = lock_mu(&self.mu);
+                            if st.state == ClientState::Closed
+                                || st.lnk.as_ref().is_none_or(|l| l.id != lnk.id)
+                            {
+                                (None, true)
+                            } else {
+                                let handle = st
+                                    .rt_handle
+                                    .clone()
+                                    .or_else(|| tokio::runtime::Handle::try_current().ok());
+                                let old = if let Some(h) = handle {
+                                    let inner = Arc::clone(self);
+                                    let loop_lnk = Arc::clone(&lnk);
+                                    let task = h.spawn(async move {
+                                        inner.read_loop(loop_lnk, reader).await;
+                                    });
+                                    st.read_task.replace(task)
+                                } else {
+                                    None
+                                };
+                                (old, false)
+                            }
+                        };
+                        if clear_sink {
+                            if let Some(m) = lnk.media.as_ref() {
+                                m.set_sink(None, 0);
+                            }
+                        }
+                        drop(old_task);
+                        if needs_resync_after_stage {
+                            self.spawn_reconnect_if_current(lnk.id, CloseCode::Unavailable);
+                        }
                     }
                 }
                 TransitionEvent::Closed(code) => {
@@ -773,6 +906,7 @@ impl ClientInner {
             }
             let mut st = lock_mu(&self.mu);
             st.transition_draining = false;
+            drain_guard.active = false;
             if st.transition_queue.is_empty() {
                 return;
             }
@@ -1001,9 +1135,17 @@ impl ClientInner {
 
     fn retire_link_bg(self: &Arc<Self>, old: Arc<ClientLink>, code: CloseCode) {
         old.retire_sync();
+        let rt_handle = lock_mu(&self.mu)
+            .rt_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        let Some(rt_handle) = rt_handle else {
+            old.close_media_sync();
+            return;
+        };
         let inner = Arc::clone(self);
         let mut shutdown = self.shutdown_rx.clone();
-        let handle = tokio::spawn(async move {
+        let handle = rt_handle.spawn(async move {
             let drain_deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN;
             if !*shutdown.borrow() {
                 let close_req = SfuRequest::Close(Close { code });
@@ -1060,11 +1202,17 @@ impl ClientInner {
         if let Some(l) = parts.lnk {
             l.retire_sync();
             l.close_media_sync();
-            tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN;
-                let _ = tokio::time::timeout_at(deadline, l.close_all()).await;
-                l.close_media_sync();
-            });
+            let rt_handle = lock_mu(&self.mu)
+                .rt_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            if let Some(h) = rt_handle {
+                h.spawn(async move {
+                    let deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN;
+                    let _ = tokio::time::timeout_at(deadline, l.close_all()).await;
+                    l.close_media_sync();
+                });
+            }
         }
         drop(parts.sink);
         self.drain_transitions();
@@ -1207,6 +1355,9 @@ impl ClientInner {
             })
         };
         let lnk = ClientLink::new(link_id, raw_link.transport, raw_link.writer, media);
+        let mut dial_guard = DialLinkGuard {
+            lnk: Some(Arc::clone(&lnk)),
+        };
         let (send_res, attach_sent_subs) = {
             let mut tx = lnk.tx.lock().await;
             let mut sent_subs = attach_sub.is_some();
@@ -1256,19 +1407,22 @@ impl ClientInner {
             return Err(e);
         }
         match self.wait_for_attached(&mut raw_link.reader, deadline).await {
-            Ok((att, staged, staged_overflow)) => Ok((
-                lnk,
-                raw_link.reader,
-                att,
-                staged,
-                staged_overflow,
-                AttachMeta {
-                    tracks_rev,
-                    subs_rev: attach_subs_rev,
-                    attach_sent_subs,
-                },
-                gen,
-            )),
+            Ok((att, staged, staged_overflow)) => {
+                dial_guard.lnk = None;
+                Ok((
+                    lnk,
+                    raw_link.reader,
+                    att,
+                    staged,
+                    staged_overflow,
+                    AttachMeta {
+                        tracks_rev,
+                        subs_rev: attach_subs_rev,
+                        attach_sent_subs,
+                    },
+                    gen,
+                ))
+            }
             Err(e) => {
                 let mut shutdown = self.shutdown_rx.clone();
                 lnk.close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, &mut shutdown)
@@ -1302,6 +1456,9 @@ impl ClientInner {
             };
             match ev {
                 SfuEvent::Attached(att) => {
+                    if att.e2ee_enabled && !self.cfg.e2ee {
+                        return Err(SignalError::Closed(CloseCode::E2eeRequired));
+                    }
                     validate_attached(&att)?;
                     return Ok((att, staged, staged_overflow));
                 }
@@ -1454,6 +1611,10 @@ impl ClientInner {
             let session_changed_on_attach = !old_session_id.is_empty()
                 && !att.session_id.is_empty()
                 && old_session_id != att.session_id;
+            if old_session_id.is_empty() || session_changed_on_attach {
+                st.session_gen = st.session_gen.wrapping_add(1).max(1);
+            }
+            let session_gen = st.session_gen;
             st.sub_tracker.note_attached(
                 epoch_changed_on_attach,
                 session_changed_on_attach,
@@ -1465,27 +1626,32 @@ impl ClientInner {
             let attached_url = st.active_url.clone();
             let media_capable = lnk.media.is_some();
             Self::transition_locked(&mut st, ClientState::Attached);
-            st.transition_queue.push_back(TransitionEvent::Attached {
-                link_id: lnk.id,
-                info: AttachedInfo {
-                    session_id: att.session_id,
-                    self_participant_id: att.self_participant_id,
-                    epoch: att.epoch,
-                    started_at_unix: att.started_at_unix,
-                    e2ee_enabled: att.e2ee_enabled,
-                    generation: gen,
-                    url: attached_url,
-                    transport: lnk.transport,
-                    media_capable,
-                    session_update: session_update.clone(),
+            Self::push_transition_locked(
+                &mut st,
+                TransitionEvent::Attached {
+                    link_id: lnk.id,
+                    info: AttachedInfo {
+                        session_id: att.session_id,
+                        self_participant_id: att.self_participant_id,
+                        epoch: att.epoch,
+                        started_at_unix: att.started_at_unix,
+                        e2ee_enabled: att.e2ee_enabled,
+                        generation: gen,
+                        url: attached_url,
+                        transport: lnk.transport,
+                        media_capable,
+                        session_update: session_update.clone(),
+                    },
                 },
-            });
+            );
             if let Some(dir) = session_update {
-                st.transition_queue
-                    .push_back(TransitionEvent::SessionUpdate {
+                Self::push_transition_locked(
+                    &mut st,
+                    TransitionEvent::SessionUpdate {
                         link_id: lnk.id,
                         dir,
-                    });
+                    },
+                );
             }
 
             let mut needs_resync_after_stage = staged_invalid;
@@ -1505,29 +1671,39 @@ impl ClientInner {
                         break;
                     }
                     if let Some(delta) = delta {
-                        st.transition_queue.push_back(TransitionEvent::StateDelta {
-                            link_id: lnk.id,
-                            delta,
-                        });
+                        Self::push_transition_locked(
+                            &mut st,
+                            TransitionEvent::StateDelta {
+                                link_id: lnk.id,
+                                session_gen,
+                                delta,
+                            },
+                        );
                     }
                     if let Some(snap) = snap {
-                        st.transition_queue
-                            .push_back(TransitionEvent::StateChanged {
+                        Self::push_transition_locked(
+                            &mut st,
+                            TransitionEvent::StateChanged {
                                 link_id: lnk.id,
+                                session_gen,
                                 snap,
-                            });
+                            },
+                        );
                     }
                 }
             }
 
             // Defer media sink attachment and read_loop start until initial
             // Attached/SessionUpdate/staged events drain in strict FIFO order.
-            st.transition_queue.push_back(TransitionEvent::StartLink {
-                lnk: Arc::clone(&lnk),
-                reader,
-                gen,
-                needs_resync_after_stage,
-            });
+            Self::push_transition_locked(
+                &mut st,
+                TransitionEvent::StartLink {
+                    lnk: Arc::clone(&lnk),
+                    reader,
+                    gen,
+                    needs_resync_after_stage,
+                },
+            );
             (ret_old, retire_code, prev_drain)
         };
         if let Some(pd) = prev_drain {
@@ -1676,7 +1852,7 @@ impl ClientInner {
         let current =
             st.state != ClientState::Closed && st.lnk.as_ref().is_some_and(|l| l.id == link_id);
         if current {
-            st.transition_queue.push_back(ev);
+            Self::push_transition_locked(&mut st, ev);
         }
         current
     }
@@ -1688,7 +1864,7 @@ impl ClientInner {
         let mut shutdown = self.shutdown_rx.clone();
         let mut retired = lnk.retired_rx.clone();
         loop {
-            if *retired.borrow() || !self.is_current(lnk.id) {
+            if *retired.borrow() || (!self.is_current(lnk.id) && !self.is_draining_link(lnk.id)) {
                 self.drain_retired(&mut reader, &mut rx_buf, &mut shutdown)
                     .await;
                 break;
@@ -1711,6 +1887,14 @@ impl ClientInner {
                         .await;
                     return;
                 }
+            }
+            if !self.is_current(lnk.id) {
+                if self.is_draining_link(lnk.id) {
+                    continue;
+                }
+                self.drain_retired(&mut reader, &mut rx_buf, &mut shutdown)
+                    .await;
+                break;
             }
             if rx_buf.first() == Some(&FRAME_FRAGMENT) {
                 let is_quic = matches!(lnk.media, Some(MediaTransport::Quic(_)));
@@ -1803,10 +1987,35 @@ impl ClientInner {
                             } else {
                                 false
                             };
-                            Some((outcome, snap, delta, remapped))
+                            let need_drain = delta.is_some() || snap.is_some();
+                            let session_gen = st.session_gen;
+                            if let Some(d) = delta {
+                                Self::push_transition_locked(
+                                    &mut st,
+                                    TransitionEvent::StateDelta {
+                                        link_id: lnk.id,
+                                        session_gen,
+                                        delta: d,
+                                    },
+                                );
+                            }
+                            if let Some(s) = snap {
+                                Self::push_transition_locked(
+                                    &mut st,
+                                    TransitionEvent::StateChanged {
+                                        link_id: lnk.id,
+                                        session_gen,
+                                        snap: s,
+                                    },
+                                );
+                            }
+                            Some((outcome, need_drain, remapped))
                         }
                     };
-                    let Some((outcome, snap, delta, remapped)) = step else {
+                    let Some((outcome, need_drain, remapped)) = step else {
+                        if self.is_draining_link(lnk.id) {
+                            continue;
+                        }
                         self.drain_retired(&mut reader, &mut rx_buf, &mut shutdown)
                             .await;
                         break;
@@ -1818,30 +2027,6 @@ impl ClientInner {
                             return;
                         }
                         ApplyOutcome::Committed => {
-                            let need_drain = delta.is_some() || snap.is_some();
-                            if need_drain {
-                                let mut st = lock_mu(&self.mu);
-                                if st.state != ClientState::Closed
-                                    && st.lnk.as_ref().is_some_and(|l| l.id == lnk.id)
-                                {
-                                    if let Some(d) = delta {
-                                        st.transition_queue.push_back(
-                                            TransitionEvent::StateDelta {
-                                                link_id: lnk.id,
-                                                delta: d,
-                                            },
-                                        );
-                                    }
-                                    if let Some(s) = snap {
-                                        st.transition_queue.push_back(
-                                            TransitionEvent::StateChanged {
-                                                link_id: lnk.id,
-                                                snap: s,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
                             if need_drain {
                                 self.drain_transitions();
                             }
@@ -1874,11 +2059,13 @@ impl ClientInner {
                                 write_rw(&self.store)
                                     .apply_inbound_tracks(0, dir.inbound_tracks.as_ref());
                             }
-                            st.transition_queue
-                                .push_back(TransitionEvent::SessionUpdate {
+                            Self::push_transition_locked(
+                                &mut st,
+                                TransitionEvent::SessionUpdate {
                                     link_id: lnk.id,
                                     dir,
-                                });
+                                },
+                            );
                             true
                         }
                     };
@@ -2010,9 +2197,27 @@ impl MediaSink for ClientMediaBridge {
     fn on_ephemeral(&self, frame: &[u8]) {
         if let Some(inner) = self.inner.upgrade() {
             if let Ok(ev) = decode_custom_event(frame, false) {
-                if inner.is_current(self.link_id) {
-                    inner.rx_seen.store(true, Ordering::Relaxed);
-                    inner.listener.on_custom_event(ev);
+                let queued = {
+                    let mut st = lock_mu(&inner.mu);
+                    if !st.closed_queued
+                        && st.state != ClientState::Closed
+                        && st.lnk.as_ref().is_some_and(|l| l.id == self.link_id)
+                    {
+                        inner.rx_seen.store(true, Ordering::Relaxed);
+                        ClientInner::push_transition_locked(
+                            &mut st,
+                            TransitionEvent::CustomEvent {
+                                link_id: self.link_id,
+                                ev,
+                            },
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if queued {
+                    inner.drain_transitions();
                 }
             }
         }
@@ -2029,10 +2234,13 @@ impl MediaSink for ClientMediaBridge {
                             && st.lnk.as_ref().is_some_and(|l| l.id == self.link_id)
                         {
                             inner.rx_seen.store(true, Ordering::Relaxed);
-                            st.transition_queue.push_back(TransitionEvent::CustomEvent {
-                                link_id: self.link_id,
-                                ev,
-                            });
+                            ClientInner::push_transition_locked(
+                                &mut st,
+                                TransitionEvent::CustomEvent {
+                                    link_id: self.link_id,
+                                    ev,
+                                },
+                            );
                             true
                         } else {
                             false
@@ -2085,6 +2293,7 @@ impl Client {
                 state: ClientState::Idle,
                 gen: 0,
                 active_gen: 0,
+                session_gen: 0,
                 next_link_id: 0,
                 active_url,
                 resume_token: Vec::new(),
@@ -2104,6 +2313,7 @@ impl Client {
                 handover_task: None,
                 retire_tasks: Vec::new(),
                 transition_queue: VecDeque::new(),
+                transition_custom_bytes: 0,
                 transition_draining: false,
                 closed_queued: false,
             }),
@@ -2446,6 +2656,9 @@ impl Client {
     /// Perform the initial cold `Attach(Join)` and start the event loop.
     /// Explicitly requires [`ClientState::Idle`].
     pub async fn join(&self) -> Result<(), SignalError> {
+        if self.inner.cfg.e2ee {
+            return Err(SignalError::Closed(CloseCode::E2eeRequired));
+        }
         {
             let mut st = lock_mu(&self.inner.mu);
             if st.state != ClientState::Idle {
@@ -2762,6 +2975,7 @@ impl Client {
         let mut guard = LeaveGuard {
             inner: Arc::clone(&self.inner),
             prev,
+            lnk: lnk.clone(),
             armed: true,
         };
 
@@ -2954,5 +3168,183 @@ mod tests {
         // Any uni frame arriving after close must be dropped.
         bridge.on_uni_frame(&frame);
         assert_eq!(*lock_mu(&listener.events), vec!["custom", "closed"]);
+    }
+
+    fn test_nop_client(listener: Arc<dyn Listener>) -> Client {
+        use crate::transport::ReliableLink;
+        struct NoopConnector;
+        impl Connector for NoopConnector {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                Box::pin(async { Err(SignalError::Closed(CloseCode::Unspecified)) })
+            }
+        }
+        let mut cfg = ClientConfig::new(
+            "wss://sfu.example/signal/v2",
+            "default:unit",
+            Arc::new(NoopConnector),
+        );
+        cfg.listener = Some(listener);
+        Client::new(cfg)
+    }
+
+    fn test_nop_writer() -> Box<dyn ReliableWriter> {
+        struct NopWriter;
+        impl ReliableWriter for NopWriter {
+            fn write_frame<'a>(
+                &'a mut self,
+                _frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+        Box::new(NopWriter)
+    }
+
+    #[test]
+    fn on_ephemeral_routes_through_transition_queue() {
+        struct Recording(Mutex<Vec<&'static str>>);
+        impl Listener for Recording {
+            fn on_custom_event(&self, _ev: CustomEvent) {
+                lock_mu(&self.0).push("custom");
+            }
+            fn on_closed(&self, _code: CloseCode) {
+                lock_mu(&self.0).push("closed");
+            }
+        }
+        let listener = Arc::new(Recording(Mutex::new(Vec::new())));
+        let client = test_nop_client(listener.clone());
+
+        let link_id = 9u64;
+        {
+            let mut st = lock_mu(&client.inner.mu);
+            st.state = ClientState::Attached;
+            st.lnk = Some(ClientLink::new(link_id, "quic", test_nop_writer(), None));
+            st.transition_draining = true;
+        }
+        let bridge = ClientMediaBridge {
+            inner: Arc::downgrade(&client.inner),
+            link_id,
+        };
+        let mut payload = Vec::new();
+        encode_custom_event_payload_into("ping", b"1", false, &mut payload).unwrap();
+        bridge.on_ephemeral(&payload);
+        assert!(lock_mu(&listener.0).is_empty());
+
+        {
+            let mut st = lock_mu(&client.inner.mu);
+            ClientInner::push_closed_locked(&mut st, ClientState::Attached, CloseCode::Leave);
+            st.transition_draining = false;
+        }
+        client.inner.drain_transitions();
+        assert_eq!(*lock_mu(&listener.0), vec!["custom", "closed"]);
+
+        bridge.on_ephemeral(&payload);
+        assert_eq!(*lock_mu(&listener.0), vec!["custom", "closed"]);
+    }
+
+    #[test]
+    fn drain_transitions_recovers_after_listener_panic() {
+        struct PanicOnce(AtomicBool, Mutex<usize>);
+        impl Listener for PanicOnce {
+            fn on_custom_event(&self, _ev: CustomEvent) {
+                if self.0.swap(false, Ordering::SeqCst) {
+                    panic!("listener boom");
+                }
+                *lock_mu(&self.1) += 1;
+            }
+        }
+        let listener = Arc::new(PanicOnce(AtomicBool::new(true), Mutex::new(0)));
+        let client = test_nop_client(listener.clone());
+        let link_id = 5u64;
+        {
+            let mut st = lock_mu(&client.inner.mu);
+            st.state = ClientState::Attached;
+            st.lnk = Some(ClientLink::new(link_id, "quic", test_nop_writer(), None));
+            ClientInner::push_transition_locked(
+                &mut st,
+                TransitionEvent::CustomEvent {
+                    link_id,
+                    ev: CustomEvent {
+                        name: "a".into(),
+                        data: b"1".to_vec(),
+                    },
+                },
+            );
+            ClientInner::push_transition_locked(
+                &mut st,
+                TransitionEvent::CustomEvent {
+                    link_id,
+                    ev: CustomEvent {
+                        name: "b".into(),
+                        data: b"2".to_vec(),
+                    },
+                },
+            );
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.inner.drain_transitions();
+        }));
+        assert!(res.is_err());
+        assert!(!lock_mu(&client.inner.mu).transition_draining);
+        client.inner.drain_transitions();
+        assert_eq!(*lock_mu(&listener.1), 1);
+    }
+
+    #[tokio::test]
+    async fn join_rejects_e2ee_config() {
+        use crate::transport::ReliableLink;
+        struct NoopConnector;
+        impl Connector for NoopConnector {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                Box::pin(async { Err(SignalError::Closed(CloseCode::Unspecified)) })
+            }
+        }
+        let mut cfg = ClientConfig::new(
+            "wss://sfu.example/signal/v2",
+            "default:e2ee",
+            Arc::new(NoopConnector),
+        );
+        cfg.e2ee = true;
+        let client = Client::new(cfg);
+        assert!(matches!(
+            client.join().await,
+            Err(SignalError::Closed(CloseCode::E2eeRequired))
+        ));
+    }
+
+    #[test]
+    fn transition_queue_caps_custom_events_and_keeps_closed() {
+        let client = test_nop_client(Arc::new(NopListener));
+        let mut st = lock_mu(&client.inner.mu);
+        for i in 0..(MAX_TRANSITION_QUEUE + 32) {
+            ClientInner::push_transition_locked(
+                &mut st,
+                TransitionEvent::CustomEvent {
+                    link_id: 1,
+                    ev: CustomEvent {
+                        name: "e".into(),
+                        data: vec![i as u8],
+                    },
+                },
+            );
+        }
+        assert_eq!(st.transition_queue.len(), MAX_TRANSITION_QUEUE);
+        ClientInner::push_closed_locked(&mut st, ClientState::Attached, CloseCode::Leave);
+        assert_eq!(st.transition_queue.len(), MAX_TRANSITION_QUEUE);
+        assert!(st
+            .transition_queue
+            .iter()
+            .any(|e| matches!(e, TransitionEvent::Closed(CloseCode::Leave))));
     }
 }

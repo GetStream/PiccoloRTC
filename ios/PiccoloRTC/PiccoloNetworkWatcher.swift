@@ -9,11 +9,18 @@ import UIKit
 /// what to do about either.
 public final class NetworkWatcher: @unchecked Sendable {
     private weak var client: PiccoloClient?
+    private let onNetworkChange: (@Sendable () -> Void)?
     private var lock = os_unfair_lock()
     private var observer: NSObjectProtocol?
 
     public init(client: PiccoloClient) {
         self.client = client
+        self.onNetworkChange = nil
+    }
+
+    init(client: PiccoloClient, onNetworkChange: @escaping @Sendable () -> Void) {
+        self.client = client
+        self.onNetworkChange = onNetworkChange
     }
 
     deinit {
@@ -26,10 +33,15 @@ public final class NetworkWatcher: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         guard observer == nil else { return }
+        let onNetworkChange = self.onNetworkChange
         observer = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil
         ) { [weak client] _ in
-            client?.networkChanged()
+            if let onNetworkChange {
+                onNetworkChange()
+            } else {
+                client?.networkChanged()
+            }
         }
         #endif
     }

@@ -433,4 +433,100 @@ final class PiccoloTransportTests: XCTestCase {
         XCTAssertEqual(PiccoloFloatRingRead(ring, &out, 4), 0)
         XCTAssertEqual(PiccoloFloatRingTakeOverflowCount(ring), 0)
     }
+
+    func testPreConnectionDatagramZeroFailsOverWithUnavailable() throws {
+        let manager = PiccoloTransportManager(queue: queue, pinnedAnchor: nil)
+        let closedEvents = LockedBox<[(UInt32, CloseCode)]>([])
+        manager.onClosed = { id, code in
+            closedEvents.withValue { $0.append((id, code)) }
+        }
+        let link = PiccoloTransportManager.LinkHandle(id: 55, transport: .quic)
+        link.connected = false
+
+        queue.sync {
+            manager.links[55] = link
+            let ok = manager.resolvePreConnectionDatagram(link: link, usableSize: 0)
+            XCTAssertFalse(ok)
+            XCTAssertNil(manager.links[55])
+            XCTAssertTrue(link.closed)
+        }
+
+        let events = closedEvents.value
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.0, 55)
+        XCTAssertEqual(events.first?.1, .unavailable)
+    }
+
+    func testSignalQueueBoundedAndMediaMakesProgressUnderBackpressure() throws {
+        let pair = try makeTCPLoopback()
+        defer {
+            pair.client.cancel()
+            pair.server.cancel()
+            pair.listener.cancel()
+        }
+
+        let manager = PiccoloTransportManager(queue: queue, pinnedAnchor: nil)
+        let link = PiccoloTransportManager.LinkHandle(id: 77, transport: .tcp)
+        link.connection = pair.client
+        link.connected = true
+        queue.sync {
+            manager.links[77] = link
+        }
+
+        // Verify signalQueue enforces maxPendingSignalBytes.
+        let chunk = Data([0x7F, 0x2a]) + Data(repeating: 0x33, count: 126) // 128 bytes
+        var rejected = false
+        queue.sync {
+            link.sendInFlight = true // Hold writes queued to inspect backpressure cleanly.
+            let maxCount = PiccoloTransportManager.maxPendingSignalBytes / chunk.count
+            for _ in 0..<maxCount {
+                XCTAssertEqual(manager.sendStream(linkID: 77, data: chunk), .accepted)
+            }
+            let overflow = manager.sendStream(linkID: 77, data: chunk)
+            if case .dropped(.transportFailed("signal queue full")) = overflow {
+                rejected = true
+            }
+        }
+        XCTAssertTrue(rejected, "sendStream must reject signaling bytes past maxPendingSignalBytes")
+
+        // Verify media is not starved behind a burst of signaling frames.
+        let pair2 = try makeTCPLoopback()
+        defer {
+            pair2.client.cancel()
+            pair2.server.cancel()
+            pair2.listener.cancel()
+        }
+        let link2 = PiccoloTransportManager.LinkHandle(id: 78, transport: .tcp)
+        link2.connection = pair2.client
+        link2.connected = true
+        let frameLen = 120
+        let sigFrames: [Data] = (0..<8).map { i in
+            Data([UInt8(frameLen), 0x2a]) + Data(repeating: UInt8(0x40 + i), count: frameLen - 1)
+        }
+        let mediaFrame = Data([UInt8(frameLen), 0x00]) + Data(repeating: 0x99, count: frameLen - 1)
+        let total = 9 * (frameLen + 1)
+        queue.sync {
+            manager.links[78] = link2
+            for s in sigFrames {
+                XCTAssertEqual(manager.sendStream(linkID: 78, data: s), .accepted)
+            }
+            XCTAssertEqual(manager.sendStream(linkID: 78, data: mediaFrame), .accepted)
+        }
+        let got = readUntil(pair2.server, targetBytes: total)
+        var frames: [Data] = []
+        var pos = got.data.startIndex
+        for _ in 0..<9 {
+            let end = got.data.index(pos, offsetBy: frameLen + 1)
+            frames.append(Data(got.data[pos..<end]))
+            pos = end
+        }
+        guard let mediaIdx = frames.firstIndex(of: mediaFrame) else {
+            return XCTFail("media frame missing from received stream")
+        }
+        XCTAssertLessThanOrEqual(mediaIdx, 5, "media frame must make progress before exhausting all 8 queued signals")
+        queue.sync {
+            manager.closeLink(linkID: 77)
+            manager.closeLink(linkID: 78)
+        }
+    }
 }

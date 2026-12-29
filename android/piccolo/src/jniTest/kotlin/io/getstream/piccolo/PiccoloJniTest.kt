@@ -1,6 +1,7 @@
 package io.getstream.piccolo
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFaults
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -10,6 +11,7 @@ import android.net.ConnectivityManager
 import android.net.LinkAddress
 import android.net.LinkProperties
 import android.net.Network
+import android.os.Build
 import android.os.Looper
 import java.io.ByteArrayInputStream
 import java.net.DatagramPacket
@@ -545,7 +547,12 @@ object PiccoloJniTest {
             val parsedAuth = org.json.JSONObject(jsonAuth.resolveInitial()!!)
             checkEq("droid", parsedAuth.optString("user_id"), "auth user_id")
             checkEq("speaker", parsedAuth.optJSONArray("roles")?.optString(0), "auth role")
-            checkEq("dyn-tok", PiccoloAuth.provider { "dyn-tok" }.resolveInitial(), "provider auth")
+            var fetchCalls = 0
+            val providerAuth = PiccoloAuth.provider { fetchCalls++; "dyn-tok" }
+            checkEq(null, providerAuth.resolveInitial(), "provider auth does not fetch synchronously")
+            checkEq(0, fetchCalls, "provider fetch not called in resolveInitial")
+            checkEq("dyn-tok", providerAuth.toProvider()?.invoke(), "provider auth toProvider fetches")
+            checkEq(1, fetchCalls, "provider fetch called once via toProvider")
             checkEq("raw-tok", PiccoloAuth.token("raw-tok").resolveInitial(), "token auth")
 
             var started = 0
@@ -1583,6 +1590,206 @@ object PiccoloJniTest {
                 watcher.close()
                 client.close()
                 server.close()
+            }
+        }
+
+        test("device_audio_api_below_31_bt_sco_and_aec_fallback") {
+            val prevSdk = Build.VERSION.SDK_INT
+            Build.VERSION.SDK_INT = 30
+            AudioFaults.reset()
+            AudioEffectFaults.reset()
+            AudioEffectFaults.aecAvailable = true
+            AudioEffectFaults.refuseEnable = true
+            val am = AudioManager()
+            am.outputDevices = arrayOf(
+                AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER),
+                AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_SCO),
+            )
+            val ctx = Context(audioManager = am)
+            var swAecEnabled = false
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = n
+                override fun setSoftwareAec(enabled: Boolean, delayMs: Int) {
+                    swAecEnabled = enabled
+                }
+            }
+            val da = DeviceAudio(ctx, io, voiceProcessing = true, manageAudioFocus = true)
+            try {
+                checkTrue(da.start(), "DeviceAudio starts on API 30")
+                checkEq(1, AudioFaults.startBluetoothScoCalls, "BT SCO started on API 30")
+                @Suppress("DEPRECATION")
+                checkTrue(am.isBluetoothScoOn, "isBluetoothScoOn enabled on API 30")
+                checkTrue(swAecEnabled, "software AEC active on startup when hw AEC refuses enable")
+                da.echoCancellation = true
+                checkTrue(da.softwareAecActive, "softwareAecActive stays true when hw AEC refuses enable")
+                checkTrue(swAecEnabled, "software AEC stays enabled when hw AEC refuses enable")
+                da.preferredRoute = AudioRoute.SPEAKER
+                checkEq(1, AudioFaults.stopBluetoothScoCalls, "BT SCO stopped when switching to speaker")
+                @Suppress("DEPRECATION")
+                checkTrue(!am.isBluetoothScoOn, "isBluetoothScoOn cleared on speaker")
+                da.preferredRoute = AudioRoute.BLUETOOTH
+                checkEq(2, AudioFaults.startBluetoothScoCalls, "BT SCO restarted for BLUETOOTH route")
+            } finally {
+                da.stop()
+                Build.VERSION.SDK_INT = prevSdk
+            }
+            checkEq(2, AudioFaults.stopBluetoothScoCalls, "BT SCO stopped on teardown")
+            @Suppress("DEPRECATION")
+            checkTrue(!am.isBluetoothScoOn, "isBluetoothScoOn cleared on teardown")
+        }
+
+        test("piccolo_call_leave_closes_client_when_driver_stop_throws") {
+            val driver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {
+                    throw IllegalStateException("driver stop boom")
+                }
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://127.0.0.1:4433",
+                    callCid = "default:stop-throws",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { driver }),
+                ),
+            )
+            expectThrows(IllegalStateException::class.java, "driver stop exception propagates") {
+                call.leave()
+            }
+            checkEq(0L, call.client.currentHandleForTest(), "client handle destroyed even when driver stop throws")
+        }
+
+        test("piccolo_call_duplicate_join_async_returns_cached_attached") {
+            val driver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://127.0.0.1:4433",
+                    callCid = "default:dup-join",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { driver }),
+                ),
+            )
+            try {
+                val attached = CallEvent.Attached(
+                    sessionId = "s-1",
+                    selfParticipantId = 1,
+                    epoch = 1,
+                    startedAtUnix = 100,
+                    e2eeEnabled = false,
+                    generation = 1,
+                    url = "wss://127.0.0.1:4433",
+                    transport = "quic",
+                    mediaCapable = true,
+                    rawJson = "{}",
+                )
+                call.handleEvent(attached)
+                val fut = call.joinAsync()
+                checkTrue(fut.isDone, "duplicate joinAsync completes immediately when ATTACHED")
+                checkEq(attached, fut.get(1, TimeUnit.SECONDS), "duplicate joinAsync returns cached Attached")
+            } finally {
+                call.close()
+            }
+        }
+
+        test("piccolo_call_auto_subscribe_capped_at_256") {
+            val driver = object : PiccoloAudioDriver {
+                override var inputMuted = false
+                override var outputMuted = false
+                override var preferredRoute = AudioRoute.SPEAKER
+                override val levels: AudioLevels? = null
+                override fun start(): Boolean = true
+                override fun stop() {}
+            }
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://127.0.0.1:4433",
+                    callCid = "default:cap-256",
+                    auth = PiccoloAuth.token("tok"),
+                    watchNetwork = false,
+                    audio = PiccoloAudioConfig(driverFactory = { driver }),
+                ),
+            )
+            try {
+                val many = (1..260).map { i ->
+                    Participant(
+                        participantId = i + 1,
+                        backstage = false,
+                        userId = "u-$i",
+                        sessionId = "sess-%03d".format(i),
+                        tracks = emptyList(),
+                        metadata = null,
+                    )
+                }
+                call.handleEvent(
+                    CallEvent.Attached(
+                        sessionId = "self",
+                        selfParticipantId = 1,
+                        epoch = 1,
+                        startedAtUnix = 100,
+                        e2eeEnabled = false,
+                        generation = 1,
+                        url = "wss://127.0.0.1:4433",
+                        transport = "quic",
+                        mediaCapable = true,
+                        rawJson = "{}",
+                    ),
+                )
+                call.handleEvent(
+                    CallEvent.StateUpdated(
+                        CallState(
+                            epoch = 1,
+                            version = 1,
+                            truncated = false,
+                            total = many.size,
+                            anonymous = 0,
+                            pins = emptyList(),
+                            participants = many,
+                        ),
+                    ),
+                )
+                call.awaitSubscriptionsForTest()
+                val last = call.lastSubscribedTargetsForTest
+                checkTrue(last != null && last.size == 256, "auto-subscribe capped at 256 (got ${last?.size})")
+                Looper.getMainLooper().drainAll()
+            } finally {
+                call.close()
+            }
+        }
+
+        test("piccolo_client_custom_event_does_not_evict_only_snapshot") {
+            Looper.getMainLooper().clear()
+            val client = newClient(url = "wss://127.0.0.1:4433")
+            try {
+                val seen = mutableListOf<CallEvent>()
+                client.listener = PiccoloClient.Listener { seen += it }
+                val handle = client.currentHandleForTest()
+                val gen = client.currentLifecycleGenForTest()
+                // Fill queue with 1 StateUpdated snapshot + 255 Critical GrantsChanged events.
+                client.dispatchEvent(handle, gen, """{"type":"state_delta","is_snapshot":true}""")
+                repeat(255) {
+                    client.dispatchEvent(handle, gen, """{"type":"session_update","grants":{"can_publish_audio":true}}""")
+                }
+                // Overflowing CustomEvent must not evict the only pending StateUpdated.
+                client.dispatchEvent(handle, gen, """{"type":"custom_event","name":"spam","data_b64":""}""")
+                Looper.getMainLooper().drainAll()
+                checkTrue(seen.any { it is CallEvent.StateUpdated }, "StateUpdated preserved on custom event overflow")
+                checkTrue(seen.none { it is CallEvent.CustomEvent }, "incoming custom event dropped when queue full of higher priority events")
+            } finally {
+                client.close()
             }
         }
 

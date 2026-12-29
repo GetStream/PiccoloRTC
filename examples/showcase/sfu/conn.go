@@ -28,6 +28,7 @@ type activeConn struct {
 	customMsgID atomic.Uint32
 	doneCh      chan struct{}
 	readDone    chan struct{}
+	lastRead    *atomic.Int64
 	closeOnce   sync.Once
 }
 
@@ -172,7 +173,7 @@ func waitCh(ch <-chan struct{}, d time.Duration) {
 	}
 }
 
-func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *quicmedia.Conn, qc *quic.Conn, transport string) {
+func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *quicmedia.Conn, qc *quic.Conn, transport string, lastRead *atomic.Int64) {
 	h := n.hub
 	h.mu.Lock()
 	h.nextConnID++
@@ -180,6 +181,7 @@ func (n *SFUNode) serveConn(ctx context.Context, fc piccolo.ReliableConn, mc *qu
 	h.mu.Unlock()
 
 	ac := newActiveConn(connID, n, transport, fc, mc, qc)
+	ac.lastRead = lastRead
 	defer ac.closeNow()
 	defer close(ac.readDone)
 

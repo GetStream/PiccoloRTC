@@ -487,11 +487,24 @@ fn e2ee_enabled_in_attached_emits_error_and_closes() {
     host.join();
     let _ = wait_req(&mut srv.req_rx);
     attach_ok(&srv, 1, "self-e2ee", b"tok", true, None);
-    let err = wait_event(&host, Duration::from_secs(2), |v| {
-        v["type"] == "error" && v["code"] == "e2ee_unsupported"
-    });
-    assert_eq!(err["code"], "e2ee_unsupported");
-    let _closed = wait_event(&host, Duration::from_secs(2), |v| v["type"] == "closed");
+    let mut saw_attached = false;
+    let mut saw_err = false;
+    let mut saw_closed = false;
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end && !(saw_err && saw_closed) {
+        if let Some(raw) = host.poll_event(Duration::from_millis(25)) {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            match v["type"].as_str() {
+                Some("attached") => saw_attached = true,
+                Some("error") if v["code"] == "e2ee_unsupported" => saw_err = true,
+                Some("closed") => saw_closed = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(!saw_attached, "e2ee_enabled attach must not emit attached");
+    assert!(saw_err, "expected e2ee_unsupported error");
+    assert!(saw_closed, "expected closed event");
     assert!(!host.media_capable());
     host.close();
 }
@@ -5139,4 +5152,32 @@ fn control_overflow_emits_single_terminal_event() {
     assert!(got[0].contains(r#""type":"error""#));
     assert!(got[1].contains(r#""type":"closed""#));
     assert!(got[1].contains(r#""code":"control_overflow""#));
+}
+
+#[test]
+fn set_muted_serializes_capture_flag_and_ctl_order() {
+    let conn = Arc::new(MockConnector::new());
+    let _srv = conn.push("wss://sfu.example:4433");
+    let host = Arc::new(
+        Host::new_with_connector(test_cfg("wss://sfu.example:4433", Some("jwt")), conn).unwrap(),
+    );
+    let mut handles = Vec::new();
+    for tid in 0..8 {
+        let h = Arc::clone(&host);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..20 {
+                h.set_muted(((tid + i) & 1) == 0);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    host.set_muted(true);
+    let pcm = vec![0.5f32; FRAME_SAMPLES];
+    assert_eq!(host.push_capture(&pcm), FRAME_SAMPLES);
+    assert!(host.capture_muted.load(Ordering::Acquire));
+    host.set_muted(false);
+    assert!(!host.capture_muted.load(Ordering::Acquire));
+    host.close();
 }

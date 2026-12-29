@@ -140,7 +140,26 @@ impl BitrateController {
 
     /// Observe an RTT sample (ms) at monotonic time `now_ms`.
     pub fn on_rtt(&mut self, rtt_ms: u32, now_ms: u64) {
-        self.observe_rtt(rtt_ms, 0, now_ms);
+        if rtt_ms == 0 {
+            return;
+        }
+        if !self.observe_rtt(rtt_ms, 0, now_ms) {
+            self.maybe_probe(0, now_ms);
+        }
+    }
+
+    fn maybe_probe(&mut self, fraction_lost: u8, now_ms: u64) {
+        if fraction_lost < 64
+            && self.last_q_delay_ms < QUEUE_LOW_MS
+            && now_ms >= self.congested_until_ms
+            && self
+                .last_probe_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= PROBE_STEP_MS)
+        {
+            self.wire_budget_bps =
+                (self.wire_budget_bps.saturating_add(PROBE_INC_BPS)).min(self.max_wire_bps);
+            self.last_probe_ms = Some(now_ms);
+        }
     }
 
     fn can_back_off(&self, now_ms: u64) -> bool {
@@ -217,17 +236,7 @@ impl BitrateController {
             self.last_backoff_ms = Some(now_ms);
             self.congested_until_ms = self.congested_until_ms.max(now_ms.saturating_add(2_500));
         }
-        if fraction_lost <= 5
-            && self.last_q_delay_ms < QUEUE_LOW_MS
-            && now_ms >= self.congested_until_ms
-            && self
-                .last_probe_ms
-                .is_none_or(|last| now_ms.saturating_sub(last) >= PROBE_STEP_MS)
-        {
-            self.wire_budget_bps =
-                (self.wire_budget_bps.saturating_add(PROBE_INC_BPS)).min(self.max_wire_bps);
-            self.last_probe_ms = Some(now_ms);
-        }
+        self.maybe_probe(fraction_lost, now_ms);
     }
 
     /// Compute the effective Opus target bitrate and RED depth for `now_ms`.
@@ -414,5 +423,43 @@ mod tests {
         assert!(after_first < 128_000);
         c.on_feedback(80, None, 0);
         assert_eq!(c.wire_budget_bps(), after_first);
+    }
+
+    #[test]
+    fn moderate_random_loss_probes_above_min_wire_bps_for_red() {
+        let mut c = BitrateController::new(32_000);
+        c.on_feedback(0, Some(30), 1_000);
+        for i in 1..=8 {
+            c.on_feedback(20, Some(220), 1_000 + i * 500);
+        }
+        assert_eq!(c.wire_budget_bps(), MIN_WIRE_BPS);
+        assert_eq!(c.evaluate(2, 5_000).red_depth, 0);
+
+        let mut t = 5_500;
+        for _ in 0..30 {
+            c.on_feedback(20, Some(30), t);
+            t += 500;
+        }
+        assert!(c.wire_budget_bps() > MIN_WIRE_BPS);
+        assert!(c.evaluate(2, t).red_depth >= 1);
+    }
+
+    #[test]
+    fn on_rtt_only_recovers_after_transient_spike() {
+        let mut c = BitrateController::new(32_000);
+        c.on_rtt(30, 1_000);
+        for i in 1..=6 {
+            c.on_rtt(200, 1_000 + i * 500);
+        }
+        let low = c.wire_budget_bps();
+        assert!(low < 128_000);
+
+        let mut t = 4_500;
+        for _ in 0..40 {
+            c.on_rtt(30, t);
+            t += 500;
+        }
+        assert!(c.wire_budget_bps() > low);
+        assert_eq!(c.evaluate(0, t).opus_bitrate_bps, 32_000);
     }
 }

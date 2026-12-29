@@ -325,6 +325,7 @@ pub struct Host {
     tokens: Arc<TokenBroker>,
     media_blocked: Arc<AtomicBool>,
     capture_muted: Arc<AtomicBool>,
+    mute_lock: Mutex<()>,
     muted_participants: Arc<Mutex<HashSet<String>>>,
     has_muted_participants: Arc<AtomicBool>,
     has_snapshot: Arc<AtomicBool>,
@@ -570,6 +571,7 @@ impl Host {
             tokens,
             media_blocked,
             capture_muted,
+            mute_lock: Mutex::new(()),
             muted_participants,
             has_muted_participants,
             has_snapshot,
@@ -745,6 +747,7 @@ impl Host {
 
     /// Mute or unmute uplink audio encoding (advances RTP timeline without sending silence).
     pub fn set_muted(&self, muted: bool) {
+        let _guard = self.mute_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.capture_muted.store(muted, Ordering::Release);
         self.enqueue(Ctl::Mute(muted));
     }

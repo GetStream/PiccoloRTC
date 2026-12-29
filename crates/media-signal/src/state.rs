@@ -823,9 +823,10 @@ impl CallStateStore {
         // patches to the same record within one commit do NOT retain intermediate
         // Arc clones (avoiding redundant Arc::make_mut deep clones) and dedup is O(delta log delta).
         let mut touched: Vec<(u32, bool)> = Vec::new();
+        let mut seq_truncated = false;
         for ch in chunks.drain(..) {
             if ch.truncated {
-                self.truncated = true;
+                seq_truncated = true;
             }
             if let Some(cnt) = ch.participant_count {
                 self.total = cnt.total;
@@ -862,8 +863,8 @@ impl CallStateStore {
                     .last()
                     .is_none_or(|last| last.participant_id < pid);
                 let applied = if is_append {
-                    if self.by_id.len() >= MAX_TRACKED_PARTICIPANTS {
-                        self.truncated = true;
+                    if p.user_id.is_empty() || self.by_id.len() >= MAX_TRACKED_PARTICIPANTS {
+                        seq_truncated = true;
                         false
                     } else {
                         self.by_id.push(Arc::new(ParticipantView::from_proto(p)));
@@ -889,8 +890,9 @@ impl CallStateStore {
                             true
                         }
                         Err(i) => {
-                            if self.by_id.len() >= MAX_TRACKED_PARTICIPANTS {
-                                self.truncated = true;
+                            if p.user_id.is_empty() || self.by_id.len() >= MAX_TRACKED_PARTICIPANTS
+                            {
+                                seq_truncated = true;
                                 false
                             } else {
                                 self.by_id
@@ -906,6 +908,7 @@ impl CallStateStore {
                 }
             }
         }
+        self.truncated = seq_truncated;
         if sessions_dirty {
             self.rebuild_session_index();
         }
@@ -3020,5 +3023,76 @@ mod tests {
             }
             assert_invariants(&store, &known_ssrcs, &known_pts);
         }
+    }
+
+    #[test]
+    fn truncated_recomputed_per_sequence_and_cap_rejects_identityless_patch() {
+        let mut store = CallStateStore::new();
+        let mut full = CallState {
+            epoch: 1,
+            version: 1,
+            is_snapshot: true,
+            truncated: true,
+            chunk_index: 0,
+            more_chunks: false,
+            participants: Vec::with_capacity(MAX_TRACKED_PARTICIPANTS),
+            ..Default::default()
+        };
+        for id in 1..=(MAX_TRACKED_PARTICIPANTS as u32) {
+            full.participants.push(Participant {
+                participant_id: id,
+                user_id: alloc::format!("u{id}"),
+                session_id: alloc::format!("s{id}"),
+                ..Default::default()
+            });
+        }
+        assert!(store.apply(full).committed);
+        assert!(store.snapshot().truncated);
+
+        // Non-truncated delta clears truncated when no record is discarded.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 2,
+                    truncated: false,
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(!store.snapshot().truncated);
+
+        // Multi-chunk delta at cap: chunk 0 adds pid 20000 (skipped due to cap),
+        // chunk 1 removes pid 1 (freeing a slot) and patches pid 20000 (no identity).
+        let c0 = CallState {
+            epoch: 1,
+            version: 3,
+            chunk_index: 0,
+            more_chunks: true,
+            participants: vec![Participant {
+                participant_id: 20_000,
+                user_id: "u20000".into(),
+                session_id: "s20000".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let c1 = CallState {
+            epoch: 1,
+            version: 3,
+            chunk_index: 1,
+            more_chunks: false,
+            removed_participant_ids: vec![1],
+            participants: vec![Participant {
+                participant_id: 20_000,
+                backstage: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!store.apply(c0).committed);
+        assert!(store.apply(c1).committed);
+        assert!(store.participant(20_000).is_none());
+        assert!(store.snapshot().truncated);
     }
 }

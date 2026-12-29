@@ -5,6 +5,7 @@ object AudioEffectFaults {
     var nsAvailable = false
     var agcAvailable = false
     var throwOnEnable = false
+    var refuseEnable = false
     var created = 0
     var released = 0
 
@@ -13,6 +14,7 @@ object AudioEffectFaults {
         nsAvailable = false
         agcAvailable = false
         throwOnEnable = false
+        refuseEnable = false
         created = 0
         released = 0
     }
@@ -26,7 +28,7 @@ open class AudioEffect {
             if (AudioEffectFaults.throwOnEnable) {
                 throw RuntimeException("simulated effect enable failure")
             }
-            field = value
+            field = if (AudioEffectFaults.refuseEnable) false else value
         }
 
     open fun release() {

@@ -27,8 +27,14 @@ impl Mixer {
     }
 
     pub fn add(&mut self, src: &[f32], gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
         for (a, s) in self.acc.iter_mut().zip(src) {
-            *a += s * gain;
+            let v = s * gain;
+            if v.is_finite() {
+                *a += v;
+            }
         }
     }
 
@@ -81,5 +87,18 @@ mod tests {
         m.add(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25], 1.0);
         m.finish(&mut out);
         assert_eq!(out, [0.0, 0.0, 0.0, 0.25]);
+    }
+
+    #[test]
+    fn non_finite_source_does_not_silence_other_sources() {
+        let mut m = Mixer::new(4);
+        let mut out = [0.0; 4];
+        m.begin();
+        m.add(&[0.25, 0.25, 0.25, 0.25], 1.0);
+        m.add(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5], 0.0);
+        m.add(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0], 1.0);
+        m.add(&[0.5, 0.5, 0.5, 0.5], f32::NAN);
+        m.finish(&mut out);
+        assert_eq!(out, [0.25, 0.25, 0.25, 0.25]);
     }
 }

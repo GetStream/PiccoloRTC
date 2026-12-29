@@ -161,22 +161,42 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
     if (!rawTarget || typeof cliKey !== "string") { cli.write("HTTP/1.1 400 Bad Request\r\n\r\n"); cli.destroy(); return; }
     if (!isAllowedOrigin(req, host)) { cli.write("HTTP/1.1 403 Forbidden\r\n\r\n"); cli.destroy(); return; }
 
+    let aborted = false;
+    let sfu: tls.TLSSocket | undefined;
+    const abortUpgrade = () => {
+      if (aborted) return;
+      aborted = true;
+      sfu?.destroy();
+      cli.destroy();
+    };
+    cli.on("error", abortUpgrade);
+    cli.on("close", abortUpgrade);
+
     void (async () => {
       const target = parseTarget(rawTarget), key = `${target.host}:${target.port}`;
       if (!isLocalhost(target.host) && target.host !== controlHost) { cli.write("HTTP/1.1 403 Forbidden\r\n\r\n"); cli.destroy(); return; }
       if (!allowedTargets.has(key)) await refreshTargets();
+      if (aborted) return;
       if (!allowedTargets.has(key)) { cli.write("HTTP/1.1 403 Forbidden\r\n\r\n"); cli.destroy(); return; }
 
-      const sfu = tls.connect({ host: target.host, port: target.port, servername: "localhost", ALPNProtocols: ["http/1.1"], minVersion: "TLSv1.3", ca: await getCaPem(), rejectUnauthorized: true });
-      sfu.setNoDelay(true);
+      const ca = await getCaPem();
+      if (aborted) return;
+      const upstream = tls.connect({ host: target.host, port: target.port, servername: "localhost", ALPNProtocols: ["http/1.1"], minVersion: "TLSv1.3", ca, rejectUnauthorized: true });
+      sfu = upstream;
+      upstream.setNoDelay(true);
       const leftover = await new Promise<Buffer>((res, rej) => {
+        if (aborted) {
+          upstream.destroy();
+          rej(new Error("client aborted ws upgrade"));
+          return;
+        }
         let settled = false;
         let buf: Buffer = Buffer.alloc(0);
         const sfuKey = randomBytes(16).toString("base64");
         const sfuAccept = createHash("sha1").update(sfuKey + WS_GUID).digest("base64");
         const timer = setTimeout(() => {
           finish(() => {
-            sfu.destroy();
+            upstream.destroy();
             rej(new Error("upstream ws handshake timed out"));
           });
         }, WS_HANDSHAKE_TIMEOUT_MS);
@@ -184,49 +204,54 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          sfu.off("secureConnect", onSecureConnect);
-          sfu.off("data", onData);
-          sfu.off("error", onError);
-          sfu.off("close", onClose);
+          upstream.off("secureConnect", onSecureConnect);
+          upstream.off("data", onData);
+          upstream.off("error", onError);
+          upstream.off("close", onClose);
           fn();
         };
         const onError = (err: Error) => finish(() => rej(err));
         const onClose = () => finish(() => rej(new Error("upstream ws closed during handshake")));
         const onSecureConnect = () => {
-          sfu.write(`GET /signal/v2 HTTP/1.1\r\nHost: ${key}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${sfuKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+          upstream.write(`GET /signal/v2 HTTP/1.1\r\nHost: ${key}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${sfuKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
         };
         const onData = (c: Buffer) => {
           buf = buf.length ? Buffer.concat([buf, c]) : c;
           const i = buf.indexOf("\r\n\r\n");
           if (i < 0) {
             if (buf.length > MAX_UPGRADE_HEADER_BYTES) {
-              finish(() => { sfu.destroy(); rej(new Error("upstream ws upgrade header too large")); });
+              finish(() => { upstream.destroy(); rej(new Error("upstream ws upgrade header too large")); });
             }
             return;
           }
           if (i > MAX_UPGRADE_HEADER_BYTES) {
-            finish(() => { sfu.destroy(); rej(new Error("upstream ws upgrade header too large")); });
+            finish(() => { upstream.destroy(); rej(new Error("upstream ws upgrade header too large")); });
             return;
           }
           const hdr = buf.subarray(0, i).toString("latin1");
           if (!/^HTTP\/1\.1 101\b/.test(hdr) || !hdr.includes(sfuAccept)) {
-            finish(() => { sfu.destroy(); rej(new Error("upstream ws upgrade failed")); });
+            finish(() => { upstream.destroy(); rej(new Error("upstream ws upgrade failed")); });
           } else {
             const rest = buf.subarray(i + 4);
             finish(() => res(rest));
           }
         };
-        sfu.on("secureConnect", onSecureConnect);
-        sfu.on("data", onData);
-        sfu.on("error", onError);
-        sfu.on("close", onClose);
+        upstream.on("secureConnect", onSecureConnect);
+        upstream.on("data", onData);
+        upstream.on("error", onError);
+        upstream.on("close", onClose);
       });
+
+      if (aborted) {
+        upstream.destroy();
+        return;
+      }
 
       const accept = createHash("sha1").update(cliKey + WS_GUID).digest("base64");
       cli.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
 
       let closed = false;
-      const closeAll = () => { if (!closed) { closed = true; cli.destroy(); sfu.destroy(); } };
+      const closeAll = () => { if (!closed) { closed = true; cli.destroy(); upstream.destroy(); } };
       const pipeWs = (src: Duplex, dst: Duplex, maskOut: boolean) => {
         const parser = new WsParser();
         let fragOpcode = 0;
@@ -276,11 +301,22 @@ export async function startWebShowcaseServer(options: { port?: number; host?: st
         src.on("data", onData); src.on("error", closeAll); src.on("close", closeAll);
         return onData;
       };
-      const feedCli = pipeWs(cli, sfu, true), feedSfu = pipeWs(sfu, cli, false);
+      cli.off("error", abortUpgrade);
+      cli.off("close", abortUpgrade);
+      if (aborted) {
+        upstream.destroy();
+        return;
+      }
+      const feedCli = pipeWs(cli, upstream, true), feedSfu = pipeWs(upstream, cli, false);
       if (head.length) feedCli(head);
       if (leftover.length) feedSfu(leftover);
     })().catch((e) => {
-      try { cli.write(`HTTP/1.1 502 Bad Gateway\r\n\r\n${String(e)}`); } catch { /* ignore */ }
+      cli.off("error", abortUpgrade);
+      cli.off("close", abortUpgrade);
+      sfu?.destroy();
+      if (!aborted && !cli.destroyed) {
+        try { cli.write(`HTTP/1.1 502 Bad Gateway\r\n\r\n${String(e)}`); } catch { /* ignore */ }
+      }
       cli.destroy();
     });
   });

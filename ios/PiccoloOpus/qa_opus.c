@@ -14,6 +14,7 @@ struct QAOpusDecoder {
     OpusDecoder *inner;
     int32_t max_samples;
     int32_t channels;
+    int32_t last_mode_celt;
 };
 
 static int valid_format(int32_t rate, int32_t channels) {
@@ -131,6 +132,7 @@ QAOpusDecoder *qa_opus_decoder_create(int32_t sample_rate, int32_t channels) {
     dec->inner = inner;
     dec->max_samples = sample_rate * 120 / 1000;
     dec->channels = channels;
+    dec->last_mode_celt = 0;
     return dec;
 }
 
@@ -156,21 +158,30 @@ int32_t qa_opus_decode_float(
     if ((packet == NULL) != (packet_len == 0) || (packet == NULL && decode_fec)) {
         return OPUS_BAD_ARG;
     }
-    if (decode_fec && opus_packet_has_lbrr(packet, packet_len) <= 0) {
+    if (decode_fec && (dec->last_mode_celt || opus_packet_has_lbrr(packet, packet_len) <= 0)) {
         return OPUS_INVALID_PACKET;
     }
-    return (int32_t)opus_decode_float(
+    const int32_t is_celt = (packet != NULL && packet_len > 0) ? ((packet[0] & 0x80) != 0) : dec->last_mode_celt;
+    int32_t ret = (int32_t)opus_decode_float(
         dec->inner,
         packet,
         packet_len,
         out_pcm,
         frame_size,
         decode_fec ? 1 : 0);
+    if (ret > 0 && !decode_fec && packet != NULL && packet_len > 0) {
+        dec->last_mode_celt = is_celt;
+    }
+    return ret;
 }
 
 int32_t qa_opus_decoder_reset(QAOpusDecoder *dec) {
     if (dec == NULL) {
         return OPUS_BAD_ARG;
     }
-    return (int32_t)opus_decoder_ctl(dec->inner, OPUS_RESET_STATE);
+    int32_t ret = (int32_t)opus_decoder_ctl(dec->inner, OPUS_RESET_STATE);
+    if (ret == OPUS_OK) {
+        dec->last_mode_celt = 0;
+    }
+    return ret;
 }

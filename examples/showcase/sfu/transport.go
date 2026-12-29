@@ -146,7 +146,7 @@ func (nl *nodeListener) serveQUIC(qc *quic.Conn) {
 		mc.Stop()
 		return qc.CloseWithError(0, "closed")
 	})
-	nl.node.serveConn(nl.ctx, fc, mc, qc, "quic")
+	nl.node.serveConn(nl.ctx, fc, mc, qc, "quic", nil)
 }
 
 func (nl *nodeListener) acceptTCP() {
@@ -178,9 +178,11 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 		return
 	}
 	if tlsConn.ConnectionState().NegotiatedProtocol == piccolo.ALPN {
-		fc, mc := piccolo.WrapMediaTunnel(nl.ctx, piccolo.NewTCPConn(tlsConn))
+		live := &livenessReliableConn{ReliableConn: piccolo.NewTCPConn(tlsConn)}
+		live.lastRead.Store(time.Now().UnixNano())
+		fc, mc := piccolo.WrapMediaTunnel(nl.ctx, live)
 		defer func() { _ = fc.Close(); mc.Wait() }()
-		nl.node.serveConn(nl.ctx, fc, mc, nil, "tcp")
+		nl.node.serveConn(nl.ctx, fc, mc, nil, "tcp", &live.lastRead)
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Now().Add(handshakeTimeout))
@@ -240,7 +242,7 @@ func (nl *nodeListener) serveTCP(raw net.Conn) {
 	stop := make(chan struct{})
 	defer close(stop)
 	go live.probe(wsConn, stop)
-	nl.node.serveConn(nl.ctx, fc, mc, nil, "wss")
+	nl.node.serveConn(nl.ctx, fc, mc, nil, "wss", nil)
 }
 
 func normalizeHostPort(hostport, defaultPort string) (string, bool) {
@@ -280,6 +282,19 @@ func normalizeHostPort(hostport, defaultPort string) (string, bool) {
 type livenessConn struct {
 	net.Conn
 	lastRead atomic.Int64
+}
+
+type livenessReliableConn struct {
+	piccolo.ReliableConn
+	lastRead atomic.Int64
+}
+
+func (c *livenessReliableConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
+	frame, err := c.ReliableConn.ReadFrame(ctx, dst)
+	if err == nil && len(frame) > 0 {
+		c.lastRead.Store(time.Now().UnixNano())
+	}
+	return frame, err
 }
 
 func (c *livenessConn) Read(p []byte) (int, error) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -109,10 +110,35 @@ type FlowDatagramSender struct {
 	flow uint64
 	ctx  context.Context
 
-	once   sync.Once
-	notify chan struct{}
-	mu     sync.Mutex
-	queue  ephemRing
+	once        sync.Once
+	notify      chan struct{}
+	mu          sync.Mutex
+	queue       ephemRing
+	maxDatagram atomic.Int64
+}
+
+func (s *FlowDatagramSender) recordDatagramErr(err error) {
+	if err == nil {
+		return
+	}
+	var tooLarge *quic.DatagramTooLargeError
+	if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 0 {
+		s.maxDatagram.Store(tooLarge.MaxDatagramPayloadSize)
+	}
+}
+
+func (s *FlowDatagramSender) maxPayloadSize() int {
+	if s == nil || s.conn == nil || !s.conn.ConnectionState().SupportsDatagrams.Remote {
+		return 0
+	}
+	maxDgram := defaultMinDatagramSize
+	if v := s.maxDatagram.Load(); v > 0 {
+		maxDgram = int(v)
+	}
+	if maxDgram <= 1 {
+		return 0
+	}
+	return min(MaxRTPDatagram, maxDgram-1)
 }
 
 // NewFlowDatagramSender creates a FlowDatagramSender bound to conn and flow.
@@ -154,7 +180,7 @@ func (s *FlowDatagramSender) pump() {
 			}
 			bp := dgramPool.Get().(*[]byte)
 			d := AppendFlowDatagram((*bp)[:0], s.flow, local)
-			_ = s.conn.SendDatagram(d)
+			s.recordDatagramErr(s.conn.SendDatagram(d))
 			*bp = d[:0]
 			dgramPool.Put(bp)
 		}
@@ -176,6 +202,9 @@ func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
 	}
 	if err := s.ctx.Err(); err != nil {
 		return err
+	}
+	if maxSize := s.maxPayloadSize(); maxSize == 0 || len(frame) > maxSize {
+		return ErrTooLong
 	}
 	s.start()
 	s.mu.Lock()
@@ -289,6 +318,8 @@ type Conn struct {
 	once        sync.Once
 	wg          sync.WaitGroup
 	maxDatagram atomic.Int64
+	readGID     atomic.Uint64
+	ephemGID    atomic.Uint64
 
 	mu          sync.Mutex
 	sink        Sink
@@ -434,7 +465,8 @@ func (c *Conn) SendRTP(pkt []byte) bool {
 
 // SendRTCP queues one outbound compound RTCP packet on FlowRTCP without blocking.
 func (c *Conn) SendRTCP(pkt []byte) bool {
-	if len(pkt) == 0 || len(pkt) > MaxRTPDatagram {
+	maxSize := c.MaxRTPSize()
+	if len(pkt) == 0 || maxSize == 0 || len(pkt) > maxSize {
 		return false
 	}
 	return c.enqueue(FlowRTCP, pkt)
@@ -641,10 +673,46 @@ func (c *Conn) Wait() {
 	c.wg.Wait()
 }
 
+func currentGID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	for i := range len(prefix) {
+		if buf[i] != prefix[i] {
+			return 0
+		}
+	}
+	var id uint64
+	parsed := false
+	for i := len(prefix); i < n; i++ {
+		b := buf[i]
+		if b == ' ' {
+			if parsed {
+				return id
+			}
+			return 0
+		}
+		if b < '0' || b > '9' {
+			return 0
+		}
+		id = id*10 + uint64(b-'0')
+		parsed = true
+	}
+	return 0
+}
+
 // Close stops inbound and outbound loops and waits for them to exit.
-// It does not close the underlying *quic.Conn.
+// It does not close the underlying *quic.Conn. When invoked synchronously from
+// a sink callback on readLoop or ephemLoop, Close skips Wait to avoid deadlock.
 func (c *Conn) Close() {
 	c.Stop()
+	gid := currentGID()
+	if gid != 0 && (gid == c.readGID.Load() || gid == c.ephemGID.Load()) {
+		return
+	}
 	c.Wait()
 }
 
@@ -751,6 +819,7 @@ func (c *Conn) handleDatagram(d []byte, statsScratch []TrackRxStats) {
 }
 
 func (c *Conn) readLoop() {
+	c.readGID.Store(currentGID())
 	defer c.wg.Done()
 	var statsScratch [MaxStatsTracks]TrackRxStats
 	for {
@@ -828,8 +897,8 @@ func (c *Conn) handleEphemeral(pkt []byte) {
 }
 
 func (c *Conn) ephemLoop() {
+	c.ephemGID.Store(currentGID())
 	defer c.wg.Done()
-	var local []byte
 	for {
 		select {
 		case <-c.doneCh:
@@ -853,13 +922,12 @@ func (c *Conn) ephemLoop() {
 				c.mu.Unlock()
 				break
 			}
-			var has bool
-			local, has = c.ephemQueue.pop(local)
+			msg, has := c.ephemQueue.pop(nil)
 			c.mu.Unlock()
 			if !has {
 				break
 			}
-			es.OnEphemeral(local)
+			es.OnEphemeral(msg)
 		}
 	}
 }

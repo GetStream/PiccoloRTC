@@ -87,15 +87,21 @@ class DeviceAudio @JvmOverloads constructor(
             val run = currentRun ?: return
             val aec = run.aec
             if (aec != null) {
-                runCatching {
+                aecActive = runCatching {
                     aec.enabled = v
-                    aecActive = aec.enabled
+                    aec.enabled
+                }.getOrDefault(false)
+            } else {
+                aecActive = false
+            }
+            if (voiceProcessing && run.captureAvailable) {
+                if (v && !aecActive) {
+                    io.setSoftwareAec(true, SOFTWARE_AEC_DELAY_MS)
+                    softwareAecActive = true
+                } else {
+                    io.setSoftwareAec(false)
+                    softwareAecActive = false
                 }
-                softwareAecActive = false
-                io.setSoftwareAec(false)
-            } else if (voiceProcessing && run.captureAvailable) {
-                io.setSoftwareAec(v, SOFTWARE_AEC_DELAY_MS)
-                softwareAecActive = v
             }
         }
     var onEvent: ((String, Map<String, Any?>) -> Unit)? = null
@@ -196,10 +202,12 @@ class DeviceAudio @JvmOverloads constructor(
     private class RunState(
         val token: AtomicBoolean = AtomicBoolean(true),
         val activeWorkers: AtomicInteger = AtomicInteger(0),
+        val tornDown: AtomicBoolean = AtomicBoolean(false),
         val released: AtomicBoolean = AtomicBoolean(false),
-        var record: AudioRecord? = null,
-        var track: AudioTrack? = null,
-        var aec: AcousticEchoCanceler? = null,
+        val mediaLock: Any = Any(),
+        @Volatile var record: AudioRecord? = null,
+        @Volatile var track: AudioTrack? = null,
+        @Volatile var aec: AcousticEchoCanceler? = null,
         val effects: MutableList<android.media.audiofx.AudioEffect> = mutableListOf(),
         var captureThread: Thread? = null,
         var renderThread: Thread? = null,
@@ -210,18 +218,22 @@ class DeviceAudio @JvmOverloads constructor(
             captureThread?.isAlive == true || renderThread?.isAlive == true
 
         fun releaseMedia() {
-            if (!released.compareAndSet(false, true)) return
-            effects.forEach { runCatching { it.release() } }
-            effects.clear()
-            aec = null
-            runCatching { record?.release() }
-            runCatching { track?.release() }
-            record = null
-            track = null
+            synchronized(mediaLock) {
+                if (!released.compareAndSet(false, true)) return
+                effects.forEach { runCatching { it.release() } }
+                effects.clear()
+                aec = null
+                runCatching { record?.release() }
+                runCatching { track?.release() }
+                record = null
+                track = null
+            }
         }
     }
 
     @Volatile private var currentRun: RunState? = null
+    @Volatile private var startingRun: RunState? = null
+    private var btScoStarted = false
     private val retiredRuns = mutableListOf<RunState>()
     private var previousMode = AudioManager.MODE_NORMAL
     private var focusRequest: AudioFocusRequest? = null
@@ -273,6 +285,7 @@ class DeviceAudio @JvmOverloads constructor(
         focusLost = false
         previousMode = am.mode
         val run = RunState()
+        startingRun = run
         try {
             if (manageAudioFocus) {
                 requestFocus()
@@ -288,6 +301,10 @@ class DeviceAudio @JvmOverloads constructor(
                     null
                 }
             } else null
+            if (!run.token.get()) {
+                teardownRun(run)
+                return false
+            }
             run.record = r
             run.captureAvailable = r != null
             captureAvailable = run.captureAvailable
@@ -314,11 +331,17 @@ class DeviceAudio @JvmOverloads constructor(
             teardownRun(run)
             emit("error", mapOf("error" to "start: ${e.message}"))
             return false
+        } finally {
+            if (startingRun === run) startingRun = null
         }
     }
 
     fun stop() {
-        val run = currentRun ?: return
+        val run = currentRun
+        if (run == null) {
+            startingRun?.token?.set(false)
+            return
+        }
         teardownRun(run)
         emit("stopped", emptyMap())
     }
@@ -349,7 +372,8 @@ class DeviceAudio @JvmOverloads constructor(
             run.callbackRegistered = false
         }
         val workersAlive = run.hasLiveWorkers()
-        if (!workersAlive) {
+        run.tornDown.set(true)
+        if (!workersAlive && run.activeWorkers.get() == 0) {
             run.releaseMedia()
         } else {
             retiredRuns += run
@@ -367,7 +391,18 @@ class DeviceAudio @JvmOverloads constructor(
         if (manageAudioFocus) {
             abandonFocus()
             runCatching {
-                if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+                if (Build.VERSION.SDK_INT >= 31) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (btScoStarted) {
+                        am.isBluetoothScoOn = false
+                        am.stopBluetoothSco()
+                        btScoStarted = false
+                    }
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
             }
             runCatching { am.mode = previousMode }
         }
@@ -483,7 +518,7 @@ class DeviceAudio @JvmOverloads constructor(
     }
 
     private fun finishWorker(run: RunState) {
-        if (run.activeWorkers.decrementAndGet() == 0 && !run.token.get()) {
+        if (run.activeWorkers.decrementAndGet() == 0 && run.tornDown.get()) {
             run.releaseMedia()
         }
     }
@@ -665,9 +700,29 @@ class DeviceAudio @JvmOverloads constructor(
             val target = selectOutputDevice(am.availableCommunicationDevices)
             if (target != null) am.setCommunicationDevice(target) else am.clearCommunicationDevice()
         } else {
-            val headset = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in EXTERNAL_DEVICE_TYPES }
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val firstExternal = outputs.firstOrNull { it.type in EXTERNAL_DEVICE_TYPES }
+            val hasBtSco = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            val wantBtSco = hasBtSco && (
+                _preferredRoute == AudioRoute.BLUETOOTH ||
+                    (!explicitRoute && firstExternal?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                )
             @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = (_preferredRoute == AudioRoute.SPEAKER) && (explicitRoute || !headset)
+            if (wantBtSco) {
+                am.isSpeakerphoneOn = false
+                if (!btScoStarted) {
+                    am.startBluetoothSco()
+                    btScoStarted = true
+                }
+                am.isBluetoothScoOn = true
+            } else {
+                if (btScoStarted) {
+                    am.isBluetoothScoOn = false
+                    am.stopBluetoothSco()
+                    btScoStarted = false
+                }
+                am.isSpeakerphoneOn = (_preferredRoute == AudioRoute.SPEAKER) && (explicitRoute || firstExternal == null)
+            }
         }
     }
 

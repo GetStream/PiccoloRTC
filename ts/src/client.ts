@@ -181,6 +181,7 @@ export class PiccoloClient {
   private customMsgSeq = 0;
   private pendingAttach: PendingAttach | undefined;
   private handoverPromise: Promise<void> | undefined;
+  private handoverIncumbentLink: TransportLink | undefined;
   private handoverSeq = 0;
   private handoverAbort: AbortController | undefined;
   private reconnecting = false;
@@ -716,8 +717,8 @@ export class PiccoloClient {
     });
 
     try {
-      await link.sendFrame(attachFrame);
-      return await attachedPromise;
+      const [, info] = await Promise.all([link.sendFrame(attachFrame), attachedPromise]);
+      return info;
     } catch (err) {
       if (onAbort) dialSignal.removeEventListener("abort", onAbort);
       if (this.pendingAttach?.link === link) {
@@ -817,6 +818,11 @@ export class PiccoloClient {
       sessionUpdate: att.sessionUpdate,
     };
     this.transition(ClientState.Attached);
+    // Clear incumbent handover tracking once the candidate commits so a
+    // Close(Drain) coalesced in the same TCP chunk triggers reconnect.
+    if (this.handoverIncumbentLink) {
+      this.handoverIncumbentLink = undefined;
+    }
     this.emit({ type: "attached", info });
 
     // Retire superseded incumbent link immediately when overlap is not active.
@@ -1048,7 +1054,12 @@ export class PiccoloClient {
         const action = actionForCloseCode(ev.code);
         // During handover, the SFU often sends Close(REPLACED) (or Drain/Unavailable)
         // on the incumbent link before Attached arrives on the candidate link.
-        if (this.handoverPromise && (action !== CloseAction.Terminal || ev.code === CloseCode.Replaced)) {
+        if (
+          this.handoverPromise &&
+          this.handoverIncumbentLink === link &&
+          (action !== CloseAction.Terminal || ev.code === CloseCode.Replaced)
+        ) {
+          this.handoverIncumbentLink = undefined;
           this.activeLink = undefined;
           this.activeAssembler.reset();
           link.close();
@@ -1085,7 +1096,7 @@ export class PiccoloClient {
     this.activeLink = undefined;
     this.activeAssembler.reset();
     this.retireDraining(false);
-    if (!this.handoverPromise) {
+    if (this.handoverIncumbentLink !== link) {
       void this.reconnectLoop(false);
     }
   }
@@ -1098,9 +1109,12 @@ export class PiccoloClient {
   ): Promise<void> {
     if (this._state !== ClientState.Attached && this._state !== ClientState.Handover) return;
     const seq = ++this.handoverSeq;
+    const startTracksRev = this.tracksRev;
+    const startSubsRev = this.subsRev;
     if (this.handoverAbort) {
       this.handoverAbort.abort();
     }
+    this.handoverIncumbentLink = this.activeLink;
     const localAbort = new AbortController();
     this.handoverAbort = localAbort;
     const combined = this.combineSignals(this.lifeAbort.signal, localAbort.signal);
@@ -1162,8 +1176,18 @@ export class PiccoloClient {
         }
         if (this._state === ClientState.Closed || this.handoverSeq !== seq) return;
         if (this.activeLink) {
-          // Incumbent survived candidate failure -> roll back cleanly.
+          // Incumbent survived candidate failure -> roll back cleanly and flush pending mutations.
+          const incumbent = this.activeLink;
+          this.handoverIncumbentLink = undefined;
           this.transition(ClientState.Attached);
+          if (this.tracksRev > startTracksRev && this.tracksSet) {
+            void incumbent
+              .sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }))
+              .catch(() => {});
+          }
+          if (this.subsRev > startSubsRev) {
+            void this.sendSubscriptions(incumbent).catch(() => {});
+          }
         } else if (terminalClose !== undefined) {
           this.finishClosed(terminalClose);
         } else {
@@ -1172,6 +1196,7 @@ export class PiccoloClient {
       } finally {
         combined.dispose();
         if (this.handoverSeq === seq) {
+          this.handoverIncumbentLink = undefined;
           this.handoverAbort = undefined;
           this.handoverPromise = undefined;
         }
@@ -1305,10 +1330,15 @@ export class PiccoloClient {
     if (this.eventQueue.length >= MAX_PENDING_EVENTS) {
       let dropIdx = this.eventQueue.findIndex((e) => e.type === "custom_event");
       if (dropIdx < 0) dropIdx = this.eventQueue.findIndex(isDroppable);
+      if (dropIdx < 0 && ev.type === "session_update") {
+        dropIdx = this.eventQueue.findIndex((e) => e.type === "session_update");
+      }
       if (dropIdx >= 0) {
         this.eventQueue.splice(dropIdx, 1);
       } else if (isDroppable(ev)) {
         return;
+      } else {
+        this.eventQueue.shift();
       }
     }
     this.eventQueue.push(ev);

@@ -289,6 +289,22 @@ impl JitterBuffer {
         self.target_ms
     }
 
+    pub(crate) fn next_ts(&self) -> Option<u64> {
+        self.next_ts
+    }
+
+    pub(crate) fn last_played_ts(&self) -> Option<u64> {
+        self.last_played_ts
+    }
+
+    pub(crate) fn in_silence(&self) -> bool {
+        self.in_silence
+    }
+
+    pub(crate) fn started_at_ms(&self) -> Option<u64> {
+        self.started_at_ms
+    }
+
     fn catchup(&self) -> bool {
         cfg!(feature = "tsm") && self.cfg.catchup
     }
@@ -341,6 +357,26 @@ impl JitterBuffer {
         };
         let end = self.talkspurt_end_ts(start).map_or(start, |t| t + FRAME_TS);
         (end.saturating_sub(start) / 48) as u32
+    }
+
+    /// Contiguous buffered audio (no missing slots) starting at `start`, in ms.
+    fn contiguous_ms(&self, start: u64) -> u32 {
+        let mut expected_ts = start;
+        let mut ms = 0u32;
+        for p in &self.buf.0 {
+            if p.timestamp < expected_ts {
+                continue;
+            }
+            if p.timestamp != expected_ts {
+                break;
+            }
+            ms = ms.saturating_add(20);
+            if p.dtx {
+                break;
+            }
+            expected_ts = expected_ts.saturating_add(FRAME_TS);
+        }
+        ms
     }
 
     /// Drain all buffered packets in timestamp order without cloning.
@@ -535,6 +571,7 @@ impl JitterBuffer {
                     let i = self.buf.index(anchor).unwrap_or_else(|i| i);
                     self.discard(i);
                     self.stats.resyncs += 1;
+                    self.grow = false;
                     self.filtered_cushion_q3 = 0;
                     self.filtered_cushion_init = false;
 
@@ -549,9 +586,10 @@ impl JitterBuffer {
             } else {
                 Playout::NotStarted
             };
-            let Some((started, first)) = self.started_at_ms.zip(self.buf.first_ts()) else {
+            let Some(first) = self.buf.first_ts() else {
                 return (waiting, TimeScale::Normal);
             };
+            let started = *self.started_at_ms.get_or_insert(now_ms);
             let prime_ms = if self.starved && tsm_fifo_ms.is_some() {
                 // Post-outage recovery: 1-frame cushion prevents immediate re-starvation
                 // while keeping total recovery ~20-30 ms with the trimmed render ring.
@@ -563,12 +601,34 @@ impl JitterBuffer {
             } else {
                 // Prime in whole frames without rounding down a repair floor.
                 let whole_ms = self.target_ms / 20 * 20;
-                whole_ms
-                    .max(self.floor_ms)
-                    .clamp(20, self.cfg.max_delay_ms.max(self.floor_ms))
+                let hi = self.cfg.max_delay_ms.max(self.floor_ms);
+                whole_ms.max(self.floor_ms).clamp(20u32.min(hi), hi)
             };
-            if now_ms.saturating_sub(started) < prime_ms as u64 && self.level_ms() < prime_ms + 20 {
+            if now_ms.saturating_sub(started) < prime_ms as u64
+                && self.contiguous_ms(first) < prime_ms + 20
+            {
                 return (waiting, TimeScale::Normal);
+            }
+            // Resolve excessive startup backlog before emitting the first frame.
+            if let Some(newest) = self.talkspurt_end_ts(first) {
+                let level_ms = ((newest + FRAME_TS).saturating_sub(first) / 48) as u32;
+                if level_ms > self.cfg.max_delay_ms.max(self.floor_ms) + slack {
+                    let keep_from = (newest + FRAME_TS).saturating_sub(self.target_ms as u64 * 48);
+                    let anchor = self
+                        .buf
+                        .at_or_after(keep_from)
+                        .filter(|p| p.timestamp <= newest)
+                        .map_or(newest, |p| p.timestamp);
+                    let i = self.buf.index(anchor).unwrap_or_else(|i| i);
+                    self.discard(i);
+                    self.stats.resyncs += 1;
+                    self.grow = false;
+                    self.filtered_cushion_q3 = 0;
+                    self.filtered_cushion_init = false;
+                    self.next_ts = Some(anchor);
+                    self.in_silence = false;
+                    return (self.take(anchor), TimeScale::Normal);
+                }
             }
             self.next_ts = Some(first);
             self.in_silence = false;
@@ -653,7 +713,9 @@ impl JitterBuffer {
                 // the time of up to `held` of them, so skip those (merge) rather than
                 // conceal them again and keep the extra delay.
                 let skip = ((ts - next_ts) / FRAME_TS).min(self.held as u64);
+                let carried_plc = self.held.min(self.cfg.max_plc_frames);
                 self.held = 0;
+                self.plc_run = self.plc_run.saturating_add(carried_plc);
                 self.stats.merged += skip;
                 next_ts += skip * FRAME_TS;
                 self.next_ts = Some(next_ts);
@@ -666,16 +728,26 @@ impl JitterBuffer {
                 // next talkspurt so it plays out at the current target delay.
                 self.in_silence = true;
                 self.next_ts = None;
+                self.grow = false;
                 self.filtered_cushion_q3 = 0;
                 self.filtered_cushion_init = false;
                 self.started_at_ms = Some(now_ms);
                 self.held = 0;
                 return (Playout::Silence, TimeScale::Normal);
             }
+            // DTX silence with a lost onset packet: jump to the slot just before
+            // the arriving packet so only the lost onset is concealed.
+            if self.in_silence && ts > next_ts + FRAME_TS {
+                next_ts = ts - FRAME_TS;
+                self.grow = false;
+            }
             // A missing onset ends silence. A partial frame gap must not
             // advance past the first packet on the new timestamp grid.
             self.in_silence = false;
             self.next_ts = Some((next_ts + FRAME_TS).min(ts));
+            if self.plc_run >= self.cfg.max_plc_frames {
+                return (Playout::Silence, TimeScale::Normal);
+            }
             self.plc_run += 1;
             return (
                 Playout::Lost {
@@ -689,6 +761,7 @@ impl JitterBuffer {
         if self.in_silence {
             // Clear next_ts so late/jittered DTX packets cannot freeze playout position.
             self.next_ts = None;
+            self.grow = false;
             self.filtered_cushion_q3 = 0;
             self.filtered_cushion_init = false;
             self.started_at_ms = None;
@@ -709,9 +782,23 @@ impl JitterBuffer {
         }
         if self.plc_run >= self.cfg.max_plc_frames || self.held > 0 {
             // Stream stopped (outage or DTX without a DTX packet): stop concealing.
+            // Preserve the consumed boundary so delayed retransmissions of already
+            // concealed slots cannot replay stale audio after starvation.
+            if self.plc_run > 0 || self.held > 0 {
+                let consumed = if self.held > 0 {
+                    next_ts.saturating_add(self.held.saturating_sub(1) as u64 * FRAME_TS)
+                } else {
+                    next_ts.saturating_sub(FRAME_TS)
+                };
+                if self.last_played_ts.is_none_or(|l| consumed > l) {
+                    self.last_played_ts = Some(consumed);
+                    self.played_mask = 0;
+                }
+            }
             self.in_silence = true;
             self.starved = true;
             self.next_ts = None;
+            self.grow = false;
             self.filtered_cushion_q3 = 0;
             self.filtered_cushion_init = false;
             self.started_at_ms = None;
@@ -1508,11 +1595,13 @@ mod tests {
             start_delay_ms: 40,
             ..JitterConfig::default()
         });
-        // Prime talkspurt 1: frames 0..=11 (240 ms > max_delay_ms 100 + slack 100 = 200 ms).
-        for i in 0..=11u64 {
+        // Prime talkspurt 1 within the 200 ms hard bound, then exceed it before talkspurt 2.
+        for i in 0..=9u64 {
             jb.push(pkt(i, i), 0);
         }
         assert!(matches!(jb.pop(40), Playout::Frame(p) if p.ext_seq == 0));
+        jb.push(pkt(10, 10), 0);
+        jb.push(pkt(11, 11), 0);
 
         // Append talkspurt 2 after a contiguous-sequence DTX timestamp jump (+1000 ms = 50 frames).
         let future_ts = 11 + 50;
@@ -1936,5 +2025,147 @@ mod tests {
         let unaligned_ts = 1_000_000 + 2 * FRAME_TS + FRAME_TS / 2;
         assert!(matches!(jb.take(unaligned_ts), Playout::Frame(_)));
         assert_eq!(jb.played_mask, 1);
+    }
+
+    #[test]
+    fn pop_tsm_max_delay_below_20ms_does_not_panic() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            min_delay_ms: 0,
+            max_delay_ms: 10,
+            start_delay_ms: 10,
+            ..JitterConfig::default()
+        });
+        let mut dtx = pkt(1, 0);
+        dtx.dtx = true;
+        jb.push(dtx, 0);
+        assert!(matches!(jb.pop_tsm(20, 0).0, Playout::Frame(_)));
+        assert!(matches!(jb.pop_tsm(40, 0).0, Playout::Silence));
+        jb.push(pkt(2, 4), 100);
+        let _ = jb.pop_tsm(100, 0);
+        assert!(matches!(jb.pop_tsm(120, 0).0, Playout::Frame(_)));
+    }
+
+    #[test]
+    fn advance_caps_plc_run_behind_future_buffered_packet() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        for i in 0..4u64 {
+            jb.push(pkt(i, i), i * 20);
+        }
+        assert!(matches!(jb.pop(40), Playout::Frame(_)));
+        assert!(matches!(jb.pop(60), Playout::Frame(_)));
+        assert!(matches!(jb.pop(80), Playout::Frame(_)));
+        assert!(matches!(jb.pop(100), Playout::Frame(_)));
+        // 12-frame gap (240 ms) stays under the 300 ms resync bound.
+        jb.push(pkt(16, 16), 120);
+        let mut lost = 0u32;
+        let mut silence = 0u32;
+        let mut got_16 = false;
+        for step in 0..16u64 {
+            match jb.pop(120 + step * 20) {
+                Playout::Lost { .. } => lost += 1,
+                Playout::Silence => silence += 1,
+                Playout::Frame(p) if p.ext_seq == 16 => {
+                    got_16 = true;
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(got_16);
+        assert_eq!(lost, jb.cfg.max_plc_frames);
+        assert!(silence >= 4);
+    }
+
+    #[test]
+    fn push_redundant_initializes_startup_clock_on_pop() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        assert!(jb.push_redundant(pkt(0, 0)));
+        assert_eq!(jb.pop(100), Playout::NotStarted);
+        assert!(matches!(jb.pop(140), Playout::Frame(p) if p.ext_seq == 0));
+    }
+
+    #[test]
+    fn grow_resets_on_resync_dtx_and_starvation() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.push(pkt(0, 0), 0);
+        jb.push(pkt(1, 1), 20);
+        jb.push(pkt(2, 2), 40);
+        assert!(matches!(jb.pop(40), Playout::Frame(_)));
+        assert!(matches!(jb.pop(60), Playout::Frame(_)));
+        jb.grow = true;
+        jb.push(pkt(30, 30), 80);
+        assert!(matches!(jb.pop(80), Playout::Frame(_)));
+        assert!(!jb.grow, "hard resync must clear grow");
+
+        jb.grow = true;
+        jb.push(pkt(31, 35), 100);
+        assert_eq!(jb.pop(100), Playout::Silence);
+        assert!(!jb.grow, "contiguous DTX gap must clear grow");
+
+        jb.push(pkt(32, 36), 120);
+        assert!(matches!(jb.pop(180), Playout::Frame(_)));
+        assert!(matches!(jb.pop(200), Playout::Frame(_)));
+        jb.grow = true;
+        for step in 0..10u64 {
+            let _ = jb.pop(220 + step * 20);
+        }
+        assert!(jb.starved);
+        assert!(!jb.grow, "starvation must clear grow");
+    }
+
+    #[test]
+    fn starvation_rejects_delayed_retransmit_of_concealed_frame() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.push(pkt(0, 0), 0);
+        jb.push(pkt(1, 1), 20);
+        assert!(matches!(jb.pop(40), Playout::Frame(_)));
+        assert!(matches!(jb.pop(60), Playout::Frame(_)));
+        for step in 0..8u64 {
+            assert!(matches!(jb.pop(80 + step * 20), Playout::Lost { .. }));
+        }
+        assert_eq!(jb.pop(240), Playout::Silence);
+        assert!(jb.starved);
+        let first_concealed = pkt(2, 2);
+        assert!(!jb.accepts(first_concealed.timestamp));
+        jb.push_retransmit(first_concealed, 260);
+        assert_eq!(jb.pop(260), Playout::Silence);
+        assert_eq!(jb.stats.late, 1);
+    }
+
+    #[test]
+    fn startup_burst_resolves_backlog_before_first_frame() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        for seq in 0..17u64 {
+            jb.push(pkt(seq, seq), 0);
+        }
+        let first_seq = match jb.pop(0) {
+            Playout::Frame(f) => f.ext_seq,
+            _ => panic!("expected first frame"),
+        };
+        assert_eq!(jb.stats.resyncs, 1);
+        jb.push(pkt(17, 17), 20);
+        let second_seq = match jb.pop(20) {
+            Playout::Frame(f) => f.ext_seq,
+            _ => panic!("expected second frame"),
+        };
+        assert_eq!(
+            second_seq,
+            first_seq + 1,
+            "startup burst must not emit frame 0 then skip ahead on pop 2"
+        );
+    }
+
+    #[test]
+    fn early_startup_requires_contiguous_audio() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            start_delay_ms: 40,
+            ..JitterConfig::default()
+        });
+        jb.push(pkt(0, 0), 0);
+        jb.push(pkt(2, 2), 0);
+        assert_eq!(jb.pop(0), Playout::NotStarted);
+        jb.push(pkt(1, 1), 20);
+        assert!(matches!(jb.pop(20), Playout::Frame(p) if p.ext_seq == 0));
+        assert!(matches!(jb.pop(40), Playout::Frame(p) if p.ext_seq == 1));
     }
 }

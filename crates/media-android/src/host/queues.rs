@@ -300,6 +300,20 @@ pub(super) struct HostListener {
 
 impl Listener for HostListener {
     fn on_attached(&self, info: AttachedInfo) {
+        if info.e2ee_enabled {
+            self.media_blocked.store(true, Ordering::Release);
+            self.events.push_reliable(
+                EventPriority::Critical,
+                json!({
+                    "type": "error",
+                    "code": "e2ee_unsupported",
+                    "message": "SFU requires E2EE which is not supported by this Android audio host",
+                })
+                .to_string(),
+            );
+            self.shutdown.notify_one();
+            return;
+        }
         self.transport_is_quic
             .store(info.transport == "quic", Ordering::Release);
         let prev_epoch = self.last_epoch.swap(info.epoch, Ordering::AcqRel);
@@ -339,19 +353,7 @@ impl Listener for HostListener {
         self.events
             .push_reliable(EventPriority::Critical, ev.to_string());
 
-        if info.e2ee_enabled {
-            self.media_blocked.store(true, Ordering::Release);
-            self.events.push_reliable(
-                EventPriority::Critical,
-                json!({
-                    "type": "error",
-                    "code": "e2ee_unsupported",
-                    "message": "SFU requires E2EE which is not supported by this Android audio host",
-                })
-                .to_string(),
-            );
-            self.shutdown.notify_one();
-        } else if !info.media_capable {
+        if !info.media_capable {
             self.events.push_reliable(
                 EventPriority::Replaceable,
                 json!({
@@ -429,6 +431,17 @@ impl Listener for HostListener {
         self.transport_is_quic.store(false, Ordering::Release);
         self.has_snapshot.store(false, Ordering::Release);
         if !self.closed_once.swap(true, Ordering::AcqRel) {
+            if code == CloseCode::E2eeRequired && !self.media_blocked.swap(true, Ordering::AcqRel) {
+                self.events.push_reliable(
+                    EventPriority::Critical,
+                    json!({
+                        "type": "error",
+                        "code": "e2ee_unsupported",
+                        "message": "SFU requires E2EE which is not supported by this Android audio host",
+                    })
+                    .to_string(),
+                );
+            }
             let ev = json!({
                 "type": "closed",
                 "code": code.as_str(),

@@ -273,16 +273,24 @@ func PackREDMultiIntoCap(
 		maxBytes = MaxRTPDatagram
 	}
 	const maxRedundant = 3
-	start := 0
+	minIdx := 0
 	if len(prev) > maxRedundant {
-		start = len(prev) - maxRedundant
+		minIdx = len(prev) - maxRedundant
 	}
-	for i := start; i < len(prev); i++ {
-		if len(prev[i].Payload) == 0 || len(prev[i].Payload) > 1023 || (ts-prev[i].TS) >= 16384 {
-			start = i + 1
+	chosenStart := len(prev)
+	var prevOffset uint32
+	for i := len(prev) - 1; i >= minIdx; i-- {
+		offset := ts - prev[i].TS
+		if len(prev[i].Payload) == 0 || len(prev[i].Payload) > 1023 || offset == 0 || offset >= 16384 {
+			break
 		}
+		if chosenStart < len(prev) && offset <= prevOffset {
+			break
+		}
+		chosenStart = i
+		prevOffset = offset
 	}
-	chosen := prev[start:]
+	chosen := prev[chosenStart:]
 	var total int
 	for {
 		if len(chosen) == 0 {
@@ -545,7 +553,7 @@ func (t *NackTracker) Record(seq uint16) {
 	}
 	if diff > 0 {
 		if diff > 1 {
-			missing := min(uint16(diff-1), DefaultNackWindow)
+			missing := min(uint16(diff-1), DefaultNackWindow-1)
 			start := seq - missing
 			for i := range missing {
 				m := start + i
@@ -557,7 +565,7 @@ func (t *NackTracker) Record(seq uint16) {
 		}
 		t.maxSeq = seq
 		for i := range t.slots {
-			if t.slots[i].active && uint16(t.maxSeq-t.slots[i].seq) > DefaultNackWindow {
+			if t.slots[i].active && uint16(t.maxSeq-t.slots[i].seq) >= DefaultNackWindow {
 				t.slots[i].active = false
 			}
 		}
@@ -580,7 +588,7 @@ func (t *NackTracker) CollectInto(dst []uint16, now time.Time) []uint16 {
 	// Walk the ring oldest first, including across sequence wrap.
 	maxR := t.retriesLimit()
 	start := len(dst)
-	for age := uint16(DefaultNackWindow); age > 0; age-- {
+	for age := uint16(DefaultNackWindow - 1); age > 0; age-- {
 		seq := t.maxSeq - age
 		slot := &t.slots[seq&(DefaultNackWindow-1)]
 		if !slot.active || slot.seq != seq || (!slot.lastSent.IsZero() && now.Sub(slot.lastSent) < perSeq) {
