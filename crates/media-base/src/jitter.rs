@@ -266,15 +266,23 @@ impl JitterBuffer {
 
     /// An ordered stream can deliver a whole run of packets after a stall.
     pub(crate) fn set_ordered(&mut self, ordered: bool) {
-        if self.cfg.catchup != ordered {
-            self.cfg.catchup = ordered;
-            self.cfg.max_delay_ms = if ordered {
-                260
-            } else {
-                JitterConfig::default().max_delay_ms
-            };
-            self.held = 0;
+        if !cfg!(feature = "tsm") || self.cfg.catchup == ordered {
+            return;
         }
+        self.cfg.catchup = ordered;
+        // Hold must outlast a TCP stall; the resync bound must cover a full hold
+        // and stay under max_packets (260 + 800 ms = 53 frames).
+        (
+            self.cfg.max_delay_ms,
+            self.cfg.max_catchup_ms,
+            self.cfg.max_hold_ms,
+        ) = if ordered {
+            (260, 800, 800)
+        } else {
+            (200, 600, 300)
+        };
+        self.held = 0;
+        self.on_path_changed();
     }
 
     /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
@@ -1720,6 +1728,178 @@ mod tests {
             compressed,
             "expected ordered stream to compress excess cushion once target <= start_delay_ms"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn set_ordered_rides_out_tcp_hol_stalls_without_late_drops() {
+        for stall_ms in [340u64, 480, 600, 780] {
+            let mut jb = JitterBuffer::new(JitterConfig::default());
+            jb.set_ordered(true);
+            let total = 80u64;
+            let mut arr: Vec<(Packet, u64)> = (0..total)
+                .map(|i| {
+                    let sent = i * 20;
+                    let at = if (400..400 + stall_ms).contains(&sent) {
+                        400 + stall_ms + 20
+                    } else {
+                        sent + 20
+                    };
+                    (pkt(i, i), at)
+                })
+                .collect();
+            arr.sort_by_key(|a| (a.1, a.0.ext_seq));
+            let mut idx = 0usize;
+            for t in 0..(total + 60) {
+                let now = t * 20;
+                while idx < arr.len() && arr[idx].1 <= now {
+                    jb.push(arr[idx].0.clone(), arr[idx].1);
+                    idx += 1;
+                }
+                let _ = jb.pop_tsm(now, 0);
+            }
+            assert_eq!(jb.stats.frames, total, "stall={stall_ms}ms: {:?}", jb.stats);
+            assert_eq!(
+                (
+                    jb.stats.late,
+                    jb.stats.lost,
+                    jb.stats.resyncs,
+                    jb.stats.overflow
+                ),
+                (0, 0, 0, 0),
+                "stall={stall_ms}ms: {:?}",
+                jb.stats
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn ordered_stall_past_hold_cap_drops_once_and_recovers() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.set_ordered(true);
+        let stall_start = 400u64;
+        let stall_ms = 1000u64;
+        let total = 120u64;
+        let mut arr: Vec<(Packet, u64)> = (0..total)
+            .map(|i| {
+                let sent = i * 20;
+                let at = if (stall_start..stall_start + stall_ms).contains(&sent) {
+                    stall_start + stall_ms + 20
+                } else {
+                    sent + 20
+                };
+                (pkt(i, i), at)
+            })
+            .collect();
+        arr.sort_by_key(|a| (a.1, a.0.ext_seq));
+        let mut idx = 0usize;
+        let mut played_seqs = Vec::new();
+        for t in 0..(total + 80) {
+            let now = t * 20;
+            while idx < arr.len() && arr[idx].1 <= now {
+                jb.push(arr[idx].0.clone(), arr[idx].1);
+                idx += 1;
+            }
+            if let (Playout::Frame(p), _) = jb.pop_tsm(now, 0) {
+                played_seqs.push(p.ext_seq);
+            }
+        }
+        let hold_frames = (jb.cfg.max_hold_ms / 20) as u64;
+        assert_eq!(jb.stats.late, hold_frames, "{:?}", jb.stats);
+        assert_eq!(jb.stats.resyncs, 0, "{:?}", jb.stats);
+        assert_eq!(jb.stats.overflow, 0, "{:?}", jb.stats);
+        assert_eq!(jb.stats.frames + jb.stats.late, total, "{:?}", jb.stats);
+        let post_stall_start = (stall_start + stall_ms) / 20;
+        for seq in post_stall_start..total {
+            assert!(
+                played_seqs.contains(&seq),
+                "missing post-stall seq {seq} (stats={:?})",
+                jb.stats
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn ordered_back_to_back_stalls_stay_under_packet_cap() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.set_ordered(true);
+        let total = 150u64;
+        let mut arr: Vec<(Packet, u64)> = (0..total)
+            .map(|i| {
+                let sent = i * 20;
+                let at = if (400..1100).contains(&sent) {
+                    1120
+                } else if (1300..2000).contains(&sent) {
+                    2020
+                } else {
+                    sent + 20
+                };
+                (pkt(i, i), at)
+            })
+            .collect();
+        arr.sort_by_key(|a| (a.1, a.0.ext_seq));
+        let mut idx = 0usize;
+        for t in 0..(total + 100) {
+            let now = t * 20;
+            while idx < arr.len() && arr[idx].1 <= now {
+                jb.push(arr[idx].0.clone(), arr[idx].1);
+                idx += 1;
+            }
+            let _ = jb.pop_tsm(now, 0);
+        }
+        assert_eq!(jb.stats.frames, total, "{:?}", jb.stats);
+        assert_eq!(
+            (
+                jb.stats.late,
+                jb.stats.lost,
+                jb.stats.resyncs,
+                jb.stats.overflow
+            ),
+            (0, 0, 0, 0),
+            "{:?}",
+            jb.stats
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn set_ordered_round_trip_restores_unordered_bounds() {
+        let defaults = JitterConfig::default();
+        let mut jb = JitterBuffer::new(defaults.clone());
+        jb.set_ordered(true);
+        jb.set_ordered(false);
+
+        assert!(!jb.cfg.catchup);
+        assert_eq!(jb.cfg.max_delay_ms, defaults.max_delay_ms);
+        assert_eq!(jb.cfg.max_catchup_ms, defaults.max_catchup_ms);
+        assert_eq!(jb.cfg.max_hold_ms, defaults.max_hold_ms);
+
+        let mut fresh = JitterBuffer::new(defaults);
+        let mut now = 0u64;
+        let mut seq = 0u64;
+        for _ in 0..50 {
+            jb.push(pkt(seq, seq), now + 30);
+            fresh.push(pkt(seq, seq), now + 30);
+            seq += 1;
+            now += 20;
+            jb.pop(now);
+            fresh.pop(now);
+        }
+        seq += 400;
+        for _ in 0..100 {
+            jb.push(pkt(seq, seq), now + 30);
+            fresh.push(pkt(seq, seq), now + 30);
+            seq += 1;
+            now += 20;
+            jb.pop(now);
+            fresh.pop(now);
+        }
+        assert_eq!(jb.stats.resyncs, fresh.stats.resyncs);
+        assert!(jb.stats.resyncs >= 1);
+        assert_eq!(jb.level_ms(), fresh.level_ms());
+        assert!(jb.level_ms() <= jb.cfg.max_delay_ms);
     }
 
     #[test]

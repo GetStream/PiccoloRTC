@@ -59,7 +59,7 @@ const DEFAULT_RECONNECT_BACKOFF_MS: u64 = 100;
 const DEFAULT_MAX_BACKOFF_MS: u64 = 5_000;
 const MAX_QUEUED_EVENTS: usize = 1024;
 const MAX_QUEUED_COMMANDS: usize = 1024;
-const MAX_INBOUND_TUNNELED: usize = 64;
+const MAX_INBOUND_TUNNELED: usize = 256;
 const MAX_HANDOVER_OVERLAP_MS: u64 = 500;
 const MIN_HANDOVER_OVERLAP_MS: u64 = 40;
 const HANDOVER_OVERLAP_NEW_RTP: u8 = 3;
@@ -3893,10 +3893,10 @@ mod tests {
         ));
         assert!(eng.pop_tunneled_datagram().is_none());
 
-        // Queue cap 64 drops oldest; link failure clears queued tunneled entries.
+        // Queue cap 256 drops oldest; link failure clears queued tunneled entries.
         let mut rtp_frame = vec![FLOW_RTP as u8];
         rtp_frame.extend_from_slice(&rtp_pkt);
-        for seq in 0u16..70 {
+        for seq in 0u16..(MAX_INBOUND_TUNNELED as u16 + 6) {
             rtp_frame[3] = (seq >> 8) as u8;
             rtp_frame[4] = seq as u8;
             write_varint_frame_into(&rtp_frame, &mut framed).unwrap();
@@ -5049,5 +5049,60 @@ mod tests {
             }
         )));
         assert!(eng.handover.is_none());
+    }
+
+    #[test]
+    fn tcp_stream_burst_keeps_oldest_tunneled_frames() {
+        let mut cfg = test_cfg();
+        cfg.transport_mode = TransportMode::Tcp;
+        let mut eng = SignalEngine::new(cfg).unwrap();
+        eng.join(Some(b"jwt".to_vec()), 0).unwrap();
+        let p_id = match eng.drain_commands().remove(0) {
+            EngineCommand::Dial {
+                link_id, transport, ..
+            } => {
+                assert_eq!(transport, TransportKind::Tcp);
+                link_id
+            }
+            other => panic!("expected TCP Dial, got {other:?}"),
+        };
+        eng.on_link_connected(p_id, 10);
+        let _ = eng.drain_commands();
+        let att = SfuEvent::Attached(Attached {
+            session_id: "s-tcp".into(),
+            self_participant_id: 1,
+            epoch: 1,
+            resume_token: b"r1".to_vec(),
+            ..Default::default()
+        });
+        eng.on_link_stream_bytes(p_id, &encode_event_frame(&att), 20);
+        let _ = eng.drain_events();
+        let _ = eng.drain_commands();
+
+        let mut rtp_frame = vec![FLOW_RTP as u8];
+        rtp_frame.extend_from_slice(&[
+            0x80, 111, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb,
+        ]);
+        let mut burst = Vec::new();
+        let mut framed = Vec::new();
+        for seq in 0u16..120 {
+            rtp_frame[3] = (seq >> 8) as u8;
+            rtp_frame[4] = seq as u8;
+            write_varint_frame_into(&rtp_frame, &mut framed).unwrap();
+            burst.extend_from_slice(&framed);
+        }
+        eng.on_link_stream_bytes(p_id, &burst, 30);
+
+        let mut count = 0usize;
+        let mut first_seq = None;
+        while let Some((link_id, frame)) = eng.pop_tunneled_datagram() {
+            assert_eq!(link_id, p_id);
+            let seq = u16::from_be_bytes([frame[3], frame[4]]);
+            if first_seq.is_none() {
+                first_seq = Some(seq);
+            }
+            count += 1;
+        }
+        assert_eq!((count, first_seq), (120, Some(0)));
     }
 }

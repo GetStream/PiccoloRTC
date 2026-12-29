@@ -1866,7 +1866,6 @@ impl<C: AudioCodec> MediaEngine<C> {
                 return;
             };
             tr.last_used_ms = now_ms;
-            tr.jitter.set_ordered(!is_quic);
             let (seq_update, ext_max) = {
                 let ss = tr
                     .source_stats
@@ -1876,6 +1875,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             if matches!(seq_update, SeqUpdate::BadJump) {
                 return;
             }
+            tr.jitter.set_ordered(!is_quic);
             let restart = matches!(seq_update, SeqUpdate::Restart(_));
             if restart {
                 tr.seq_unwrap.last = None;

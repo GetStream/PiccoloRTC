@@ -17,7 +17,7 @@ const (
 	mediaTunnelPrefixMax = 0x08
 	tunnelMediaQueueCap  = 64
 	tunnelMaxPooledBytes = 1 + quicmedia.MaxRTPDatagram
-	tunnelMaxRTPAge      = 250 * time.Millisecond
+	tunnelMaxRTPAge      = 800 * time.Millisecond
 )
 
 type tunnelMediaItem struct {
