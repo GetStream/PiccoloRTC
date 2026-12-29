@@ -431,7 +431,11 @@ func delayedUDP(t *testing.T, dst string, oneWay time.Duration) string {
 		}
 		return n, err
 	}, func(b []byte) { _, _ = back.Write(b) })
-	go forward(back.Read, func(b []byte) { _, _ = front.WriteTo(b, client.Load().(net.Addr)) })
+	go forward(back.Read, func(b []byte) {
+		if addr, ok := client.Load().(net.Addr); ok {
+			_, _ = front.WriteTo(b, addr)
+		}
+	})
 	return front.LocalAddr().String()
 }
 

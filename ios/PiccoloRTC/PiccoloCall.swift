@@ -578,7 +578,9 @@ public final class PiccoloAudioController: @unchecked Sendable {
         let (changed, shouldStart) = withLock { () -> (Bool, Bool) in
             let prev = _canPublish
             _canPublish = g.canPublishAudio
-            if !g.canPublishAudio {
+            if g.canPublishAudio {
+                _ignoresRevocation = false
+            } else {
                 _isPublished = false
                 _attachedStartupFailed = false
             }
@@ -664,7 +666,11 @@ public final class PiccoloAudioController: @unchecked Sendable {
     /// while the dial runs. Audio then follows `Attach` without waiting for `Attached`.
     func startEarly() async {
         guard config.autoPublishWhenGranted, isRecordPermissionGranted() else { return }
-        let (epoch, spec) = withLock { (_lifecycleEpoch, makePublishTrackSpecLocked()) }
+        let start = withLock { () -> (UInt64, TrackSpec)? in
+            guard !_isMuted else { return nil }
+            return (_lifecycleEpoch, makePublishTrackSpecLocked())
+        }
+        guard let (epoch, spec) = start else { return }
         guard (try? await client.publish(tracks: [spec])) != nil else { return }
         let muteChanged = withLock { () -> Bool in
             guard _lifecycleEpoch == epoch else { return false }
@@ -720,6 +726,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
         let task = withLock { () -> Task<PiccoloError?, Never>? in
             let early = _awaitingGrant
             _awaitingGrant = false
+            _ignoresRevocation = false
             _canPublish = true
             _attachedStartupFailed = false
             if _isRunning && _captureRunning && _isPublished {
@@ -1312,6 +1319,7 @@ public final class PiccoloCall: @unchecked Sendable {
             withLock { _isJoining = false }
             watcher?.stop()
             audio.stopAndReset()
+            try? await client.publish(tracks: [])
             throw error
         }
     }

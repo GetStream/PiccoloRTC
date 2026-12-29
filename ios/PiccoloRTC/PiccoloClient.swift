@@ -330,9 +330,7 @@ public final class PiccoloClient: @unchecked Sendable {
                     drainingGeneration = 0
                 }
                 transport.closeLink(linkID: linkID)
-                if linkID == activeLinkID {
-                    updateTransportSnapshot()
-                }
+                updateTransportSnapshot()
             case Int32(QA_SIGNAL_CMD_REQUEST_TOKEN.rawValue):
                 let payload = data()
                 let reason = payload.isEmpty ? "join" : (String(data: payload, encoding: .utf8) ?? "join")

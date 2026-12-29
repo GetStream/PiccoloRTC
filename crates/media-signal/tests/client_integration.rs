@@ -786,6 +786,10 @@ async fn rtp_reaches_the_server_before_attached_when_attach_declares_tracks() {
 
     // `Attached` is withheld until the first RTP packet is here.
     wait_for("RTP allowed after Attach", || client.can_send_rtp()).await;
+    assert!(
+        client.max_datagram_size().is_some(),
+        "early link should report its datagram MTU before Attached"
+    );
     let rtp = b"\x80\x60\x00\x01\x00\x00\x00\x01\x11\x22\x33\x44\xaa\xbb";
     assert!(client.send_rtp(rtp));
     assert!(!client.send_rtcp(b"\x80\xc9\x00\x01\x11\x22\x33\x44"));
@@ -806,6 +810,66 @@ async fn rtp_reaches_the_server_before_attached_when_attach_declares_tracks() {
     assert!(client.can_send_rtp());
     client.leave(None).await.unwrap();
     assert!(!client.can_send_rtp());
+}
+
+#[tokio::test]
+async fn leave_while_waiting_for_attached_blocks_early_rtp() {
+    let (roots, scfg) = loopback_tls();
+    let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg).unwrap();
+    let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
+    let ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = ep.local_addr().unwrap();
+
+    struct QuicConnector(Arc<rustls::RootCertStore>);
+    impl Connector for QuicConnector {
+        fn connect<'a>(
+            &'a self,
+            target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            Box::pin(async move {
+                let (link, media) = dial_quic(target, "localhost", &self.0).await?;
+                Ok((link, Some(media)))
+            })
+        }
+    }
+    let mut cfg = ClientConfig::new(
+        addr.to_string(),
+        "default:early-leave",
+        Arc::new(QuicConnector(roots)),
+    );
+    cfg.tokens = Some(Arc::new(FixedTokens::new("q")));
+    let client = Client::new(cfg);
+    client
+        .publish(vec![Track {
+            track_id: 1,
+            track_type: TrackType::Audio,
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let joining = tokio::spawn({
+        let client = client.clone();
+        async move { client.join().await }
+    });
+
+    let conn = ep.accept().await.unwrap().await.unwrap();
+    let (_send, mut recv) = conn.accept_bi().await.unwrap();
+    let mut framer = VarintFrameReader::new();
+    let mut chunk = [0u8; 4096];
+    let mut frame = Vec::new();
+    while !framer.next_frame_into(&mut frame).unwrap() {
+        let n = recv.read(&mut chunk).await.unwrap().unwrap();
+        framer.push(&chunk[..n]);
+    }
+    wait_for("RTP allowed after Attach", || client.can_send_rtp()).await;
+
+    client.leave(None).await.unwrap();
+    let rtp = b"\x80\x60\x00\x01\x00\x00\x00\x01\x11\x22\x33\x44\xaa\xbb";
+    assert!(!client.can_send_rtp());
+    assert!(client.max_datagram_size().is_none());
+    assert!(!client.send_rtp(rtp));
+    let _ = joining.await;
 }
 
 #[tokio::test]

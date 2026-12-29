@@ -722,7 +722,11 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *pi
 		return nil, nil, false, err
 	}
 	if len(att.GetActiveTracks().GetTracks()) > 0 {
-		c.earlyLnk.Store(lnk)
+		c.mu.Lock()
+		if c.lnk == nil && c.state != StateClosed {
+			c.earlyLnk.Store(lnk)
+		}
+		c.mu.Unlock()
 	}
 	rxBuf := make([]byte, 0, initialRxBufCap)
 	var staged []*piccolopb.CallState

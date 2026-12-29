@@ -1627,6 +1627,50 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertFalse(call.audio.isRunning)
     }
 
+    func testEarlyDenialWithoutRemoteMuteDoesNotSwallowLaterRevocation() async throws {
+        let adapter = MockAudioAdapter()
+        let (call, joining) = try await makeJoiningCall(adapter)
+        try await waitUntil { adapter.captureEnabledHistory == [true] }
+
+        // Server denies publish without sending RemoteMute(reason: 2).
+        await call.handle(.attached(try attachedInfo(granted: false)))
+        XCTAssertFalse(call.audio.canPublish)
+
+        // Later the user is granted publish permission and goes on air.
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        try await waitUntil {
+            adapter.captureEnabledHistory == [true, false, true] && adapter.mutedHistory.last == false
+        }
+
+        // A real revocation must mute and not be eaten by a stale early-refusal flag.
+        await call.handle(.remoteMuted(RemoteMute(trackID: 1, reason: 2)))
+        XCTAssertTrue(call.audio.isMuted)
+
+        await call.leave()
+        _ = await joining.result
+    }
+
+    func testStartMutedDoesNotOpenMicEarly() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(startMuted: true),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        let joining = Task { try await call.join(url: "192.0.2.1:443", callCID: "default:early-muted") }
+        try await waitUntil { call.connection == .connecting }
+        XCTAssertTrue(adapter.captureEnabledHistory.isEmpty, "startMuted should not open the mic while dialing")
+        await call.leave()
+        _ = await joining.result
+    }
+
     func testAttachedEventWaitsForFullDuplexAudioStartWhenGranted() async throws {
         let adapter = MockAudioAdapter()
         let call = try PiccoloCall(

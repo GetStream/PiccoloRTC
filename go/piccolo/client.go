@@ -559,6 +559,7 @@ func (c *Client) closeStateLocked(code piccolopb.CloseCode) bool {
 	if c.state == StateClosed {
 		return false
 	}
+	c.earlyLnk.Store(nil)
 	c.winCloseCode = code
 	c.transitionLocked(StateClosed)
 	return true
@@ -855,7 +856,7 @@ func (c *Client) SetMediaSink(s quicmedia.Sink) {
 func (c *Client) SendRTP(pkt []byte) bool {
 	c.mu.Lock()
 	lnk := c.lnk
-	if lnk == nil {
+	if lnk == nil && c.state != StateClosed {
 		lnk = c.earlyLnk.Load()
 	}
 	var drain *clientLink

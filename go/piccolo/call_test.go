@@ -675,6 +675,31 @@ func TestCallSendsAudioBeforeAttached(t *testing.T) {
 	srv.mu.Unlock()
 }
 
+func TestClientLeaveBeforeAttachedBlocksEarlyRTP(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	call := NewCall(CallConfig{
+		URL:           "wss://sfu.example/signal/v2",
+		CallCID:       "default:early-leave",
+		Tokens:        staticToken("tok"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return cliFC, cliMC, nil
+		}),
+	})
+	joinErr := make(chan error, 1)
+	go func() { joinErr <- call.Join(context.Background()) }()
+	att := srv.nextReq(t).GetAttach()
+	require.NotNil(t, att)
+	require.Eventually(t, call.Client().canSendAudio, 2*time.Second, time.Millisecond)
+
+	require.NoError(t, call.Leave(context.Background()))
+	require.False(t, call.Client().canSendAudio())
+	require.False(t, call.Client().SendRTP([]byte{0x80, quicmedia.DefaultPayloadType, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 0xaa}))
+	require.False(t, call.Audio.WriteOpus([]byte{0x48, 0x01}, 960))
+	_ = <-joinErr
+}
+
 func TestCallMutedOrSubscribeOnlySendsNothingBeforeAttached(t *testing.T) {
 	for name, publish := range map[string]bool{"muted": true, "subscribe only": false} {
 		t.Run(name, func(t *testing.T) {
