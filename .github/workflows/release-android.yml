@@ -55,6 +55,7 @@ jobs:
             :piccolo:publishReleasePublicationToBuildRepository \
             -Ppiccolo.version="$VERSION" \
             -Ppiccolo.abis=arm64-v8a,armeabi-v7a,x86_64
+          unzip -p piccolo/build/outputs/aar/piccolo-release.aar META-INF/com/android/build/gradle/aar-metadata.properties | grep -Fx "minCompileSdk=24"
       - uses: actions/upload-artifact@v7
         with:
           name: piccolo-android-maven
