@@ -21,7 +21,7 @@ Self-contained Docker benchmark comparing the real native Piccolo stack against 
 - `udp_blocked`: all UDP dropped on `eth0` (WebRTC TURN-TCP vs Piccolo TLS/TCP), 40 ms RTT, 5 ms jitter
 - `congested_64k`: 40 ms RTT, 5 ms jitter, 64 kbps egress bottleneck (`limit 30`)
 - `udp_blocked_loss`: all UDP blocked on `eth0` (WebRTC TURN-TCP vs Piccolo TLS/TCP), 40 ms RTT, 5 ms jitter, Gilbert-Elliott ~5.1% burst loss
-- `long_haul`: 250 ms RTT, 5 ms jitter, Gilbert-Elliott ~5.1% burst loss, where a retransmission arrives too late to play
+- `long_haul`: 250 ms RTT, 8 ms jitter, Gilbert-Elliott ~5.1% burst loss, where a retransmission arrives too late to play
 
 Recovery requires two consecutive 20 ms windows at or above -35 dBFS and a combined normalized cross-correlation of at least 0.25 with reference speech within 400 ms of global alignment. The scorer checks every 5 ms for up to 5 seconds.
 
@@ -50,6 +50,6 @@ uv run --no-project --with numpy --with scipy --with faster-whisper \
   python3 bench/webrtc-compare/wer.py bench/webrtc-compare/out/<timestamp>
 ```
 
-`wer.py` transcribes the reference with the same model and counts word errors against that transcript, so recognizer mistakes on clean audio do not count.
+`wer.py` transcribes the clean reference and each impaired recording with the same Whisper model and counts word errors against the reference transcript, so it measures disagreement with Whisper's clean-audio output rather than ground-truth accuracy.
 
 Raw WAVs, JSON results, and `report.md` are written to `bench/webrtc-compare/out/<timestamp>/` (gitignored).

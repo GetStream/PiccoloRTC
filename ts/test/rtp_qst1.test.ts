@@ -391,13 +391,27 @@ describe("RTP & QST1", () => {
 
   it("raises RED to 2 for late retransmissions only while loss is recent", () => {
     const ar = new AdaptiveRed();
-    assert.equal(ar.depth(1, true, 0), 1);
+    assert.equal(ar.depth(0, 1, true), 1);
     ar.onReceiverReport(3, 1_000);
-    assert.equal(ar.depth(1, false, 1_000), 1);
-    assert.equal(ar.depth(1, true, 6_999), 2);
-    assert.equal(ar.depth(1, true, 7_000), 1);
+    assert.equal(ar.depth(1_000, 1, false), 1);
+    assert.equal(ar.depth(6_999, 1, true), 2);
+    assert.equal(ar.depth(7_000, 1, true), 1);
     ar.onNack(3, 8_000);
-    assert.equal(ar.depth(1, true, 8_000), 3);
+    assert.equal(ar.depth(8_000, 1, true), 3);
+    assert.equal(ar.depth(8_000, 99, false), 3);
+    ar.reset();
+    assert.equal(ar.depth(8_000, Number.NaN, false), 0);
+    assert.equal(ar.depth(8_000, 1.9, false), 1);
+  });
+
+  it("expires stale queue pressure after RTT_WINDOW_MS without RTT samples", () => {
+    const bwe = new BitrateController(32_000);
+    bwe.onFeedback(0, 40, 1_000);
+    bwe.onFeedback(0, 200, 1_500);
+    const afterBackoff = bwe.wireBudgetBps;
+    bwe.onFeedback(0, undefined, 1_500 + BitrateController.RTT_WINDOW_MS + 1);
+    bwe.onFeedback(0, undefined, 1_500 + BitrateController.RTT_WINDOW_MS + 501);
+    assert.ok(bwe.wireBudgetBps > afterBackoff);
   });
 
   it("adds a spare RED frame after an RTT baseline and drops it when a queue builds", () => {
@@ -426,40 +440,40 @@ describe("RTP & QST1", () => {
 
   it("adapts RED depth from NACKs, RR fraction_lost, and decays cleanly", () => {
     const ar = new AdaptiveRed();
-    assert.equal(ar.depth(0, false, 0), 0);
+    assert.equal(ar.depth(0), 0);
     ar.onReceiverReport(0, 100);
-    assert.equal(ar.depth(0, false, 100), 0);
+    assert.equal(ar.depth(100), 0);
     // Verify independent per-tier holds: tier 1 holds 6s, tiers 2 and 3 hold 4s.
     ar.onNack(1, 1_000);
-    assert.equal(ar.depth(0, false, 1_000), 1);
-    assert.equal(ar.depth(0, false, 6_999), 1);
-    assert.equal(ar.depth(0, false, 7_000), 0);
+    assert.equal(ar.depth(1_000), 1);
+    assert.equal(ar.depth(6_999), 1);
+    assert.equal(ar.depth(7_000), 0);
     ar.onNack(1, 10_000);
-    assert.equal(ar.depth(0, false, 10_000), 1);
+    assert.equal(ar.depth(10_000), 1);
     ar.onNack(1, 10_400);
-    assert.equal(ar.depth(0, false, 10_400), 2);
-    assert.equal(ar.depth(0, false, 14_399), 2);
-    assert.equal(ar.depth(0, false, 14_400), 1);
-    assert.equal(ar.depth(0, false, 16_399), 1);
-    assert.equal(ar.depth(0, false, 16_400), 0);
+    assert.equal(ar.depth(10_400), 2);
+    assert.equal(ar.depth(14_399), 2);
+    assert.equal(ar.depth(14_400), 1);
+    assert.equal(ar.depth(16_399), 1);
+    assert.equal(ar.depth(16_400), 0);
     ar.onNack(2, 25_000);
-    assert.equal(ar.depth(0, false, 25_000), 2);
+    assert.equal(ar.depth(25_000), 2);
     ar.onNack(3, 25_200);
-    assert.equal(ar.depth(0, false, 25_200), 3);
-    assert.equal(ar.depth(0, false, 29_199), 3);
-    assert.equal(ar.depth(0, false, 29_200), 1);
-    assert.equal(ar.depth(0, false, 31_199), 1);
-    assert.equal(ar.depth(0, false, 31_200), 0);
+    assert.equal(ar.depth(25_200), 3);
+    assert.equal(ar.depth(29_199), 3);
+    assert.equal(ar.depth(29_200), 1);
+    assert.equal(ar.depth(31_199), 1);
+    assert.equal(ar.depth(31_200), 0);
     ar.reset();
-    assert.equal(ar.depth(0, false, 31_200), 0);
+    assert.equal(ar.depth(31_200), 0);
     ar.onReceiverReport(12, 50_000);
-    assert.equal(ar.depth(0, false, 50_000), 1);
+    assert.equal(ar.depth(50_000), 1);
     ar.onReceiverReport(25, 50_500);
-    assert.equal(ar.depth(0, false, 50_500), 2);
+    assert.equal(ar.depth(50_500), 2);
     ar.onReceiverReport(26, 51_000);
-    assert.equal(ar.depth(0, false, 51_000), 3);
+    assert.equal(ar.depth(51_000), 3);
     ar.reset();
-    assert.equal(ar.depth(0, false, 51_000), 0);
+    assert.equal(ar.depth(51_000), 0);
 
     // RtxHistory.markNacked deduplicates repeated NACKs for the same seq.
     const nh = new RtxHistory();

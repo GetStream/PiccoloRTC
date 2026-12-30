@@ -349,6 +349,7 @@ impl JitterBuffer {
 
     /// Change the delay range. Buffered audio and the playout position are kept.
     pub(crate) fn set_range(&mut self, range: PlayoutDelay) {
+        let range = range.clamped();
         self.range = range;
         // Hold must outlast a TCP stall; the resync bound must cover a full hold
         // and stay under max_packets (400 + 800 ms = 60 frames).
@@ -361,6 +362,7 @@ impl JitterBuffer {
         self.cfg.min_delay_ms = min;
         self.cfg.start_delay_ms = min;
         self.cfg.max_delay_ms = max;
+        self.target_ms = self.target_ms.clamp(min, max);
     }
 
     /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
@@ -683,10 +685,11 @@ impl JitterBuffer {
             } else if tsm_fifo_ms.is_none() {
                 self.target_ms.min(self.cfg.start_delay_ms.max(60))
             } else {
-                // Prime in whole frames without rounding down a repair floor.
+                // Prime in whole frames without dropping below the configured minimum or repair floor.
                 let whole_ms = self.target_ms / 20 * 20;
                 let hi = self.cfg.max_delay_ms.max(self.floor_ms);
-                whole_ms.max(self.floor_ms).clamp(20u32.min(hi), hi)
+                let lo = self.cfg.min_delay_ms.max(20).min(hi);
+                whole_ms.max(self.floor_ms).clamp(lo, hi)
             };
             if now_ms.saturating_sub(started) < prime_ms as u64
                 && self.contiguous_ms(first) < prime_ms + 20

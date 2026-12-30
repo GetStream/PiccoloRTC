@@ -79,7 +79,7 @@ Request `RECORD_AUDIO` at runtime and run a `microphone|mediaPlayback` foregroun
 
 ## Jitter buffer
 
-The receiver delays audio a little so that late and repaired packets still play. The Rust core keeps that delay between a minimum and a maximum, set with `HostConfig::playout_delay` or `MediaEngine::set_playout_delay`. The iOS and Android SDKs do not expose it yet.
+The receiver delays audio a little so that late and repaired packets still play. On QUIC, the Rust core keeps that delay between a minimum and a maximum, set with `HostConfig::playout_delay` or `MediaEngine::set_playout_delay` (ordered transports such as TCP/WSS raise the minimum to at least 60 ms and the maximum to at least 260 ms to ride out stalls). The iOS and Android SDKs do not expose it yet.
 
 | Receiver | Minimum | Maximum | Why |
 | --- | ---: | ---: | --- |
@@ -87,7 +87,7 @@ The receiver delays audio a little so that late and repaired packets still play.
 | Voice agent | 160 ms | 300 ms | Fewer words lost to speech recognition, for about 120 ms more delay on a clean link. |
 
 ```rust
-use media_android::host::{HostConfig, PlayoutDelay};
+use piccolo::host::{HostConfig, PlayoutDelay}; // crate `media-android`
 
 // User: low-latency default (40 to 200 ms)
 let user_config = HostConfig {
@@ -123,7 +123,7 @@ Measured with [webrtc-compare](bench/webrtc-compare/README.md) over four lossy s
 | 160 to 300 ms | 1.5% | 2.89 | 225 ms |
 | 200 to 400 ms | 1.6% | 2.96 | 267 ms |
 
-The minimum matters most. Going above 160 ms adds delay without fewer word errors.
+The minimum matters most. In these runs, going above 160 ms added delay without fewer word errors.
 
 ## Repo layout
 

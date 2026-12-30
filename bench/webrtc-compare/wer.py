@@ -18,8 +18,8 @@ from scipy.io import wavfile
 
 
 def words(text: str) -> list[str]:
-    text = re.sub(r"[^a-z' ]", " ", text.lower().replace("-", " "))
-    return text.replace("river bank", "riverbank").split()
+    text = re.sub(r"[^a-z0-9' ]", " ", text.lower().replace("-", " "))
+    return text.split()
 
 
 def word_errors(ref: list[str], hyp: list[str]) -> int:
@@ -51,8 +51,9 @@ def main() -> None:
                 rows[r["scenario"], r["stack"]].append(word_errors(ref, transcribe(wav)))
         print(f"\n{out_dir} ({len(ref)} words per run)\n\n| Scenario | Stack | WER % | Errors per run |\n|---|---|---:|---|")
         for (scenario, stack), errs in rows.items():
-            wer = 100.0 * sum(errs) / (len(ref) * len(errs))
-            print(f"| `{scenario}` | `{stack}` | {wer:.1f} | {', '.join(map(str, errs))} |")
+            denom = len(ref) * len(errs)
+            wer_str = f"{100.0 * sum(errs) / denom:.1f}" if denom > 0 else "n/a"
+            print(f"| `{scenario}` | `{stack}` | {wer_str} | {', '.join(map(str, errs))} |")
 
 
 if __name__ == "__main__":

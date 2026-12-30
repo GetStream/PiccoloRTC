@@ -84,8 +84,8 @@ pub struct BitrateController {
     last_backoff_ms: Option<u64>,
     last_probe_ms: Option<u64>,
     congested_until_ms: u64,
-    /// When the spare RED frame may be sent (`u64::MAX` until the first RTT sample).
-    spare_red_at_ms: u64,
+    /// When the spare RED frame may be sent (`None` until the first RTT sample).
+    spare_red_at_ms: Option<u64>,
     spare_red_hold_ms: u64,
 }
 
@@ -117,7 +117,7 @@ impl BitrateController {
             last_backoff_ms: None,
             last_probe_ms: None,
             congested_until_ms: 0,
-            spare_red_at_ms: u64::MAX,
+            spare_red_at_ms: None,
             spare_red_hold_ms: SPARE_RED_HOLD_MS,
         }
     }
@@ -142,7 +142,7 @@ impl BitrateController {
     pub fn on_path_changed(&mut self) {
         self.reset_rtt_baseline();
         self.congested_until_ms = 0;
-        self.spare_red_at_ms = u64::MAX;
+        self.spare_red_at_ms = None;
         self.spare_red_hold_ms = SPARE_RED_HOLD_MS;
         self.last_backoff_ms = None;
         self.last_probe_ms = None;
@@ -180,14 +180,15 @@ impl BitrateController {
     }
 
     fn hold_spare_red(&mut self, now_ms: u64) {
-        let hold = if now_ms >= self.spare_red_at_ms {
+        let hold = if self.spare_red_at_ms.is_some_and(|at| now_ms >= at) {
             let hold = self.spare_red_hold_ms;
             self.spare_red_hold_ms = (hold * 2).min(SPARE_RED_MAX_HOLD_MS);
             hold
         } else {
             SPARE_RED_HOLD_MS
         };
-        self.spare_red_at_ms = self.spare_red_at_ms.max(now_ms.saturating_add(hold));
+        let until = now_ms.saturating_add(hold);
+        self.spare_red_at_ms = Some(self.spare_red_at_ms.map_or(until, |at| at.max(until)));
     }
 
     fn can_back_off(&self, now_ms: u64) -> bool {
@@ -211,10 +212,8 @@ impl BitrateController {
         let min_rtt = match self.min_rtt_ms {
             None => {
                 let settled = now_ms.saturating_add(SPARE_RED_SETTLE_MS);
-                self.spare_red_at_ms = match self.spare_red_at_ms {
-                    u64::MAX => settled,
-                    at => at.max(settled),
-                };
+                self.spare_red_at_ms =
+                    Some(self.spare_red_at_ms.map_or(settled, |at| at.max(settled)));
                 self.min_rtt_at_ms = now_ms;
                 rtt_ms
             }
@@ -274,8 +273,8 @@ impl BitrateController {
     }
 
     /// RED depth to send without any loss: one spare frame, unless it recently filled a queue.
-    pub const fn base_red_depth(&self, now_ms: u64) -> u8 {
-        (now_ms >= self.spare_red_at_ms) as u8
+    pub fn base_red_depth(&self, now_ms: u64) -> u8 {
+        u8::from(self.spare_red_at_ms.is_some_and(|at| now_ms >= at))
     }
 
     /// Compute the effective Opus target bitrate and RED depth for `now_ms`.
@@ -297,7 +296,11 @@ impl BitrateController {
         }
         let budget_share = payload_bps / (1 + chosen_depth as u32);
         let mut coupled_cap = red_coupled_bitrate_bps(self.base_bitrate_bps, chosen_depth);
-        if chosen_depth == 1 && now_ms < self.spare_red_at_ms.saturating_add(SPARE_RED_PROBE_MS) {
+        if chosen_depth == 1
+            && self
+                .spare_red_at_ms
+                .is_none_or(|at| now_ms < at.saturating_add(SPARE_RED_PROBE_MS))
+        {
             coupled_cap = coupled_cap * 3 / 4;
         }
         let opus_bitrate_bps = budget_share

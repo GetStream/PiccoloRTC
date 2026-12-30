@@ -1247,6 +1247,10 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.equal(redBlocks(), 1);
     report(0x9001, 20, 3);
     assert.equal(redBlocks(), 2);
+    // Once the distant listener stops reporting past RTT_WINDOW_MS, nearby loss stays at depth 1.
+    now += 10_000;
+    report(0x9001, 20, 3);
+    assert.equal(redBlocks(), 1);
     await peer.leave();
   });
 

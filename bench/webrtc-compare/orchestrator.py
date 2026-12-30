@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import statistics
@@ -926,11 +927,18 @@ def render_markdown(
     scenarios: list[str],
     reps: int,
     manifest: dict[str, Any] | None = None,
+    stacks: list[str] | None = None,
 ) -> str:
+    selected_stacks = stacks if stacks is not None else ["piccolo", "webrtc"]
+    order_desc = (
+        f"Stacks: {', '.join(selected_stacks)} (alternating order per rep)."
+        if len(selected_stacks) > 1
+        else f"Stack: {selected_stacks[0]}."
+    )
     lines = [
         "# PiccoloRTC vs WebRTC Media Quality Report",
         "",
-        f"Reps per scenario: {reps}. Alternating execution order per rep (odd: WebRTC then Piccolo; even: Piccolo then WebRTC).",
+        f"Reps per scenario: {reps}. {order_desc}",
         "",
         "## Executive Summary",
         "",
@@ -940,7 +948,7 @@ def render_markdown(
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             all_rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack]
             rows = [r for r in all_rows if r.get("status", "ok") == "ok"]
             ok_str = f"{len(rows)}/{len(all_rows)}"
@@ -968,7 +976,7 @@ def render_markdown(
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             all_rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack]
             rows = [r for r in all_rows if r.get("status", "ok") == "ok"]
             if not all_rows:
@@ -996,7 +1004,7 @@ def render_markdown(
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack and r.get("status", "ok") == "ok"]
             if not rows:
                 continue
@@ -1027,7 +1035,7 @@ def render_markdown(
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack and r.get("status", "ok") == "ok"]
             if not rows:
                 continue
@@ -1100,6 +1108,16 @@ def main() -> None:
     stacks = [s.strip() for s in args.stacks.split(",") if s.strip()]
     if not stacks or set(stacks) - {"webrtc", "piccolo"}:
         sys.exit(f"Unknown stacks: {args.stacks} (valid: webrtc, piccolo)")
+
+    playout_ms = ""
+    if args.piccolo_playout_ms:
+        m = re.fullmatch(r"(\d{1,4}):(\d{1,4})", args.piccolo_playout_ms.strip())
+        if not m:
+            sys.exit(f"Invalid --piccolo-playout-ms: {args.piccolo_playout_ms!r} (expected MIN:MAX)")
+        min_ms, max_ms = int(m.group(1)), int(m.group(2))
+        if min_ms < 20 or min_ms > max_ms or min_ms > 300 or max_ms > 400:
+            sys.exit(f"Out-of-range --piccolo-playout-ms: {min_ms}:{max_ms} (expected 20<=MIN<=300, MIN<=MAX<=400)")
+        playout_ms = f"{min_ms}:{max_ms}"
 
     repo_root = Path(__file__).resolve().parents[2]
     bench_dir = Path(__file__).resolve().parent
@@ -1214,7 +1232,7 @@ def main() -> None:
                         netem_verified[run_key] = apply_impairments(sc)
                         time.sleep(0.4)
                         if stack == "piccolo":
-                            res = run_piccolo_once(sc, rep, out_dir, sender_ip, run_id, args.piccolo_playout_ms)
+                            res = run_piccolo_once(sc, rep, out_dir, sender_ip, run_id, playout_ms)
                         else:
                             res = run_webrtc_once(sc, rep, out_dir, sender_ip, run_id)
                         results.append(res)
@@ -1252,7 +1270,7 @@ def main() -> None:
         partial = out_dir / "results.partial.json"
         if partial.exists():
             partial.unlink()
-        report = render_markdown(results, scenario_names, reps, manifest=manifest)
+        report = render_markdown(results, scenario_names, reps, manifest=manifest, stacks=stacks)
         (out_dir / "report.md").write_text(report, encoding="utf-8")
         print("\n" + report)
         print(f"Saved raw WAVs, JSON, and report to {out_dir}")

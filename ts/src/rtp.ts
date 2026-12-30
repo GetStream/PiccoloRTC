@@ -676,9 +676,10 @@ export class AdaptiveRed {
    * RED depth for this frame, at least `base`. When a retransmission would miss its playout
    * deadline (`rtxTooLate`), recent loss raises the depth to 2, since RED is then the only repair.
    */
-  depth(base: number, rtxTooLate: boolean, nowMs: number): number {
+  depth(nowMs: number, base = 0, rtxTooLate = false): number {
     this.expire(nowMs);
-    let d = base;
+    const safeBase = Number.isFinite(base) ? Math.trunc(base) : 0;
+    let d = Math.min(3, Math.max(0, safeBase));
     if (rtxTooLate && this.tierUntilMs[0]! > nowMs) {
       d = Math.max(d, 2);
     }
@@ -746,6 +747,7 @@ export class BitrateController {
   private smoothedRttMs = 0;
   private minRttMs: number | undefined;
   private minRttAtMs = 0;
+  private lastRttSampleMs: number | undefined;
   private lastQDelayMs = 0;
   private lastBackoffMs: number | undefined;
   private lastProbeMs: number | undefined;
@@ -787,6 +789,7 @@ export class BitrateController {
     this.lastProbeMs = undefined;
     this.minRttMs = undefined;
     this.minRttAtMs = 0;
+    this.lastRttSampleMs = undefined;
     this.lastQDelayMs = 0;
     this.congestedUntilMs = 0;
     this.spareRedAtMs = Infinity;
@@ -810,12 +813,14 @@ export class BitrateController {
   onRtt(sampleMs: number, nowMs: number, fractionLost = 0): boolean {
     if (!Number.isFinite(sampleMs) || sampleMs <= 0) return false;
     if (this.minRttMs === undefined) {
-      this.spareRedAtMs = nowMs + BitrateController.SPARE_RED_SETTLE_MS;
+      const settled = nowMs + BitrateController.SPARE_RED_SETTLE_MS;
+      this.spareRedAtMs = this.spareRedAtMs === Infinity ? settled : Math.max(this.spareRedAtMs, settled);
     }
     const rttMs = this.minRttMs === undefined
       ? sampleMs
       : Math.floor((2 * this.smoothedRttMs + sampleMs + 1) / 3);
     this.smoothedRttMs = rttMs;
+    this.lastRttSampleMs = nowMs;
     if (
       this.minRttMs === undefined ||
       rttMs <= this.minRttMs ||
@@ -853,6 +858,12 @@ export class BitrateController {
   onFeedback(fractionLost: number, rttMs: number | undefined, nowMs: number): void {
     const backedOff =
       rttMs !== undefined && rttMs > 0 ? this.onRtt(rttMs, nowMs, fractionLost) : false;
+    if (
+      this.lastRttSampleMs === undefined ||
+      nowMs - this.lastRttSampleMs > BitrateController.RTT_WINDOW_MS
+    ) {
+      this.lastQDelayMs = 0;
+    }
     const canBackoff =
       this.lastBackoffMs === undefined ||
       nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS;

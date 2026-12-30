@@ -2,7 +2,7 @@
 //! SFU path on a virtual clock, once per network and playout delay setting.
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -78,12 +78,15 @@ const fn net(name: &'static str, delay_ms: f64, jitter_ms: f64, loss: [f64; 4]) 
     }
 }
 
+const QUEUE_LIMIT_PACKETS: usize = 30;
+
 struct Link {
     net: Net,
     rng: Rng,
     in_burst: bool,
     stall: (f64, f64),
     busy_until: f64,
+    queue: VecDeque<f64>,
     bytes: u64,
 }
 
@@ -95,6 +98,7 @@ impl Link {
             in_burst: false,
             stall: (0.0, 0.0),
             busy_until: 0.0,
+            queue: VecDeque::with_capacity(QUEUE_LIMIT_PACKETS),
             bytes: 0,
         }
     }
@@ -106,11 +110,15 @@ impl Link {
         self.bytes += size as u64;
         let mut out = now;
         if n.rate_kbps > 0.0 {
-            let tx = size as f64 * 8.0 / n.rate_kbps;
-            if self.busy_until - now > 30.0 * tx {
+            while self.queue.front().is_some_and(|&done| done <= now) {
+                self.queue.pop_front();
+            }
+            if self.queue.len() >= QUEUE_LIMIT_PACKETS {
                 return None;
             }
+            let tx = size as f64 * 8.0 / n.rate_kbps;
             self.busy_until = self.busy_until.max(now) + tx;
+            self.queue.push_back(self.busy_until);
             out = self.busy_until;
         }
         let [enter, leave, bad, good] = n.loss;
@@ -135,7 +143,7 @@ impl Link {
 #[derive(Default)]
 struct Tap {
     now_ms: u64,
-    encoded: HashMap<Vec<u8>, usize>,
+    encoded: HashMap<Vec<u8>, VecDeque<usize>>,
     next_frame: usize,
     decoded_at: Vec<Option<u64>>,
 }
@@ -151,7 +159,10 @@ impl AudioCodec for TapCodec {
         let mut tap = self.tap.borrow_mut();
         let frame = tap.next_frame;
         if n > 2 {
-            tap.encoded.insert(out[..n].to_vec(), frame);
+            tap.encoded
+                .entry(out[..n].to_vec())
+                .or_default()
+                .push_back(frame);
         }
         Some(n)
     }
@@ -165,17 +176,30 @@ impl AudioCodec for TapCodec {
         self.inner.reset_decoder(id);
     }
     fn decode(&mut self, id: u32, packet: Option<&[u8]>, out: &mut [f32]) -> bool {
-        if let Some(p) = packet {
-            let mut tap = self.tap.borrow_mut();
-            let now = tap.now_ms;
-            if let Some(&f) = tap.encoded.get(p) {
-                tap.decoded_at[f] = Some(now);
+        let ok = AudioCodec::decode(&mut self.inner, id, packet, out);
+        if ok {
+            if let Some(p) = packet {
+                let mut tap = self.tap.borrow_mut();
+                let now = tap.now_ms;
+                if let Some(f) = tap.encoded.get_mut(p).and_then(VecDeque::pop_front) {
+                    tap.decoded_at[f].get_or_insert(now);
+                }
             }
         }
-        AudioCodec::decode(&mut self.inner, id, packet, out)
+        ok
     }
     fn decode_fec(&mut self, id: u32, next: &[u8], out: &mut [f32]) -> bool {
-        AudioCodec::decode_fec(&mut self.inner, id, next, out)
+        let ok = AudioCodec::decode_fec(&mut self.inner, id, next, out);
+        if ok {
+            let mut tap = self.tap.borrow_mut();
+            let now = tap.now_ms;
+            if let Some(&f) = tap.encoded.get(next).and_then(VecDeque::front) {
+                if f > 0 {
+                    tap.decoded_at[f - 1].get_or_insert(now);
+                }
+            }
+        }
+        ok
     }
     fn set_bitrate(&mut self, bps: i32) {
         AudioCodec::set_bitrate(&mut self.inner, bps);
@@ -209,6 +233,8 @@ struct Outcome {
 struct Event {
     at_us: u64,
     order: u64,
+    /// `0` = arrived at SFU (ready for second hop), `1` = arrived at endpoint.
+    hop: u8,
     to_receiver: bool,
     rtcp: bool,
     bytes: Vec<u8>,
@@ -268,19 +294,20 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
 
     let mut heap: BinaryHeap<Reverse<Event>> = BinaryHeap::new();
     let mut order = 0u64;
-    let mut post = |heap: &mut BinaryHeap<Reverse<Event>>,
-                    links: &mut [Link; 4],
-                    now: u64,
-                    to_receiver: bool,
-                    rtcp: bool,
-                    b: &[u8]| {
-        let (a, z) = if to_receiver { (0, 1) } else { (2, 3) };
-        let sfu = links[a].send(now as f64, b.len());
-        if let Some(at) = sfu.and_then(|t| links[z].send(t, b.len())) {
-            order += 1;
+    let post = |heap: &mut BinaryHeap<Reverse<Event>>,
+                links: &mut [Link; 4],
+                order: &mut u64,
+                now: u64,
+                to_receiver: bool,
+                rtcp: bool,
+                b: &[u8]| {
+        let a = if to_receiver { 0 } else { 2 };
+        if let Some(at) = links[a].send(now as f64, b.len()) {
+            *order += 1;
             heap.push(Reverse(Event {
                 at_us: (at * 1_000.0) as u64,
-                order,
+                order: *order,
+                hop: 0,
                 to_receiver,
                 rtcp,
                 bytes: b.to_vec(),
@@ -298,6 +325,21 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
         tap.borrow_mut().now_ms = now;
         while heap.peek().is_some_and(|e| e.0.at_us <= now * 1_000) {
             let Some(Reverse(e)) = heap.pop() else { break };
+            if e.hop == 0 {
+                let z = if e.to_receiver { 1 } else { 3 };
+                if let Some(at) = links[z].send(now as f64, e.bytes.len()) {
+                    order += 1;
+                    heap.push(Reverse(Event {
+                        at_us: (at * 1_000.0) as u64,
+                        order,
+                        hop: 1,
+                        to_receiver: e.to_receiver,
+                        rtcp: e.rtcp,
+                        bytes: e.bytes,
+                    }));
+                }
+                continue;
+            }
             if e.to_receiver && e.rtcp {
                 receiver.ingest_rtcp(&e.bytes, true, rx_rtt, now, |_| true);
             } else if e.to_receiver {
@@ -312,11 +354,11 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
                     session_key: "",
                 };
                 receiver.ingest_rtp(&e.bytes, meta, 0, true, rx_rtt, now, now, None, |b| {
-                    post(&mut heap, &mut links, now, false, true, b)
+                    post(&mut heap, &mut links, &mut order, now, false, true, b)
                 });
             } else {
                 sender.ingest_rtcp(&e.bytes, true, tx_rtt, now, |b| {
-                    post(&mut heap, &mut links, now, true, false, b)
+                    post(&mut heap, &mut links, &mut order, now, true, false, b)
                 });
             }
         }
@@ -325,17 +367,17 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
             tap.borrow_mut().next_frame = f;
             let frame = &speech[f * FRAME_SAMPLES..(f + 1) * FRAME_SAMPLES];
             sender.encode_frame(frame, true, Some(1_200), now, |b| {
-                post(&mut heap, &mut links, now, true, false, b)
+                post(&mut heap, &mut links, &mut order, now, true, false, b)
             });
             sender.tick_rtcp(now, tx_rtt, |b| {
-                post(&mut heap, &mut links, now, true, true, b)
+                post(&mut heap, &mut links, &mut order, now, true, true, b)
             });
         }
         if t % 20 == 7 {
             receiver.render_frame(now, &mut out, |_| false);
             pcm.extend_from_slice(&out);
             receiver.tick_rtcp(now, rx_rtt, |b| {
-                post(&mut heap, &mut links, now, false, true, b)
+                post(&mut heap, &mut links, &mut order, now, false, true, b)
             });
         }
     }
@@ -361,8 +403,8 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
         let d = (at - base) as f64 - f as f64 * 20.0 - one_way;
         delay += d;
         played += 1;
-        // Last word of an utterance: nothing but silence for the next 400 ms.
-        if active[f + 1..frames.min(f + 21)].iter().all(|a| !a) {
+        // Last word of an utterance: nothing but silence for the full next 400 ms.
+        if f + 21 <= frames && active[f + 1..f + 21].iter().all(|a| !a) {
             end_delay += d;
             ends += 1;
         }
@@ -371,8 +413,16 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
     let access = if leg == Leg::UserToAgent { 0 } else { 1 };
     Ok(Outcome {
         lost_pct: 100.0 * f64::from(lost) / f64::from(count.max(1)),
-        delay_ms: delay / f64::from(played.max(1)),
-        end_delay_ms: end_delay / f64::from(ends.max(1)),
+        delay_ms: if played > 0 {
+            delay / f64::from(played)
+        } else {
+            f64::NAN
+        },
+        end_delay_ms: if ends > 0 {
+            end_delay / f64::from(ends)
+        } else {
+            f64::NAN
+        },
         wire_kbps: links[access].bytes as f64 * 8.0 / secs / 1_000.0,
         pcm,
     })
@@ -380,25 +430,45 @@ fn run(speech: &[f32], n: Net, leg: Leg, range: PlayoutDelay, seed: u64) -> Resu
 
 fn read_wav(path: &str) -> Result<Vec<f32>> {
     let b = fs::read(path).with_context(|| format!("read {path}"))?;
-    ensure!(b.len() > 44 && &b[..4] == b"RIFF", "not a WAV: {path}");
-    let mut off = 12;
-    while off + 8 <= b.len() {
-        let len = u32::from_le_bytes(b[off + 4..off + 8].try_into()?) as usize;
-        let body = &b[off + 8..(off + 8 + len).min(b.len())];
+    ensure!(
+        b.len() > 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE",
+        "not a WAV: {path}"
+    );
+    let mut off = 12usize;
+    let mut saw_fmt = false;
+    while let Some(header_end) = off.checked_add(8).filter(|&e| e <= b.len()) {
+        let len = u32::from_le_bytes(b[off + 4..header_end].try_into()?) as usize;
+        let data_end = header_end
+            .checked_add(len)
+            .filter(|&e| e <= b.len())
+            .with_context(|| format!("truncated WAV chunk in {path}"))?;
+        let body = &b[header_end..data_end];
         match &b[off..off + 4] {
-            b"fmt " => ensure!(
-                body[2..8] == [1, 0, 0x80, 0xbb, 0, 0] && body[14] == 16,
-                "need 48 kHz mono 16-bit"
-            ),
+            b"fmt " => {
+                ensure!(body.len() >= 16, "truncated fmt chunk in {path}");
+                ensure!(
+                    body[..8] == [1, 0, 1, 0, 0x80, 0xbb, 0, 0]
+                        && u16::from_le_bytes([body[14], body[15]]) == 16,
+                    "need 48 kHz mono 16-bit PCM"
+                );
+                saw_fmt = true;
+            }
             b"data" => {
-                return Ok(body
+                ensure!(saw_fmt, "data chunk before fmt chunk in {path}");
+                ensure!(body.len() % 2 == 0, "odd PCM16 data length in {path}");
+                let samples: Vec<f32> = body
                     .chunks_exact(2)
                     .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0)
-                    .collect())
+                    .collect();
+                ensure!(
+                    samples.len() >= FRAME_SAMPLES,
+                    "recording shorter than one 20 ms frame in {path}"
+                );
+                return Ok(samples);
             }
             _ => {}
         }
-        off += 8 + len + (len & 1);
+        off = data_end.checked_add(len & 1).unwrap_or(b.len());
     }
     bail!("no data chunk in {path}")
 }
@@ -434,7 +504,9 @@ fn main() -> Result<()> {
                 let range = PlayoutDelay {
                     min_ms: min.parse()?,
                     max_ms: max.parse()?,
-                };
+                }
+                .clamped();
+                let (eff_min, eff_max) = (range.min_ms, range.max_ms);
                 for seed in 1..=seeds.parse::<u64>()? {
                     let o = run(
                         &speech,
@@ -443,10 +515,10 @@ fn main() -> Result<()> {
                         range,
                         seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
                     )?;
-                    let wav = format!("{leg_name}_{}_{min}_{max}_{seed}.wav", n.name);
+                    let wav = format!("{leg_name}_{}_{eff_min}_{eff_max}_{seed}.wav", n.name);
                     write_wav(&out_dir.join(&wav), &o.pcm)?;
                     println!(
-                        "{leg_name},{},{min},{max},{seed},{:.3},{:.1},{:.1},{:.1},{wav}",
+                        "{leg_name},{},{eff_min},{eff_max},{seed},{:.3},{:.1},{:.1},{:.1},{wav}",
                         n.name, o.lost_pct, o.delay_ms, o.end_delay_ms, o.wire_kbps
                     );
                 }

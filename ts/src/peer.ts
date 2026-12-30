@@ -18,12 +18,6 @@ import {
 const RTX_COOLDOWN_MS = 40;
 /** Above this RTT a retransmission misses the default 200 ms playout delay limit. */
 const RTX_USEFUL_RTT_MS = 160;
-
-interface ReporterState {
-  cumulativeLost: number;
-  minRttMs: number | undefined;
-  minRttAtMs: number;
-}
 import {
   ClientState,
   CodecId,
@@ -49,6 +43,13 @@ import {
   type TrackRxStats,
   type TrackSubscription,
 } from "./types.ts";
+
+interface ReporterState {
+  cumulativeLost: number;
+  minRttMs: number | undefined;
+  minRttAtMs: number;
+  lastRttAtMs: number | undefined;
+}
 
 export interface PiccoloPeerConfig extends PiccoloClientConfig {
   /** Periodic QST1 stats interval in milliseconds (0 disables auto-reporting). */
@@ -618,19 +619,26 @@ export class PiccoloPeer {
   }
 
   private redDepth(nowMs: number): number {
-    // The slowest listener decides.
+    // The slowest active listener decides.
     let rttMs = 0;
-    for (const r of this.reporters.values()) rttMs = Math.max(rttMs, r.minRttMs ?? 0);
+    for (const r of this.reporters.values()) {
+      if (r.lastRttAtMs !== undefined && nowMs - r.lastRttAtMs <= BitrateController.RTT_WINDOW_MS) {
+        rttMs = Math.max(rttMs, r.minRttMs ?? 0);
+      }
+    }
     return this.adaptiveRed.depth(
+      nowMs,
       this.bitrateController.baseRedDepth(nowMs),
       rttMs > RTX_USEFUL_RTT_MS,
-      nowMs,
     );
   }
 
   networkChanged(): Promise<void> {
     this.bitrateController.onPathChanged();
-    for (const r of this.reporters.values()) r.minRttMs = undefined;
+    for (const r of this.reporters.values()) {
+      r.minRttMs = undefined;
+      r.lastRttAtMs = undefined;
+    }
     return this.client.networkChanged();
   }
 
@@ -743,6 +751,7 @@ export class PiccoloPeer {
         cumulativeLost: cumLost,
         minRttMs: prev?.minRttMs,
         minRttAtMs: prev?.minRttAtMs ?? 0,
+        lastRttAtMs: prev?.lastRttAtMs,
       };
       this.reporters.set(reporter, state);
       let rttMs = reportRtt(view, rb, nowMs);
@@ -755,6 +764,7 @@ export class PiccoloPeer {
           state.minRttMs = rttMs;
           state.minRttAtMs = nowMs;
         }
+        state.lastRttAtMs = nowMs;
         // Queueing above this listener's own baseline, so that listeners at different
         // distances do not look like a queue.
         rttMs = 1 + rttMs - state.minRttMs;
