@@ -60,6 +60,11 @@ SCENARIOS: dict[str, Scenario] = {
         description="30 ms one-way (60 ms RTT), 15 ms jitter, 5% reorder, GE ~14.9% burst loss",
         netem_args="delay 30ms 15ms distribution normal reorder 5% 50% loss gemodel 5.8% 25% 75% 1.0%",
     ),
+    "long_haul": Scenario(
+        name="long_haul",
+        description="125 ms one-way (250 ms RTT), 8 ms jitter, Gilbert-Elliott ~5.1% burst loss",
+        netem_args="delay 125ms 8ms distribution normal loss gemodel 2.1% 28% 70% 0.2%",
+    ),
     "blackout_2s": Scenario(
         name="blackout_2s",
         description="20 ms one-way (40 ms RTT), 5 ms jitter, 2 s full eth0 outage at 7.5 s",
@@ -380,8 +385,10 @@ def run_piccolo_once(
     work_dir: Path,
     sender_ip: str,
     run_id: str,
+    playout_ms: str = "",
 ) -> dict[str, Any]:
     prefix = f"/work/{run_id}_piccolo"
+    playout_flag = f"--playout-ms {playout_ms}" if playout_ms else ""
     ready_s = work_dir / f"{run_id}_piccolo_s.ready"
     ready_r = work_dir / f"{run_id}_piccolo_r.ready"
     go = work_dir / f"{run_id}_piccolo.go"
@@ -404,7 +411,7 @@ def run_piccolo_once(
         RECEIVER,
         f"piccolo-peer --role receiver --url {sender_ip}:14543 --call-cid {cid} "
         f"--ca-pem /work/ca.pem --output-wav {prefix}.wav --duration-ms {RECORD_DURATION_MS} "
-        f"{nc_flag} --meta-out {prefix}_r.json --ready-file {prefix}_r.ready --go-file {prefix}.go",
+        f"{nc_flag} {playout_flag} --meta-out {prefix}_r.json --ready-file {prefix}_r.ready --go-file {prefix}.go",
     )
 
     stop_evt = threading.Event()
@@ -1074,6 +1081,8 @@ def main() -> None:
     ap.add_argument("--scenarios", default=",".join(SCENARIOS.keys()))
     ap.add_argument("--input", default="", help="Optional custom speech WAV/audio file")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--piccolo-playout-ms", default="", help="Piccolo receiver playout delay range, MIN:MAX")
+    ap.add_argument("--stacks", default="webrtc,piccolo", help="Stacks to run (odd reps in this order)")
     ap.add_argument("--out-dir", default="")
     args = ap.parse_args()
 
@@ -1082,6 +1091,10 @@ def main() -> None:
     for s in scenario_names:
         if s not in SCENARIOS:
             sys.exit(f"Unknown scenario: {s} (valid: {', '.join(SCENARIOS)})")
+
+    stacks = [s.strip() for s in args.stacks.split(",") if s.strip()]
+    if not stacks or set(stacks) - {"webrtc", "piccolo"}:
+        sys.exit(f"Unknown stacks: {args.stacks} (valid: webrtc, piccolo)")
 
     repo_root = Path(__file__).resolve().parents[2]
     bench_dir = Path(__file__).resolve().parent
@@ -1188,7 +1201,7 @@ def main() -> None:
             sc = SCENARIOS[sname]
             for rep in range(1, reps + 1):
                 print(f"[run] scenario={sname} rep={rep}/{reps} ({sc.description})")
-                order = ("webrtc", "piccolo") if rep % 2 == 1 else ("piccolo", "webrtc")
+                order = stacks if rep % 2 == 1 else stacks[::-1]
                 for stack in order:
                     run_key = f"{sname}_r{rep}_{stack}"
                     run_id = f"{sname}_r{rep}"
@@ -1196,7 +1209,7 @@ def main() -> None:
                         netem_verified[run_key] = apply_impairments(sc)
                         time.sleep(0.4)
                         if stack == "piccolo":
-                            res = run_piccolo_once(sc, rep, out_dir, sender_ip, run_id)
+                            res = run_piccolo_once(sc, rep, out_dir, sender_ip, run_id, args.piccolo_playout_ms)
                         else:
                             res = run_webrtc_once(sc, rep, out_dir, sender_ip, run_id)
                         results.append(res)

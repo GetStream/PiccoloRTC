@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Word error rate of the recordings in one or more webrtc-compare output directories.
+
+    uv run --no-project --with numpy --with scipy --with faster-whisper \\
+        python3 bench/webrtc-compare/wer.py OUT_DIR...
+"""
+
+import json
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+import scipy.signal
+from faster_whisper import WhisperModel
+from scipy.io import wavfile
+
+
+def words(text: str) -> list[str]:
+    text = re.sub(r"[^a-z' ]", " ", text.lower().replace("-", " "))
+    return text.replace("river bank", "riverbank").split()
+
+
+def word_errors(ref: list[str], hyp: list[str]) -> int:
+    row = list(range(len(hyp) + 1))
+    for i, r in enumerate(ref, 1):
+        diag, row[0] = row[0], i
+        for j, h in enumerate(hyp, 1):
+            diag, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, diag + (r != h))
+    return row[-1]
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    model = WhisperModel("small.en", device="cpu", compute_type="int8")
+
+    def transcribe(path: Path) -> list[str]:
+        rate, pcm = wavfile.read(path)
+        mono = scipy.signal.resample_poly(pcm / 32768.0, 16_000, rate).astype(np.float32)
+        segments, _ = model.transcribe(mono, language="en", condition_on_previous_text=False)
+        return words(" ".join(s.text for s in segments))
+
+    for out_dir in map(Path, sys.argv[1:]):
+        ref = transcribe(out_dir / "ref.wav")
+        rows: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for r in json.loads((out_dir / "results.json").read_text())["results"]:
+            if r["status"] == "ok":
+                wav = out_dir / Path(r["out_wav"]).name
+                rows[r["scenario"], r["stack"]].append(word_errors(ref, transcribe(wav)))
+        print(f"\n{out_dir} ({len(ref)} words per run)\n\n| Scenario | Stack | WER % | Errors per run |\n|---|---|---:|---|")
+        for (scenario, stack), errs in rows.items():
+            wer = 100.0 * sum(errs) / (len(ref) * len(errs))
+            print(f"| `{scenario}` | `{stack}` | {wer:.1f} | {', '.join(map(str, errs))} |")
+
+
+if __name__ == "__main__":
+    main()

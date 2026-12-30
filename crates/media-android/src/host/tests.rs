@@ -163,6 +163,7 @@ fn test_cfg(url: &str, initial_token: Option<&str>) -> HostConfig {
         red: true,
         rtx: true,
         dtx: true,
+        playout_delay: PlayoutDelay::DEFAULT,
         max_retries: 0,
         allow_cross_host_migrate: false,
     }
@@ -2780,7 +2781,7 @@ fn a6_var_jitter_trims_excess_duration_after_stall_and_reanchors_near_target() {
         );
     }
     assert!(
-        vj.level_ms() <= (VAR_JITTER_TARGET_DELAY_MS + 120) as u32,
+        vj.level_ms() <= PlayoutDelay::DEFAULT.min_ms + 120,
         "expected re-anchor near target delay after crossing cap, got {} ms",
         vj.level_ms()
     );
@@ -3627,7 +3628,7 @@ fn tx_quic_only_red_and_nack_triggers_rfc4588_rtx_retransmit() {
         write_nack_compound(99, 0xdead_beef, &[seq0], &mut wrong_nack);
         audio.ingest_rtcp(1, &wrong_nack, &client, 1_060);
         assert_eq!(audio.tx_rtx_sent, 0);
-        assert_eq!(audio.adaptive_red.depth(1_060), 0);
+        assert_eq!(audio.adaptive_red.depth(0, false, 1_060), 0);
 
         // Single NACK targeting primary SSRC ramps RED to depth 1 and emits RTX.
         let rtx_seq_start = audio.rtx_seq;
@@ -3986,7 +3987,7 @@ fn rtcp_rr_fraction_lost_adapts_opus_loss_hint_even_without_rtx() {
         rr.extend_from_slice(&[0u8; 16]);
         // With RED active on QUIC, RR escalates AdaptiveRed and suppresses duplicate LBRR.
         audio.ingest_rtcp(1, &rr, &client, 1_000);
-        assert_eq!(audio.adaptive_red.depth(1_000), 3);
+        assert_eq!(audio.adaptive_red.depth(0, false, 1_000), 3);
         assert_eq!(audio.codec.expected_loss_pct(), 0);
         assert!(audio.loss_hint_pct > BASE_LOSS_HINT_PCT);
 

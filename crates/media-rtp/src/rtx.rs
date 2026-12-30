@@ -41,7 +41,7 @@ pub struct AdaptiveRed {
 impl AdaptiveRed {
     pub const MAX_DEPTH: u8 = 3;
     pub const BURST_WINDOW_MS: u64 = 1_000;
-    /// Hold window for depth 1.
+    /// How long one loss counts as recent.
     pub const HOLD_MS: u64 = 6_000;
     /// Shorter hold window for burst depths 2 and 3 so redundancy drops promptly after bursts.
     pub const BURST_HOLD_MS: u64 = 4_000;
@@ -120,12 +120,17 @@ impl AdaptiveRed {
         self.raise_to(target, now_ms);
     }
 
-    pub fn depth(&mut self, now_ms: u64) -> u8 {
+    /// RED depth for this frame, at least `base`. When a retransmission would miss its playout deadline
+    /// (`rtx_too_late`), recent loss raises the depth to 2, since RED is then the only repair.
+    pub fn depth(&mut self, base: u8, rtx_too_late: bool, now_ms: u64) -> u8 {
         self.expire(now_ms);
-        let mut d = 0u8;
+        let mut d = base;
+        if rtx_too_late && self.tier_until_ms[0] > now_ms {
+            d = d.max(2);
+        }
         for (i, &until) in self.tier_until_ms.iter().enumerate() {
             if until > now_ms {
-                d = (i + 1) as u8;
+                d = d.max((i + 1) as u8);
             }
         }
         d
@@ -618,6 +623,16 @@ impl NackTracker {
         if entry.seq == seq {
             entry.active = false;
         }
+    }
+
+    /// Time since the only NACK sent for `seq`, to measure how long a repair really takes.
+    /// `None` if it was asked for more than once, since the reply could match either.
+    pub fn repair_ms(&self, seq: u16, now_ms: u64) -> Option<u64> {
+        let entry = &self.missing[seq as usize % NACK_WINDOW_CAP];
+        let sent = entry
+            .last_sent_ms
+            .filter(|_| entry.seq == seq && entry.retries == 1)?;
+        Some(now_ms.saturating_sub(sent))
     }
 
     /// Remove active missing entries for which `keep(seq)` returns `false` before
@@ -1322,59 +1337,59 @@ mod tests {
     #[test]
     fn adaptive_red_escalates_on_loss_and_decays_cleanly() {
         let mut ar = AdaptiveRed::new();
-        assert_eq!(ar.depth(0), 0);
+        assert_eq!(ar.depth(0, false, 0), 0);
 
         // Clean RR leaves depth at 0.
         ar.on_receiver_report(0, 100);
-        assert_eq!(ar.depth(100), 0);
+        assert_eq!(ar.depth(0, false, 100), 0);
 
         // Single NACK steps to 1; clean hold keeps 1 until 6 s, then returns to 0.
         ar.on_nack(1, 1_000);
-        assert_eq!(ar.depth(1_000), 1);
-        assert_eq!(ar.depth(6_999), 1);
-        assert_eq!(ar.depth(7_000), 0);
+        assert_eq!(ar.depth(0, false, 1_000), 1);
+        assert_eq!(ar.depth(0, false, 6_999), 1);
+        assert_eq!(ar.depth(0, false, 7_000), 0);
 
         // Two single NACKs within 1 s escalate to 2; burst tiers expire independently (4 s vs 6 s).
         ar.on_nack(1, 10_000);
-        assert_eq!(ar.depth(10_000), 1);
+        assert_eq!(ar.depth(0, false, 10_000), 1);
         ar.on_nack(1, 10_400);
-        assert_eq!(ar.depth(10_400), 2);
-        assert_eq!(ar.depth(14_399), 2);
-        assert_eq!(ar.depth(14_400), 1);
-        assert_eq!(ar.depth(16_399), 1);
-        assert_eq!(ar.depth(16_400), 0);
+        assert_eq!(ar.depth(0, false, 10_400), 2);
+        assert_eq!(ar.depth(0, false, 14_399), 2);
+        assert_eq!(ar.depth(0, false, 14_400), 1);
+        assert_eq!(ar.depth(0, false, 16_399), 1);
+        assert_eq!(ar.depth(0, false, 16_400), 0);
 
         // Burst NACK (3) -> 3; a later single NACK only refreshes tier 1 and must NOT pin tier 3.
         ar.on_nack(3, 30_000);
-        assert_eq!(ar.depth(30_000), 3);
+        assert_eq!(ar.depth(0, false, 30_000), 3);
         ar.on_nack(1, 33_000);
-        assert_eq!(ar.depth(33_999), 3);
-        assert_eq!(ar.depth(34_000), 1);
-        assert_eq!(ar.depth(38_999), 1);
-        assert_eq!(ar.depth(39_000), 0);
+        assert_eq!(ar.depth(0, false, 33_999), 3);
+        assert_eq!(ar.depth(0, false, 34_000), 1);
+        assert_eq!(ar.depth(0, false, 38_999), 1);
+        assert_eq!(ar.depth(0, false, 39_000), 0);
 
         // Clock going backwards never underflows or drops depth early.
         ar.on_nack(3, 40_000);
-        assert_eq!(ar.depth(39_000), 3);
-        assert_eq!(ar.depth(44_000), 1);
-        assert_eq!(ar.depth(46_000), 0);
+        assert_eq!(ar.depth(0, false, 39_000), 3);
+        assert_eq!(ar.depth(0, false, 44_000), 1);
+        assert_eq!(ar.depth(0, false, 46_000), 0);
 
         // Jump far ahead collapses directly to 0.
         ar.on_nack(3, 50_000);
-        assert_eq!(ar.depth(80_000), 0);
+        assert_eq!(ar.depth(0, false, 80_000), 0);
 
         // Receiver Report fraction_lost: 1..=12 -> 1, 13..=25 -> 2, >= 26 -> 3.
         ar.on_receiver_report(12, 90_000);
-        assert_eq!(ar.depth(90_000), 1);
+        assert_eq!(ar.depth(0, false, 90_000), 1);
         ar.on_receiver_report(25, 90_500);
-        assert_eq!(ar.depth(90_500), 2);
+        assert_eq!(ar.depth(0, false, 90_500), 2);
         ar.on_receiver_report(26, 91_000);
-        assert_eq!(ar.depth(91_000), 3);
+        assert_eq!(ar.depth(0, false, 91_000), 3);
         ar.reset();
-        assert_eq!(ar.depth(91_000), 0);
+        assert_eq!(ar.depth(0, false, 91_000), 0);
 
         // Local drops do not drive AdaptiveRed; depth stays 0 after reset.
-        assert_eq!(ar.depth(95_000), 0);
+        assert_eq!(ar.depth(0, false, 95_000), 0);
 
         // An earlier RR must not leave window_start_ms = 0 for the first NACK.
         ar.reset();
@@ -1382,9 +1397,37 @@ mod tests {
         ar.on_nack(1, 5_100);
         ar.on_nack(1, 5_300);
         ar.on_nack(1, 5_500);
-        assert_eq!(ar.depth(5_500), 2);
+        assert_eq!(ar.depth(0, false, 5_500), 2);
         ar.on_nack(1, 5_700);
-        assert_eq!(ar.depth(5_700), 3);
+        assert_eq!(ar.depth(0, false, 5_700), 3);
+    }
+
+    #[test]
+    fn late_retransmission_raises_red_to_two_only_while_loss_is_recent() {
+        let mut ar = AdaptiveRed::new();
+        assert_eq!(ar.depth(1, true, 0), 1);
+        ar.on_receiver_report(3, 1_000);
+        assert_eq!(ar.depth(1, false, 1_000), 1);
+        assert_eq!(ar.depth(1, true, 6_999), 2);
+        assert_eq!(ar.depth(1, true, 7_000), 1);
+        ar.on_nack(3, 8_000);
+        assert_eq!(ar.depth(1, true, 8_000), 3);
+    }
+
+    #[test]
+    fn repair_time_is_measured_from_a_single_nack() {
+        let mut tracker = NackTracker::new(20, 40, 3);
+        let mut out = [0u16; NACK_MAX_BATCH];
+        tracker.record(1, 0);
+        tracker.record(4, 100);
+        assert_eq!(tracker.repair_ms(2, 100), None);
+        assert_eq!(tracker.collect_nacks(100, &mut out), 2);
+        assert_eq!(tracker.repair_ms(2, 190), Some(90));
+        tracker.mark_received(2);
+        // Asked for twice: the reply could answer either request.
+        assert_eq!(tracker.collect_nacks(150, &mut out), 1);
+        assert_eq!(tracker.repair_ms(3, 190), None);
+        assert_eq!(tracker.repair_ms(3 + NACK_WINDOW_CAP as u16, 190), None);
     }
 
     #[test]

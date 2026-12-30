@@ -7,7 +7,6 @@ pub(super) use media_base::engine::{
     encode_rtp_into, opus_packet_samples, opus_silence, RxFrameKind, RxTrack as RxTrackState,
     SeqUnwrapper, TsUnwrapper, VarJitter, VarPacket, VarPlayout, BASE_LOSS_HINT_PCT,
     MAX_OPUS_PACKET_SAMPLES, MAX_RX_TRACKS, VAR_JITTER_MAX_BUFFERED_SAMPLES,
-    VAR_JITTER_TARGET_DELAY_MS,
 };
 pub(super) use media_base::engine::{MediaEngine, RxMeta, RxTrack, TxConfig};
 use media_rtp::rtp::RtpPacket;
@@ -549,6 +548,7 @@ impl AudioPipeline {
             self.engine.codec.open_decoder(ssrc);
             let src_epoch = self.engine.alloc_source_epoch();
             let mut st = RxTrack::new(rid, pid, tid, src_epoch, now_ms);
+            st.set_playout_delay(self.engine.playout_delay());
             st.primary_ssrc = ssrc;
             st.session_key = session_of(pid).to_owned();
             st.session_key_pid = pid;

@@ -58,6 +58,41 @@ impl Default for JitterConfig {
     }
 }
 
+/// Playout delay range of the adaptive jitter buffer. Delay moves within it on its own:
+/// `min_ms` is always paid, `max_ms` only while the link needs it.
+///
+/// `max_ms` also bounds how long playout waits for a retransmission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayoutDelay {
+    pub min_ms: u32,
+    pub max_ms: u32,
+}
+
+impl PlayoutDelay {
+    /// Keeps the longest delay plus a full TCP hold (800 ms) under `max_packets`.
+    const LIMIT_MS: u32 = 400;
+
+    pub const DEFAULT: Self = Self {
+        min_ms: 40,
+        max_ms: 200,
+    };
+
+    /// Clamp to what the buffer can hold: `20 <= min <= 300`, `min <= max <= 400`.
+    pub fn clamped(self) -> Self {
+        let min_ms = self.min_ms.clamp(20, 300);
+        Self {
+            min_ms,
+            max_ms: self.max_ms.clamp(min_ms, Self::LIMIT_MS),
+        }
+    }
+}
+
+impl Default for PlayoutDelay {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Time-scale modification action recommended by [`JitterBuffer::pop_tsm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeScale {
@@ -153,6 +188,7 @@ impl Frames {
 
 pub struct JitterBuffer {
     cfg: JitterConfig,
+    range: PlayoutDelay,
     buf: Frames,
     pub(crate) spare_payloads: Vec<Vec<u8>>,
     next_ts: Option<u64>,
@@ -189,10 +225,15 @@ pub struct JitterBuffer {
 impl JitterBuffer {
     pub fn new(mut cfg: JitterConfig) -> Self {
         cfg.max_delay_ms = cfg.max_delay_ms.max(cfg.min_delay_ms);
+        let range = PlayoutDelay {
+            min_ms: cfg.min_delay_ms,
+            max_ms: cfg.max_delay_ms,
+        };
         let target_ms = cfg.start_delay_ms;
         let max_packets = cfg.max_packets;
         JitterBuffer {
             cfg,
+            range,
             buf: Frames(Vec::with_capacity(max_packets.saturating_add(1))),
             spare_payloads: Vec::new(),
             next_ts: None,
@@ -296,22 +337,30 @@ impl JitterBuffer {
             return false;
         }
         self.cfg.catchup = ordered;
-        // Hold must outlast a TCP stall; the resync bound must cover a full hold
-        // and stay under max_packets (260 + 800 ms = 53 frames).
-        (
-            self.cfg.min_delay_ms,
-            self.cfg.start_delay_ms,
-            self.cfg.max_delay_ms,
-            self.cfg.max_catchup_ms,
-            self.cfg.max_hold_ms,
-        ) = if ordered {
-            (60, 60, 260, 800, 800)
-        } else {
-            (40, 40, 200, 600, 300)
-        };
+        self.set_range(self.range);
         self.on_path_changed();
         self.target_ms = self.cfg.start_delay_ms;
         true
+    }
+
+    pub(crate) fn range(&self) -> PlayoutDelay {
+        self.range
+    }
+
+    /// Change the delay range. Buffered audio and the playout position are kept.
+    pub(crate) fn set_range(&mut self, range: PlayoutDelay) {
+        self.range = range;
+        // Hold must outlast a TCP stall; the resync bound must cover a full hold
+        // and stay under max_packets (400 + 800 ms = 60 frames).
+        let (min, max);
+        (min, max, self.cfg.max_catchup_ms, self.cfg.max_hold_ms) = if self.cfg.catchup {
+            (range.min_ms.max(60), range.max_ms.max(260), 800, 800)
+        } else {
+            (range.min_ms, range.max_ms, 600, 300)
+        };
+        self.cfg.min_delay_ms = min;
+        self.cfg.start_delay_ms = min;
+        self.cfg.max_delay_ms = max;
     }
 
     /// Consume a pending late-arrival margin grow once the caller applies WSOLA expand.
