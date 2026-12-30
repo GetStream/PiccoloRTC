@@ -1426,6 +1426,7 @@ fn on_state_delta_marks_inbound_dirty() {
         last_session: Mutex::new("s1".into()),
         self_participant_id: Arc::new(AtomicU32::new(0)),
         self_session_id: Arc::new(Mutex::new(String::new())),
+        participant_identities: Arc::new(Mutex::new(HashMap::new())),
         closed_once: Arc::new(AtomicBool::new(false)),
     };
     listener.on_state_delta(StateDelta {
@@ -5182,6 +5183,7 @@ fn control_overflow_emits_single_terminal_event() {
         last_session: Mutex::new(String::new()),
         self_participant_id: Arc::new(AtomicU32::new(0)),
         self_session_id: Arc::new(Mutex::new(String::new())),
+        participant_identities: Arc::new(Mutex::new(HashMap::new())),
         closed_once: Arc::clone(&closed_once),
     };
     listener.on_closed(CloseCode::Leave);
@@ -5321,6 +5323,7 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
     let events = EventQueue::new();
     let self_pid = Arc::new(AtomicU32::new(7));
     let self_sid = Arc::new(Mutex::new("sess-local".to_owned()));
+    let identities = Arc::new(Mutex::new(HashMap::new()));
     let mut audio = AudioPipeline::new(
         OpusCodec::new(32_000).unwrap(),
         0x1111,
@@ -5340,7 +5343,14 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
     audio.maybe_emit_audio_levels(100, &events, &mut scratch);
     let raw = events
         .poll_with_levels(Duration::from_millis(1), |levels, pub_track_id| {
-            format_audio_levels_json(levels, pub_track_id, &client, &self_pid, &self_sid)
+            format_audio_levels_json(
+                levels,
+                pub_track_id,
+                &client,
+                &self_pid,
+                &self_sid,
+                &identities,
+            )
         })
         .expect("levels event");
     let v: Value = serde_json::from_str(&raw).unwrap();
@@ -5357,12 +5367,47 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
     audio.maybe_emit_audio_levels(200, &events, &mut scratch);
     let raw = events
         .poll_with_levels(Duration::from_millis(1), |levels, pub_track_id| {
-            format_audio_levels_json(levels, pub_track_id, &client, &self_pid, &self_sid)
+            format_audio_levels_json(
+                levels,
+                pub_track_id,
+                &client,
+                &self_pid,
+                &self_sid,
+                &identities,
+            )
         })
         .expect("zero event");
     let v: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["levels"][0]["level"], 0.0);
     assert_eq!(v["levels"][0]["is_speaking"], false);
+
+    // Departed participant trailing zero retains last-known user_id/session_id, then evicts cache.
+    identities
+        .lock()
+        .unwrap()
+        .insert(99, ("user-left".to_owned(), "sess-left".to_owned()));
+    let departed_zero = [TrackAudioLevel {
+        participant_id: 99,
+        track_id: 3,
+        ssrc: 0x9999,
+        level: 0.0,
+        dbov: 127,
+        is_speaking: false,
+        is_local: false,
+        from_extension: false,
+    }];
+    let raw = format_audio_levels_json(
+        &departed_zero,
+        1,
+        &client,
+        &self_pid,
+        &self_sid,
+        &identities,
+    );
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["levels"][0]["user_id"], "user-left");
+    assert_eq!(v["levels"][0]["session_id"], "sess-left");
+    assert!(!identities.lock().unwrap().contains_key(&99));
 
     // Idle poll emits nothing.
     audio.maybe_emit_audio_levels(300, &events, &mut scratch);

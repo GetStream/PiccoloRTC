@@ -1499,6 +1499,7 @@ public final class AudioEngine: @unchecked Sendable {
             _levels = .zero
             os_unfair_lock_unlock(&levelsLock)
             qa_signal_media_reset_rebuffer(media)
+            pollAudioLevelsLocked(force: true)
             publishStatsSnapshot(force: true)
             return
         }

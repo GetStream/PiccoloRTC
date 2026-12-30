@@ -2105,6 +2105,27 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertEqual(got[1].sessionID, "sess-peer")
         XCTAssertTrue(got[1].fromExtension)
 
+        // After participant 9 leaves the call state, their trailing zero keeps last-known identity.
+        await call.handle(.callState(CallState(
+            epoch: 1,
+            version: 2,
+            truncated: false,
+            total: 1,
+            anonymous: 0,
+            pins: [],
+            participants: [
+                Participant(participantID: 1, backstage: false, userID: "user-me", sessionID: "sess-local", tracks: [], metadata: nil),
+            ]
+        )))
+        adapter.emit([
+            ParticipantAudioLevel(participantID: 9, userID: "", sessionID: "", trackID: 4, ssrc: 22, level: 0, dbov: 127, isSpeaking: false, isLocal: false, fromExtension: false),
+        ])
+        let departed = try XCTUnwrap(second.all().last)
+        XCTAssertEqual(departed.count, 1)
+        XCTAssertEqual(departed[0].userID, "user-peer")
+        XCTAssertEqual(departed[0].sessionID, "sess-peer")
+        XCTAssertEqual(departed[0].level, 0)
+
         call.setAudioLevelHandler(nil)
         XCTAssertEqual(adapter.lastInterval, 0)
         XCTAssertNil(adapter.handler)

@@ -338,6 +338,7 @@ pub struct Host {
     has_snapshot: Arc<AtomicBool>,
     self_participant_id: Arc<AtomicU32>,
     self_session_id: Arc<Mutex<String>>,
+    participant_identities: Arc<Mutex<HashMap<u32, (String, String)>>>,
     capture: Endpoint<rtrb::Producer<f32>>,
     capture_notify: Arc<Notify>,
     capture_dropped_samples: Arc<AtomicU64>,
@@ -436,6 +437,7 @@ impl Host {
         let has_snapshot = Arc::new(AtomicBool::new(false));
         let self_participant_id = Arc::new(AtomicU32::new(0));
         let self_session_id = Arc::new(Mutex::new(String::new()));
+        let participant_identities = Arc::new(Mutex::new(HashMap::new()));
         let closed_once = Arc::new(AtomicBool::new(false));
         let done = DoneSignal::new();
 
@@ -454,6 +456,7 @@ impl Host {
             last_session: Mutex::new(String::new()),
             self_participant_id: Arc::clone(&self_participant_id),
             self_session_id: Arc::clone(&self_session_id),
+            participant_identities: Arc::clone(&participant_identities),
             closed_once: Arc::clone(&closed_once),
         });
         let codecs = if cfg.publish_audio {
@@ -596,6 +599,7 @@ impl Host {
             has_snapshot,
             self_participant_id,
             self_session_id,
+            participant_identities,
             capture: Endpoint::new(cap_tx),
             capture_notify,
             capture_dropped_samples,
@@ -915,6 +919,7 @@ impl Host {
                     &self.client,
                     &self.self_participant_id,
                     &self.self_session_id,
+                    &self.participant_identities,
                 )
             })
     }

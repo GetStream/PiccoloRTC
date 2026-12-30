@@ -381,6 +381,7 @@ pub(super) struct HostListener {
     pub(super) last_session: Mutex<String>,
     pub(super) self_participant_id: Arc<AtomicU32>,
     pub(super) self_session_id: Arc<Mutex<String>>,
+    pub(super) participant_identities: Arc<Mutex<HashMap<u32, (String, String)>>>,
     pub(super) closed_once: Arc<AtomicBool>,
 }
 
@@ -465,6 +466,20 @@ impl Listener for HostListener {
         if delta.is_snapshot {
             self.has_snapshot.store(true, Ordering::Release);
         }
+        if !delta.upserted.is_empty() {
+            let mut ids = self
+                .participant_identities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in &delta.upserted {
+                if ids.len() >= 512 && !ids.contains_key(&p.participant_id) {
+                    if let Some(k) = ids.keys().next().copied() {
+                        ids.remove(&k);
+                    }
+                }
+                ids.insert(p.participant_id, (p.user_id.clone(), p.session_id.clone()));
+            }
+        }
         self.inbound_dirty.store(true, Ordering::Release);
         let ev = json!({
             "type": "state_delta",
@@ -532,6 +547,12 @@ impl Listener for HostListener {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             sid.clear();
+        }
+        {
+            self.participant_identities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
         if !self.closed_once.swap(true, Ordering::AcqRel) {
             if code == CloseCode::E2eeRequired && !self.media_blocked.swap(true, Ordering::AcqRel) {

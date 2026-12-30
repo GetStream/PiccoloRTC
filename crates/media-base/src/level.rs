@@ -11,6 +11,14 @@ pub const DEFAULT_AUDIO_LEVEL_INTERVAL_MS: u32 = 100;
 pub const DEFAULT_AUDIO_LEVEL_EXT_ID: u8 = 1;
 /// Duration (ms) to suppress PCM fallback after receiving an RFC 6464 sample.
 pub const EXT_HOLD_MS: u64 = 500;
+/// Initial adaptive ambient noise floor estimate (dBov).
+const DEFAULT_NOISE_FLOOR_DBOV: f32 = 65.0;
+/// Lower bound for the adaptive noise floor (keeps loud speech from becoming noise).
+const MIN_NOISE_FLOOR_DBOV: f32 = 46.0;
+/// Upper bound for the adaptive noise floor (prevents silence from dragging thresholds too low).
+const MAX_NOISE_FLOOR_DBOV: f32 = 75.0;
+/// Consecutive loud frames required to enter `is_speaking` (rejects single-frame clicks).
+const SPEECH_ENTER_FRAMES: u32 = 2;
 
 /// 128-entry LUT mapping dBov attenuation (0..=127) to linear RMS (`10^(-d/20)`).
 #[allow(clippy::excessive_precision)]
@@ -108,7 +116,7 @@ pub struct TrackAudioLevel {
 }
 
 /// Zero-alloc per-track energy accumulator, asymmetric smoother, and speaking detector.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct LevelTracker {
     energy_sum: f32,
     frame_count: u32,
@@ -117,10 +125,18 @@ pub struct LevelTracker {
     last_ext_ms: u64,
     smoothed: f32,
     is_speaking: bool,
-    speech_ms: u32,
+    speech_frames: u32,
+    peak_speech_frames: u32,
     silence_ms: u32,
+    noise_floor_dbov: f32,
     emitted_active: bool,
     last_from_ext: bool,
+}
+
+impl Default for LevelTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LevelTracker {
@@ -133,20 +149,52 @@ impl LevelTracker {
             last_ext_ms: 0,
             smoothed: 0.0,
             is_speaking: false,
-            speech_ms: 0,
+            speech_frames: 0,
+            peak_speech_frames: 0,
             silence_ms: 0,
+            noise_floor_dbov: DEFAULT_NOISE_FLOOR_DBOV,
             emitted_active: false,
             last_from_ext: false,
         }
     }
 
+    #[inline]
+    fn enter_thresholds(&self) -> (f32, f32) {
+        (
+            (self.noise_floor_dbov - 10.0).clamp(34.0, 45.0),
+            (self.noise_floor_dbov - 6.0).clamp(40.0, 55.0),
+        )
+    }
+
+    #[inline]
+    fn hold_thresholds(&self) -> (f32, f32) {
+        (
+            (self.noise_floor_dbov - 6.0).clamp(38.0, 55.0),
+            (self.noise_floor_dbov - 3.0).clamp(42.0, 60.0),
+        )
+    }
+
+    #[inline]
+    fn record_speech_frame(&mut self, loud: bool) {
+        if loud {
+            self.speech_frames = self.speech_frames.saturating_add(1);
+            self.peak_speech_frames = self.peak_speech_frames.max(self.speech_frames);
+        } else {
+            self.speech_frames = 0;
+        }
+    }
+
     pub fn record_ext(&mut self, dbov: u8, voice: bool, now_ms: u64) {
-        self.energy_sum += dbov_to_energy(dbov);
+        let dbov_clamped = dbov.min(127);
+        self.energy_sum += dbov_to_energy(dbov_clamped);
         self.frame_count = self.frame_count.saturating_add(1);
         self.ext_frames = self.ext_frames.saturating_add(1);
         if voice {
             self.voice_votes = self.voice_votes.saturating_add(1);
         }
+        let (enter_dbov, enter_voice_dbov) = self.enter_thresholds();
+        let dbov_f = f32::from(dbov_clamped);
+        self.record_speech_frame(dbov_f <= enter_dbov || (voice && dbov_f <= enter_voice_dbov));
         self.last_ext_ms = now_ms.max(1);
     }
 
@@ -165,6 +213,8 @@ impl LevelTracker {
         };
         self.energy_sum += r * r;
         self.frame_count = self.frame_count.saturating_add(1);
+        let (enter_dbov, _) = self.enter_thresholds();
+        self.record_speech_frame(rms_to_dbov(r) <= enter_dbov);
     }
 
     pub fn force_silence(&mut self) {
@@ -174,7 +224,8 @@ impl LevelTracker {
         self.voice_votes = 0;
         self.smoothed = 0.0;
         self.is_speaking = false;
-        self.speech_ms = 0;
+        self.speech_frames = 0;
+        self.peak_speech_frames = 0;
         self.silence_ms = 0;
         self.last_from_ext = false;
     }
@@ -205,12 +256,27 @@ impl LevelTracker {
         } else {
             (127.0, 0.0, false, false)
         };
+        let peak_frames = self.peak_speech_frames;
+        self.peak_speech_frames = 0;
+        if frames == 0 {
+            self.speech_frames = 0;
+        }
         self.energy_sum = 0.0;
         self.frame_count = 0;
         self.ext_frames = 0;
         self.voice_votes = 0;
 
         let dt = (dt_ms as f32).clamp(1.0, MAX_AUDIO_LEVEL_INTERVAL_MS as f32);
+        if frames > 0 && raw_dbov_f < 120.0 {
+            if raw_dbov_f > self.noise_floor_dbov {
+                let target = raw_dbov_f.min(MAX_NOISE_FLOOR_DBOV);
+                let a = dt / (400.0 + dt);
+                self.noise_floor_dbov += a * (target - self.noise_floor_dbov);
+            } else if raw_dbov_f >= MIN_NOISE_FLOOR_DBOV {
+                let a = dt / (1_200.0 + dt);
+                self.noise_floor_dbov += a * (raw_dbov_f - self.noise_floor_dbov);
+            }
+        }
         let tau = if raw_level > self.smoothed {
             35.0
         } else {
@@ -222,23 +288,13 @@ impl LevelTracker {
             self.smoothed = 0.0;
         }
 
-        let loud = raw_dbov_f <= 45.0 || (ext_voice && raw_dbov_f <= 55.0);
-        let very_loud = raw_dbov_f <= 35.0;
-        let above_hold = raw_dbov_f <= 55.0 || (ext_voice && raw_dbov_f <= 60.0);
+        let (hold_dbov, hold_voice_dbov) = self.hold_thresholds();
+        let above_hold = raw_dbov_f <= hold_dbov || (ext_voice && raw_dbov_f <= hold_voice_dbov);
 
         if !self.is_speaking {
-            if very_loud {
+            if peak_frames >= SPEECH_ENTER_FRAMES {
                 self.is_speaking = true;
-                self.speech_ms = 0;
                 self.silence_ms = 0;
-            } else if loud {
-                self.speech_ms = self.speech_ms.saturating_add(dt_ms);
-                if self.speech_ms >= 40 {
-                    self.is_speaking = true;
-                    self.silence_ms = 0;
-                }
-            } else {
-                self.speech_ms = 0;
             }
         } else if above_hold {
             self.silence_ms = 0;
@@ -246,7 +302,7 @@ impl LevelTracker {
             self.silence_ms = self.silence_ms.saturating_add(dt_ms);
             if self.silence_ms >= 300 {
                 self.is_speaking = false;
-                self.speech_ms = 0;
+                self.speech_frames = 0;
                 self.silence_ms = 0;
             }
         }
@@ -320,6 +376,7 @@ mod tests {
     fn attack_is_faster_than_release_and_snaps_to_zero() {
         let mut t = LevelTracker::new();
         t.record_rms(1.0);
+        t.record_rms(1.0);
         let rise = t.flush(100).unwrap();
         assert!(rise.level > 0.7);
         assert!(rise.is_speaking);
@@ -383,5 +440,44 @@ mod tests {
         assert!(!zero.is_speaking);
         assert!(!zero.from_extension);
         assert_eq!(t.flush(100), None);
+    }
+
+    #[test]
+    fn single_frame_click_ignored_and_noisy_room_releases() {
+        // Single loud frame followed by silence in a 100 ms window must not trigger speaking.
+        let mut click = LevelTracker::new();
+        click.record_ext(10, true, 10);
+        for i in 1..5 {
+            click.record_ext(127, false, 10 + i * 20);
+        }
+        assert!(!click.flush(100).unwrap().is_speaking);
+
+        // Steady -50 dBov ambient noise adapts the noise floor and releases is_speaking.
+        let mut noisy = LevelTracker::new();
+        noisy.record_ext(25, true, 10);
+        noisy.record_ext(25, true, 30);
+        assert!(noisy.flush(100).unwrap().is_speaking);
+        let mut released = false;
+        for step in 1..=60u64 {
+            for f in 0..5u64 {
+                noisy.record_ext(50, false, step * 100 + f * 20);
+            }
+            if let Some(out) = noisy.flush(100) {
+                if !out.is_speaking {
+                    released = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            released,
+            "expected adaptive noise floor to release steady -50 dBov noise"
+        );
+
+        // Continuous speech well above the -50 dBov room floor stays speaking.
+        for f in 0..5u64 {
+            noisy.record_ext(32, true, 7_000 + f * 20);
+        }
+        assert!(noisy.flush(100).unwrap().is_speaking);
     }
 }

@@ -649,6 +649,7 @@ type Call struct {
 	levelLocalMuted    bool
 	levelMuteRev       uint64
 	levelMutedSessions map[string]struct{}
+	levelIdentities    map[uint32]struct{ userID, sessionID string }
 	levelStop          chan struct{}
 	levelDone          chan struct{}
 	levelResetCh       chan time.Duration
@@ -1032,38 +1033,41 @@ func (c *Call) flushAudioLevels(stopCh chan struct{}) {
 	}
 	sortAudioLevels(levels)
 	snap := c.client.Snapshot()
-	if len(snap.Participants) > 0 {
-		if len(levels) > 1 && len(snap.Participants) > 8 {
-			byID := make(map[uint32]ParticipantView, len(snap.Participants))
-			for _, p := range snap.Participants {
-				byID[p.ParticipantID] = p
-			}
-			for i := range levels {
-				if p, ok := byID[levels[i].ParticipantID]; ok {
-					levels[i].UserID = p.UserID
-					if levels[i].SessionID == "" {
-						levels[i].SessionID = p.SessionID
-					}
-				}
-			}
-		} else {
-			for i := range levels {
-				pid := levels[i].ParticipantID
-				if pid == 0 {
-					continue
-				}
-				for _, p := range snap.Participants {
-					if p.ParticipantID == pid {
-						levels[i].UserID = p.UserID
-						if levels[i].SessionID == "" {
-							levels[i].SessionID = p.SessionID
-						}
-						break
-					}
-				}
+	byID := make(map[uint32]ParticipantView, len(snap.Participants))
+	for _, p := range snap.Participants {
+		byID[p.ParticipantID] = p
+	}
+	c.levelMu.Lock()
+	if len(c.levelIdentities) > 512 {
+		for pid := range c.levelIdentities {
+			if _, live := byID[pid]; !live {
+				delete(c.levelIdentities, pid)
 			}
 		}
 	}
+	for i := range levels {
+		pid := levels[i].ParticipantID
+		if pid == 0 {
+			continue
+		}
+		if p, ok := byID[pid]; ok {
+			levels[i].UserID = p.UserID
+			if levels[i].SessionID == "" {
+				levels[i].SessionID = p.SessionID
+			}
+		} else if cached, ok := c.levelIdentities[pid]; ok {
+			if levels[i].UserID == "" {
+				levels[i].UserID = cached.userID
+			}
+			if levels[i].SessionID == "" {
+				levels[i].SessionID = cached.sessionID
+			}
+			if !levels[i].IsLocal && levels[i].Level == 0 && !levels[i].IsSpeaking {
+				delete(c.levelIdentities, pid)
+			}
+		}
+	}
+	c.levelMu.Unlock()
 	fn(levels)
 }
 
@@ -1089,6 +1093,7 @@ func (c *Call) stopAudioLevels(ctx context.Context, wait bool) {
 	ssrcs := c.levelMeter.allSSRCs()
 	c.levelMeter.reset()
 	clear(c.levelMutedSessions)
+	clear(c.levelIdentities)
 	stopCh := c.levelStop
 	doneCh := c.levelDone
 	c.levelStop = nil
@@ -1646,6 +1651,24 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 
 	if c.levelActive.Load() {
 		c.levelMu.Lock()
+		if len(snap.Participants) > 0 {
+			if c.levelIdentities == nil {
+				c.levelIdentities = make(map[uint32]struct{ userID, sessionID string }, len(snap.Participants))
+			}
+			for _, p := range snap.Participants {
+				c.levelIdentities[p.ParticipantID] = struct{ userID, sessionID string }{
+					userID:    p.UserID,
+					sessionID: p.SessionID,
+				}
+			}
+			if len(c.levelIdentities) > 512 {
+				for pid := range c.levelIdentities {
+					if _, live := activeIDs[pid]; !live {
+						delete(c.levelIdentities, pid)
+					}
+				}
+			}
+		}
 		removedSSRCs := c.levelMeter.retainActive(activeSessions, activeIDs)
 		c.levelMu.Unlock()
 		c.removeAllDecoderSSRCs(removedSSRCs)

@@ -2240,4 +2240,60 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(staleCounter.value, before)
         audio.setAudioLevelHandler(intervalMs: 0, nil)
     }
+
+    func testAudioLevelInterruptionEmitsTrailingZeros() throws {
+        let audio = AudioEngine()
+        final class ZeroBox: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var sawLocalZero = false
+            var sawRemoteZero = false
+            func record(_ batch: [ParticipantAudioLevel]) {
+                os_unfair_lock_lock(&lock)
+                for lv in batch {
+                    if lv.isLocal && lv.level == 0 && !lv.isSpeaking { sawLocalZero = true }
+                    if !lv.isLocal && lv.participantID == 12 && lv.level == 0 && !lv.isSpeaking { sawRemoteZero = true }
+                }
+                os_unfair_lock_unlock(&lock)
+            }
+            var both: Bool {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return sawLocalZero && sawRemoteZero
+            }
+        }
+        let gotZeros = expectation(description: "interruption emits trailing zeros")
+        let box = ZeroBox()
+        audio.setAudioLevelHandler(intervalMs: 100) { batch in
+            box.record(batch)
+            if box.both { gotZeros.fulfill() }
+        }
+        audio.workQueue.sync {
+            audio.started = true
+            audio.sendSSRC = 0x4321
+            audio.sendPT = 111
+            audio.captureEnabled = true
+            audio.onRTP = { _ in true }
+            XCTAssertTrue(audio.syncTxConfig(preserveClock: false))
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            var pkt = [UInt8](repeating: 0, count: 24)
+            pkt[0] = 0x90; pkt[1] = 111; pkt[3] = 1
+            pkt[11] = 0x77
+            pkt[12] = 0xBE; pkt[13] = 0xDE; pkt[15] = 1
+            pkt[16] = 0x10; pkt[17] = 0x80 | 5
+            pkt[20] = 0x68; pkt[21] = 1
+            let inbound = InboundRTPPacket(
+                generation: 1, ssrc: 0x77, payloadType: 111, participantID: 12, trackID: 4,
+                receiverID: 12, layerIndex: 0, trackType: .audio, codec: .opus,
+                isRTX: false, isRED: false, publisherSessionID: "peer-int", data: Data(pkt)
+            )
+            audio.handleInboundRTP(inbound)
+            audio.pollAudioLevelsLocked(nowMs: 100, force: true)
+            audio.handleInterruption(began: true, expectedGen: audio.sessionGen)
+        }
+        wait(for: [gotZeros], timeout: 2.0)
+        audio.setAudioLevelHandler(intervalMs: 0, nil)
+    }
 }

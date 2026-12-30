@@ -1280,8 +1280,10 @@ impl<C: AudioCodec> MediaEngine<C> {
     }
 
     pub fn reset_rebuffer(&mut self) {
+        self.tx_level.force_silence();
         for (&id, tr) in &mut self.rx_tracks {
             tr.reset_rebuffer();
+            tr.level.force_silence();
             self.codec.reset_decoder(id);
         }
     }
@@ -2004,6 +2006,13 @@ impl<C: AudioCodec> MediaEngine<C> {
                                 tr.reset_rebuffer();
                                 ssrc_reset = true;
                             }
+                        }
+                        if tr.participant_id != meta.participant_id && tr.level.emitted_active() {
+                            Self::queue_removed_level(
+                                self.audio_level_interval_ms,
+                                &mut self.removed_levels,
+                                tr,
+                            );
                         }
                         tr.receiver_id = meta.receiver_id;
                         tr.participant_id = meta.participant_id;
@@ -4570,5 +4579,79 @@ mod tests {
         );
         assert_eq!(levels[0].is_speaking, expected_out.is_speaking);
         assert!(!levels[0].is_speaking);
+    }
+
+    #[test]
+    fn rebind_queues_zero_for_old_participant_and_reset_rebuffer_silences() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.configure_tx(TxConfig {
+            ssrc: 0x1111,
+            publish: true,
+            ..TxConfig::default()
+        });
+        engine.set_audio_level_interval_ms(100);
+        let opus = [0x68, 1, 2, 3];
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+
+        let pkt1 = build_rtp_with_audio_level(111, 1, FRAME_TS as u32, 0x2222, 1, true, 5, &opus);
+        engine.ingest_rtp(
+            &pkt1,
+            RxMeta {
+                receiver_id: 1,
+                participant_id: 2,
+                track_id: 7,
+                generation: 1,
+                is_rtx: false,
+                is_red: false,
+                session_key: "sess-rebind",
+            },
+            1,
+            false,
+            None,
+            20,
+            20,
+            None,
+            |_| false,
+        );
+        let loud = [0.5f32; FRAME_SAMPLES];
+        engine.encode_frame(&loud, false, None, 100, |_| true);
+        let n = engine.poll_audio_levels(100, &mut levels);
+        assert_eq!(n, 2);
+
+        // Rebind same logical session_key + track_id to participant 9.
+        let pkt2 =
+            build_rtp_with_audio_level(111, 2, 2 * FRAME_TS as u32, 0x2222, 1, true, 6, &opus);
+        engine.ingest_rtp(
+            &pkt2,
+            RxMeta {
+                receiver_id: 1,
+                participant_id: 9,
+                track_id: 7,
+                generation: 2,
+                is_rtx: false,
+                is_red: false,
+                session_key: "sess-rebind",
+            },
+            2,
+            false,
+            None,
+            120,
+            120,
+            None,
+            |_| false,
+        );
+        let n = engine.poll_audio_levels(200, &mut levels);
+        assert!(levels[..n]
+            .iter()
+            .any(|l| !l.is_local && l.participant_id == 2 && l.level == 0.0 && !l.is_speaking));
+        assert!(levels[..n]
+            .iter()
+            .any(|l| !l.is_local && l.participant_id == 9 && l.level > 0.0));
+
+        // reset_rebuffer forces immediate trailing zeros for active local and remote entries.
+        engine.reset_rebuffer();
+        let n = engine.poll_audio_levels_with_force(210, true, &mut levels);
+        assert_eq!(n, 2);
+        assert!(levels[..n].iter().all(|l| l.level == 0.0 && !l.is_speaking));
     }
 }

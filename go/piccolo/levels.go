@@ -15,9 +15,13 @@ const (
 	// MaxAudioLevelInterval is the maximum supported callback interval.
 	MaxAudioLevelInterval = 2 * time.Second
 	// DefaultAudioLevelExtID is the default RFC 8285 ID for RFC 6464 ssrc-audio-level.
-	DefaultAudioLevelExtID uint8  = 1
-	audioLevelExtHoldMs    uint64 = 500
-	maxAudioLevelTracks           = 256
+	DefaultAudioLevelExtID uint8   = 1
+	audioLevelExtHoldMs    uint64  = 500
+	maxAudioLevelTracks            = 256
+	defaultNoiseFloorDBov  float32 = 65.0
+	minNoiseFloorDBov      float32 = 46.0
+	maxNoiseFloorDBov      float32 = 75.0
+	speechEnterFrames      uint32  = 2
 )
 
 // AudioLevel is a smoothed per-participant/per-track audio level sample.
@@ -143,26 +147,66 @@ type levelOutput struct {
 }
 
 type levelTracker struct {
-	energySum     float32
-	frameCount    uint32
-	extFrames     uint32
-	voiceVotes    uint32
-	lastExtMs     uint64
-	smoothed      float32
-	isSpeaking    bool
-	speechMs      uint32
-	silenceMs     uint32
-	emittedActive bool
-	lastFromExt   bool
+	energySum        float32
+	frameCount       uint32
+	extFrames        uint32
+	voiceVotes       uint32
+	lastExtMs        uint64
+	smoothed         float32
+	isSpeaking       bool
+	speechFrames     uint32
+	peakSpeechFrames uint32
+	silenceMs        uint32
+	noiseFloorDBov   float32
+	emittedActive    bool
+	lastFromExt      bool
+}
+
+func (t *levelTracker) noiseFloor() float32 {
+	if t.noiseFloorDBov <= 0 {
+		return defaultNoiseFloorDBov
+	}
+	return t.noiseFloorDBov
+}
+
+func (t *levelTracker) enterThresholds() (float32, float32) {
+	nf := t.noiseFloor()
+	enter := min(max(nf-10.0, 34.0), 45.0)
+	enterVoice := min(max(nf-6.0, 40.0), 55.0)
+	return enter, enterVoice
+}
+
+func (t *levelTracker) holdThresholds() (float32, float32) {
+	nf := t.noiseFloor()
+	hold := min(max(nf-6.0, 38.0), 55.0)
+	holdVoice := min(max(nf-3.0, 42.0), 60.0)
+	return hold, holdVoice
+}
+
+func (t *levelTracker) recordSpeechFrame(loud bool) {
+	if loud {
+		t.speechFrames++
+		if t.speechFrames > t.peakSpeechFrames {
+			t.peakSpeechFrames = t.speechFrames
+		}
+	} else {
+		t.speechFrames = 0
+	}
 }
 
 func (t *levelTracker) recordExt(dbov uint8, voice bool, nowMs uint64) {
+	if dbov > 127 {
+		dbov = 127
+	}
 	t.energySum += dbovToEnergy(dbov)
 	t.frameCount++
 	t.extFrames++
 	if voice {
 		t.voiceVotes++
 	}
+	enterDBov, enterVoiceDBov := t.enterThresholds()
+	dbovF := float32(dbov)
+	t.recordSpeechFrame(dbovF <= enterDBov || (voice && dbovF <= enterVoiceDBov))
 	if nowMs == 0 {
 		t.lastExtMs = 1
 	} else {
@@ -185,6 +229,8 @@ func (t *levelTracker) recordRMS(rms float32) {
 	}
 	t.energySum += rms * rms
 	t.frameCount++
+	enterDBov, _ := t.enterThresholds()
+	t.recordSpeechFrame(rmsToDBov(rms) <= enterDBov)
 }
 
 func (t *levelTracker) forceSilence() {
@@ -194,7 +240,8 @@ func (t *levelTracker) forceSilence() {
 	t.voiceVotes = 0
 	t.smoothed = 0
 	t.isSpeaking = false
-	t.speechMs = 0
+	t.speechFrames = 0
+	t.peakSpeechFrames = 0
 	t.silenceMs = 0
 	t.lastFromExt = false
 }
@@ -214,6 +261,11 @@ func (t *levelTracker) flush(dtMs uint32) (levelOutput, bool) {
 		fromExt = t.extFrames > 0
 		extVoice = t.extFrames > 0 && uint64(t.voiceVotes)*2 >= uint64(t.extFrames)
 	}
+	peakFrames := t.peakSpeechFrames
+	t.peakSpeechFrames = 0
+	if frames == 0 {
+		t.speechFrames = 0
+	}
 	t.energySum = 0
 	t.frameCount = 0
 	t.extFrames = 0
@@ -225,6 +277,18 @@ func (t *levelTracker) flush(dtMs uint32) (levelOutput, bool) {
 	} else if dt > 2000 {
 		dt = 2000
 	}
+	if frames > 0 && rawDBovF < 120.0 {
+		nf := t.noiseFloor()
+		if rawDBovF > nf {
+			target := min(rawDBovF, maxNoiseFloorDBov)
+			a := dt / (400.0 + dt)
+			nf += a * (target - nf)
+		} else if rawDBovF >= minNoiseFloorDBov {
+			a := dt / (1200.0 + dt)
+			nf += a * (rawDBovF - nf)
+		}
+		t.noiseFloorDBov = nf
+	}
 	tau := float32(200.0)
 	if rawLevel > t.smoothed {
 		tau = 35.0
@@ -235,23 +299,13 @@ func (t *levelTracker) flush(dtMs uint32) (levelOutput, bool) {
 		t.smoothed = 0
 	}
 
-	loud := rawDBovF <= 45.0 || (extVoice && rawDBovF <= 55.0)
-	veryLoud := rawDBovF <= 35.0
-	aboveHold := rawDBovF <= 55.0 || (extVoice && rawDBovF <= 60.0)
+	holdDBov, holdVoiceDBov := t.holdThresholds()
+	aboveHold := rawDBovF <= holdDBov || (extVoice && rawDBovF <= holdVoiceDBov)
 
 	if !t.isSpeaking {
-		if veryLoud {
+		if peakFrames >= speechEnterFrames {
 			t.isSpeaking = true
-			t.speechMs = 0
 			t.silenceMs = 0
-		} else if loud {
-			t.speechMs += dtMs
-			if t.speechMs >= 40 {
-				t.isSpeaking = true
-				t.silenceMs = 0
-			}
-		} else {
-			t.speechMs = 0
 		}
 	} else if aboveHold {
 		t.silenceMs = 0
@@ -259,7 +313,7 @@ func (t *levelTracker) flush(dtMs uint32) (levelOutput, bool) {
 		t.silenceMs += dtMs
 		if t.silenceMs >= 300 {
 			t.isSpeaking = false
-			t.speechMs = 0
+			t.speechFrames = 0
 			t.silenceMs = 0
 		}
 	}

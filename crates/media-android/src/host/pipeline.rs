@@ -21,6 +21,7 @@ pub(super) fn format_audio_levels_json(
     client: &SigClient,
     self_participant_id: &AtomicU32,
     self_session_id: &Mutex<String>,
+    participant_identities: &Mutex<HashMap<u32, (String, String)>>,
 ) -> String {
     let mut sorted = levels.to_vec();
     sorted.sort_by(|a, b| {
@@ -47,6 +48,12 @@ pub(super) fn format_audio_levels_json(
             )
         })
         .collect();
+    let mut last_known = participant_identities
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last_known.len() > 512 {
+        last_known.retain(|pid, _| identities.contains_key(pid));
+    }
     let items: Vec<Value> = sorted
         .iter()
         .map(|lv| {
@@ -55,7 +62,14 @@ pub(super) fn format_audio_levels_json(
             } else {
                 lv.participant_id
             };
-            let (user_id, snap_sid) = identities.get(&pid).copied().unwrap_or(("", ""));
+            let live = identities.get(&pid).copied();
+            let (user_id, snap_sid) = match live {
+                Some((u, s)) => (u, s),
+                None => last_known
+                    .get(&pid)
+                    .map(|(u, s)| (u.as_str(), s.as_str()))
+                    .unwrap_or(("", "")),
+            };
             let session_id = if lv.is_local {
                 self_sid.as_str()
             } else {
@@ -66,7 +80,7 @@ pub(super) fn format_audio_levels_json(
             } else {
                 lv.track_id
             };
-            json!({
+            let item = json!({
                 "participant_id": pid,
                 "user_id": user_id,
                 "session_id": session_id,
@@ -77,9 +91,14 @@ pub(super) fn format_audio_levels_json(
                 "is_speaking": lv.is_speaking,
                 "is_local": lv.is_local,
                 "from_extension": lv.from_extension,
-            })
+            });
+            if !lv.is_local && live.is_none() && lv.level == 0.0 && !lv.is_speaking {
+                last_known.remove(&pid);
+            }
+            item
         })
         .collect();
+    drop(last_known);
     json!({ "type": "audio_levels", "levels": items }).to_string()
 }
 

@@ -1155,6 +1155,7 @@ public final class PiccoloCall: @unchecked Sendable {
     private var _participants: [Participant] = []
     private var _participantSessions: [UInt32: String] = [:]
     private var _participantIdentity: [UInt32: (userID: String, sessionID: String)] = [:]
+    private var _lastKnownParticipantIdentity: [UInt32: (userID: String, sessionID: String)] = [:]
     private var _localUserID: String = ""
     private var _audioLevelToken: UInt64 = 0
     private var _grants: CallGrants?
@@ -1445,11 +1446,12 @@ public final class PiccoloCall: @unchecked Sendable {
         expectedToken: UInt64,
         localTrackID: UInt32
     ) -> [ParticipantAudioLevel]? {
-        let (valid, selfPID, selfSID, localUID, identities) = withLock {
-            (_audioLevelToken == expectedToken, _selfParticipantID, _sessionID, _localUserID, _participantIdentity)
+        let (valid, selfPID, selfSID, localUID, identities, lastKnown) = withLock {
+            (_audioLevelToken == expectedToken, _selfParticipantID, _sessionID, _localUserID, _participantIdentity, _lastKnownParticipantIdentity)
         }
         guard valid else { return nil }
-        return raw.map { entry in
+        var evicted: [UInt32] = []
+        let out = raw.map { entry in
             if entry.isLocal {
                 return ParticipantAudioLevel(
                     participantID: selfPID,
@@ -1464,7 +1466,11 @@ public final class PiccoloCall: @unchecked Sendable {
                     fromExtension: false
                 )
             }
-            let identity = identities[entry.participantID]
+            let live = identities[entry.participantID]
+            let identity = live ?? lastKnown[entry.participantID]
+            if live == nil && lastKnown[entry.participantID] != nil && entry.level == 0 && !entry.isSpeaking {
+                evicted.append(entry.participantID)
+            }
             return ParticipantAudioLevel(
                 participantID: entry.participantID,
                 userID: identity?.userID ?? entry.userID,
@@ -1478,6 +1484,14 @@ public final class PiccoloCall: @unchecked Sendable {
                 fromExtension: entry.fromExtension
             )
         }
+        if !evicted.isEmpty {
+            withLock {
+                for pid in evicted where _participantIdentity[pid] == nil {
+                    _lastKnownParticipantIdentity.removeValue(forKey: pid)
+                }
+            }
+        }
+        return out
     }
 
     @discardableResult
@@ -1615,6 +1629,12 @@ public final class PiccoloCall: @unchecked Sendable {
                 _participants = cs.participants
                 _participantSessions = sessionMap
                 _participantIdentity = identityMap
+                for (pid, id) in identityMap {
+                    _lastKnownParticipantIdentity[pid] = id
+                }
+                if _lastKnownParticipantIdentity.count > 512 {
+                    _lastKnownParticipantIdentity = _lastKnownParticipantIdentity.filter { identityMap[$0.key] != nil }
+                }
                 if _selfParticipantID != 0, let me = identityMap[_selfParticipantID] {
                     _localUserID = me.userID
                 }
@@ -1669,6 +1689,7 @@ public final class PiccoloCall: @unchecked Sendable {
             _participants = []
             _participantSessions = [:]
             _participantIdentity = [:]
+            _lastKnownParticipantIdentity = [:]
             _localUserID = ""
             _grants = nil
             _subscribedSessions = []
