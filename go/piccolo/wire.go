@@ -586,18 +586,21 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 			ctrlHandler := wsutil.ControlFrameHandler(c.conn, c.state)
 			ctrlCount := 0
 			controlHandler := func(h ws.Header, r io.Reader) error {
-				ctrlCount++
-				if ctrlCount > maxConsecutiveControlFrames {
-					return fmt.Errorf("piccolo: too many consecutive ws control frames")
-				}
 				now := time.Now()
 				if c.ctrlWinStart.IsZero() || now.Sub(c.ctrlWinStart) >= controlFrameWindow {
 					c.ctrlWinStart = now
 					c.ctrlWinCount = 0
+					ctrlCount = 0
 				}
 				c.ctrlWinCount++
 				if c.ctrlWinCount > maxControlFramesPerWindow {
 					return fmt.Errorf("piccolo: ws control frame rate exceeded")
+				}
+				if h.OpCode != ws.OpPong {
+					ctrlCount++
+					if ctrlCount > maxConsecutiveControlFrames {
+						return fmt.Errorf("piccolo: too many consecutive ws control frames")
+					}
 				}
 				if h.Length < 0 || h.Length > maxWSControlPayloadBytes {
 					return fmt.Errorf("piccolo: invalid ws control frame length %d", h.Length)
