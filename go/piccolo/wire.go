@@ -585,18 +585,21 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 		func() ([]byte, error) {
 			ctrlHandler := wsutil.ControlFrameHandler(c.conn, c.state)
 			ctrlCount := 0
+			inFrag := false
 			controlHandler := func(h ws.Header, r io.Reader) error {
 				now := time.Now()
 				if c.ctrlWinStart.IsZero() || now.Sub(c.ctrlWinStart) >= controlFrameWindow {
 					c.ctrlWinStart = now
 					c.ctrlWinCount = 0
-					ctrlCount = 0
+					if !inFrag && c.state == ws.StateClientSide {
+						ctrlCount = 0
+					}
 				}
 				c.ctrlWinCount++
 				if c.ctrlWinCount > maxControlFramesPerWindow {
 					return fmt.Errorf("piccolo: ws control frame rate exceeded")
 				}
-				if h.OpCode != ws.OpPong {
+				if inFrag || h.OpCode != ws.OpPong {
 					ctrlCount++
 					if ctrlCount > maxConsecutiveControlFrames {
 						return fmt.Errorf("piccolo: too many consecutive ws control frames")
@@ -613,6 +616,9 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 					if _, err := io.ReadFull(r, payload); err != nil {
 						return err
 					}
+				}
+				if h.OpCode == ws.OpPong {
+					return nil
 				}
 				c.writeMu.Lock()
 				defer c.writeMu.Unlock()
@@ -638,7 +644,6 @@ func (c *gobwasWSConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error
 				SkipHeaderCheck: false,
 				OnIntermediate:  controlHandler,
 			}
-			inFrag := false
 			fragCount := 0
 			var buf []byte
 			total := 0

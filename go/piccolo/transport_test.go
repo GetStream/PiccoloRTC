@@ -297,6 +297,50 @@ func TestGobwasWSAllowsManyPongsWhileLimitingOtherControls(t *testing.T) {
 		_, err := fc.ReadFrame(context.Background(), nil)
 		require.ErrorContains(t, err, "too many consecutive ws control frames")
 	})
+
+	t.Run("server_pongs_allowed", func(t *testing.T) {
+		cliNet, srvNet := net.Pipe()
+		defer func() { _ = cliNet.Close() }()
+		defer func() { _ = srvNet.Close() }()
+
+		fc := NewGobwasWSServerConn(srvNet, nil)
+		go func() {
+			_ = cliNet.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			for range maxConsecutiveControlFrames + 10 {
+				if err := wsutil.WriteClientMessage(cliNet, ws.OpPong, []byte("ok")); err != nil {
+					return
+				}
+			}
+			_ = wsutil.WriteClientBinary(cliNet, []byte("done"))
+		}()
+
+		got, err := fc.ReadFrame(context.Background(), nil)
+		require.NoError(t, err)
+		require.Equal(t, []byte("done"), got)
+	})
+
+	t.Run("fragmented_pongs_rejected", func(t *testing.T) {
+		cliNet, srvNet := net.Pipe()
+		defer func() { _ = cliNet.Close() }()
+		defer func() { _ = srvNet.Close() }()
+
+		fc := NewGobwasWSServerConn(srvNet, nil)
+		go func() {
+			_ = cliNet.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			_ = ws.WriteFrame(cliNet, ws.MaskFrame(ws.Frame{
+				Header:  ws.Header{Fin: false, OpCode: ws.OpBinary, Length: 1},
+				Payload: []byte("a"),
+			}))
+			for range maxConsecutiveControlFrames + 2 {
+				if err := wsutil.WriteClientMessage(cliNet, ws.OpPong, []byte("ok")); err != nil {
+					return
+				}
+			}
+		}()
+
+		_, err := fc.ReadFrame(context.Background(), nil)
+		require.ErrorContains(t, err, "too many consecutive ws control frames")
+	})
 }
 
 func TestVarintFrameShortWrite(t *testing.T) {
