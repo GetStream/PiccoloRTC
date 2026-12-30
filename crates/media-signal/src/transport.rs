@@ -1109,71 +1109,55 @@ impl Connector for DefaultConnector {
                 return Ok((link, None));
             }
 
-            // Happy-Eyeballs staggered QUIC -> TCP race: give QUIC a 280 ms head-start
-            // (slightly under the ~300 ms base initial PTO with initial_rtt = 100 ms)
-            // so healthy and lossy cellular UDP handshakes win over TCP while blackholes
-            // fall back quickly.
-            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(280);
-            let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
+            // Separate warm-dialing TCP from committing to TCP so lost QUIC
+            // handshake packets recover on PTO instead of locking onto TCP.
+            // With initial_rtt = 75 ms, quinn PTO #1/#2/#3 fire at 225 / 675 /
+            // 1575 ms, so a 600 ms stagger avoids TCP contention on 1-packet
+            // loss and congested links while a 1.8 s hold covers 3 PTO rounds,
+            // high-RTT links, and dual-stack IPv6 stagger.
+            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(600);
+            const QUIC_PREFER_HOLD: Duration = Duration::from_millis(1_800);
+            let sock_addrs =
+                interleave_addrs(resolve_addrs_hedged(&parsed.host_port, deadline).await?);
+            let quic_budget = split_budget(deadline, 3, Duration::from_millis(2_500));
             let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
-            let mut tcp_tried = false;
             if !quic_budget.is_zero() {
                 let quic_fut = tokio::time::timeout(
                     quic_budget,
-                    dial_quic(&parsed.host_port, &parsed.host, &self.roots),
+                    dial_quic_addrs(&sock_addrs, &parsed.host, &self.roots),
                 );
-                tokio::pin!(quic_fut);
-                let stagger = QUIC_TCP_STAGGER.min(quic_budget);
-                let quic_early = tokio::select! {
-                    res = &mut quic_fut => Some(res),
-                    _ = tokio::time::sleep(stagger) => None,
-                };
-                match quic_early {
-                    Some(Ok(Ok((link, media)))) => return Ok((link, Some(media))),
-                    Some(_) => {
-                        // QUIC failed/timed out within stagger window -> dial TCP immediately.
-                    }
-                    None if !tcp_budget.is_zero() => {
-                        // QUIC still pending after stagger window -> race TCP concurrently.
-                        tcp_tried = true;
+                if !tcp_budget.is_zero() {
+                    let prefer_hold = QUIC_PREFER_HOLD.min(quic_budget);
+                    let stagger = QUIC_TCP_STAGGER.min(prefer_hold / 2);
+                    let start_tcp = || async {
                         let tcp_deadline = deadline.min(tokio::time::Instant::now() + tcp_budget);
-                        let tcp_fut = tokio::time::timeout_at(
+                        tokio::time::timeout_at(
                             tcp_deadline,
-                            dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
-                        );
-                        tokio::pin!(tcp_fut);
-                        tokio::select! {
-                            q_res = &mut quic_fut => {
-                                if let Ok(Ok((link, media))) = q_res {
-                                    return Ok((link, Some(media)));
-                                }
-                                if let Ok(Ok(link)) = tcp_fut.await {
-                                    return Ok((link, None));
-                                }
-                            }
-                            t_res = &mut tcp_fut => {
-                                if let Ok(Ok(link)) = t_res {
-                                    return Ok((link, None));
-                                }
-                                if let Ok(Ok((link, media))) = quic_fut.await {
-                                    return Ok((link, Some(media)));
-                                }
-                            }
-                        }
+                            dial_tcp_addrs(&sock_addrs, &parsed.host, &self.roots),
+                        )
+                        .await
+                        .map_err(|_| SignalError::Timeout)?
+                    };
+                    match race_quic_tcp(
+                        async move { quic_fut.await.map_err(|_| SignalError::Timeout)? },
+                        start_tcp,
+                        stagger,
+                        prefer_hold,
+                    )
+                    .await
+                    {
+                        Some(DialWinner::Quic((link, media))) => return Ok((link, Some(media))),
+                        Some(DialWinner::Tcp(link)) => return Ok((link, None)),
+                        None => {}
                     }
-                    None => {
-                        if let Ok(Ok((link, media))) = quic_fut.await {
-                            return Ok((link, Some(media)));
-                        }
-                    }
+                } else if let Ok(Ok((link, media))) = quic_fut.await {
+                    return Ok((link, Some(media)));
                 }
-            }
-
-            if !tcp_tried && !tcp_budget.is_zero() {
+            } else if !tcp_budget.is_zero() {
                 let tcp_deadline = deadline.min(tokio::time::Instant::now() + tcp_budget);
                 if let Ok(Ok(link)) = tokio::time::timeout_at(
                     tcp_deadline,
-                    dial_tcp(&parsed.host_port, &parsed.host, &self.roots),
+                    dial_tcp_addrs(&sock_addrs, &parsed.host, &self.roots),
                 )
                 .await
                 {
@@ -1187,12 +1171,94 @@ impl Connector for DefaultConnector {
             {
                 return Err(SignalError::Timeout);
             }
-            let link = tokio::time::timeout_at(deadline, dial_ws(&parsed.ws_url, &self.roots))
-                .await
-                .map_err(|_| SignalError::Timeout)??;
+            let link = tokio::time::timeout_at(
+                deadline,
+                dial_ws_addrs(&parsed.ws_url, Some(&sock_addrs), &self.roots),
+            )
+            .await
+            .map_err(|_| SignalError::Timeout)??;
             Ok((link, None))
         })
     }
+}
+
+enum DialWinner<Q, T> {
+    Quic(Q),
+    Tcp(T),
+}
+
+async fn race_quic_tcp<Q, T, Fq, Ft, Fstart>(
+    quic_fut: Fq,
+    start_tcp: Fstart,
+    stagger: Duration,
+    prefer_hold: Duration,
+) -> Option<DialWinner<Q, T>>
+where
+    Fq: Future<Output = Result<Q, SignalError>>,
+    Ft: Future<Output = Result<T, SignalError>>,
+    Fstart: FnOnce() -> Ft,
+{
+    let race_start = tokio::time::Instant::now();
+    let prefer_deadline = race_start + prefer_hold.max(stagger);
+    tokio::pin!(quic_fut);
+
+    let early = tokio::select! {
+        biased;
+        res = &mut quic_fut => Some(res),
+        _ = tokio::time::sleep(stagger) => None,
+    };
+    match early {
+        Some(Ok(q)) => return Some(DialWinner::Quic(q)),
+        Some(Err(_)) => return start_tcp().await.ok().map(DialWinner::Tcp),
+        None => {}
+    }
+
+    let tcp_fut = start_tcp();
+    tokio::pin!(tcp_fut);
+    let prefer_sleep = tokio::time::sleep_until(prefer_deadline);
+    tokio::pin!(prefer_sleep);
+
+    let mut quic_done = false;
+    let mut tcp_done = false;
+    let mut prefer_expired = false;
+    let mut held_tcp: Option<T> = None;
+
+    while !quic_done || !tcp_done {
+        tokio::select! {
+            biased;
+            q_res = &mut quic_fut, if !quic_done => {
+                quic_done = true;
+                match q_res {
+                    Ok(q) => {
+                        drop(held_tcp);
+                        return Some(DialWinner::Quic(q));
+                    }
+                    Err(_) => {
+                        if let Some(t) = held_tcp.take() {
+                            return Some(DialWinner::Tcp(t));
+                        }
+                    }
+                }
+            }
+            t_res = &mut tcp_fut, if !tcp_done => {
+                tcp_done = true;
+                if let Ok(t) = t_res {
+                    if quic_done || prefer_expired {
+                        return Some(DialWinner::Tcp(t));
+                    }
+                    held_tcp = Some(t);
+                }
+            }
+            _ = &mut prefer_sleep, if !prefer_expired => {
+                prefer_expired = true;
+                if let Some(t) = held_tcp.take() {
+                    return Some(DialWinner::Tcp(t));
+                }
+            }
+        }
+    }
+
+    held_tcp.map(DialWinner::Tcp)
 }
 
 /// Build a strict TLS 1.3 client config using `ring` and explicit CA roots.
@@ -1227,6 +1293,69 @@ impl quinn::ConnectionIdGenerator for ZeroLenCidGenerator {
     fn cid_lifetime(&self) -> Option<Duration> {
         None
     }
+}
+
+const DNS_HEDGE_DELAY: Duration = Duration::from_millis(300);
+
+async fn hedge_lookup<T, F1, F2, Fstart>(
+    first: F1,
+    start_second: Fstart,
+    delay: Duration,
+) -> Result<T, SignalError>
+where
+    F1: Future<Output = Result<T, SignalError>>,
+    F2: Future<Output = Result<T, SignalError>>,
+    Fstart: FnOnce() -> F2,
+{
+    tokio::pin!(first);
+    let early = tokio::select! {
+        biased;
+        res = &mut first => Some(res),
+        _ = tokio::time::sleep(delay) => None,
+    };
+    if let Some(res) = early {
+        return res;
+    }
+
+    let second = start_second();
+    tokio::pin!(second);
+    let mut first_done = false;
+    let mut second_done = false;
+    let mut last_err = None;
+    while !first_done || !second_done {
+        tokio::select! {
+            res = &mut first, if !first_done => {
+                first_done = true;
+                match res {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            res = &mut second, if !second_done => {
+                second_done = true;
+                match res {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SignalError::Transport("DNS lookup failed".into())))
+}
+
+async fn resolve_addrs_hedged(
+    addr: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<SocketAddr>, SignalError> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    tokio::time::timeout_at(
+        deadline,
+        hedge_lookup(resolve_addrs(addr), || resolve_addrs(addr), DNS_HEDGE_DELAY),
+    )
+    .await
+    .map_err(|_| SignalError::Timeout)?
 }
 
 async fn resolve_addrs(addr: &str) -> Result<Vec<SocketAddr>, SignalError> {
@@ -1324,12 +1453,22 @@ pub async fn dial_quic(
     roots: &Arc<rustls::RootCertStore>,
 ) -> Result<(ReliableLink, Arc<QuicMediaConn>), SignalError> {
     let sock_addrs = interleave_addrs(resolve_addrs(addr).await?);
+    dial_quic_addrs(&sock_addrs, server_name, roots).await
+}
+
+async fn dial_quic_addrs(
+    sock_addrs: &[SocketAddr],
+    server_name: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<(ReliableLink, Arc<QuicMediaConn>), SignalError> {
     let rustls_cfg = tls_client_config(roots, &[ALPN])?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_cfg)
         .map_err(|e| SignalError::Tls(e.to_string()))?;
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut tc = quinn::TransportConfig::default();
-    tc.initial_rtt(Duration::from_millis(100));
+    // initial_rtt = 75 ms sets RFC 9002 PTO #1 to 225 ms and PTO #2 to 450 ms,
+    // allowing two handshake recovery rounds inside the 1.2 s preference window.
+    tc.initial_rtt(Duration::from_millis(75));
     tc.keep_alive_interval(Some(Duration::from_secs(5)));
     tc.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     tc.datagram_receive_buffer_size(Some(256 * 1024));
@@ -1418,8 +1557,9 @@ fn detect_dead_peer(tcp: &TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn dial_tcp_happy_eyeballs(addr: &str) -> Result<TcpStream, SignalError> {
-    let sock_addrs = interleave_addrs(resolve_addrs(addr).await?);
+async fn dial_tcp_happy_eyeballs_addrs(
+    sock_addrs: &[SocketAddr],
+) -> Result<TcpStream, SignalError> {
     if sock_addrs.len() == 1 {
         return dial_tcp_one(sock_addrs[0]).await;
     }
@@ -1471,11 +1611,20 @@ pub async fn dial_tcp(
     server_name: &str,
     roots: &Arc<rustls::RootCertStore>,
 ) -> Result<ReliableLink, SignalError> {
+    let sock_addrs = interleave_addrs(resolve_addrs(addr).await?);
+    dial_tcp_addrs(&sock_addrs, server_name, roots).await
+}
+
+async fn dial_tcp_addrs(
+    sock_addrs: &[SocketAddr],
+    server_name: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<ReliableLink, SignalError> {
     let cfg = tls_client_config(roots, &[ALPN])?;
     let connector = TlsConnector::from(Arc::new(cfg));
     let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
         .map_err(|e| SignalError::Tls(e.to_string()))?;
-    let tcp = dial_tcp_happy_eyeballs(addr).await?;
+    let tcp = dial_tcp_happy_eyeballs_addrs(sock_addrs).await?;
     let stream = connector
         .connect(name, tcp)
         .await
@@ -1497,6 +1646,14 @@ pub async fn dial_tcp(
 /// Dial a binary WebSocket (`wss://` or explicit `ws://`) Signal v2 connection.
 pub async fn dial_ws(
     url: &str,
+    roots: &Arc<rustls::RootCertStore>,
+) -> Result<ReliableLink, SignalError> {
+    dial_ws_addrs(url, None, roots).await
+}
+
+async fn dial_ws_addrs(
+    url: &str,
+    sock_addrs: Option<&[SocketAddr]>,
     roots: &Arc<rustls::RootCertStore>,
 ) -> Result<ReliableLink, SignalError> {
     let req = url
@@ -1521,7 +1678,13 @@ pub async fn dial_ws(
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
-    let tcp = dial_tcp_happy_eyeballs(&dial_addr).await?;
+    let tcp = match sock_addrs {
+        Some(addrs) => dial_tcp_happy_eyeballs_addrs(addrs).await?,
+        None => {
+            let addrs = interleave_addrs(resolve_addrs(&dial_addr).await?);
+            dial_tcp_happy_eyeballs_addrs(&addrs).await?
+        }
+    };
     let (ws, _) =
         tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(ws_cfg), connector)
             .await
@@ -2417,5 +2580,133 @@ mod tests {
         .await
         .expect("frames did not drain in priority order");
         tunnel.close();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_quic_wins_over_faster_tcp_during_prefer_hold() {
+        let tcp_dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let start = tokio::time::Instant::now();
+        let tcp_flag = Arc::clone(&tcp_dropped);
+        let winner = race_quic_tcp(
+            async {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                Ok::<_, SignalError>("quic")
+            },
+            move || async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<_, SignalError>(DropFlag(tcp_flag))
+            },
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
+        )
+        .await;
+        assert!(matches!(winner, Some(DialWinner::Quic("quic"))));
+        assert_eq!(start.elapsed(), Duration::from_millis(1_500));
+        assert!(
+            tcp_dropped.load(Ordering::Acquire),
+            "held TCP link must be dropped when QUIC wins"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_held_tcp_promotes_at_prefer_hold_when_quic_hangs() {
+        let start = tokio::time::Instant::now();
+        let winner = race_quic_tcp(
+            async { std::future::pending::<Result<&'static str, SignalError>>().await },
+            || async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                Ok::<_, SignalError>("tcp")
+            },
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
+        )
+        .await;
+        assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));
+        assert_eq!(start.elapsed(), Duration::from_millis(1_800));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_held_tcp_promotes_immediately_when_quic_fails_mid_hold() {
+        let start = tokio::time::Instant::now();
+        let winner = race_quic_tcp(
+            async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                Err::<&'static str, _>(SignalError::Transport("icmp unreachable".into()))
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(70)).await;
+                Ok::<_, SignalError>("tcp")
+            },
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
+        )
+        .await;
+        assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));
+        assert_eq!(start.elapsed(), Duration::from_millis(800));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_fast_quic_error_starts_tcp_without_stagger() {
+        let start = tokio::time::Instant::now();
+        let winner = race_quic_tcp(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err::<&'static str, _>(SignalError::Transport("refused".into()))
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok::<_, SignalError>("tcp")
+            },
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
+        )
+        .await;
+        assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_hedge_recovers_from_stalled_primary_lookup() {
+        let start = tokio::time::Instant::now();
+        let res = hedge_lookup(
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err::<&'static str, _>(SignalError::Transport("primary timeout".into()))
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<_, SignalError>("hedged")
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(res.unwrap(), "hedged");
+        assert_eq!(start.elapsed(), Duration::from_millis(320));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_hedge_does_not_start_second_when_primary_fast() {
+        let second_started = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&second_started);
+        let res = hedge_lookup(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, SignalError>("primary")
+            },
+            move || {
+                flag.store(true, Ordering::Release);
+                async { Ok::<_, SignalError>("hedged") }
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(res.unwrap(), "primary");
+        assert!(!second_started.load(Ordering::Acquire));
     }
 }
