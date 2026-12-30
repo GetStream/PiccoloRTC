@@ -2,7 +2,7 @@
 
 <img width="1200" height="400" alt="image" src="https://github.com/user-attachments/assets/c518315d-5ac3-4b05-975a-7bdaf2bf7827" />
 
-**Voice SDKs for iOS, Android, Web, built on QUIC.**
+**Voice SDKs for iOS and Android, built on QUIC.**
 
 SFU voice calls don't need ICE, STUN, TURN, or SDP. PiccoloRTC strips voice down to Opus over one QUIC connection, with automatic TLS/TCP and WebSocket fallback when UDP is blocked.
 
@@ -121,8 +121,8 @@ Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. [rel
 
 - Tagged releases (`0.1.0`, `1.0.0`, `1.0.1`).
 - Audio-only and SFU-only: no video capture, P2P, ICE, STUN, TURN, or SDP.
-- Echo cancellation uses platform VoiceProcessingIO on iOS, browser AEC on Web, and Android hardware `AcousticEchoCanceler` with an automatic pure-Rust SIMD AEC3 fallback (`crates/media-aec`, powered by `sonora`).
-- No SFrame E2EE or bundled browser WebTransport yet. Rust crates are `publish = false`, the Android AAR builds from source, and iOS XCFrameworks ship `arm64` only.
+- Echo cancellation uses platform VoiceProcessingIO on iOS and Android hardware `AcousticEchoCanceler` with an automatic pure-Rust SIMD AEC3 fallback (`crates/media-aec`, powered by `sonora`).
+- No SFrame E2EE yet. Rust crates are `publish = false`, the Android AAR builds from source, and iOS XCFrameworks ship `arm64` only.
 
 ## License
 
