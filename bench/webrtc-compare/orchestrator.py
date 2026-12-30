@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import statistics
@@ -50,6 +51,11 @@ SCENARIOS: dict[str, Scenario] = {
         description="10 ms one-way delay (20 ms RTT), 2 ms jitter, 0% loss",
         netem_args="delay 10ms 2ms distribution normal",
     ),
+    "rare_loss": Scenario(
+        name="rare_loss",
+        description="40 ms one-way (80 ms RTT), 5 ms jitter, 0.5% random loss",
+        netem_args="delay 40ms 5ms distribution normal loss random 0.5%",
+    ),
     "burst_5pct": Scenario(
         name="burst_5pct",
         description="20 ms one-way (40 ms RTT), 8 ms jitter, Gilbert-Elliott ~5.1% burst loss",
@@ -59,6 +65,11 @@ SCENARIOS: dict[str, Scenario] = {
         name="burst_15pct_reorder",
         description="30 ms one-way (60 ms RTT), 15 ms jitter, 5% reorder, GE ~14.9% burst loss",
         netem_args="delay 30ms 15ms distribution normal reorder 5% 50% loss gemodel 5.8% 25% 75% 1.0%",
+    ),
+    "long_haul": Scenario(
+        name="long_haul",
+        description="125 ms one-way (250 ms RTT), 8 ms jitter, Gilbert-Elliott ~5.1% burst loss",
+        netem_args="delay 125ms 8ms distribution normal loss gemodel 2.1% 28% 70% 0.2%",
     ),
     "blackout_2s": Scenario(
         name="blackout_2s",
@@ -380,8 +391,10 @@ def run_piccolo_once(
     work_dir: Path,
     sender_ip: str,
     run_id: str,
+    playout_ms: str = "",
 ) -> dict[str, Any]:
     prefix = f"/work/{run_id}_piccolo"
+    playout_flag = f"--playout-ms {playout_ms}" if playout_ms else ""
     ready_s = work_dir / f"{run_id}_piccolo_s.ready"
     ready_r = work_dir / f"{run_id}_piccolo_r.ready"
     go = work_dir / f"{run_id}_piccolo.go"
@@ -404,7 +417,7 @@ def run_piccolo_once(
         RECEIVER,
         f"piccolo-peer --role receiver --url {sender_ip}:14543 --call-cid {cid} "
         f"--ca-pem /work/ca.pem --output-wav {prefix}.wav --duration-ms {RECORD_DURATION_MS} "
-        f"{nc_flag} --meta-out {prefix}_r.json --ready-file {prefix}_r.ready --go-file {prefix}.go",
+        f"{nc_flag} {playout_flag} --meta-out {prefix}_r.json --ready-file {prefix}_r.ready --go-file {prefix}.go",
     )
 
     stop_evt = threading.Event()
@@ -914,11 +927,18 @@ def render_markdown(
     scenarios: list[str],
     reps: int,
     manifest: dict[str, Any] | None = None,
+    stacks: list[str] | None = None,
 ) -> str:
+    selected_stacks = stacks if stacks is not None else ["piccolo", "webrtc"]
+    order_desc = (
+        f"Stacks: {', '.join(selected_stacks)} (alternating order per rep)."
+        if len(selected_stacks) > 1
+        else f"Stack: {selected_stacks[0]}."
+    )
     lines = [
         "# PiccoloRTC vs WebRTC Media Quality Report",
         "",
-        f"Reps per scenario: {reps}. Alternating execution order per rep (odd: WebRTC then Piccolo; even: Piccolo then WebRTC).",
+        f"Reps per scenario: {reps}. {order_desc}",
         "",
         "## Executive Summary",
         "",
@@ -928,7 +948,7 @@ def render_markdown(
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             all_rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack]
             rows = [r for r in all_rows if r.get("status", "ok") == "ok"]
             ok_str = f"{len(rows)}/{len(all_rows)}"
@@ -956,7 +976,7 @@ def render_markdown(
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             all_rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack]
             rows = [r for r in all_rows if r.get("status", "ok") == "ok"]
             if not all_rows:
@@ -984,7 +1004,7 @@ def render_markdown(
         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack and r.get("status", "ok") == "ok"]
             if not rows:
                 continue
@@ -1015,7 +1035,7 @@ def render_markdown(
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for sname in scenarios:
-        for stack in ("piccolo", "webrtc"):
+        for stack in selected_stacks:
             rows = [r for r in results if r["scenario"] == sname and r["stack"] == stack and r.get("status", "ok") == "ok"]
             if not rows:
                 continue
@@ -1074,6 +1094,8 @@ def main() -> None:
     ap.add_argument("--scenarios", default=",".join(SCENARIOS.keys()))
     ap.add_argument("--input", default="", help="Optional custom speech WAV/audio file")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--piccolo-playout-ms", default="", help="Piccolo receiver playout delay range, MIN:MAX")
+    ap.add_argument("--stacks", default="webrtc,piccolo", help="Stacks to run (odd reps in this order)")
     ap.add_argument("--out-dir", default="")
     args = ap.parse_args()
 
@@ -1082,6 +1104,22 @@ def main() -> None:
     for s in scenario_names:
         if s not in SCENARIOS:
             sys.exit(f"Unknown scenario: {s} (valid: {', '.join(SCENARIOS)})")
+
+    stacks = [s.strip() for s in args.stacks.split(",") if s.strip()]
+    if not stacks or set(stacks) - {"webrtc", "piccolo"}:
+        sys.exit(f"Unknown stacks: {args.stacks} (valid: webrtc, piccolo)")
+    if len(stacks) != len(set(stacks)):
+        sys.exit(f"Duplicate --stacks value: {args.stacks}")
+
+    playout_ms = ""
+    if args.piccolo_playout_ms:
+        m = re.fullmatch(r"(\d{1,4}):(\d{1,4})", args.piccolo_playout_ms.strip())
+        if not m:
+            sys.exit(f"Invalid --piccolo-playout-ms: {args.piccolo_playout_ms!r} (expected MIN:MAX)")
+        min_ms, max_ms = int(m.group(1)), int(m.group(2))
+        if min_ms < 20 or min_ms > max_ms or min_ms > 300 or max_ms > 400:
+            sys.exit(f"Out-of-range --piccolo-playout-ms: {min_ms}:{max_ms} (expected 20<=MIN<=300, MIN<=MAX<=400)")
+        playout_ms = f"{min_ms}:{max_ms}"
 
     repo_root = Path(__file__).resolve().parents[2]
     bench_dir = Path(__file__).resolve().parent
@@ -1188,7 +1226,7 @@ def main() -> None:
             sc = SCENARIOS[sname]
             for rep in range(1, reps + 1):
                 print(f"[run] scenario={sname} rep={rep}/{reps} ({sc.description})")
-                order = ("webrtc", "piccolo") if rep % 2 == 1 else ("piccolo", "webrtc")
+                order = stacks if rep % 2 == 1 else stacks[::-1]
                 for stack in order:
                     run_key = f"{sname}_r{rep}_{stack}"
                     run_id = f"{sname}_r{rep}"
@@ -1196,7 +1234,7 @@ def main() -> None:
                         netem_verified[run_key] = apply_impairments(sc)
                         time.sleep(0.4)
                         if stack == "piccolo":
-                            res = run_piccolo_once(sc, rep, out_dir, sender_ip, run_id)
+                            res = run_piccolo_once(sc, rep, out_dir, sender_ip, run_id, playout_ms)
                         else:
                             res = run_webrtc_once(sc, rep, out_dir, sender_ip, run_id)
                         results.append(res)
@@ -1234,7 +1272,7 @@ def main() -> None:
         partial = out_dir / "results.partial.json"
         if partial.exists():
             partial.unlink()
-        report = render_markdown(results, scenario_names, reps, manifest=manifest)
+        report = render_markdown(results, scenario_names, reps, manifest=manifest, stacks=stacks)
         (out_dir / "report.md").write_text(report, encoding="utf-8")
         print("\n" + report)
         print(f"Saved raw WAVs, JSON, and report to {out_dir}")

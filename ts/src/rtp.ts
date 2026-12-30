@@ -672,12 +672,20 @@ export class AdaptiveRed {
     this.raiseTo(target, nowMs);
   }
 
-  depth(nowMs: number): number {
+  /**
+   * RED depth for this frame, at least `base`. When a retransmission would miss its playout
+   * deadline (`rtxTooLate`), recent loss raises the depth to 2, since RED is then the only repair.
+   */
+  depth(nowMs: number, base = 0, rtxTooLate = false): number {
     this.expire(nowMs);
-    let d = 0;
+    const safeBase = Number.isFinite(base) ? Math.trunc(base) : 0;
+    let d = Math.min(3, Math.max(0, safeBase));
+    if (rtxTooLate && this.tierUntilMs[0]! > nowMs) {
+      d = Math.max(d, 2);
+    }
     for (let i = 0; i < this.tierUntilMs.length; i++) {
       if (this.tierUntilMs[i]! > nowMs) {
-        d = i + 1;
+        d = Math.max(d, i + 1);
       }
     }
     return d;
@@ -700,13 +708,11 @@ export interface RateDecision {
 export function redCoupledBitrateBps(baseBps: number, redDepth: number): number {
   const base = Math.max(12_000, baseBps);
   const scaled =
-    redDepth === 0
+    redDepth <= 1
       ? base
-      : redDepth === 1
-        ? Math.floor((base * 3) / 4)
-        : redDepth === 2
-          ? Math.floor((base * 5) / 8)
-          : Math.floor(base / 2);
+      : redDepth === 2
+        ? Math.floor((base * 5) / 8)
+        : Math.floor(base / 2);
   return Math.min(base, Math.max(12_000, scaled));
 }
 
@@ -727,6 +733,13 @@ export class BitrateController {
   static readonly BACKOFF_COOLDOWN_MS = 400;
   static readonly PROBE_STEP_MS = 500;
   static readonly PROBE_INC_BPS = 6_000;
+  /** How long the RTT baseline settles before the spare RED frame is added. */
+  static readonly SPARE_RED_SETTLE_MS = 1_000;
+  /** How long depth 1 shares a reduced rate after startup/retry; also applies while spare RED is held back. */
+  static readonly SPARE_RED_PROBE_MS = 4_000;
+  /** How long a queue keeps the spare RED frame off; doubles on each failed retry. */
+  static readonly SPARE_RED_HOLD_MS = 60_000;
+  static readonly SPARE_RED_MAX_HOLD_MS = 960_000;
 
   private baseBitrateBps: number;
   private maxWireBps: number;
@@ -734,10 +747,13 @@ export class BitrateController {
   private smoothedRttMs = 0;
   private minRttMs: number | undefined;
   private minRttAtMs = 0;
+  private lastRttSampleMs: number | undefined;
   private lastQDelayMs = 0;
   private lastBackoffMs: number | undefined;
   private lastProbeMs: number | undefined;
   private congestedUntilMs = 0;
+  private spareRedAtMs = Infinity;
+  private spareRedHoldMs = BitrateController.SPARE_RED_HOLD_MS;
 
   constructor(baseBitrateBps = BitrateController.DEFAULT_OPUS_BPS) {
     this.baseBitrateBps = Math.min(
@@ -773,16 +789,38 @@ export class BitrateController {
     this.lastProbeMs = undefined;
     this.minRttMs = undefined;
     this.minRttAtMs = 0;
+    this.lastRttSampleMs = undefined;
     this.lastQDelayMs = 0;
     this.congestedUntilMs = 0;
+    this.spareRedAtMs = Infinity;
+    this.spareRedHoldMs = BitrateController.SPARE_RED_HOLD_MS;
+  }
+
+  private holdSpareRed(nowMs: number): void {
+    let hold = BitrateController.SPARE_RED_HOLD_MS;
+    if (nowMs >= this.spareRedAtMs) {
+      hold = this.spareRedHoldMs;
+      this.spareRedHoldMs = Math.min(hold * 2, BitrateController.SPARE_RED_MAX_HOLD_MS);
+    }
+    this.spareRedAtMs = Math.max(this.spareRedAtMs, nowMs + hold);
+  }
+
+  /** RED depth to send without any loss: one spare frame, unless it recently filled a queue. */
+  baseRedDepth(nowMs: number): number {
+    return nowMs >= this.spareRedAtMs ? 1 : 0;
   }
 
   onRtt(sampleMs: number, nowMs: number, fractionLost = 0): boolean {
     if (!Number.isFinite(sampleMs) || sampleMs <= 0) return false;
+    if (this.minRttMs === undefined) {
+      const settled = nowMs + BitrateController.SPARE_RED_SETTLE_MS;
+      this.spareRedAtMs = this.spareRedAtMs === Infinity ? settled : Math.max(this.spareRedAtMs, settled);
+    }
     const rttMs = this.minRttMs === undefined
       ? sampleMs
       : Math.floor((2 * this.smoothedRttMs + sampleMs + 1) / 3);
     this.smoothedRttMs = rttMs;
+    this.lastRttSampleMs = nowMs;
     if (
       this.minRttMs === undefined ||
       rttMs <= this.minRttMs ||
@@ -806,6 +844,7 @@ export class BitrateController {
         BitrateController.MIN_WIRE_BPS,
         Math.floor((budget * num) / den),
       );
+      this.holdSpareRed(nowMs);
       this.lastBackoffMs = nowMs;
       this.congestedUntilMs = Math.max(
         this.congestedUntilMs,
@@ -819,6 +858,12 @@ export class BitrateController {
   onFeedback(fractionLost: number, rttMs: number | undefined, nowMs: number): void {
     const backedOff =
       rttMs !== undefined && rttMs > 0 ? this.onRtt(rttMs, nowMs, fractionLost) : false;
+    if (
+      this.lastRttSampleMs === undefined ||
+      nowMs - this.lastRttSampleMs > BitrateController.RTT_WINDOW_MS
+    ) {
+      this.lastQDelayMs = 0;
+    }
     const canBackoff =
       this.lastBackoffMs === undefined ||
       nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS;
@@ -845,7 +890,8 @@ export class BitrateController {
 
   evaluate(requestedRedDepth: number, nowMs: number): RateDecision {
     const payloadBps = Math.max(0, this._wireBudgetBps - BitrateController.OVERHEAD_BPS);
-    let cap = Math.min(3, Math.max(0, requestedRedDepth));
+    const req = Number.isFinite(requestedRedDepth) ? Math.trunc(requestedRedDepth) : 0;
+    let cap = Math.min(3, Math.max(0, req));
     if (nowMs < this.congestedUntilMs && this._wireBudgetBps <= 72_000) {
       cap = Math.min(cap, 1);
       if (this._wireBudgetBps <= 44_000) {
@@ -860,7 +906,10 @@ export class BitrateController {
       }
     }
     const share = Math.floor(payloadBps / (1 + chosenDepth));
-    const coupled = redCoupledBitrateBps(this.baseBitrateBps, chosenDepth);
+    let coupled = redCoupledBitrateBps(this.baseBitrateBps, chosenDepth);
+    if (chosenDepth === 1 && nowMs < this.spareRedAtMs + BitrateController.SPARE_RED_PROBE_MS) {
+      coupled = Math.floor((coupled * 3) / 4);
+    }
     return {
       opusBitrateBps: Math.min(this.baseBitrateBps, Math.max(BitrateController.MIN_OPUS_BPS, Math.min(share, coupled))),
       redDepth: chosenDepth,

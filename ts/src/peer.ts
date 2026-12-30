@@ -16,6 +16,8 @@ import {
 } from "./rtp.ts";
 
 const RTX_COOLDOWN_MS = 40;
+/** Above this RTT a retransmission misses the default 200 ms playout delay limit. */
+const RTX_USEFUL_RTT_MS = 160;
 import {
   ClientState,
   CodecId,
@@ -41,6 +43,13 @@ import {
   type TrackRxStats,
   type TrackSubscription,
 } from "./types.ts";
+
+interface ReporterState {
+  cumulativeLost: number;
+  minRttMs: number | undefined;
+  minRttAtMs: number;
+  lastRttAtMs: number | undefined;
+}
 
 export interface PiccoloPeerConfig extends PiccoloClientConfig {
   /** Periodic QST1 stats interval in milliseconds (0 disables auto-reporting). */
@@ -134,7 +143,7 @@ export class PiccoloPeer {
   private _rxPackets = 0;
   private _rxBytes = 0;
   private lastReportMs = -Infinity;
-  private readonly lastCumulativeLost = new Map<number, number>();
+  private readonly reporters = new Map<number, ReporterState>();
   private lastSentDtx = false;
   private dtxSkipped = false;
   private primaryPackets = 0;
@@ -412,7 +421,7 @@ export class PiccoloPeer {
 
     const nowMs = Math.floor(performance.now());
     const redEnabledQuic = this.redEnabled && this.client.usesDatagrams;
-    const requestedDepth = redEnabledQuic ? this.adaptiveRed.depth(nowMs) : 0;
+    const requestedDepth = redEnabledQuic ? this.redDepth(nowMs) : 0;
     const decision = this.bitrateController.evaluate(requestedDepth, nowMs);
     if (Math.abs(decision.opusBitrateBps - this.appliedBitrateBps) >= 2_000) {
       this.appliedBitrateBps = decision.opusBitrateBps;
@@ -604,13 +613,36 @@ export class PiccoloPeer {
   get recommendedBitrateBps(): number {
     const nowMs = Math.floor(performance.now());
     return this.bitrateController.evaluate(
-      this.redEnabled && this.client.usesDatagrams ? this.adaptiveRed.depth(nowMs) : 0,
+      this.redEnabled && this.client.usesDatagrams ? this.redDepth(nowMs) : 0,
       nowMs,
     ).opusBitrateBps;
   }
 
+  private redDepth(nowMs: number): number {
+    // The slowest active listener decides.
+    let rttMs = 0;
+    for (const r of this.reporters.values()) {
+      if (
+        r.lastRttAtMs !== undefined &&
+        nowMs >= r.lastRttAtMs &&
+        nowMs - r.lastRttAtMs <= BitrateController.RTT_WINDOW_MS
+      ) {
+        rttMs = Math.max(rttMs, r.minRttMs ?? 0);
+      }
+    }
+    return this.adaptiveRed.depth(
+      nowMs,
+      this.bitrateController.baseRedDepth(nowMs),
+      rttMs > RTX_USEFUL_RTT_MS,
+    );
+  }
+
   networkChanged(): Promise<void> {
     this.bitrateController.onPathChanged();
+    for (const r of this.reporters.values()) {
+      r.minRttMs = undefined;
+      r.lastRttAtMs = undefined;
+    }
     return this.client.networkChanged();
   }
 
@@ -644,7 +676,7 @@ export class PiccoloPeer {
 
   private resetSender(): void {
     this.lastReportMs = -Infinity;
-    this.lastCumulativeLost.clear();
+    this.reporters.clear();
     this.lastSentDtx = false;
     this.dtxSkipped = false;
     this.primaryPackets = this.srOctets = 0;
@@ -711,18 +743,36 @@ export class PiccoloPeer {
       const frac = raw[rb + 4]!;
       const rawLost = (raw[rb + 5]! << 16) | (raw[rb + 6]! << 8) | raw[rb + 7]!;
       const cumLost = (rawLost & 0x80_0000) !== 0 ? rawLost - 0x100_0000 : rawLost;
-      const prevLost = this.lastCumulativeLost.get(reporter);
-      const outageGap =
-        prevLost !== undefined &&
-        cumLost - prevLost >= RtxHistory.SIZE;
-      if (this.lastCumulativeLost.has(reporter)) {
-        this.lastCumulativeLost.delete(reporter);
-      } else if (this.lastCumulativeLost.size >= 32) {
-        const oldest = this.lastCumulativeLost.keys().next().value;
-        if (oldest !== undefined) this.lastCumulativeLost.delete(oldest);
+      const prev = this.reporters.get(reporter);
+      const outageGap = prev !== undefined && cumLost - prev.cumulativeLost >= RtxHistory.SIZE;
+      if (prev) {
+        this.reporters.delete(reporter);
+      } else if (this.reporters.size >= 32) {
+        const oldest = this.reporters.keys().next().value;
+        if (oldest !== undefined) this.reporters.delete(oldest);
       }
-      this.lastCumulativeLost.set(reporter, cumLost);
-      const rttMs = reportRtt(view, rb, nowMs);
+      const state: ReporterState = {
+        cumulativeLost: cumLost,
+        minRttMs: prev?.minRttMs,
+        minRttAtMs: prev?.minRttAtMs ?? 0,
+        lastRttAtMs: prev?.lastRttAtMs,
+      };
+      this.reporters.set(reporter, state);
+      let rttMs = reportRtt(view, rb, nowMs);
+      if (rttMs !== undefined && rttMs > 0) {
+        if (
+          state.minRttMs === undefined ||
+          rttMs <= state.minRttMs ||
+          nowMs - state.minRttAtMs >= BitrateController.RTT_WINDOW_MS
+        ) {
+          state.minRttMs = rttMs;
+          state.minRttAtMs = nowMs;
+        }
+        state.lastRttAtMs = nowMs;
+        // Queueing above this listener's own baseline, so that listeners at different
+        // distances do not look like a queue.
+        rttMs = 1 + rttMs - state.minRttMs;
+      }
       if (outageGap) {
         if (rttMs !== undefined && rttMs > 0) {
           this.bitrateController.onRtt(rttMs, nowMs);

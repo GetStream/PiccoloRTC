@@ -21,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::codec::{roots_from_pem, OpusCodec};
+pub use media_base::jitter::PlayoutDelay;
 use media_base::{FRAME_SAMPLES, SAMPLE_RATE};
 use media_protocol::{DEFAULT_PAYLOAD_TYPE, OPUS_FMTP, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE};
 use media_signal::transport::{BoxFuture, Connector, DefaultConnector, MediaSink};
@@ -133,6 +134,9 @@ pub struct HostConfig {
     pub rtx: bool,
     /// Enable Opus discontinuous transmission (DTX) on the default published audio track.
     pub dtx: bool,
+    /// Playout delay range for remote audio. An agent can afford a longer one than a person
+    /// (README, "Jitter buffer"). Out-of-range values are clamped.
+    pub playout_delay: PlayoutDelay,
     /// Maximum reconnect/join retry attempts (`0` means unlimited until `leave()` or terminal close).
     pub max_retries: usize,
     /// Allow `Migrate` to target a different host than the configured entrypoint (default `false`).
@@ -155,6 +159,7 @@ impl Default for HostConfig {
             red: true,
             rtx: true,
             dtx: true,
+            playout_delay: PlayoutDelay::DEFAULT,
             max_retries: 0,
             allow_cross_host_migrate: false,
         }
@@ -502,6 +507,7 @@ impl Host {
         );
         audio.configure_red_rtx(local_rtx_ssrc, cfg.red, cfg.rtx, transport_is_quic);
         audio.set_dtx(cfg.dtx);
+        audio.set_playout_delay(cfg.playout_delay);
         audio.set_base_bitrate(bitrate as u32);
         audio.set_inbound_auth_gen(inbound_auth_gen);
         audio.set_muted_participants_store(

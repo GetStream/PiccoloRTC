@@ -163,6 +163,7 @@ fn test_cfg(url: &str, initial_token: Option<&str>) -> HostConfig {
         red: true,
         rtx: true,
         dtx: true,
+        playout_delay: PlayoutDelay::DEFAULT,
         max_retries: 0,
         allow_cross_host_migrate: false,
     }
@@ -2783,7 +2784,7 @@ fn a6_var_jitter_trims_excess_duration_after_stall_and_reanchors_near_target() {
         );
     }
     assert!(
-        vj.level_ms() <= (VAR_JITTER_TARGET_DELAY_MS + 120) as u32,
+        vj.level_ms() <= PlayoutDelay::DEFAULT.min_ms + 120,
         "expected re-anchor near target delay after crossing cap, got {} ms",
         vj.level_ms()
     );

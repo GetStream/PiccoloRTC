@@ -1179,6 +1179,81 @@ describe("PiccoloClient & PiccoloPeer", () => {
     await peer.leave();
   });
 
+  it("keeps a separate RTT baseline per listener and lets the slowest one pick RED depth", async (t) => {
+    const links: MockLink[] = [];
+    const connector: Connector = {
+      async connect(): Promise<TransportLink> {
+        const link = new MockLink(TransportKind.Quic);
+        links.push(link);
+        link.onSend = (f) => {
+          if (f[0] === 0x10) {
+            link.pushServerEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-two",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 1,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            });
+          }
+        };
+        return link;
+      },
+    };
+    const peer = new PiccoloPeer({
+      url: "sfu.test:443",
+      callCid: "c",
+      connector,
+      tokens: () => "t",
+      statsIntervalMs: 0,
+      audioSsrc: 0x3333_4444,
+      audioBitrateBps: 32_000,
+    });
+    let now = 1_000;
+    t.mock.method(performance, "now", () => now);
+    await peer.join();
+    await peer.publishAudio();
+    const rr = new Uint8Array(32);
+    const dv = new DataView(rr.buffer);
+    rr[0] = 0x81;
+    rr[1] = 201;
+    dv.setUint16(2, 7, false);
+    dv.setUint32(8, 0x3333_4444, false);
+    const redBlocks = (): number => {
+      peer.sendAudioFrame(Uint8Array.of(0xf8, 1));
+      const pkt = links[0]!.sentRTP.at(-1)!;
+      return parseRtpPacket(pkt).payloadType === RED_PAYLOAD_TYPE
+        ? unpackRedPacket(pkt, 111)!.length - 1
+        : 0;
+    };
+    const report = (listener: number, rttMs: number, lost: number): void => {
+      now += 1_000;
+      peer.sendAudioFrame(Uint8Array.of(0xf8, 1));
+      rr.set(links[0]!.sentRTCP.at(-1)!.subarray(10, 14), 24);
+      dv.setUint32(4, listener, false);
+      rr[12] = lost;
+      now += rttMs;
+      links[0]!.onRTCP?.(rr);
+    };
+    for (let i = 0; i < 6; i++) {
+      report(0x9001, 20, 0);
+      report(0x9002, 250, 0);
+    }
+    assert.equal(peer.recommendedBitrateBps, 32_000);
+    assert.equal(redBlocks(), 1);
+    report(0x9001, 20, 3);
+    assert.equal(redBlocks(), 2);
+    // Once the distant listener stops reporting past RTT_WINDOW_MS, nearby loss stays at depth 1.
+    now += 10_000;
+    report(0x9001, 20, 3);
+    assert.equal(redBlocks(), 1);
+    await peer.leave();
+  });
+
   it("falls back from RED to primary on send refusal without escalating RED", async () => {
     const links: MockLink[] = [];
     const connector: Connector = {

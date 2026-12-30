@@ -252,6 +252,7 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
             red: red == JNI_TRUE,
             rtx: rtx == JNI_TRUE,
             dtx: dtx == JNI_TRUE,
+            playout_delay: Default::default(),
             max_retries: max_retries.max(0) as usize,
             allow_cross_host_migrate: allow_cross_host_migrate == JNI_TRUE,
         })?;

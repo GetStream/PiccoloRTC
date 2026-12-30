@@ -389,6 +389,55 @@ describe("RTP & QST1", () => {
     );
   });
 
+  it("raises RED to 2 for late retransmissions only while loss is recent", () => {
+    const ar = new AdaptiveRed();
+    assert.equal(ar.depth(0, 1, true), 1);
+    ar.onReceiverReport(3, 1_000);
+    assert.equal(ar.depth(1_000, 1, false), 1);
+    assert.equal(ar.depth(6_999, 1, true), 2);
+    assert.equal(ar.depth(7_000, 1, true), 1);
+    ar.onNack(3, 8_000);
+    assert.equal(ar.depth(8_000, 1, true), 3);
+    assert.equal(ar.depth(8_000, 99, false), 3);
+    ar.reset();
+    assert.equal(ar.depth(8_000, Number.NaN, false), 0);
+    assert.equal(ar.depth(8_000, 1.9, false), 1);
+  });
+
+  it("expires stale queue pressure after RTT_WINDOW_MS without RTT samples", () => {
+    const bwe = new BitrateController(32_000);
+    bwe.onFeedback(0, 40, 1_000);
+    bwe.onFeedback(0, 200, 1_500);
+    const afterBackoff = bwe.wireBudgetBps;
+    bwe.onFeedback(0, undefined, 1_500 + BitrateController.RTT_WINDOW_MS + 1);
+    bwe.onFeedback(0, undefined, 1_500 + BitrateController.RTT_WINDOW_MS + 501);
+    assert.ok(bwe.wireBudgetBps > afterBackoff);
+  });
+
+  it("adds a spare RED frame after an RTT baseline and drops it when a queue builds", () => {
+    const bwe = new BitrateController(32_000);
+    assert.equal(bwe.baseRedDepth(5_000), 0);
+    bwe.onFeedback(0, 40, 5_000);
+    assert.equal(bwe.baseRedDepth(5_999), 0);
+    assert.equal(bwe.baseRedDepth(6_000), 1);
+    assert.equal(bwe.evaluate(1, 6_000).opusBitrateBps, 24_000);
+    assert.equal(bwe.evaluate(1, 10_000).opusBitrateBps, 32_000);
+    let t = 10_000;
+    for (const hold of [60_000, 120_000]) {
+      bwe.onFeedback(0, 300, t);
+      assert.equal(bwe.baseRedDepth(t + hold - 1), 0);
+      assert.equal(bwe.baseRedDepth(t + hold), 1);
+      for (let i = 0; i < hold / 500; i++) {
+        t += 500;
+        bwe.onFeedback(0, 40, t);
+      }
+    }
+    bwe.onFeedback(0, 300, t);
+    bwe.onPathChanged();
+    bwe.onFeedback(0, 80, t + 500);
+    assert.equal(bwe.baseRedDepth(t + 1_500), 1);
+  });
+
   it("adapts RED depth from NACKs, RR fraction_lost, and decays cleanly", () => {
     const ar = new AdaptiveRed();
     assert.equal(ar.depth(0), 0);

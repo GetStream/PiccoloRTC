@@ -41,7 +41,7 @@ pub struct AdaptiveRed {
 impl AdaptiveRed {
     pub const MAX_DEPTH: u8 = 3;
     pub const BURST_WINDOW_MS: u64 = 1_000;
-    /// Hold window for depth 1.
+    /// How long one loss counts as recent.
     pub const HOLD_MS: u64 = 6_000;
     /// Shorter hold window for burst depths 2 and 3 so redundancy drops promptly after bursts.
     pub const BURST_HOLD_MS: u64 = 4_000;
@@ -120,12 +120,22 @@ impl AdaptiveRed {
         self.raise_to(target, now_ms);
     }
 
+    /// RED depth for this frame, preserving the existing single-argument API.
     pub fn depth(&mut self, now_ms: u64) -> u8 {
+        self.depth_with_base(0, false, now_ms)
+    }
+
+    /// RED depth for this frame, at least `base`. When a retransmission would miss its playout deadline
+    /// (`rtx_too_late`), recent loss raises the depth to 2, since RED is then the only repair.
+    pub fn depth_with_base(&mut self, base: u8, rtx_too_late: bool, now_ms: u64) -> u8 {
         self.expire(now_ms);
-        let mut d = 0u8;
+        let mut d = base.min(Self::MAX_DEPTH);
+        if rtx_too_late && self.tier_until_ms[0] > now_ms {
+            d = d.max(2);
+        }
         for (i, &until) in self.tier_until_ms.iter().enumerate() {
             if until > now_ms {
-                d = (i + 1) as u8;
+                d = d.max((i + 1) as u8);
             }
         }
         d
@@ -520,6 +530,7 @@ struct MissingEntry {
     seq: u16,
     first_seen_ms: u64,
     last_sent_ms: Option<u64>,
+    measure_sent_ms: Option<u64>,
     retries: u8,
 }
 
@@ -532,7 +543,10 @@ pub struct NackTracker {
     initialized: bool,
     highest_seq: u16,
     min_interval_ms: u64,
+    base_retry_interval_ms: u64,
     retry_interval_ms: u64,
+    probe_wait_ms: u64,
+    probe_seq: Option<u16>,
     reorder_wait_ms: u64,
     max_retries: u8,
     last_emit_ms: Option<u64>,
@@ -547,11 +561,15 @@ impl Default for NackTracker {
 
 impl NackTracker {
     pub fn new(min_interval_ms: u64, retry_interval_ms: u64, max_retries: u8) -> Self {
+        let base_retry_interval_ms = retry_interval_ms.max(min_interval_ms);
         Self {
             initialized: false,
             highest_seq: 0,
             min_interval_ms,
-            retry_interval_ms,
+            base_retry_interval_ms,
+            retry_interval_ms: base_retry_interval_ms,
+            probe_wait_ms: 0,
+            probe_seq: None,
             reorder_wait_ms: 0,
             max_retries,
             last_emit_ms: None,
@@ -572,14 +590,41 @@ impl NackTracker {
         self.retry_interval_ms = ms.max(self.min_interval_ms);
     }
 
+    /// Hold back retrying one selected single-attempt packet up to `ms` so an RTT sample
+    /// can be measured without disabling retries on other missing packets. `0` disables.
+    pub fn set_probe_wait_ms(&mut self, ms: u64) {
+        self.probe_wait_ms = ms;
+        if ms == 0 {
+            self.probe_seq = None;
+        }
+    }
+
     /// Reset all tracked sequence state.
     pub fn reset(&mut self) {
         self.initialized = false;
         self.highest_seq = 0;
         self.last_emit_ms = None;
+        self.probe_seq = None;
         for entry in &mut self.missing {
-            entry.active = false;
+            *entry = MissingEntry::default();
         }
+    }
+
+    /// Invalidate in-flight repair RTT measurements and restore default retry pacing
+    /// across a path change while keeping missing-packet recovery state.
+    pub fn on_path_changed(&mut self) {
+        self.retry_interval_ms = self.base_retry_interval_ms;
+        self.last_emit_ms = None;
+        self.probe_seq = None;
+        for entry in &mut self.missing {
+            entry.last_sent_ms = None;
+            entry.measure_sent_ms = None;
+        }
+    }
+
+    /// Highest primary sequence number observed so far, if initialized.
+    pub fn highest_seq(&self) -> Option<u16> {
+        self.initialized.then_some(self.highest_seq)
     }
 
     /// Record arrival of a primary media packet sequence number.
@@ -595,8 +640,9 @@ impl NackTracker {
         let diff = seq.wrapping_sub(self.highest_seq) as i16;
         if diff > 0 {
             if diff as usize > NACK_WINDOW_CAP {
+                self.probe_seq = None;
                 for entry in &mut self.missing {
-                    entry.active = false;
+                    *entry = MissingEntry::default();
                 }
             } else {
                 for d in 1..diff {
@@ -617,11 +663,33 @@ impl NackTracker {
         let entry = &mut self.missing[seq as usize % NACK_WINDOW_CAP];
         if entry.seq == seq {
             entry.active = false;
+            entry.last_sent_ms = None;
+            entry.measure_sent_ms = None;
+            entry.retries = 0;
         }
+        if self.probe_seq == Some(seq) {
+            self.probe_seq = None;
+        }
+    }
+
+    /// Time since the only NACK sent for `seq`, to measure how long a repair really takes.
+    /// `None` if it was already cleared, asked for more than once, expired past 1 s,
+    /// or the clock stepped back.
+    pub fn repair_ms(&self, seq: u16, now_ms: u64) -> Option<u64> {
+        let entry = &self.missing[seq as usize % NACK_WINDOW_CAP];
+        if entry.seq != seq {
+            return None;
+        }
+        let sent = entry.measure_sent_ms?;
+        let elapsed = now_ms.checked_sub(sent)?;
+        (elapsed <= 1_000).then_some(elapsed)
     }
 
     /// Remove active missing entries for which `keep(seq)` returns `false` before
     /// emitting NACKs or consuming retry counts / rate-limit intervals.
+    ///
+    /// Preserves single-attempt `measure_sent_ms` so late RTX replies past playout
+    /// can still reveal the true end-to-end repair RTT.
     pub fn prune_expired(&mut self, mut keep: impl FnMut(u16) -> bool) {
         for entry in &mut self.missing {
             if entry.active && !keep(entry.seq) {
@@ -647,14 +715,34 @@ impl NackTracker {
         now_ms: u64,
         out: &mut [u16; NACK_MAX_BATCH],
     ) -> (usize, bool) {
-        if self.max_retries == 0 {
-            return (0, false);
+        let (n, oldest_fresh) = self.collect_nacks_with_oldest_fresh(now_ms, out);
+        (n, oldest_fresh.is_some())
+    }
+
+    /// Same as [`Self::collect_nacks`], also returning the oldest sequence emitted on its
+    /// first attempt (`retries == 0` prior to emission).
+    pub fn collect_nacks_with_oldest_fresh(
+        &mut self,
+        now_ms: u64,
+        out: &mut [u16; NACK_MAX_BATCH],
+    ) -> (usize, Option<u16>) {
+        let (take, oldest_fresh) = self.peek_nacks(now_ms, out);
+        if take > 0 {
+            self.commit_nacks(&out[..take], now_ms);
         }
-        if self
-            .last_emit_ms
-            .is_some_and(|last| now_ms.saturating_sub(last) < self.min_interval_ms)
-        {
-            return (0, false);
+        (take, oldest_fresh)
+    }
+
+    /// Select NACK sequences to emit without mutating tracker state. Pair with
+    /// [`Self::commit_nacks`] only after the RTCP packet is actually sent.
+    pub fn peek_nacks(&self, now_ms: u64, out: &mut [u16; NACK_MAX_BATCH]) -> (usize, Option<u16>) {
+        if self.max_retries == 0 {
+            return (0, None);
+        }
+        if self.last_emit_ms.is_some_and(|last| {
+            now_ms >= last && now_ms.saturating_sub(last) < self.min_interval_ms
+        }) {
+            return (0, None);
         }
 
         let active_missing = self.missing.iter().filter(|e| e.active).count();
@@ -667,9 +755,14 @@ impl NackTracker {
             if entry.retries >= self.max_retries {
                 continue;
             }
+            let wait_ms = if self.probe_seq == Some(entry.seq) && entry.retries == 1 {
+                self.probe_wait_ms.max(self.retry_interval_ms)
+            } else {
+                self.retry_interval_ms
+            };
             if entry
                 .last_sent_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) < self.retry_interval_ms)
+                .is_some_and(|t| now_ms >= t && now_ms.saturating_sub(t) < wait_ms)
             {
                 continue;
             }
@@ -677,7 +770,8 @@ impl NackTracker {
             if entry.retries == 0
                 && active_missing < 2
                 && age < 2
-                && now_ms.saturating_sub(entry.first_seen_ms) < self.reorder_wait_ms
+                && now_ms >= entry.first_seen_ms
+                && now_ms - entry.first_seen_ms < self.reorder_wait_ms
             {
                 continue;
             }
@@ -685,18 +779,42 @@ impl NackTracker {
             n_cand += 1;
         }
         if n_cand == 0 {
-            return (0, false);
+            return (0, None);
         }
         // Sort oldest-first (largest distance behind highest_seq first = ascending seq order).
         candidates[..n_cand].sort_unstable_by_key(|b| core::cmp::Reverse(b.1));
 
         let take = n_cand.min(NACK_MAX_BATCH);
-        let mut has_fresh = false;
+        let mut oldest_fresh = None;
         for (i, &(idx, _, seq)) in candidates[..take].iter().enumerate() {
             out[i] = seq;
+            if self.missing[idx].retries == 0 && oldest_fresh.is_none() {
+                oldest_fresh = Some(seq);
+            }
+        }
+        (take, oldest_fresh)
+    }
+
+    /// Record that `seqs` (returned by [`Self::peek_nacks`]) were sent at `now_ms`.
+    pub fn commit_nacks(&mut self, seqs: &[u16], now_ms: u64) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut newest_fresh = None;
+        for &seq in seqs {
+            let idx = seq as usize % NACK_WINDOW_CAP;
             let entry = &mut self.missing[idx];
+            if entry.seq != seq || !entry.active {
+                continue;
+            }
             if entry.retries == 0 {
-                has_fresh = true;
+                newest_fresh = Some(seq);
+                entry.measure_sent_ms = Some(now_ms);
+            } else {
+                entry.measure_sent_ms = None;
+                if self.probe_seq == Some(seq) {
+                    self.probe_seq = None;
+                }
             }
             entry.last_sent_ms = Some(now_ms);
             entry.retries = entry.retries.saturating_add(1);
@@ -704,25 +822,48 @@ impl NackTracker {
                 entry.active = false;
             }
         }
+        if self.probe_wait_ms > 0 {
+            let probe_expired = self.probe_seq.is_none_or(|ps| {
+                let e = &self.missing[ps as usize % NACK_WINDOW_CAP];
+                e.seq != ps
+                    || e.measure_sent_ms
+                        .is_none_or(|s| now_ms.checked_sub(s).is_none_or(|d| d > 1_000))
+            });
+            if probe_expired {
+                self.probe_seq = newest_fresh;
+            }
+        }
         self.last_emit_ms = Some(now_ms);
-        (take, has_fresh)
     }
 
     fn insert_missing(&mut self, seq: u16, now_ms: u64) {
         let slot = (seq as usize) % NACK_WINDOW_CAP;
+        if self
+            .probe_seq
+            .is_some_and(|ps| ps as usize % NACK_WINDOW_CAP == slot)
+        {
+            self.probe_seq = None;
+        }
         self.missing[slot] = MissingEntry {
             active: true,
             seq,
             first_seen_ms: now_ms,
             last_sent_ms: None,
+            measure_sent_ms: None,
             retries: 0,
         };
     }
 
     fn evict_old(&mut self) {
         for entry in &mut self.missing {
-            if entry.active && self.highest_seq.wrapping_sub(entry.seq) as usize > NACK_WINDOW_CAP {
+            if (entry.active || entry.measure_sent_ms.is_some())
+                && self.highest_seq.wrapping_sub(entry.seq) as usize > NACK_WINDOW_CAP
+            {
                 entry.active = false;
+                entry.measure_sent_ms = None;
+                if self.probe_seq == Some(entry.seq) {
+                    self.probe_seq = None;
+                }
             }
         }
     }
@@ -1388,6 +1529,86 @@ mod tests {
     }
 
     #[test]
+    fn late_retransmission_raises_red_to_two_only_while_loss_is_recent() {
+        let mut ar = AdaptiveRed::new();
+        assert_eq!(ar.depth_with_base(1, true, 0), 1);
+        ar.on_receiver_report(3, 1_000);
+        assert_eq!(ar.depth_with_base(1, false, 1_000), 1);
+        assert_eq!(ar.depth_with_base(1, true, 6_999), 2);
+        assert_eq!(ar.depth_with_base(1, true, 7_000), 1);
+        ar.on_nack(3, 8_000);
+        assert_eq!(ar.depth_with_base(1, true, 8_000), 3);
+        assert_eq!(ar.depth_with_base(99, false, 8_000), AdaptiveRed::MAX_DEPTH);
+    }
+
+    #[test]
+    fn repair_time_is_measured_from_a_single_nack() {
+        let mut tracker = NackTracker::new(20, 40, 3);
+        let mut out = [0u16; NACK_MAX_BATCH];
+        tracker.record(1, 0);
+        tracker.record(4, 100);
+        assert_eq!(tracker.repair_ms(2, 100), None);
+        assert_eq!(tracker.collect_nacks(100, &mut out), 2);
+        assert_eq!(tracker.repair_ms(2, 190), Some(90));
+        assert_eq!(tracker.repair_ms(2, 50), None);
+        tracker.mark_received(2);
+        // Once received, duplicate RTX must not supply a stale sample.
+        assert_eq!(tracker.repair_ms(2, 600), None);
+        // Path change clears pending measurement timestamps without losing retries.
+        tracker.on_path_changed();
+        assert_eq!(tracker.repair_ms(3, 140), None);
+        // Asked for twice: the reply could answer either request.
+        assert_eq!(tracker.collect_nacks(150, &mut out), 1);
+        assert_eq!(tracker.repair_ms(3, 190), None);
+        assert_eq!(tracker.repair_ms(3 + NACK_WINDOW_CAP as u16, 190), None);
+        // Prune preserves measurement timestamps so late RTX past playout still learns RTT.
+        tracker.mark_received(3);
+        tracker.record(6, 200);
+        assert_eq!(tracker.collect_nacks(200, &mut out), 1);
+        assert_eq!(tracker.repair_ms(5, 250), Some(50));
+        tracker.prune_expired(|_| false);
+        assert_eq!(tracker.repair_ms(5, 250), Some(50));
+        assert_eq!(tracker.repair_ms(5, 1_201), None);
+        // Reset clears all measurement state.
+        tracker.record(8, 300);
+        assert_eq!(tracker.collect_nacks(300, &mut out), 1);
+        tracker.reset();
+        assert_eq!(tracker.repair_ms(7, 350), None);
+        // Custom retry interval survives on_path_changed, and last_emit_ms is cleared.
+        let mut custom = NackTracker::new(20, 75, 1);
+        custom.record(1, 500);
+        custom.record(3, 520);
+        assert_eq!(custom.collect_nacks(520, &mut out), 1);
+        assert_eq!(custom.repair_ms(2, 560), Some(40));
+        custom.on_path_changed();
+        assert_eq!(custom.retry_interval_ms, 75);
+        assert_eq!(custom.repair_ms(2, 560), None);
+        custom.record(5, 100); // Clock rollback after path change must emit promptly.
+        assert_eq!(custom.collect_nacks(100, &mut out), 1);
+        // Inactive max_retries = 1 entry is cleared once evicted past NACK_WINDOW_CAP.
+        custom.record(5 + NACK_WINDOW_CAP as u16 + 1, 200);
+        assert_eq!(custom.repair_ms(4, 200), None);
+        // Probe on sequence 0 must survive inserting unrelated sequences into unused slots.
+        let mut wrap = NackTracker::new(20, 40, 3);
+        wrap.set_probe_wait_ms(300);
+        wrap.record(u16::MAX, 0);
+        wrap.record(1, 20);
+        assert_eq!(wrap.collect_nacks(20, &mut out), 1);
+        assert_eq!(out[0], 0);
+        wrap.record(3, 60);
+        assert_eq!(wrap.collect_nacks(60, &mut out), 1);
+        assert_eq!(out[0], 2);
+        assert_eq!(wrap.repair_ms(0, 80), Some(60));
+        // Clock rollback must not suppress a single-packet NACK via reorder wait.
+        let mut rb = NackTracker::new(20, 40, 3).with_reorder_wait_ms(15);
+        rb.record(10, 10_000);
+        rb.record(12, 10_020);
+        rb.on_path_changed();
+        assert_eq!(rb.collect_nacks(100, &mut out), 1);
+        assert_eq!(out[0], 11);
+    }
+
+    #[test]
     fn nack_reorder_wait_suppresses_single_packet_jitter_but_fires_bursts_immediately() {
         let mut tracker = NackTracker::default().with_reorder_wait_ms(15);
         let mut out = [0u16; NACK_MAX_BATCH];
@@ -1406,5 +1627,52 @@ mod tests {
         burst.record(23, 120);
         let n = burst.collect_nacks(120, &mut out);
         assert_eq!(&out[..n], &[21, 22]);
+    }
+
+    #[test]
+    fn peek_nacks_does_not_mutate_state_until_commit() {
+        let mut tracker = NackTracker::new(20, 40, 3);
+        tracker.set_probe_wait_ms(300);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        tracker.record(10, 100);
+        tracker.record(12, 120);
+        let (n, fresh) = tracker.peek_nacks(120, &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0], 11);
+        assert_eq!(fresh, Some(11));
+        assert_eq!(tracker.probe_seq, None);
+        assert_eq!(tracker.last_emit_ms, None);
+        let e = &tracker.missing[11usize % NACK_WINDOW_CAP];
+        assert_eq!(e.retries, 0);
+        assert_eq!(e.measure_sent_ms, None);
+
+        // Next peek returns the same sequence immediately since nothing was committed.
+        let (n2, _) = tracker.peek_nacks(120, &mut out);
+        assert_eq!(n2, 1);
+        assert_eq!(out[0], 11);
+
+        tracker.commit_nacks(&out[..n2], 125);
+        assert_eq!(tracker.probe_seq, Some(11));
+        assert_eq!(tracker.last_emit_ms, Some(125));
+        assert_eq!(tracker.repair_ms(11, 225), Some(100));
+    }
+
+    #[test]
+    fn probe_seq_expires_on_clock_rollback() {
+        let mut tracker = NackTracker::new(20, 40, 1);
+        tracker.set_probe_wait_ms(300);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        tracker.record(10, 500);
+        tracker.record(12, 500);
+        let n = tracker.collect_nacks(500, &mut out);
+        assert_eq!(&out[..n], &[11]);
+        assert_eq!(tracker.probe_seq, Some(11));
+        // Inactive max_retries=1 probe entry with clock rolled back behind measure_sent_ms.
+        tracker.record(14, 100);
+        let n2 = tracker.collect_nacks(100, &mut out);
+        assert_eq!(&out[..n2], &[13]);
+        assert_eq!(tracker.probe_seq, Some(13));
     }
 }

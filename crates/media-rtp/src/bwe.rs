@@ -37,10 +37,21 @@ pub const PROBE_STEP_MS: u64 = 500;
 /// Additive-increase step (bps) during clean recovery.
 pub const PROBE_INC_BPS: u32 = 6_000;
 
+/// How long the RTT baseline settles before the spare RED frame is added, so that a queue
+/// it causes on a thin link is noticed at once.
+pub const SPARE_RED_SETTLE_MS: u64 = 1_000;
+/// How long depth 1 then shares a reduced rate, so that a thin link shows a small queue
+/// instead of a long one. Also applies while the spare frame is held back.
+pub const SPARE_RED_PROBE_MS: u64 = 4_000;
+/// How long a queue keeps the spare RED frame off a link without loss. Doubles up to
+/// [`SPARE_RED_MAX_HOLD_MS`] each time bringing it back builds a queue again.
+pub const SPARE_RED_HOLD_MS: u64 = 60_000;
+pub const SPARE_RED_MAX_HOLD_MS: u64 = 960_000;
+
 /// RED-coupled Opus target bitrate ceiling.
 ///
-/// Steps primary Opus bitrate down as RED depth grows so redundancy shares the
-/// path budget instead of multiplying wire throughput into loss.
+/// Depth 1 is the clean-link default and keeps the full rate. Deeper RED steps the
+/// primary down so that redundancy does not multiply wire throughput into loss.
 pub const fn red_coupled_bitrate_bps(base_bps: u32, red_depth: u8) -> u32 {
     let base = if base_bps < MIN_OPUS_BPS {
         MIN_OPUS_BPS
@@ -48,8 +59,7 @@ pub const fn red_coupled_bitrate_bps(base_bps: u32, red_depth: u8) -> u32 {
         base_bps
     };
     let scaled = match red_depth {
-        0 => base,
-        1 => base.saturating_mul(3) / 4,
+        0 | 1 => base,
         2 => base.saturating_mul(5) / 8,
         _ => base / 2,
     };
@@ -74,6 +84,9 @@ pub struct BitrateController {
     last_backoff_ms: Option<u64>,
     last_probe_ms: Option<u64>,
     congested_until_ms: u64,
+    /// When the spare RED frame may be sent (`None` until the first RTT sample).
+    spare_red_at_ms: Option<u64>,
+    spare_red_hold_ms: u64,
 }
 
 impl Default for BitrateController {
@@ -104,6 +117,8 @@ impl BitrateController {
             last_backoff_ms: None,
             last_probe_ms: None,
             congested_until_ms: 0,
+            spare_red_at_ms: None,
+            spare_red_hold_ms: SPARE_RED_HOLD_MS,
         }
     }
 
@@ -127,6 +142,8 @@ impl BitrateController {
     pub fn on_path_changed(&mut self) {
         self.reset_rtt_baseline();
         self.congested_until_ms = 0;
+        self.spare_red_at_ms = None;
+        self.spare_red_hold_ms = SPARE_RED_HOLD_MS;
         self.last_backoff_ms = None;
         self.last_probe_ms = None;
     }
@@ -162,6 +179,18 @@ impl BitrateController {
         }
     }
 
+    fn hold_spare_red(&mut self, now_ms: u64) {
+        let hold = if self.spare_red_at_ms.is_some_and(|at| now_ms >= at) {
+            let hold = self.spare_red_hold_ms;
+            self.spare_red_hold_ms = (hold * 2).min(SPARE_RED_MAX_HOLD_MS);
+            hold
+        } else {
+            SPARE_RED_HOLD_MS
+        };
+        let until = now_ms.saturating_add(hold);
+        self.spare_red_at_ms = Some(self.spare_red_at_ms.map_or(until, |at| at.max(until)));
+    }
+
     fn can_back_off(&self, now_ms: u64) -> bool {
         self.last_backoff_ms
             .is_none_or(|last| now_ms.saturating_sub(last) >= BACKOFF_COOLDOWN_MS)
@@ -182,6 +211,9 @@ impl BitrateController {
         self.last_rtt_sample_ms = Some(now_ms);
         let min_rtt = match self.min_rtt_ms {
             None => {
+                let settled = now_ms.saturating_add(SPARE_RED_SETTLE_MS);
+                self.spare_red_at_ms =
+                    Some(self.spare_red_at_ms.map_or(settled, |at| at.max(settled)));
                 self.min_rtt_at_ms = now_ms;
                 rtt_ms
             }
@@ -213,6 +245,7 @@ impl BitrateController {
                 budget * 3 / 4
             };
             self.wire_budget_bps = budget.max(MIN_WIRE_BPS);
+            self.hold_spare_red(now_ms);
             self.last_backoff_ms = Some(now_ms);
             self.congested_until_ms = self
                 .congested_until_ms
@@ -239,6 +272,11 @@ impl BitrateController {
         self.maybe_probe(fraction_lost, now_ms);
     }
 
+    /// RED depth to send without any loss: one spare frame, unless it recently filled a queue.
+    pub fn base_red_depth(&self, now_ms: u64) -> u8 {
+        u8::from(self.spare_red_at_ms.is_some_and(|at| now_ms >= at))
+    }
+
     /// Compute the effective Opus target bitrate and RED depth for `now_ms`.
     pub fn evaluate(&self, requested_red_depth: u8, now_ms: u64) -> RateDecision {
         let payload_bps = self.wire_budget_bps.saturating_sub(OVERHEAD_BPS);
@@ -257,7 +295,14 @@ impl BitrateController {
             }
         }
         let budget_share = payload_bps / (1 + chosen_depth as u32);
-        let coupled_cap = red_coupled_bitrate_bps(self.base_bitrate_bps, chosen_depth);
+        let mut coupled_cap = red_coupled_bitrate_bps(self.base_bitrate_bps, chosen_depth);
+        if chosen_depth == 1
+            && self
+                .spare_red_at_ms
+                .is_none_or(|at| now_ms < at.saturating_add(SPARE_RED_PROBE_MS))
+        {
+            coupled_cap = coupled_cap * 3 / 4;
+        }
         let opus_bitrate_bps = budget_share
             .min(coupled_cap)
             .clamp(MIN_OPUS_BPS, self.base_bitrate_bps);
@@ -323,6 +368,39 @@ mod tests {
                 red_depth: 3
             }
         );
+    }
+
+    #[test]
+    fn spare_red_frame_waits_for_a_baseline_and_backs_off_from_a_queue() {
+        let mut c = BitrateController::new(32_000);
+        assert_eq!(
+            c.base_red_depth(5_000),
+            0,
+            "no RTT yet, a queue would go unseen"
+        );
+        c.on_feedback(0, Some(40), 5_000);
+        assert_eq!(c.base_red_depth(5_999), 0);
+        assert_eq!(c.base_red_depth(6_000), 1);
+        assert_eq!(c.evaluate(1, 6_000).opus_bitrate_bps, 24_000);
+        assert_eq!(c.evaluate(1, 10_000).opus_bitrate_bps, 32_000);
+
+        // The spare frame fills the link: drop it, and wait twice as long the next time.
+        let mut t = 10_000;
+        for hold in [60_000, 120_000] {
+            c.on_feedback(0, Some(300), t);
+            assert_eq!(c.base_red_depth(t + hold - 1), 0);
+            assert_eq!(c.base_red_depth(t + hold), 1);
+            for _ in 0..hold / 500 {
+                t += 500;
+                c.on_feedback(0, Some(40), t);
+            }
+        }
+
+        // A new network gets a fresh start.
+        c.on_feedback(0, Some(300), t);
+        c.on_path_changed();
+        c.on_feedback(0, Some(80), t + 500);
+        assert_eq!(c.base_red_depth(t + 1_500), 1);
     }
 
     #[test]

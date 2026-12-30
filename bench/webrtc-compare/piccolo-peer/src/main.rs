@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use piccolo::host::{Host, HostConfig};
+use piccolo::host::{Host, HostConfig, PlayoutDelay};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -150,6 +150,16 @@ fn main() -> Result<()> {
     })
     .to_string();
 
+    let playout_delay = match args.get("playout-ms") {
+        Some(v) => {
+            let (min, max) = v.split_once(':').context("--playout-ms wants MIN:MAX")?;
+            PlayoutDelay {
+                min_ms: min.parse()?,
+                max_ms: max.parse()?,
+            }
+        }
+        None => PlayoutDelay::DEFAULT,
+    };
     let cfg = HostConfig {
         url: url.to_owned(),
         call_cid: call_cid.to_owned(),
@@ -160,6 +170,7 @@ fn main() -> Result<()> {
         bitrate: 32_000,
         red: true,
         rtx: true,
+        playout_delay,
         ..Default::default()
     };
 

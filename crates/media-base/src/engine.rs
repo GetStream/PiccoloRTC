@@ -25,7 +25,7 @@ use media_rtp::rtx::{
 };
 use media_rtp::source::{SeqUpdate, SourceStats};
 
-use crate::jitter::{JitterBuffer, JitterConfig, Packet, Playout};
+use crate::jitter::{JitterBuffer, JitterConfig, Packet, Playout, PlayoutDelay};
 use crate::level::{
     sqrt_f32, LevelTracker, TrackAudioLevel, DEFAULT_AUDIO_LEVEL_EXT_ID,
     MAX_AUDIO_LEVEL_INTERVAL_MS, MIN_AUDIO_LEVEL_INTERVAL_MS,
@@ -73,8 +73,9 @@ fn fade_tail_to_zero(samples: &mut [f32]) {
     }
 }
 
-pub const VAR_JITTER_TARGET_DELAY_MS: u64 = 40;
-const VAR_JITTER_TARGET_SAMPLES: usize = 2 * FRAME_SAMPLES;
+/// What a repair takes on top of the round trip: spotting the gap (one frame) plus the
+/// reorder wait and pacing.
+const REPAIR_MARGIN_MS: u32 = 40;
 pub const VAR_JITTER_MAX_BUFFERED_SAMPLES: usize = 20 * FRAME_SAMPLES;
 const VAR_JITTER_MAX_PACKETS: usize = 128;
 const VAR_JITTER_MAX_PLC_RUN: u32 = 8;
@@ -326,6 +327,9 @@ pub struct VarJitter {
     pub in_silence: bool,
     pub plc_run: u32,
     pub ordered: bool,
+    min_delay_ms: u32,
+    max_delay_ms: u32,
+    floor_ms: u32,
     pub held: u32,
     pub merged: u64,
     #[cfg(feature = "tsm")]
@@ -347,6 +351,9 @@ impl VarJitter {
             in_silence: false,
             plc_run: 0,
             ordered: false,
+            min_delay_ms: PlayoutDelay::DEFAULT.min_ms,
+            max_delay_ms: PlayoutDelay::DEFAULT.max_ms,
+            floor_ms: 0,
             held: 0,
             merged: 0,
             #[cfg(feature = "tsm")]
@@ -362,28 +369,26 @@ impl VarJitter {
         self.ordered = ordered;
     }
 
-    fn max_buffered_samples(&self) -> usize {
+    fn max_buffered_samples(&self, newest_samples: usize) -> usize {
         if self.ordered {
-            53 * FRAME_SAMPLES
+            (self.max_delay_ms.max(260) as usize + 800) * (SAMPLE_RATE as usize / 1000)
         } else {
-            VAR_JITTER_MAX_BUFFERED_SAMPLES
+            (self.max_delay_ms.max(self.target_delay_ms()) as usize * (SAMPLE_RATE as usize / 1000))
+                .max(self.target_samples() + newest_samples)
         }
     }
 
-    fn target_delay_ms(&self) -> u64 {
-        if self.ordered {
-            60
+    fn target_delay_ms(&self) -> u32 {
+        let base = if self.ordered {
+            self.min_delay_ms.max(60)
         } else {
-            VAR_JITTER_TARGET_DELAY_MS
-        }
+            self.min_delay_ms
+        };
+        base.max(self.floor_ms)
     }
 
     fn target_samples(&self) -> usize {
-        if self.ordered {
-            3 * FRAME_SAMPLES
-        } else {
-            VAR_JITTER_TARGET_SAMPLES
-        }
+        self.target_delay_ms() as usize * (SAMPLE_RATE as usize / 1000)
     }
 
     pub fn buffered_samples(&self) -> usize {
@@ -433,7 +438,7 @@ impl VarJitter {
     }
 
     fn trim_excess(&mut self, newest_samples: usize) {
-        if self.buffered_samples() <= self.max_buffered_samples() {
+        if self.buffered_samples() <= self.max_buffered_samples(newest_samples) {
             return;
         }
         let target = self.target_samples() + newest_samples;
@@ -506,9 +511,9 @@ impl VarJitter {
                     expected += p.samples as u64;
                 }
                 let ready = contig >= self.target_samples()
-                    || self
-                        .started_at_ms
-                        .is_some_and(|s| now_ms.saturating_sub(s) >= self.target_delay_ms());
+                    || self.started_at_ms.is_some_and(|s| {
+                        now_ms.saturating_sub(s) >= u64::from(self.target_delay_ms())
+                    });
                 if !ready {
                     break;
                 }
@@ -710,6 +715,9 @@ pub struct RxTrack {
     pub last_nack_ms: u64,
     pub last_floor_decay_ms: u64,
     pub active_floor_ms: u32,
+    /// Smoothed time from NACK to retransmission. Spans the whole path to the sender, where
+    /// the transport RTT stops at the SFU.
+    repair_rtt_ms: Option<u32>,
     pub session_key: String,
     pub session_key_pid: u32,
     pub session_key_gen: u32,
@@ -729,10 +737,11 @@ pub struct RxTrack {
 }
 
 impl RxTrack {
-    fn new_jitter() -> JitterBuffer {
+    fn new_jitter(range: PlayoutDelay) -> JitterBuffer {
         let cfg = JitterConfig::default();
         let capacity = cfg.max_packets;
         let mut jitter = JitterBuffer::new(cfg);
+        jitter.set_range(range);
         // Keep one spare for the incoming packet before a full queue evicts its oldest.
         jitter.spare_payloads = (0..=capacity)
             .map(|_| Vec::with_capacity(MAX_OPUS_FRAME_BYTES))
@@ -748,7 +757,7 @@ impl RxTrack {
         now_ms: u64,
     ) -> Self {
         Self {
-            jitter: Self::new_jitter(),
+            jitter: Self::new_jitter(PlayoutDelay::DEFAULT),
             var_jitter: None,
             first_20ms_arrival_ms: None,
             next_20ms_ts: None,
@@ -764,6 +773,7 @@ impl RxTrack {
             last_nack_ms: 0,
             last_floor_decay_ms: 0,
             active_floor_ms: 0,
+            repair_rtt_ms: None,
             session_key: String::new(),
             session_key_pid: 0,
             session_key_gen: 0,
@@ -787,6 +797,9 @@ impl RxTrack {
         if self.var_jitter.is_none() {
             let mut vj = VarJitter::new(initial_duration_samples);
             vj.ordered = self.jitter.is_ordered();
+            vj.min_delay_ms = self.jitter.range().min_ms;
+            vj.max_delay_ms = self.jitter.range().max_ms;
+            vj.floor_ms = self.active_floor_ms;
             let live_next_ts = self.jitter.next_ts();
             let live_started = self.jitter.started_at_ms();
             let live_in_silence = self.jitter.in_silence();
@@ -821,13 +834,32 @@ impl RxTrack {
         self.var_jitter.as_mut().unwrap()
     }
 
+    /// Change the playout delay range without dropping buffered audio.
+    pub fn set_playout_delay(&mut self, range: PlayoutDelay) {
+        let range = range.clamped();
+        self.jitter.set_range(range);
+        if self.active_floor_ms > range.max_ms {
+            self.active_floor_ms = range.max_ms;
+            self.jitter.set_floor_ms(range.max_ms);
+        }
+        if let Some(vj) = self.var_jitter.as_mut() {
+            vj.min_delay_ms = range.min_ms;
+            vj.max_delay_ms = range.max_ms;
+            vj.floor_ms = self.active_floor_ms;
+        }
+    }
+
     fn reserve_repair_time(&mut self, ms: u32, now_ms: u64) {
+        let ms = ms.min(self.jitter.range().max_ms);
         if ms >= self.active_floor_ms {
             self.last_nack_ms = now_ms;
             if ms > self.active_floor_ms {
                 self.active_floor_ms = ms;
                 self.last_floor_decay_ms = now_ms;
                 self.jitter.set_floor_ms(ms);
+                if let Some(vj) = self.var_jitter.as_mut() {
+                    vj.floor_ms = ms;
+                }
             }
         }
     }
@@ -890,7 +922,7 @@ impl RxTrack {
     pub fn reset_rebuffer(&mut self) {
         if self.var_jitter.take().is_some() {
             // Promotion transferred the buffered payloads to the variable queue.
-            self.jitter = Self::new_jitter();
+            self.jitter = Self::new_jitter(self.jitter.range());
         } else {
             self.jitter.reset();
         }
@@ -928,6 +960,7 @@ impl RxTrack {
             if let Some(vj) = self.var_jitter.take() {
                 self.jitter.reset();
                 self.jitter.set_ordered(vj.ordered);
+                self.jitter.set_floor_ms(self.active_floor_ms);
                 self.jitter.set_last_played_ts(vj.last_played_ts);
                 let needed = JitterConfig::default().max_packets + 1;
                 while self.jitter.spare_payloads.len() < needed {
@@ -994,6 +1027,7 @@ struct ReporterState {
     cumulative_lost: i32,
     min_rtt_ms: Option<u32>,
     min_rtt_at_ms: u64,
+    last_rtt_at_ms: Option<u64>,
 }
 
 /// Shared sans-IO audio media engine used by Rust, Android, and iOS.
@@ -1030,6 +1064,7 @@ pub struct MediaEngine<C: AudioCodec> {
     pub last_rr_ms: u64,
     last_e2e_rtt_ms: Option<u64>,
     last_report_loss: VecDeque<ReporterState>,
+    playout_delay: PlayoutDelay,
     in_dtx_silence: bool,
     prev_tx_len: usize,
     pub loss_hint_pct: u8,
@@ -1090,6 +1125,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             last_rr_ms: 0,
             last_e2e_rtt_ms: None,
             last_report_loss: VecDeque::with_capacity(MAX_RTCP_REPORTERS),
+            playout_delay: PlayoutDelay::DEFAULT,
             in_dtx_silence: false,
             prev_tx_len: 0,
             loss_hint_pct: BASE_LOSS_HINT_PCT,
@@ -1247,6 +1283,19 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.codec.set_bitrate(clamped as i32);
     }
 
+    /// Set the playout delay range for every current and future remote track.
+    /// Out-of-range values are clamped ([`PlayoutDelay::clamped`]).
+    pub fn set_playout_delay(&mut self, range: PlayoutDelay) {
+        self.playout_delay = range.clamped();
+        for tr in self.rx_tracks.values_mut() {
+            tr.set_playout_delay(self.playout_delay);
+        }
+    }
+
+    pub fn playout_delay(&self) -> PlayoutDelay {
+        self.playout_delay
+    }
+
     pub fn set_dtx(&mut self, enabled: bool) {
         self.pub_dtx = enabled;
         self.codec.set_dtx(enabled);
@@ -1275,7 +1324,12 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.bwe.on_path_changed();
         for tr in self.rx_tracks.values_mut() {
             tr.jitter.on_path_changed();
+            tr.nack.on_path_changed();
             tr.active_floor_ms = 0;
+            if let Some(vj) = tr.var_jitter.as_mut() {
+                vj.floor_ms = 0;
+            }
+            tr.repair_rtt_ms = None;
         }
     }
 
@@ -1332,7 +1386,24 @@ impl<C: AudioCodec> MediaEngine<C> {
 
     fn rate_decision(&mut self, is_quic: bool, now_ms: u64) -> media_rtp::bwe::RateDecision {
         let depth = if self.red && self.red_pt != 0 && is_quic {
-            self.adaptive_red.depth(now_ms)
+            // The slowest active listener decides. The peer's delay limit is not on the wire,
+            // so assume the default.
+            let rtt = self
+                .last_report_loss
+                .iter()
+                .filter(|r| {
+                    r.last_rtt_at_ms.is_some_and(|at| {
+                        now_ms
+                            .checked_sub(at)
+                            .is_some_and(|age| age <= media_rtp::bwe::RTT_WINDOW_MS)
+                    })
+                })
+                .filter_map(|r| r.min_rtt_ms)
+                .max();
+            let rtx_too_late = rtt
+                .is_some_and(|r| r.saturating_add(REPAIR_MARGIN_MS) > PlayoutDelay::DEFAULT.max_ms);
+            self.adaptive_red
+                .depth_with_base(self.bwe.base_red_depth(now_ms), rtx_too_late, now_ms)
         } else {
             0
         };
@@ -1580,7 +1651,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                                 >= RTX_HISTORY_CAP as i32
                         });
                         let e2e_rtt = rtt_ms_from_rr(now_ms, rb.last_sr, rb.delay_since_last_sr);
-                        let (min_rtt_ms, min_rtt_at_ms, rtt_sample) =
+                        let (min_rtt_ms, min_rtt_at_ms, last_rtt_at_ms, rtt_sample) =
                             if let Some(rtt) = e2e_rtt.filter(|&r| r > 0) {
                                 let (prev_min, prev_at) = previous
                                     .as_ref()
@@ -1601,12 +1672,23 @@ impl<C: AudioCodec> MediaEngine<C> {
                                 // Feed queuing delay above this reporter's own baseline
                                 // so distinct listeners cannot poison one shared min_rtt.
                                 let q_delay = rtt.saturating_sub(min_rtt);
-                                (Some(min_rtt), min_at, Some(1u32.saturating_add(q_delay)))
+                                (
+                                    Some(min_rtt),
+                                    min_at,
+                                    Some(now_ms),
+                                    Some(1u32.saturating_add(q_delay)),
+                                )
                             } else {
-                                let (prev_min, prev_at) = previous
-                                    .as_ref()
-                                    .map_or((None, 0), |r| (r.min_rtt_ms, r.min_rtt_at_ms));
-                                (prev_min, prev_at, self.transport_rtt(rtt_ms, now_ms))
+                                let (prev_min, prev_at, prev_last) =
+                                    previous.as_ref().map_or((None, 0, None), |r| {
+                                        (r.min_rtt_ms, r.min_rtt_at_ms, r.last_rtt_at_ms)
+                                    });
+                                (
+                                    prev_min,
+                                    prev_at,
+                                    prev_last,
+                                    self.transport_rtt(rtt_ms, now_ms),
+                                )
                             };
                         if self.last_report_loss.len() == MAX_RTCP_REPORTERS {
                             self.last_report_loss.pop_front();
@@ -1616,6 +1698,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                             cumulative_lost: rb.cumulative_lost,
                             min_rtt_ms,
                             min_rtt_at_ms,
+                            last_rtt_at_ms,
                         });
                         if outage_gap {
                             if let Some(rtt) = rtt_sample {
@@ -1793,11 +1876,19 @@ impl<C: AudioCodec> MediaEngine<C> {
         emit_rtcp: &mut impl FnMut(&[u8]) -> bool,
     ) {
         let (ref_seq, ref_ext_ts) = ref_pkt;
-        let rtt_opt = rtt_ms.filter(|&r| r > 0);
+        let rtt_opt = rtt_ms.filter(|&r| r > 0).max(tr.repair_rtt_ms);
         if let Some(rtt) = rtt_opt {
             tr.nack
-                .set_retry_interval_ms((rtt as u64 + 15).clamp(40, 200));
+                .set_retry_interval_ms((u64::from(rtt) + 15).clamp(40, 200));
         }
+        // Hold one unmeasured probe packet long enough to learn a slow end-to-end path
+        // behind a close SFU without disabling normal retries on other missing packets.
+        let probe_wait = if tr.repair_rtt_ms.is_some() {
+            0
+        } else {
+            u64::from(tr.jitter.range().max_ms.saturating_add(100)).clamp(40, 400)
+        };
+        tr.nack.set_probe_wait_ms(probe_wait);
         if tr.var_jitter.is_none() {
             tr.nack.prune_expired(|miss_seq| {
                 let back = ref_seq.wrapping_sub(miss_seq) as i16;
@@ -1810,7 +1901,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             });
         }
         let mut seqs = [0u16; NACK_MAX_BATCH];
-        let (n, has_fresh) = tr.nack.collect_nacks_with_fresh(now_ms, &mut seqs);
+        let (n, oldest_fresh) = tr.nack.peek_nacks(now_ms, &mut seqs);
         if n == 0 {
             return;
         }
@@ -1821,11 +1912,22 @@ impl<C: AudioCodec> MediaEngine<C> {
         };
         rtcp_buf.clear();
         write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], rtcp_buf);
-        if emit_rtcp(rtcp_buf) && has_fresh {
-            tr.reserve_repair_time(
-                rtt_opt.unwrap_or(0).saturating_add(40).clamp(60, 160),
-                now_ms,
-            );
+        if emit_rtcp(rtcp_buf) {
+            tr.nack.commit_nacks(&seqs[..n], now_ms);
+            if let Some(fresh_seq) = oldest_fresh {
+                // Use the receive high-water mark and the oldest fresh sequence so neither a
+                // reordered trigger nor an older retry inflates the reservation age.
+                let high_seq = tr.nack.highest_seq().unwrap_or(ref_seq);
+                let age = u32::from(high_seq.wrapping_sub(fresh_seq)).clamp(1, 3);
+                let repair_ms = rtt_opt
+                    .unwrap_or(0)
+                    .saturating_add(REPAIR_MARGIN_MS + (age - 1) * FRAME_MS as u32)
+                    .max(60);
+                // Waiting for a retransmission that cannot make it only adds delay.
+                if repair_ms <= tr.jitter.range().max_ms {
+                    tr.reserve_repair_time(repair_ms, now_ms);
+                }
+            }
         }
     }
 
@@ -1866,6 +1968,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                     src_epoch,
                     now_ms,
                 );
+                st.set_playout_delay(self.playout_delay);
                 st.primary_ssrc = k;
                 if !meta.session_key.is_empty() {
                     st.session_key = meta.session_key.to_owned();
@@ -1902,6 +2005,10 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
             }
             tr.last_used_ms = now_ms;
+            if let Some(ms) = tr.nack.repair_ms(osn, now_ms) {
+                let ms = ms.min(1_000) as u32;
+                tr.repair_rtt_ms = Some(tr.repair_rtt_ms.map_or(ms, |s| (3 * s + ms + 2) / 4));
+            }
             tr.nack.mark_received(osn);
             let (recovered, _) = tr.push_frame(
                 osn,
@@ -2063,6 +2170,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                 src_epoch,
                 now_ms,
             );
+            st.set_playout_delay(self.playout_delay);
             st.primary_ssrc = decoder_key;
             if !meta.session_key.is_empty() {
                 st.session_key = meta.session_key.to_owned();
@@ -2099,6 +2207,9 @@ impl<C: AudioCodec> MediaEngine<C> {
             }
             if tr.jitter.set_ordered(!is_quic) {
                 tr.active_floor_ms = 0;
+                if let Some(vj) = tr.var_jitter.as_mut() {
+                    vj.floor_ms = 0;
+                }
             }
             if let Some(vj) = tr.var_jitter.as_mut() {
                 vj.set_ordered(!is_quic);
@@ -2154,11 +2265,6 @@ impl<C: AudioCodec> MediaEngine<C> {
                 valid_count += 1;
                 next_offset = block.ts_offset;
             }
-            if is_quic && valid_count > 0 {
-                // A burst beyond the RED window also needs a repair round trip.
-                let window = (valid_count as u32 + 1) * FRAME_MS as u32;
-                tr.reserve_repair_time(window + rtt_ms.unwrap_or(40).clamp(20, 80), now_ms);
-            }
             for &(back, ts_offset, red_payload, red_samples) in
                 valid_blocks[..valid_count].iter().rev()
             {
@@ -2176,6 +2282,8 @@ impl<C: AudioCodec> MediaEngine<C> {
                 if recovered {
                     tr.packets_recovered = tr.packets_recovered.saturating_add(1);
                     self.rx_red_recovered = self.rx_red_recovered.saturating_add(1);
+                    // Keep room for a burst as long as the RED window.
+                    tr.reserve_repair_time((valid_count as u32 + 1) * FRAME_MS as u32 + 20, now_ms);
                 }
             }
         }
@@ -2222,6 +2330,9 @@ impl<C: AudioCodec> MediaEngine<C> {
                 tr.active_floor_ms = tr.active_floor_ms.saturating_sub(20);
                 tr.last_floor_decay_ms = now_ms;
                 tr.jitter.set_floor_ms(tr.active_floor_ms);
+                if let Some(vj) = tr.var_jitter.as_mut() {
+                    vj.floor_ms = tr.active_floor_ms;
+                }
             }
             if !tr.session_key.is_empty() && is_muted_session(&tr.session_key) {
                 if self.audio_level_interval_ms > 0 {
@@ -3179,7 +3290,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_floor_decays_from_peak_red_depth_to_lower_active_depth() {
+    fn repair_floor_decays_while_red_repairs_nothing() {
         let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
         let mut out = [0.0; FRAME_SAMPLES];
         let mut red = [0u8; 64];
@@ -3210,9 +3321,9 @@ mod tests {
         )
         .unwrap();
         engine.ingest_rtp(&red[..n], meta, 1, true, Some(80), 0, 0, None, |_| true);
-        assert_eq!(engine.rx_tracks[&42].active_floor_ms, 160);
+        assert_eq!(engine.rx_tracks[&42].active_floor_ms, 100);
 
-        // Ongoing depth-1 RED needs only 80 ms, so the peak 160 ms floor must decay to 80 ms.
+        // RED that repairs nothing is the clean-link default and must not hold the delay up.
         for step in 1..=6u64 {
             let now = step * 1_000;
             let seq = 10 + step as u16;
@@ -3232,7 +3343,400 @@ mod tests {
             engine.ingest_rtp(&red[..m], meta, 1, true, Some(40), now, now, None, |_| true);
             engine.render_frame(now, &mut out, |_| false);
         }
-        assert_eq!(engine.rx_tracks[&42].active_floor_ms, 80);
+        assert_eq!(engine.rx_tracks[&42].active_floor_ms, 0);
+    }
+
+    fn plain_rtp(seq: u16, ssrc: u32) -> Vec<u8> {
+        let mut pkt = vec![0u8; 16];
+        let ts = u32::from(seq) * 960;
+        let n = encode_rtp_into(111, false, seq, ts, ssrc, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        pkt.truncate(n);
+        pkt
+    }
+
+    const PLAIN: RxMeta<'static> = RxMeta {
+        receiver_id: 1,
+        participant_id: 2,
+        track_id: 1,
+        generation: 1,
+        is_rtx: false,
+        is_red: false,
+        session_key: "",
+    };
+
+    #[test]
+    fn playout_delay_reaches_every_track_and_survives_resets_and_transport_changes() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let agent = PlayoutDelay {
+            min_ms: 160,
+            max_ms: 300,
+        };
+        engine.ingest_rtp(&plain_rtp(1, 7), PLAIN, 1, true, None, 0, 0, None, |_| true);
+        engine.set_playout_delay(agent);
+        let other = RxMeta {
+            receiver_id: 2,
+            participant_id: 3,
+            ..PLAIN
+        };
+        engine.ingest_rtp(&plain_rtp(1, 8), other, 1, true, None, 0, 0, None, |_| true);
+
+        let starts_at = |engine: &mut MediaEngine<MockCodec>, seq: u16, quic: bool, base: u64| {
+            let mut out = [0.0; FRAME_SAMPLES];
+            (0..40u64)
+                .map(|i| base + i * 20)
+                .find(|&now| {
+                    let i = ((now - base) / 20) as u16;
+                    for (ssrc, meta) in [(7, PLAIN), (8, other)] {
+                        let pkt = plain_rtp(seq + i, ssrc);
+                        engine.ingest_rtp(&pkt, meta, 1, quic, None, now, now, None, |_| true);
+                    }
+                    engine.render_frame(now, &mut out, |_| false);
+                    engine.rx_tracks.values().all(|t| t.played_ms > 0)
+                })
+                .map(|now| now - base)
+        };
+        // Counted from 20 ms, one frame after the first packets.
+        assert_eq!(starts_at(&mut engine, 2, true, 20), Some(140));
+
+        for (quic, seq, base) in [(false, 100, 2_000), (true, 200, 4_000)] {
+            engine.reset_rebuffer();
+            for tr in engine.rx_tracks.values_mut() {
+                tr.played_ms = 0;
+            }
+            assert_eq!(starts_at(&mut engine, seq, quic, base), Some(160));
+        }
+
+        engine.set_playout_delay(PlayoutDelay {
+            min_ms: 0,
+            max_ms: 9_000,
+        });
+        assert_eq!(
+            engine.playout_delay(),
+            PlayoutDelay {
+                min_ms: 20,
+                max_ms: 400
+            }
+        );
+    }
+
+    #[test]
+    fn repair_wait_follows_the_measured_path_and_stops_at_the_delay_limit() {
+        // The SFU is 4 ms away, but the sender that answers the NACK is not.
+        // Keep primary RTP flowing every 20 ms during the repair interval.
+        let lose_and_repair = |repair_ms: u64| {
+            let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+            let mut floors = Vec::new();
+            let mut next_start = 1u16;
+            for round in 0..2u64 {
+                let (t, seq) = (round * 5_000, next_start);
+                engine.ingest_rtp(
+                    &plain_rtp(seq, 7),
+                    PLAIN,
+                    1,
+                    true,
+                    Some(4),
+                    t,
+                    t,
+                    None,
+                    |_| true,
+                );
+                let gap_t = t + 60;
+                engine.ingest_rtp(
+                    &plain_rtp(seq + 3, 7),
+                    PLAIN,
+                    1,
+                    true,
+                    Some(4),
+                    gap_t,
+                    gap_t,
+                    None,
+                    |_| true,
+                );
+                floors.push(engine.rx_tracks[&7].active_floor_ms);
+                let mut out = [0.0; FRAME_SAMPLES];
+                let mut nack_retries = 0usize;
+                let mut next_seq = seq + 4;
+                let mut p_t = gap_t + 20;
+                while p_t < gap_t + repair_ms {
+                    engine.ingest_rtp(
+                        &plain_rtp(next_seq, 7),
+                        PLAIN,
+                        1,
+                        true,
+                        Some(4),
+                        p_t,
+                        p_t,
+                        None,
+                        |_| {
+                            nack_retries += 1;
+                            true
+                        },
+                    );
+                    engine.render_frame(p_t, &mut out, |_| false);
+                    next_seq = next_seq.wrapping_add(1);
+                    p_t += 20;
+                }
+                if round == 0 {
+                    assert!(
+                        nack_retries > 0,
+                        "non-probe packet must still retry promptly"
+                    );
+                }
+                next_start = next_seq;
+                let mut rtx = vec![0u8; 32];
+                // The newest fresh gap (seq + 2) is held as the RTT probe while seq + 1 retries.
+                let osn = seq + 2;
+                let ts = u32::from(osn) * 960;
+                let n = pack_rtx_into(
+                    112,
+                    false,
+                    1 + round as u16,
+                    ts,
+                    8,
+                    osn,
+                    &[0x68, 1, 2, 3],
+                    &mut rtx,
+                )
+                .unwrap();
+                let now = gap_t + repair_ms;
+                let meta = RxMeta {
+                    is_rtx: true,
+                    ..PLAIN
+                };
+                engine.ingest_rtp(&rtx[..n], meta, 1, true, Some(4), now, now, None, |_| true);
+                // Duplicate late RTX must not poison repair_rtt_ms.
+                engine.ingest_rtp(
+                    &rtx[..n],
+                    meta,
+                    1,
+                    true,
+                    Some(4),
+                    now + 500,
+                    now + 500,
+                    None,
+                    |_| true,
+                );
+                let tr = engine.rx_tracks.get_mut(&7).unwrap();
+                tr.active_floor_ms = 0;
+                tr.jitter.set_floor_ms(0);
+            }
+            floors
+        };
+        assert_eq!(lose_and_repair(100), [64, 160]);
+        // A 250 ms repair misses the 200 ms limit, so waiting for it would only add delay.
+        assert_eq!(lose_and_repair(250), [64, 0]);
+    }
+
+    #[test]
+    fn repair_floor_survives_var_jitter_mode_transitions() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.ingest_rtp(
+            &plain_rtp(1, 9),
+            PLAIN,
+            1,
+            true,
+            Some(4),
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        let tr = engine.rx_tracks.get_mut(&9).unwrap();
+        tr.reserve_repair_time(120, 0);
+        let vj = tr.promote_to_var_jitter(FRAME_SAMPLES);
+        assert_eq!(vj.floor_ms, 120);
+        assert_eq!(vj.target_delay_ms(), 120);
+        vj.buf.clear();
+        vj.pending_pcm.clear();
+        vj.next_ts = None;
+        // Demoting back to fixed jitter restores the active repair floor.
+        let (kept, _) = tr.push_frame(
+            2,
+            2 * 960,
+            &[0x68, 1, 2, 3],
+            FRAME_SAMPLES,
+            20,
+            RxFrameKind::Primary,
+        );
+        assert!(kept);
+        assert!(tr.var_jitter.is_none());
+        assert_eq!(tr.active_floor_ms, 120);
+        tr.jitter.pop(20);
+        assert_eq!(tr.jitter.target_ms(), 120);
+    }
+
+    #[test]
+    fn repair_floor_and_per_track_delay_never_exceed_configured_max() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.set_playout_delay(PlayoutDelay {
+            min_ms: 20,
+            max_ms: 40,
+        });
+        engine.ingest_rtp(
+            &plain_rtp(1, 9),
+            PLAIN,
+            1,
+            true,
+            Some(4),
+            0,
+            0,
+            None,
+            |_| true,
+        );
+        // NACK gap at max_ms = 40 must not push floor to 60 ms.
+        engine.ingest_rtp(
+            &plain_rtp(4, 9),
+            PLAIN,
+            1,
+            true,
+            Some(4),
+            60,
+            60,
+            None,
+            |_| true,
+        );
+        assert!(engine.rx_tracks[&9].active_floor_ms <= 40);
+
+        // RED recovery at max_ms = 40 must also respect max_ms = 40.
+        let mut red = [0u8; 64];
+        let red_meta = RxMeta {
+            is_red: true,
+            ..PLAIN
+        };
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            6,
+            6 * 960,
+            9,
+            &[(5 * 960, &[0x68, 2][..])],
+            &[0x68, 1],
+            &mut red,
+        )
+        .unwrap();
+        engine.ingest_rtp(
+            &red[..n],
+            red_meta,
+            1,
+            true,
+            Some(4),
+            100,
+            100,
+            None,
+            |_| true,
+        );
+        assert!(engine.rx_tracks[&9].active_floor_ms <= 40);
+
+        // Lowering max_ms clamps an existing higher floor and handles inverted inputs safely.
+        let tr = engine.rx_tracks.get_mut(&9).unwrap();
+        tr.set_playout_delay(PlayoutDelay {
+            min_ms: 160,
+            max_ms: 300,
+        });
+        tr.reserve_repair_time(200, 200);
+        assert_eq!(tr.active_floor_ms, 200);
+        tr.set_playout_delay(PlayoutDelay {
+            min_ms: 300,
+            max_ms: 20,
+        });
+        assert_eq!(
+            tr.jitter.range(),
+            PlayoutDelay {
+                min_ms: 300,
+                max_ms: 300
+            }
+        );
+        tr.set_playout_delay(PlayoutDelay {
+            min_ms: 20,
+            max_ms: 60,
+        });
+        assert_eq!(tr.active_floor_ms, 60);
+    }
+
+    #[test]
+    fn departed_distant_listener_stops_forcing_red_two() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                publish: true,
+                ssrc: 42,
+                ..TxConfig::default()
+            },
+        );
+        let mut rr = Vec::new();
+        write_receiver_report(
+            7,
+            &[ReportBlock {
+                ssrc: 42,
+                fraction_lost: 0,
+                last_sr: (ntp_from_monotonic_ms(10_000 - 250) >> 16) as u32,
+                ..Default::default()
+            }],
+            &mut rr,
+        );
+        engine.ingest_rtcp(&rr, true, Some(4), 10_000, |_| true);
+        rr.clear();
+        write_receiver_report(
+            8,
+            &[ReportBlock {
+                ssrc: 42,
+                fraction_lost: 3,
+                last_sr: (ntp_from_monotonic_ms(10_500 - 40) >> 16) as u32,
+                ..Default::default()
+            }],
+            &mut rr,
+        );
+        engine.ingest_rtcp(&rr, true, Some(4), 10_500, |_| true);
+        assert_eq!(engine.rate_decision(true, 10_500).red_depth, 2);
+
+        // Once the distant listener has been silent past RTT_WINDOW_MS, nearby loss stays at depth 1.
+        rr.clear();
+        write_receiver_report(
+            8,
+            &[ReportBlock {
+                ssrc: 42,
+                fraction_lost: 3,
+                last_sr: (ntp_from_monotonic_ms(20_500 - 40) >> 16) as u32,
+                ..Default::default()
+            }],
+            &mut rr,
+        );
+        engine.ingest_rtcp(&rr, true, Some(4), 20_500, |_| true);
+        assert_eq!(engine.rate_decision(true, 20_500).red_depth, 1);
+    }
+
+    #[test]
+    fn distant_listener_gets_two_red_frames_only_after_loss() {
+        let depth_after = |rtt_ms: u64, fraction_lost: u8| {
+            let mut engine = MediaEngine::new(
+                MockCodec::new(),
+                TxConfig {
+                    publish: true,
+                    ssrc: 42,
+                    ..TxConfig::default()
+                },
+            );
+            let mut rr = Vec::new();
+            for now in [10_000u64, 10_500, 11_000, 11_500] {
+                write_receiver_report(
+                    7,
+                    &[ReportBlock {
+                        ssrc: 42,
+                        fraction_lost,
+                        last_sr: (ntp_from_monotonic_ms(now - rtt_ms) >> 16) as u32,
+                        ..Default::default()
+                    }],
+                    &mut rr,
+                );
+                engine.ingest_rtcp(&rr, true, Some(4), now, |_| true);
+                rr.clear();
+            }
+            engine.rate_decision(true, 11_500).red_depth
+        };
+        assert_eq!(depth_after(250, 0), 1);
+        assert_eq!(depth_after(250, 3), 2);
+        assert_eq!(depth_after(100, 3), 1);
     }
 
     #[test]
@@ -3573,8 +4077,8 @@ mod tests {
         engine.ingest_rtp(&pkt, meta, 1, true, Some(40), 200, 200, None, |_| false);
         let tr = engine.rx_tracks.get(&9).unwrap();
         // Only the single non-overlapping 960-offset block is valid:
-        // window = (1 + 1) * 20 = 40 ms, + clamped RTT 40 ms = 80 ms.
-        assert_eq!(tr.active_floor_ms, 80);
+        // window = (1 + 1) * 20 = 40 ms, + one frame of slack = 60 ms.
+        assert_eq!(tr.active_floor_ms, 60);
         assert_eq!(engine.rx_red_recovered, 1);
 
         // Now send a packet whose newest redundant block has ts_offset < frame duration: 0 valid blocks.
@@ -3905,6 +4409,7 @@ mod tests {
 
         // Evicting front packet at VAR_JITTER_MAX_PACKETS advances next_ts.
         let mut vj3 = VarJitter::new(120);
+        vj3.max_delay_ms = 400;
         vj3.next_ts = Some(0);
         for i in 0..=VAR_JITTER_MAX_PACKETS as u64 {
             vj3.push(
@@ -3961,6 +4466,7 @@ mod tests {
             cumulative_lost: 5,
             min_rtt_ms: Some(40),
             min_rtt_at_ms: 130,
+            last_rtt_at_ms: Some(130),
         });
         engine.last_e2e_rtt_ms = Some(130);
         engine.last_sr_ms = 500;
@@ -3983,6 +4489,7 @@ mod tests {
             cumulative_lost: 10,
             min_rtt_ms: Some(50),
             min_rtt_at_ms: 200,
+            last_rtt_at_ms: Some(200),
         });
         engine.last_e2e_rtt_ms = Some(200);
         engine.last_sr_ms = 600;
@@ -4219,6 +4726,148 @@ mod tests {
         let mut out = [0.0f32; FRAME_SAMPLES];
         let _ = engine.render_frame(2_000, &mut out, |_| false);
         assert_eq!(engine.rx_tracks[&0x4242].active_floor_ms, 0);
+    }
+
+    #[test]
+    fn failed_emit_rtcp_does_not_trap_probe_seq_or_consume_retries() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 1,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "p",
+        };
+        let mut pkt = [0u8; 64];
+        let n = encode_rtp_into(111, true, 10, 0, 0x4242, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 0, 0, None, |_| false);
+
+        // First trigger with a 2-packet gap (11, 12 missing) so reorder wait does not hold it back;
+        // emit_rtcp returns false (transient send failure).
+        let n = encode_rtp_into(
+            111,
+            false,
+            13,
+            3 * FRAME_TS as u32,
+            0x4242,
+            &[0x68, 1, 2, 3],
+            &mut pkt,
+        )
+        .unwrap();
+        let mut attempts = 0usize;
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 20, 20, None, |_| {
+            attempts += 1;
+            false
+        });
+        assert_eq!(attempts, 1);
+
+        // Subsequent tick retries immediately instead of waiting 300 ms for probe_wait_ms.
+        let n = encode_rtp_into(
+            111,
+            false,
+            14,
+            4 * FRAME_TS as u32,
+            0x4242,
+            &[0x68, 1, 2, 3],
+            &mut pkt,
+        )
+        .unwrap();
+        let mut sent = false;
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 40, 40, None, |_| {
+            sent = true;
+            true
+        });
+        assert!(sent, "expected immediate NACK retry after failed emit_rtcp");
+
+        // RTX for seq 12 (newest fresh probe) arrives 120 ms after actual send at t=40 (t=160).
+        let rtx_meta = RxMeta {
+            is_rtx: true,
+            ..meta
+        };
+        let mut rtx = [0u8; 64];
+        let n = media_rtp::rtx::pack_rtx_into(
+            112,
+            false,
+            1,
+            2 * FRAME_TS as u32,
+            0x5252,
+            12,
+            &[0x68, 1, 2, 3],
+            &mut rtx,
+        )
+        .unwrap();
+        engine.ingest_rtp(
+            &rtx[..n],
+            rtx_meta,
+            1,
+            true,
+            Some(0x4242),
+            160,
+            160,
+            None,
+            |_| false,
+        );
+        assert_eq!(engine.rx_tracks[&0x4242].repair_rtt_ms, Some(120));
+    }
+
+    #[test]
+    fn var_jitter_respects_configured_playout_max_ms() {
+        let mut tr = RxTrack::new(1, 1, 1, 1, 0);
+        tr.set_playout_delay(PlayoutDelay {
+            min_ms: 160,
+            max_ms: 300,
+        });
+        let frame_60ms = 3 * FRAME_SAMPLES;
+        let vj = tr.promote_to_var_jitter(frame_60ms);
+        for i in 0..10u64 {
+            vj.push(
+                VarPacket {
+                    ext_seq: i,
+                    timestamp: i * frame_60ms as u64,
+                    samples: frame_60ms,
+                    payload: alloc::vec![0x68, 1, 2, 3],
+                    dtx: false,
+                },
+                i * 10,
+            );
+        }
+        assert!(
+            vj.level_ms() <= 300,
+            "expected unordered VarJitter <= 300 ms, got {} ms",
+            vj.level_ms()
+        );
+
+        // Ordered playout exists only with the tsm feature.
+        if !cfg!(feature = "tsm") {
+            return;
+        }
+        // Ordered mode with 300..400 ms allows up to 1200 ms (400 + 800 ms stall headroom).
+        let mut ord = RxTrack::new(2, 1, 2, 1, 0);
+        ord.jitter.set_ordered(true);
+        ord.set_playout_delay(PlayoutDelay {
+            min_ms: 300,
+            max_ms: 400,
+        });
+        let vj_ord = ord.promote_to_var_jitter(frame_60ms);
+        for i in 0..20u64 {
+            vj_ord.push(
+                VarPacket {
+                    ext_seq: i,
+                    timestamp: i * frame_60ms as u64,
+                    samples: frame_60ms,
+                    payload: alloc::vec![0x68, 1, 2, 3],
+                    dtx: false,
+                },
+                0,
+            );
+        }
+        assert_eq!(
+            vj_ord.level_ms(),
+            1200,
+            "expected ordered VarJitter to hold 1200 ms without premature trim"
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
