@@ -576,7 +576,7 @@ func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t
 				mu.Lock()
 				clientAddr = src
 				c2sSeen++
-				drop := c2sSeen <= 2
+				drop := c2sSeen <= 3
 				mu.Unlock()
 				if drop {
 					continue
@@ -618,7 +618,7 @@ func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t
 		mu.Lock()
 		seen := c2sSeen
 		mu.Unlock()
-		require.GreaterOrEqual(t, seen, 3, "expected client to retransmit past two dropped initial packets")
+		require.GreaterOrEqual(t, seen, 4, "expected client to retransmit past three dropped initial packets")
 	})
 
 	t.Run("falls_back_to_tcp_when_udp_blackholed", func(t *testing.T) {
@@ -647,5 +647,41 @@ func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t
 		_, isQUIC := fc.(interface{ UnwrapQUIC() *quic.Conn })
 		require.False(t, isQUIC, "expected TCP fallback when UDP is blackholed")
 		require.Less(t, time.Since(start), 3500*time.Millisecond)
+	})
+}
+
+func TestLookupIPAddrHedged(t *testing.T) {
+	want := []net.IPAddr{{IP: net.IPv4(127, 0, 0, 1)}}
+
+	t.Run("recovers_from_stalled_primary_lookup", func(t *testing.T) {
+		var calls atomic.Int32
+		start := time.Now()
+		ips, err := lookupIPAddrHedged(context.Background(), 40*time.Millisecond, func(ctx context.Context) ([]net.IPAddr, error) {
+			if calls.Add(1) == 1 {
+				select {
+				case <-time.After(5 * time.Second):
+					return nil, errors.New("primary timeout")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+			return want, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, ips)
+		require.Equal(t, int32(2), calls.Load())
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("does_not_start_second_when_primary_fast", func(t *testing.T) {
+		var calls atomic.Int32
+		ips, err := lookupIPAddrHedged(context.Background(), 200*time.Millisecond, func(ctx context.Context) ([]net.IPAddr, error) {
+			calls.Add(1)
+			return want, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, ips)
+		require.Equal(t, int32(1), calls.Load())
 	})
 }

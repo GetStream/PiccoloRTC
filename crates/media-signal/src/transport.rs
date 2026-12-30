@@ -1117,11 +1117,8 @@ impl Connector for DefaultConnector {
             // high-RTT links, and dual-stack IPv6 stagger.
             const QUIC_TCP_STAGGER: Duration = Duration::from_millis(600);
             const QUIC_PREFER_HOLD: Duration = Duration::from_millis(1_800);
-            let sock_addrs = interleave_addrs(
-                tokio::time::timeout_at(deadline, resolve_addrs(&parsed.host_port))
-                    .await
-                    .map_err(|_| SignalError::Timeout)??,
-            );
+            let sock_addrs =
+                interleave_addrs(resolve_addrs_hedged(&parsed.host_port, deadline).await?);
             let quic_budget = split_budget(deadline, 3, Duration::from_millis(2_500));
             let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
             if !quic_budget.is_zero() {
@@ -1296,6 +1293,69 @@ impl quinn::ConnectionIdGenerator for ZeroLenCidGenerator {
     fn cid_lifetime(&self) -> Option<Duration> {
         None
     }
+}
+
+const DNS_HEDGE_DELAY: Duration = Duration::from_millis(300);
+
+async fn hedge_lookup<T, F1, F2, Fstart>(
+    first: F1,
+    start_second: Fstart,
+    delay: Duration,
+) -> Result<T, SignalError>
+where
+    F1: Future<Output = Result<T, SignalError>>,
+    F2: Future<Output = Result<T, SignalError>>,
+    Fstart: FnOnce() -> F2,
+{
+    tokio::pin!(first);
+    let early = tokio::select! {
+        biased;
+        res = &mut first => Some(res),
+        _ = tokio::time::sleep(delay) => None,
+    };
+    if let Some(res) = early {
+        return res;
+    }
+
+    let second = start_second();
+    tokio::pin!(second);
+    let mut first_done = false;
+    let mut second_done = false;
+    let mut last_err = None;
+    while !first_done || !second_done {
+        tokio::select! {
+            res = &mut first, if !first_done => {
+                first_done = true;
+                match res {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            res = &mut second, if !second_done => {
+                second_done = true;
+                match res {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SignalError::Transport("DNS lookup failed".into())))
+}
+
+async fn resolve_addrs_hedged(
+    addr: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<SocketAddr>, SignalError> {
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return Ok(vec![sock]);
+    }
+    tokio::time::timeout_at(
+        deadline,
+        hedge_lookup(resolve_addrs(addr), || resolve_addrs(addr), DNS_HEDGE_DELAY),
+    )
+    .await
+    .map_err(|_| SignalError::Timeout)?
 }
 
 async fn resolve_addrs(addr: &str) -> Result<Vec<SocketAddr>, SignalError> {
@@ -2609,5 +2669,44 @@ mod tests {
         .await;
         assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));
         assert_eq!(start.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_hedge_recovers_from_stalled_primary_lookup() {
+        let start = tokio::time::Instant::now();
+        let res = hedge_lookup(
+            async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err::<&'static str, _>(SignalError::Transport("primary timeout".into()))
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<_, SignalError>("hedged")
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(res.unwrap(), "hedged");
+        assert_eq!(start.elapsed(), Duration::from_millis(320));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_hedge_does_not_start_second_when_primary_fast() {
+        let second_started = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&second_started);
+        let res = hedge_lookup(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<_, SignalError>("primary")
+            },
+            move || {
+                flag.store(true, Ordering::Release);
+                async { Ok::<_, SignalError>("hedged") }
+            },
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(res.unwrap(), "primary");
+        assert!(!second_started.load(Ordering::Acquire));
     }
 }

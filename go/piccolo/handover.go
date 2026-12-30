@@ -228,6 +228,7 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 	// congested links while a 1.8 s hold covers 3 PTO rounds and high RTT.
 	const quicTCPStagger = 600 * time.Millisecond
 	const quicPreferHold = 1800 * time.Millisecond
+	const dnsHedgeDelay = 300 * time.Millisecond
 
 	var udpTargets []net.UDPAddr
 	if _, portStr, splitErr := net.SplitHostPort(hostPort); splitErr == nil && net.ParseIP(host) == nil {
@@ -235,7 +236,9 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		if pErr != nil {
 			return nil, nil, pErr
 		}
-		ips, lErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		ips, lErr := lookupIPAddrHedged(ctx, dnsHedgeDelay, func(lCtx context.Context) ([]net.IPAddr, error) {
+			return net.DefaultResolver.LookupIPAddr(lCtx, host)
+		})
 		if lErr != nil {
 			return nil, nil, lErr
 		}
@@ -285,6 +288,53 @@ type raceDialResult struct {
 	fc  ReliableConn
 	mc  *quicmedia.Conn
 	err error
+}
+
+func lookupIPAddrHedged(
+	ctx context.Context,
+	delay time.Duration,
+	lookup func(context.Context) ([]net.IPAddr, error),
+) ([]net.IPAddr, error) {
+	type res struct {
+		ips []net.IPAddr
+		err error
+	}
+	hCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ch := make(chan res, 2)
+	start := func() {
+		go func() {
+			ips, err := lookup(hCtx)
+			ch <- res{ips: ips, err: err}
+		}()
+	}
+	start()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		return r.ips, r.err
+	case <-timer.C:
+		start()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	var lastErr error
+	for range 2 {
+		select {
+		case r := <-ch:
+			if r.err == nil && len(r.ips) > 0 {
+				return r.ips, nil
+			}
+			lastErr = r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ErrUnavailable
 }
 
 func (r raceDialResult) close() {
