@@ -435,8 +435,8 @@ func TestRaceQUICTCPPreferenceAndFallback(t *testing.T) {
 		start := time.Now()
 		fc, _, ok := raceQUICTCP(
 			context.Background(),
-			450*time.Millisecond,
-			1200*time.Millisecond,
+			600*time.Millisecond,
+			1800*time.Millisecond,
 			time.Second,
 			func(ctx context.Context) (ReliableConn, *quicmedia.Conn, error) {
 				return nil, nil, errors.New("connection refused")
@@ -448,6 +448,43 @@ func TestRaceQUICTCPPreferenceAndFallback(t *testing.T) {
 		require.True(t, ok)
 		require.Same(t, tConn, fc)
 		require.Less(t, time.Since(start), 200*time.Millisecond)
+	})
+
+	t.Run("concurrent_quic_and_tcp_win_closes_loser", func(t *testing.T) {
+		qConn := &closeTrackConn{}
+		tConn := &closeTrackConn{}
+		readyCh := make(chan struct{}, 2)
+		startCh := make(chan struct{})
+		go func() {
+			<-readyCh
+			<-readyCh
+			close(startCh)
+		}()
+		fc, _, ok := raceQUICTCP(
+			context.Background(),
+			0,
+			50*time.Millisecond,
+			time.Second,
+			func(ctx context.Context) (ReliableConn, *quicmedia.Conn, error) {
+				readyCh <- struct{}{}
+				<-startCh
+				return qConn, nil, nil
+			},
+			func(ctx context.Context) (ReliableConn, *quicmedia.Conn, error) {
+				readyCh <- struct{}{}
+				<-startCh
+				return tConn, nil, nil
+			},
+		)
+		require.True(t, ok)
+		if fc == qConn {
+			require.False(t, qConn.closed.Load())
+			require.Eventually(t, tConn.closed.Load, time.Second, 5*time.Millisecond)
+		} else {
+			require.Same(t, tConn, fc)
+			require.False(t, tConn.closed.Load())
+			require.Eventually(t, qConn.closed.Load, time.Second, 5*time.Millisecond)
+		}
 	})
 }
 
@@ -486,12 +523,12 @@ func intToStr(v int) string {
 func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t *testing.T) {
 	srvTLS, cliTLS := testQUICCert(t)
 
-	t.Run("prefers_quic_on_single_initial_packet_loss", func(t *testing.T) {
+	t.Run("prefers_quic_on_burst_initial_packet_loss", func(t *testing.T) {
 		qln, err := quic.ListenAddr("127.0.0.1:0", CloneTLS(srvTLS, ALPN), &quic.Config{EnableDatagrams: true})
 		require.NoError(t, err)
 		defer qln.Close()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		go func() {
 			c, aErr := qln.Accept(ctx)
@@ -539,7 +576,7 @@ func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t
 				mu.Lock()
 				clientAddr = src
 				c2sSeen++
-				drop := c2sSeen == 1
+				drop := c2sSeen <= 2
 				mu.Unlock()
 				if drop {
 					continue
@@ -576,19 +613,19 @@ func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t
 		require.NoError(t, err)
 		defer func() { (&clientLink{fc: fc, media: mc}).closeAll() }()
 		_, isQUIC := fc.(interface{ UnwrapQUIC() *quic.Conn })
-		require.True(t, isQUIC, "expected QUIC connection after single initial packet loss, got %T", fc)
+		require.True(t, isQUIC, "expected QUIC connection after burst initial packet loss, got %T", fc)
 		require.NotNil(t, mc)
 		mu.Lock()
 		seen := c2sSeen
 		mu.Unlock()
-		require.GreaterOrEqual(t, seen, 2, "expected client to retransmit after dropped initial packet")
+		require.GreaterOrEqual(t, seen, 3, "expected client to retransmit past two dropped initial packets")
 	})
 
 	t.Run("falls_back_to_tcp_when_udp_blackholed", func(t *testing.T) {
 		frontUDP, tcpLn := bindSharedLoopbackPort(t)
 		defer frontUDP.Close()
 		defer tcpLn.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		tln := tls.NewListener(tcpLn, CloneTLS(srvTLS, ALPN))
 		go func() {
@@ -609,6 +646,6 @@ func TestDefaultConnectorPrefersQUICOnInitialPacketLossAndFallsBackOnBlackhole(t
 		defer func() { (&clientLink{fc: fc, media: mc}).closeAll() }()
 		_, isQUIC := fc.(interface{ UnwrapQUIC() *quic.Conn })
 		require.False(t, isQUIC, "expected TCP fallback when UDP is blackholed")
-		require.Less(t, time.Since(start), 3*time.Second)
+		require.Less(t, time.Since(start), 3500*time.Millisecond)
 	})
 }

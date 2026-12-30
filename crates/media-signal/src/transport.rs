@@ -1109,17 +1109,20 @@ impl Connector for DefaultConnector {
                 return Ok((link, None));
             }
 
-            // Separate warm-dialing TCP from committing to TCP so a single dropped
-            // QUIC handshake packet can recover on PTO instead of locking the call
-            // onto head-of-line-blocked TCP.
-            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(450);
-            const QUIC_PREFER_HOLD: Duration = Duration::from_millis(1_200);
+            // Separate warm-dialing TCP from committing to TCP so lost QUIC
+            // handshake packets recover on PTO instead of locking onto TCP.
+            // With initial_rtt = 75 ms, quinn PTO #1/#2/#3 fire at 225 / 675 /
+            // 1575 ms, so a 600 ms stagger avoids TCP contention on 1-packet
+            // loss and congested links while a 1.8 s hold covers 3 PTO rounds,
+            // high-RTT links, and dual-stack IPv6 stagger.
+            const QUIC_TCP_STAGGER: Duration = Duration::from_millis(600);
+            const QUIC_PREFER_HOLD: Duration = Duration::from_millis(1_800);
             let sock_addrs = interleave_addrs(
                 tokio::time::timeout_at(deadline, resolve_addrs(&parsed.host_port))
                     .await
                     .map_err(|_| SignalError::Timeout)??,
             );
-            let quic_budget = split_budget(deadline, 3, Duration::from_secs(2));
+            let quic_budget = split_budget(deadline, 3, Duration::from_millis(2_500));
             let tcp_budget = split_budget(deadline, 2, Duration::from_secs(2));
             if !quic_budget.is_zero() {
                 let quic_fut = tokio::time::timeout(
@@ -2532,19 +2535,19 @@ mod tests {
         let tcp_flag = Arc::clone(&tcp_dropped);
         let winner = race_quic_tcp(
             async {
-                tokio::time::sleep(Duration::from_millis(900)).await;
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
                 Ok::<_, SignalError>("quic")
             },
             move || async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok::<_, SignalError>(DropFlag(tcp_flag))
             },
-            Duration::from_millis(450),
-            Duration::from_millis(1_200),
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
         )
         .await;
         assert!(matches!(winner, Some(DialWinner::Quic("quic"))));
-        assert_eq!(start.elapsed(), Duration::from_millis(900));
+        assert_eq!(start.elapsed(), Duration::from_millis(1_500));
         assert!(
             tcp_dropped.load(Ordering::Acquire),
             "held TCP link must be dropped when QUIC wins"
@@ -2560,12 +2563,12 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(70)).await;
                 Ok::<_, SignalError>("tcp")
             },
-            Duration::from_millis(450),
-            Duration::from_millis(1_200),
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
         )
         .await;
         assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));
-        assert_eq!(start.elapsed(), Duration::from_millis(1_200));
+        assert_eq!(start.elapsed(), Duration::from_millis(1_800));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2573,19 +2576,19 @@ mod tests {
         let start = tokio::time::Instant::now();
         let winner = race_quic_tcp(
             async {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
                 Err::<&'static str, _>(SignalError::Transport("icmp unreachable".into()))
             },
             || async {
                 tokio::time::sleep(Duration::from_millis(70)).await;
                 Ok::<_, SignalError>("tcp")
             },
-            Duration::from_millis(450),
-            Duration::from_millis(1_200),
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
         )
         .await;
         assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));
-        assert_eq!(start.elapsed(), Duration::from_millis(600));
+        assert_eq!(start.elapsed(), Duration::from_millis(800));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2600,8 +2603,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 Ok::<_, SignalError>("tcp")
             },
-            Duration::from_millis(450),
-            Duration::from_millis(1_200),
+            Duration::from_millis(600),
+            Duration::from_millis(1_800),
         )
         .await;
         assert!(matches!(winner, Some(DialWinner::Tcp("tcp"))));

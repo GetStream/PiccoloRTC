@@ -221,12 +221,13 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 
-	// Separate warm-dialing TCP from committing to TCP so a single dropped QUIC
-	// handshake packet can recover on PTO instead of locking onto TCP.
-	// quic-go uses an initial RTT of 333 ms (PTO #1 around 1.0 s), so hold a
-	// faster TCP connection for up to 1.5 s while QUIC is still handshaking.
-	const quicTCPStagger = 450 * time.Millisecond
-	const quicPreferHold = 1500 * time.Millisecond
+	// Separate warm-dialing TCP from committing to TCP so lost QUIC handshake
+	// packets recover on PTO instead of locking onto TCP.
+	// quic-go uses DefaultInitialRTT = 100 ms (PTO #1/#2/#3 at 200 / 600 /
+	// 1400 ms), so a 600 ms stagger avoids TCP contention on 1-packet loss and
+	// congested links while a 1.8 s hold covers 3 PTO rounds and high RTT.
+	const quicTCPStagger = 600 * time.Millisecond
+	const quicPreferHold = 1800 * time.Millisecond
 
 	var udpTargets []net.UDPAddr
 	if _, portStr, splitErr := net.SplitHostPort(hostPort); splitErr == nil && net.ParseIP(host) == nil {
@@ -244,6 +245,12 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		}
 	}
 
+	attemptTimeout = 2500 * time.Millisecond
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) / 3; rem > 0 && rem < attemptTimeout {
+			attemptTimeout = rem
+		}
+	}
 	preferHold := min(quicPreferHold, attemptTimeout)
 	stagger := min(quicTCPStagger, preferHold/2)
 
@@ -311,6 +318,8 @@ func raceQUICTCP(
 		ch <- r
 		mu.Unlock()
 	}
+	qCh := make(chan raceDialResult, 1)
+	tCh := make(chan raceDialResult, 1)
 	seal := func(drop *raceDialResult) {
 		mu.Lock()
 		done = true
@@ -318,10 +327,18 @@ func raceQUICTCP(
 		if drop != nil {
 			drop.close()
 		}
+		select {
+		case r := <-qCh:
+			r.close()
+		default:
+		}
+		select {
+		case r := <-tCh:
+			r.close()
+		default:
+		}
 	}
 
-	qCh := make(chan raceDialResult, 1)
-	tCh := make(chan raceDialResult, 1)
 	go func() {
 		qCtx, qCancel := context.WithTimeout(raceCtx, attemptTimeout)
 		defer qCancel()
@@ -376,6 +393,17 @@ func raceQUICTCP(
 		case r := <-tCh:
 			tcpDone = true
 			if r.err == nil {
+				if !quicDone && preferExpired {
+					select {
+					case qr := <-qCh:
+						quicDone = true
+						if qr.err == nil {
+							seal(&r)
+							return qr.fc, qr.mc, true
+						}
+					default:
+					}
+				}
 				if quicDone || preferExpired {
 					seal(nil)
 					return r.fc, r.mc, true
@@ -391,6 +419,16 @@ func raceQUICTCP(
 		case <-preferC:
 			preferC = nil
 			preferExpired = true
+			select {
+			case qr := <-qCh:
+				quicDone = true
+				if qr.err == nil {
+					seal(heldTCP)
+					heldTCP = nil
+					return qr.fc, qr.mc, true
+				}
+			default:
+			}
 			if heldTCP != nil {
 				res := *heldTCP
 				heldTCP = nil

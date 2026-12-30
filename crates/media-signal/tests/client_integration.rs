@@ -7072,8 +7072,9 @@ async fn default_connector_prefers_quic_over_tcp_on_initial_packet_loss() {
         }
     });
 
-    // Drop the first client-to-server UDP packet and delay subsequent packets by 20 ms
-    // to simulate a single handshake packet loss on a lossy link.
+    // Drop the first two client-to-server UDP packets and delay subsequent packets by 20 ms
+    // so QUIC recovers on PTO #2 (~675 ms) after TCP finishes TLS (~605 ms), exercising
+    // both the stagger and the preference hold end-to-end.
     let proxy_task = tokio::spawn({
         let front = Arc::clone(&front_udp);
         async move {
@@ -7088,7 +7089,7 @@ async fn default_connector_prefers_quic_over_tcp_on_initial_packet_loss() {
                         let Ok((n, src)) = res else { break; };
                         client_addr = Some(src);
                         c2s_seen += 1;
-                        if c2s_seen == 1 {
+                        if c2s_seen <= 2 {
                             continue;
                         }
                         let pkt = buf_c[..n].to_vec();
@@ -7155,9 +7156,9 @@ async fn default_connector_falls_back_to_tcp_when_udp_blackholed() {
     let target = format!("127.0.0.1:{port}");
     let start = tokio::time::Instant::now();
     let (mut link, media) =
-        tokio::time::timeout(Duration::from_millis(2500), connector.connect(&target))
+        tokio::time::timeout(Duration::from_millis(3000), connector.connect(&target))
             .await
-            .expect("blackholed UDP must fall back to TCP within 2.5s")
+            .expect("blackholed UDP must fall back to TCP within 3s")
             .expect("TCP fallback failed");
     let elapsed = start.elapsed();
 
@@ -7168,7 +7169,7 @@ async fn default_connector_falls_back_to_tcp_when_udp_blackholed() {
     assert_eq!(transport, "tcp");
     assert!(media.is_none());
     assert!(
-        elapsed < Duration::from_millis(2500),
+        elapsed < Duration::from_millis(3000),
         "TCP fallback took too long: {elapsed:?}"
     );
 }
