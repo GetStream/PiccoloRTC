@@ -8,4 +8,4 @@ cargo run --release -- SPEECH.wav OUT_DIR SEEDS MIN:MAX...
 cargo run --release -- speech.wav /tmp/sweep 8 40:200 160:300
 ```
 
-It prints one CSV row per direction, network and delay range, and writes the received audio to `OUT_DIR`. `user` rows are user to agent; `agent` rows are agent to user.
+It prints one CSV row per direction, network, delay range and seed, and writes the received audio to `OUT_DIR`. `user` rows are user to agent; `agent` rows are agent to user.

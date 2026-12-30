@@ -726,6 +726,16 @@ impl NackTracker {
         now_ms: u64,
         out: &mut [u16; NACK_MAX_BATCH],
     ) -> (usize, Option<u16>) {
+        let (take, oldest_fresh) = self.peek_nacks(now_ms, out);
+        if take > 0 {
+            self.commit_nacks(&out[..take], now_ms);
+        }
+        (take, oldest_fresh)
+    }
+
+    /// Select NACK sequences to emit without mutating tracker state. Pair with
+    /// [`Self::commit_nacks`] only after the RTCP packet is actually sent.
+    pub fn peek_nacks(&self, now_ms: u64, out: &mut [u16; NACK_MAX_BATCH]) -> (usize, Option<u16>) {
         if self.max_retries == 0 {
             return (0, None);
         }
@@ -776,14 +786,28 @@ impl NackTracker {
 
         let take = n_cand.min(NACK_MAX_BATCH);
         let mut oldest_fresh = None;
-        let mut newest_fresh = None;
         for (i, &(idx, _, seq)) in candidates[..take].iter().enumerate() {
             out[i] = seq;
+            if self.missing[idx].retries == 0 && oldest_fresh.is_none() {
+                oldest_fresh = Some(seq);
+            }
+        }
+        (take, oldest_fresh)
+    }
+
+    /// Record that `seqs` (returned by [`Self::peek_nacks`]) were sent at `now_ms`.
+    pub fn commit_nacks(&mut self, seqs: &[u16], now_ms: u64) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut newest_fresh = None;
+        for &seq in seqs {
+            let idx = seq as usize % NACK_WINDOW_CAP;
             let entry = &mut self.missing[idx];
+            if entry.seq != seq || !entry.active {
+                continue;
+            }
             if entry.retries == 0 {
-                if oldest_fresh.is_none() {
-                    oldest_fresh = Some(seq);
-                }
                 newest_fresh = Some(seq);
                 entry.measure_sent_ms = Some(now_ms);
             } else {
@@ -803,14 +827,13 @@ impl NackTracker {
                 let e = &self.missing[ps as usize % NACK_WINDOW_CAP];
                 e.seq != ps
                     || e.measure_sent_ms
-                        .is_none_or(|s| now_ms.saturating_sub(s) > 1_000)
+                        .is_none_or(|s| now_ms.checked_sub(s).is_none_or(|d| d > 1_000))
             });
             if probe_expired {
                 self.probe_seq = newest_fresh;
             }
         }
         self.last_emit_ms = Some(now_ms);
-        (take, oldest_fresh)
     }
 
     fn insert_missing(&mut self, seq: u16, now_ms: u64) {
@@ -1604,5 +1627,52 @@ mod tests {
         burst.record(23, 120);
         let n = burst.collect_nacks(120, &mut out);
         assert_eq!(&out[..n], &[21, 22]);
+    }
+
+    #[test]
+    fn peek_nacks_does_not_mutate_state_until_commit() {
+        let mut tracker = NackTracker::new(20, 40, 3);
+        tracker.set_probe_wait_ms(300);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        tracker.record(10, 100);
+        tracker.record(12, 120);
+        let (n, fresh) = tracker.peek_nacks(120, &mut out);
+        assert_eq!(n, 1);
+        assert_eq!(out[0], 11);
+        assert_eq!(fresh, Some(11));
+        assert_eq!(tracker.probe_seq, None);
+        assert_eq!(tracker.last_emit_ms, None);
+        let e = &tracker.missing[11usize % NACK_WINDOW_CAP];
+        assert_eq!(e.retries, 0);
+        assert_eq!(e.measure_sent_ms, None);
+
+        // Next peek returns the same sequence immediately since nothing was committed.
+        let (n2, _) = tracker.peek_nacks(120, &mut out);
+        assert_eq!(n2, 1);
+        assert_eq!(out[0], 11);
+
+        tracker.commit_nacks(&out[..n2], 125);
+        assert_eq!(tracker.probe_seq, Some(11));
+        assert_eq!(tracker.last_emit_ms, Some(125));
+        assert_eq!(tracker.repair_ms(11, 225), Some(100));
+    }
+
+    #[test]
+    fn probe_seq_expires_on_clock_rollback() {
+        let mut tracker = NackTracker::new(20, 40, 1);
+        tracker.set_probe_wait_ms(300);
+        let mut out = [0u16; NACK_MAX_BATCH];
+
+        tracker.record(10, 500);
+        tracker.record(12, 500);
+        let n = tracker.collect_nacks(500, &mut out);
+        assert_eq!(&out[..n], &[11]);
+        assert_eq!(tracker.probe_seq, Some(11));
+        // Inactive max_retries=1 probe entry with clock rolled back behind measure_sent_ms.
+        tracker.record(14, 100);
+        let n2 = tracker.collect_nacks(100, &mut out);
+        assert_eq!(&out[..n2], &[13]);
+        assert_eq!(tracker.probe_seq, Some(13));
     }
 }

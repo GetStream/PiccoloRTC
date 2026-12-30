@@ -1108,6 +1108,8 @@ def main() -> None:
     stacks = [s.strip() for s in args.stacks.split(",") if s.strip()]
     if not stacks or set(stacks) - {"webrtc", "piccolo"}:
         sys.exit(f"Unknown stacks: {args.stacks} (valid: webrtc, piccolo)")
+    if len(stacks) != len(set(stacks)):
+        sys.exit(f"Duplicate --stacks value: {args.stacks}")
 
     playout_ms = ""
     if args.piccolo_playout_ms:

@@ -84,7 +84,7 @@ struct Link {
     net: Net,
     rng: Rng,
     in_burst: bool,
-    stall: (f64, f64),
+    stall: Option<(f64, f64)>,
     busy_until: f64,
     queue: VecDeque<f64>,
     bytes: u64,
@@ -96,7 +96,7 @@ impl Link {
             net,
             rng: Rng(seed | 1),
             in_burst: false,
-            stall: (0.0, 0.0),
+            stall: None,
             busy_until: 0.0,
             queue: VecDeque::with_capacity(QUEUE_LIMIT_PACKETS),
             bytes: 0,
@@ -107,7 +107,6 @@ impl Link {
     fn send(&mut self, now: f64, len: usize) -> Option<f64> {
         let n = self.net;
         let size = len + WIRE_OVERHEAD;
-        self.bytes += size as u64;
         let mut out = now;
         if n.rate_kbps > 0.0 {
             while self.queue.front().is_some_and(|&done| done <= now) {
@@ -121,6 +120,7 @@ impl Link {
             self.queue.push_back(self.busy_until);
             out = self.busy_until;
         }
+        self.bytes += size as u64;
         let [enter, leave, bad, good] = n.loss;
         let u = self.rng.unit();
         self.in_burst = if self.in_burst { u >= leave } else { u < enter };
@@ -128,11 +128,12 @@ impl Link {
         let jitter = self.rng.normal() * n.jitter_ms;
         out += (n.delay_ms + jitter).max(1.0);
         if n.stall_ms > 0.0 {
-            if now >= self.stall.0 + 2_500.0 {
-                self.stall = (now, now + n.stall_ms * (0.3 + 0.7 * self.rng.unit()));
+            let stall = self.stall.get_or_insert((now, 0.0));
+            if now >= stall.0 + 2_500.0 {
+                *stall = (now, now + n.stall_ms * (0.3 + 0.7 * self.rng.unit()));
             }
-            if now < self.stall.1 {
-                out = out.max(self.stall.1 + n.delay_ms);
+            if now < stall.1 {
+                out = out.max(stall.1 + n.delay_ms);
             }
         }
         (!lost).then_some(out)
@@ -140,6 +141,7 @@ impl Link {
 }
 
 /// Records which captured frame every Opus payload came from and when it was decoded.
+/// Payload-keyed matching assumes active frame payloads are distinct.
 #[derive(Default)]
 struct Tap {
     now_ms: u64,
@@ -492,6 +494,8 @@ fn main() -> Result<()> {
     let [speech, out_dir, seeds, ranges @ ..] = args.as_slice() else {
         bail!("usage: jitter-sweep SPEECH.wav OUT_DIR SEEDS MIN:MAX...");
     };
+    let seed_count: u64 = seeds.parse()?;
+    ensure!(seed_count > 0, "SEEDS must be >= 1");
     ensure!(!ranges.is_empty(), "need at least one MIN:MAX range");
     let speech = read_wav(speech)?;
     let out_dir = Path::new(out_dir);
@@ -507,7 +511,7 @@ fn main() -> Result<()> {
                 }
                 .clamped();
                 let (eff_min, eff_max) = (range.min_ms, range.max_ms);
-                for seed in 1..=seeds.parse::<u64>()? {
+                for seed in 1..=seed_count {
                     let o = run(
                         &speech,
                         n,

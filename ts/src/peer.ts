@@ -622,7 +622,11 @@ export class PiccoloPeer {
     // The slowest active listener decides.
     let rttMs = 0;
     for (const r of this.reporters.values()) {
-      if (r.lastRttAtMs !== undefined && nowMs - r.lastRttAtMs <= BitrateController.RTT_WINDOW_MS) {
+      if (
+        r.lastRttAtMs !== undefined &&
+        nowMs >= r.lastRttAtMs &&
+        nowMs - r.lastRttAtMs <= BitrateController.RTT_WINDOW_MS
+      ) {
         rttMs = Math.max(rttMs, r.minRttMs ?? 0);
       }
     }

@@ -735,7 +735,7 @@ export class BitrateController {
   static readonly PROBE_INC_BPS = 6_000;
   /** How long the RTT baseline settles before the spare RED frame is added. */
   static readonly SPARE_RED_SETTLE_MS = 1_000;
-  /** How long depth 1 then shares a reduced rate, so a thin link shows only a small queue. */
+  /** How long depth 1 shares a reduced rate after startup/retry; also applies while spare RED is held back. */
   static readonly SPARE_RED_PROBE_MS = 4_000;
   /** How long a queue keeps the spare RED frame off; doubles on each failed retry. */
   static readonly SPARE_RED_HOLD_MS = 60_000;
@@ -890,7 +890,8 @@ export class BitrateController {
 
   evaluate(requestedRedDepth: number, nowMs: number): RateDecision {
     const payloadBps = Math.max(0, this._wireBudgetBps - BitrateController.OVERHEAD_BPS);
-    let cap = Math.min(3, Math.max(0, requestedRedDepth));
+    const req = Number.isFinite(requestedRedDepth) ? Math.trunc(requestedRedDepth) : 0;
+    let cap = Math.min(3, Math.max(0, req));
     if (nowMs < this.congestedUntilMs && this._wireBudgetBps <= 72_000) {
       cap = Math.min(cap, 1);
       if (this._wireBudgetBps <= 44_000) {

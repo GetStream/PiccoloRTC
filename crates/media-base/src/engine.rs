@@ -335,6 +335,7 @@ pub struct VarJitter {
     pub plc_run: u32,
     pub ordered: bool,
     min_delay_ms: u32,
+    max_delay_ms: u32,
     floor_ms: u32,
     pub held: u32,
     pub merged: u64,
@@ -358,6 +359,7 @@ impl VarJitter {
             plc_run: 0,
             ordered: false,
             min_delay_ms: PlayoutDelay::DEFAULT.min_ms,
+            max_delay_ms: PlayoutDelay::DEFAULT.max_ms,
             floor_ms: 0,
             held: 0,
             merged: 0,
@@ -374,11 +376,12 @@ impl VarJitter {
         self.ordered = ordered;
     }
 
-    fn max_buffered_samples(&self) -> usize {
+    fn max_buffered_samples(&self, newest_samples: usize) -> usize {
         if self.ordered {
-            53 * FRAME_SAMPLES
+            (self.max_delay_ms.max(260) as usize + 800) * (SAMPLE_RATE as usize / 1000)
         } else {
-            VAR_JITTER_MAX_BUFFERED_SAMPLES
+            (self.max_delay_ms.max(self.target_delay_ms()) as usize * (SAMPLE_RATE as usize / 1000))
+                .max(self.target_samples() + newest_samples)
         }
     }
 
@@ -442,7 +445,7 @@ impl VarJitter {
     }
 
     fn trim_excess(&mut self, newest_samples: usize) {
-        if self.buffered_samples() <= self.max_buffered_samples() {
+        if self.buffered_samples() <= self.max_buffered_samples(newest_samples) {
             return;
         }
         let target = self.target_samples() + newest_samples;
@@ -800,6 +803,7 @@ impl RxTrack {
             let mut vj = VarJitter::new(initial_duration_samples);
             vj.ordered = self.jitter.is_ordered();
             vj.min_delay_ms = self.jitter.range().min_ms;
+            vj.max_delay_ms = self.jitter.range().max_ms;
             vj.floor_ms = self.active_floor_ms;
             let live_next_ts = self.jitter.next_ts();
             let live_started = self.jitter.started_at_ms();
@@ -845,6 +849,7 @@ impl RxTrack {
         }
         if let Some(vj) = self.var_jitter.as_mut() {
             vj.min_delay_ms = range.min_ms;
+            vj.max_delay_ms = range.max_ms;
             vj.floor_ms = self.active_floor_ms;
         }
     }
@@ -1333,7 +1338,9 @@ impl<C: AudioCodec> MediaEngine<C> {
                 .iter()
                 .filter(|r| {
                     r.last_rtt_at_ms.is_some_and(|at| {
-                        now_ms.saturating_sub(at) <= media_rtp::bwe::RTT_WINDOW_MS
+                        now_ms
+                            .checked_sub(at)
+                            .is_some_and(|age| age <= media_rtp::bwe::RTT_WINDOW_MS)
                     })
                 })
                 .filter_map(|r| r.min_rtt_ms)
@@ -1835,7 +1842,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             });
         }
         let mut seqs = [0u16; NACK_MAX_BATCH];
-        let (n, oldest_fresh) = tr.nack.collect_nacks_with_oldest_fresh(now_ms, &mut seqs);
+        let (n, oldest_fresh) = tr.nack.peek_nacks(now_ms, &mut seqs);
         if n == 0 {
             return;
         }
@@ -1847,6 +1854,7 @@ impl<C: AudioCodec> MediaEngine<C> {
         rtcp_buf.clear();
         write_nack_compound(local_ssrc, media_ssrc, &seqs[..n], rtcp_buf);
         if emit_rtcp(rtcp_buf) {
+            tr.nack.commit_nacks(&seqs[..n], now_ms);
             if let Some(fresh_seq) = oldest_fresh {
                 // Use the receive high-water mark and the oldest fresh sequence so neither a
                 // reordered trigger nor an older retry inflates the reservation age.
@@ -4195,6 +4203,7 @@ mod tests {
 
         // Evicting front packet at VAR_JITTER_MAX_PACKETS advances next_ts.
         let mut vj3 = VarJitter::new(120);
+        vj3.max_delay_ms = 400;
         vj3.next_ts = Some(0);
         for i in 0..=VAR_JITTER_MAX_PACKETS as u64 {
             vj3.push(
@@ -4511,5 +4520,143 @@ mod tests {
         let mut out = [0.0f32; FRAME_SAMPLES];
         let _ = engine.render_frame(2_000, &mut out, |_| false);
         assert_eq!(engine.rx_tracks[&0x4242].active_floor_ms, 0);
+    }
+
+    #[test]
+    fn failed_emit_rtcp_does_not_trap_probe_seq_or_consume_retries() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 1,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "p",
+        };
+        let mut pkt = [0u8; 64];
+        let n = encode_rtp_into(111, true, 10, 0, 0x4242, &[0x68, 1, 2, 3], &mut pkt).unwrap();
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 0, 0, None, |_| false);
+
+        // First trigger with a 2-packet gap (11, 12 missing) so reorder wait does not hold it back;
+        // emit_rtcp returns false (transient send failure).
+        let n = encode_rtp_into(
+            111,
+            false,
+            13,
+            3 * FRAME_TS as u32,
+            0x4242,
+            &[0x68, 1, 2, 3],
+            &mut pkt,
+        )
+        .unwrap();
+        let mut attempts = 0usize;
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 20, 20, None, |_| {
+            attempts += 1;
+            false
+        });
+        assert_eq!(attempts, 1);
+
+        // Subsequent tick retries immediately instead of waiting 300 ms for probe_wait_ms.
+        let n = encode_rtp_into(
+            111,
+            false,
+            14,
+            4 * FRAME_TS as u32,
+            0x4242,
+            &[0x68, 1, 2, 3],
+            &mut pkt,
+        )
+        .unwrap();
+        let mut sent = false;
+        engine.ingest_rtp(&pkt[..n], meta, 1, true, None, 40, 40, None, |_| {
+            sent = true;
+            true
+        });
+        assert!(sent, "expected immediate NACK retry after failed emit_rtcp");
+
+        // RTX for seq 12 (newest fresh probe) arrives 120 ms after actual send at t=40 (t=160).
+        let rtx_meta = RxMeta {
+            is_rtx: true,
+            ..meta
+        };
+        let mut rtx = [0u8; 64];
+        let n = media_rtp::rtx::pack_rtx_into(
+            112,
+            false,
+            1,
+            2 * FRAME_TS as u32,
+            0x5252,
+            12,
+            &[0x68, 1, 2, 3],
+            &mut rtx,
+        )
+        .unwrap();
+        engine.ingest_rtp(
+            &rtx[..n],
+            rtx_meta,
+            1,
+            true,
+            Some(0x4242),
+            160,
+            160,
+            None,
+            |_| false,
+        );
+        assert_eq!(engine.rx_tracks[&0x4242].repair_rtt_ms, Some(120));
+    }
+
+    #[test]
+    fn var_jitter_respects_configured_playout_max_ms() {
+        let mut tr = RxTrack::new(1, 1, 1, 1, 0);
+        tr.set_playout_delay(PlayoutDelay {
+            min_ms: 160,
+            max_ms: 300,
+        });
+        let frame_60ms = 3 * FRAME_SAMPLES;
+        let vj = tr.promote_to_var_jitter(frame_60ms);
+        for i in 0..10u64 {
+            vj.push(
+                VarPacket {
+                    ext_seq: i,
+                    timestamp: i * frame_60ms as u64,
+                    samples: frame_60ms,
+                    payload: alloc::vec![0x68, 1, 2, 3],
+                    dtx: false,
+                },
+                i * 10,
+            );
+        }
+        assert!(
+            vj.level_ms() <= 300,
+            "expected unordered VarJitter <= 300 ms, got {} ms",
+            vj.level_ms()
+        );
+
+        // Ordered mode with 300..400 ms allows up to 1200 ms (400 + 800 ms stall headroom).
+        let mut ord = RxTrack::new(2, 1, 2, 1, 0);
+        ord.jitter.set_ordered(true);
+        ord.set_playout_delay(PlayoutDelay {
+            min_ms: 300,
+            max_ms: 400,
+        });
+        let vj_ord = ord.promote_to_var_jitter(frame_60ms);
+        for i in 0..20u64 {
+            vj_ord.push(
+                VarPacket {
+                    ext_seq: i,
+                    timestamp: i * frame_60ms as u64,
+                    samples: frame_60ms,
+                    payload: alloc::vec![0x68, 1, 2, 3],
+                    dtx: false,
+                },
+                0,
+            );
+        }
+        assert_eq!(
+            vj_ord.level_ms(),
+            1200,
+            "expected ordered VarJitter to hold 1200 ms without premature trim"
+        );
     }
 }
