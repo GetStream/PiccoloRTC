@@ -10,6 +10,8 @@ Run `./examples/showcase/start.sh` to try the local demo with a 3-node SFU, Web 
 
 ## Why PiccoloRTC
 
+We built PiccoloRTC as a WebRTC replacement for [Stream Agents](https://getstream.io/agents/). WebRTC adds ~15 MB to iOS and Android apps, PiccoloRTC is more 10x smaller.
+
 - **Tiny footprint:** entire SDK fits in ~300 KiB on iOS with zero runtime dependencies.
 - **One connection:** Uses QUIC datagrams on iOS 16+, Android. Falling back to TLS/TCP and WebSocket on iOS 15 and locked-down networks. Post quantum TLS 1.3 with X25519MLKEM768.
 - **Voice-ready audio:** 48 kHz mono Opus with DTX, RED and RTX loss recovery on QUIC, adaptive bitrate coupled to RED depth, jitter buffering that holds delayed speech through short TCP stalls, built-in echo cancellation, local per-peer mute, and a hook for external noise cancellation like RNNoise or Krisp.
