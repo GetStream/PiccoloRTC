@@ -50,6 +50,11 @@ SCENARIOS: dict[str, Scenario] = {
         description="10 ms one-way delay (20 ms RTT), 2 ms jitter, 0% loss",
         netem_args="delay 10ms 2ms distribution normal",
     ),
+    "rare_loss": Scenario(
+        name="rare_loss",
+        description="40 ms one-way (80 ms RTT), 5 ms jitter, 0.5% random loss",
+        netem_args="delay 40ms 5ms distribution normal loss random 0.5%",
+    ),
     "burst_5pct": Scenario(
         name="burst_5pct",
         description="20 ms one-way (40 ms RTT), 8 ms jitter, Gilbert-Elliott ~5.1% burst loss",

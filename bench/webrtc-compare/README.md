@@ -13,6 +13,7 @@ Self-contained Docker benchmark comparing the real native Piccolo stack against 
 ## Scenarios
 
 - `clean`: 20 ms RTT, 2 ms jitter, 0% loss
+- `rare_loss`: 80 ms RTT, 5 ms jitter, 0.5% random loss, where single packets are lost after long clean stretches
 - `burst_5pct`: 40 ms RTT, 8 ms jitter, Gilbert-Elliott ~5% stationary burst loss
 - `burst_15pct_reorder`: 60 ms RTT, 15 ms jitter, 5% reorder, ~15% stationary burst loss
 - `blackout_2s`: 40 ms RTT, 5 ms jitter, 2 s full `eth0` outage at `t = 7.5 s`
