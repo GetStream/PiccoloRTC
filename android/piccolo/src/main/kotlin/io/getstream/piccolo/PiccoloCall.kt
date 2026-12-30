@@ -750,6 +750,17 @@ class PiccoloCall @JvmOverloads constructor(
         return { errorListeners.remove(handler) }
     }
 
+    /** Registers the single smoothed audio level handler (local + remote). Passing `null` disables metering. */
+    @JvmOverloads
+    fun setAudioLevelHandler(intervalMs: Int = 100, handler: ((List<ParticipantAudioLevel>) -> Unit)?) {
+        if (handler == null) {
+            client.setAudioLevelHandler(0, null)
+            return
+        }
+        if (closed) return
+        client.setAudioLevelHandler(intervalMs, handler)
+    }
+
     fun onEvent(name: String, handler: (ByteArray) -> Unit): () -> Unit {
         synchronized(eventLock) {
             check(name in eventHandlers || eventHandlers.size < 1024) { "too many event names" }
@@ -774,6 +785,8 @@ class PiccoloCall @JvmOverloads constructor(
 
     fun leave() {
         closed = true
+        client.audioLevelListener = null
+        client.setAudioLevelIntervalMs(0)
         synchronized(pendingJoins) { lastAttached = null }
         failPendingJoins(IllegalStateException("call closed before attach"))
         synchronized(subLock) {
@@ -930,6 +943,7 @@ class PiccoloCall @JvmOverloads constructor(
             }
             is CallEvent.Closed -> {
                 closed = true
+                client.setAudioLevelHandler(0, null)
                 synchronized(pendingJoins) { lastAttached = null }
                 val prev = connection
                 connection = ConnectionState.CLOSED

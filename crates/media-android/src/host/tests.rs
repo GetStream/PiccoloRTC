@@ -1424,6 +1424,8 @@ fn on_state_delta_marks_inbound_dirty() {
         last_epoch: AtomicU32::new(1),
         last_generation: AtomicU32::new(0),
         last_session: Mutex::new("s1".into()),
+        self_participant_id: Arc::new(AtomicU32::new(0)),
+        self_session_id: Arc::new(Mutex::new(String::new())),
         closed_once: Arc::new(AtomicBool::new(false)),
     };
     listener.on_state_delta(StateDelta {
@@ -5178,6 +5180,8 @@ fn control_overflow_emits_single_terminal_event() {
         last_epoch: AtomicU32::new(0),
         last_generation: AtomicU32::new(0),
         last_session: Mutex::new(String::new()),
+        self_participant_id: Arc::new(AtomicU32::new(0)),
+        self_session_id: Arc::new(Mutex::new(String::new())),
         closed_once: Arc::clone(&closed_once),
     };
     listener.on_closed(CloseCode::Leave);
@@ -5234,4 +5238,133 @@ fn host_config_defaults_dtx_and_max_retries() {
     let cfg = HostConfig::default();
     assert!(cfg.dtx);
     assert_eq!(cfg.max_retries, 0);
+}
+
+#[test]
+fn event_queue_coalesces_audio_levels_without_evicting_reliable_events() {
+    use media_base::level::TrackAudioLevel;
+    let q = EventQueue::new();
+    for i in 0..MAX_RELIABLE_EVENTS {
+        q.push_reliable(
+            EventPriority::Critical,
+            json!({ "type": "custom_event", "name": format!("e{i}"), "data_b64": "" }).to_string(),
+        );
+    }
+    let zero_a = TrackAudioLevel {
+        participant_id: 2,
+        track_id: 1,
+        ssrc: 20,
+        level: 0.0,
+        dbov: 127,
+        is_speaking: false,
+        is_local: false,
+        from_extension: false,
+    };
+    let speak_b = TrackAudioLevel {
+        participant_id: 3,
+        track_id: 1,
+        ssrc: 30,
+        level: 0.9,
+        dbov: 6,
+        is_speaking: true,
+        is_local: false,
+        from_extension: true,
+    };
+    let speak_b_updated = TrackAudioLevel {
+        level: 0.7,
+        dbov: 18,
+        ..speak_b
+    };
+    q.push_audio_levels(&[zero_a], 1);
+    q.push_audio_levels(&[speak_b], 1);
+    q.push_audio_levels(&[speak_b_updated], 1);
+
+    let mut reliable_count = 0;
+    let mut last_levels = None;
+    while let Some(ev) = q.poll(Duration::from_millis(1)) {
+        if ev.contains(r#""type":"audio_levels""#) {
+            last_levels = Some(ev);
+        } else {
+            reliable_count += 1;
+        }
+    }
+    assert_eq!(reliable_count, MAX_RELIABLE_EVENTS);
+    let parsed: Value = serde_json::from_str(&last_levels.unwrap()).unwrap();
+    let arr = parsed["levels"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert!(arr
+        .iter()
+        .any(|e| e["participant_id"] == 2 && e["level"] == 0.0 && e["is_speaking"] == false));
+    assert!(arr
+        .iter()
+        .any(|e| e["participant_id"] == 3 && e["level"].as_f64().unwrap() > 0.65));
+    // Double-buffered drain retains capacity across consecutive push+poll cycles.
+    assert!(
+        q.inner.lock().unwrap().pending_audio_levels.capacity()
+            >= media_base::engine::MAX_AUDIO_LEVEL_ENTRIES
+    );
+    q.push_audio_levels(&[speak_b_updated], 1);
+    let second = q.poll(Duration::from_millis(1)).unwrap();
+    assert!(second.contains(r#""type":"audio_levels""#));
+    assert!(
+        q.inner.lock().unwrap().pending_audio_levels.capacity()
+            >= media_base::engine::MAX_AUDIO_LEVEL_ENTRIES
+    );
+
+    q.push_audio_levels(&[zero_a], 1);
+    q.close();
+    assert!(q.poll(Duration::from_millis(1)).is_none());
+}
+
+#[test]
+fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
+    let events = EventQueue::new();
+    let self_pid = Arc::new(AtomicU32::new(7));
+    let self_sid = Arc::new(Mutex::new("sess-local".to_owned()));
+    let mut audio = AudioPipeline::new(
+        OpusCodec::new(32_000).unwrap(),
+        0x1111,
+        true,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    audio.engine.set_audio_level_interval_ms(100);
+    let mut scratch = Vec::with_capacity(media_base::engine::MAX_AUDIO_LEVEL_ENTRIES);
+    let conn = Arc::new(MockConnector::new());
+    let mut sig_cfg = SigClientConfig::new("wss://sfu.example:4433", "default:lvl", conn);
+    sig_cfg.codecs = vec![CodecId::Opus];
+    let client = SigClient::new(sig_cfg);
+
+    let loud = vec![0.5f32; FRAME_SAMPLES];
+    audio.engine.encode_frame(&loud, false, None, 100, |_| true);
+    audio.maybe_emit_audio_levels(100, &events, &mut scratch);
+    let raw = events
+        .poll_with_levels(Duration::from_millis(1), |levels, pub_track_id| {
+            format_audio_levels_json(levels, pub_track_id, &client, &self_pid, &self_sid)
+        })
+        .expect("levels event");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["type"], "audio_levels");
+    let levels = v["levels"].as_array().unwrap();
+    assert_eq!(levels.len(), 1);
+    assert_eq!(levels[0]["is_local"], true);
+    assert_eq!(levels[0]["participant_id"], 7);
+    assert_eq!(levels[0]["session_id"], "sess-local");
+    assert!(levels[0]["level"].as_f64().unwrap() > 0.0);
+
+    // Local mute emits one trailing zero.
+    audio.engine.set_muted(true);
+    audio.maybe_emit_audio_levels(200, &events, &mut scratch);
+    let raw = events
+        .poll_with_levels(Duration::from_millis(1), |levels, pub_track_id| {
+            format_audio_levels_json(levels, pub_track_id, &client, &self_pid, &self_sid)
+        })
+        .expect("zero event");
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["levels"][0]["level"], 0.0);
+    assert_eq!(v["levels"][0]["is_speaking"], false);
+
+    // Idle poll emits nothing.
+    audio.maybe_emit_audio_levels(300, &events, &mut scratch);
+    assert!(events.poll(Duration::from_millis(1)).is_none());
 }

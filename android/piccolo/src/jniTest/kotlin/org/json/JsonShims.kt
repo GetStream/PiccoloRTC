@@ -35,6 +35,12 @@ class JSONObject() {
         else -> fallback
     }
 
+    fun optDouble(key: String, fallback: Double = 0.0): Double = when (val v = map[key]) {
+        is Number -> v.toDouble()
+        is String -> v.toDoubleOrNull() ?: fallback
+        else -> fallback
+    }
+
     fun optBoolean(key: String, fallback: Boolean = false): Boolean = when (val v = map[key]) {
         is Boolean -> v
         is String -> v.equals("true", true)

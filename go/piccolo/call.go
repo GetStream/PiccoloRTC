@@ -30,18 +30,21 @@ const (
 
 // CallAudioConfig configures optional outbound Opus audio publishing on Call.
 type CallAudioConfig struct {
-	Publish        bool
-	TrackID        uint32 // default 1
-	SSRC           uint32 // random non-zero via crypto/rand if 0
-	RTXSSRC        uint32 // random non-zero != SSRC via crypto/rand if 0 and !DisableRTX
-	PayloadType    uint8  // default quicmedia.DefaultPayloadType (111)
-	RTXPayloadType uint8  // default quicmedia.RTXPayloadType (112) when !DisableRTX
-	REDPayloadType uint8  // default quicmedia.REDPayloadType (63) when !DisableRED
-	DisableRED     bool
-	DisableRTX     bool
-	ClockRate      uint32 // default 48000
-	Channels       uint32 // default 1
-	DisableDTX     bool
+	Publish              bool
+	TrackID              uint32 // default 1
+	SSRC                 uint32 // random non-zero via crypto/rand if 0
+	RTXSSRC              uint32 // random non-zero != SSRC via crypto/rand if 0 and !DisableRTX
+	PayloadType          uint8  // default quicmedia.DefaultPayloadType (111)
+	RTXPayloadType       uint8  // default quicmedia.RTXPayloadType (112) when !DisableRTX
+	REDPayloadType       uint8  // default quicmedia.REDPayloadType (63) when !DisableRED
+	DisableRED           bool
+	DisableRTX           bool
+	ClockRate            uint32 // default 48000
+	Channels             uint32 // default 1
+	DisableDTX           bool
+	AudioLevelExtID      uint8             // default DefaultAudioLevelExtID (1) when !DisableAudioLevelExt
+	DisableAudioLevelExt bool              // disables RFC 6464 header extension extraction
+	AudioLevelDecoder    AudioLevelDecoder // optional PCM decoder used when RFC 6464 ext is absent
 }
 
 // CallConfig configures the high-level Piccolo Call wrapper.
@@ -211,11 +214,18 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 
 	if pub {
 		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
+			var syncMute bool
+			var syncRev uint64
 			c.mu.Lock()
 			if c.muteRev == myRev {
 				c.muted = prev
+				syncMute = true
+				syncRev = myRev
 			}
 			c.mu.Unlock()
+			if syncMute {
+				c.syncLevelMute(syncRev, prev)
+			}
 			return err
 		}
 		if !wasPublished {
@@ -227,6 +237,7 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 			c.mu.Unlock()
 		}
 	}
+	c.syncLevelMute(myRev, muted)
 	if changed {
 		c.emitState()
 	}
@@ -269,6 +280,7 @@ func (a *AudioController) SetParticipantMuted(sessionID string, muted bool) {
 		return
 	}
 	c := a.call
+	var removedSSRCs []uint32
 	c.mu.Lock()
 	_, exists := c.mutedParticipants[sessionID]
 	changed := false
@@ -279,8 +291,24 @@ func (a *AudioController) SetParticipantMuted(sessionID string, muted bool) {
 		delete(c.mutedParticipants, sessionID)
 		changed = true
 	}
+	if changed {
+		c.levelMu.Lock()
+		if !c.levelClosed {
+			if muted {
+				if c.levelMutedSessions == nil {
+					c.levelMutedSessions = make(map[string]struct{})
+				}
+				c.levelMutedSessions[sessionID] = struct{}{}
+				removedSSRCs = c.levelMeter.removeSession(sessionID)
+			} else {
+				delete(c.levelMutedSessions, sessionID)
+			}
+		}
+		c.levelMu.Unlock()
+	}
 	c.mu.Unlock()
 	if changed {
+		c.removeAllDecoderSSRCs(removedSSRCs)
 		c.emitState()
 	}
 }
@@ -609,6 +637,24 @@ type Call struct {
 	uplinkDrops       atomic.Uint32
 	statsSeq          atomic.Uint64
 	lastRTTNanos      atomic.Int64
+
+	levelActive        atomic.Bool
+	levelGen           atomic.Uint64
+	levelMu            sync.Mutex
+	levelWorkerGIDs    map[uint64]struct{}
+	levelMeter         levelMeter
+	levelHandler       func([]AudioLevel)
+	levelInterval      time.Duration
+	levelLastFlushMs   uint64
+	levelLocalMuted    bool
+	levelMuteRev       uint64
+	levelMutedSessions map[string]struct{}
+	levelStop          chan struct{}
+	levelDone          chan struct{}
+	levelResetCh       chan time.Duration
+	levelClosed        bool
+	levelDecMu         sync.Mutex
+	levelDecScratch    []float32
 }
 
 // NewCall constructs a Call in StateIdle. Call Join to connect.
@@ -644,6 +690,11 @@ func NewCall(cfg CallConfig) *Call {
 	}
 	if audio.Channels == 0 {
 		audio.Channels = defaultAudioChannels
+	}
+	if audio.DisableAudioLevelExt {
+		audio.AudioLevelExtID = 0
+	} else if audio.AudioLevelExtID == 0 {
+		audio.AudioLevelExtID = DefaultAudioLevelExtID
 	}
 
 	codecs := cfg.Codecs
@@ -752,7 +803,8 @@ func (c *Call) Leave(ctx context.Context) error {
 			c.client.mu.Lock()
 			inCB := c.client.isCallbackGoroutineLocked(gid)
 			c.client.mu.Unlock()
-			if !inCB {
+			inLevelCB := c.isLevelWorkerGID(gid)
+			if !inCB && !inLevelCB {
 				select {
 				case <-done:
 				case <-ctx.Done():
@@ -788,7 +840,316 @@ func (c *Call) Leave(ctx context.Context) error {
 		}
 	}
 	final := c.buildStatsReport(true)
+	c.stopAudioLevels(ctx, true)
 	return c.client.Leave(ctx, &final)
+}
+
+// SetAudioLevelHandler registers the single smoothed audio level handler
+// (including local participant levels). Passing nil disables metering and stops
+// the background ticker goroutine.
+func (c *Call) SetAudioLevelHandler(interval time.Duration, fn func([]AudioLevel)) {
+	if fn == nil {
+		c.levelMu.Lock()
+		c.levelGen.Add(1)
+		c.levelHandler = nil
+		c.levelActive.Store(false)
+		ssrcs := c.levelMeter.allSSRCs()
+		c.levelMeter.reset()
+		stopCh := c.levelStop
+		doneCh := c.levelDone
+		c.levelStop = nil
+		c.levelDone = nil
+		c.levelResetCh = nil
+		c.levelMu.Unlock()
+		if stopCh != nil {
+			close(stopCh)
+		}
+		if doneCh != nil {
+			gid := currentGID()
+			if !c.isLevelWorkerGID(gid) {
+				<-doneCh
+			}
+		}
+		c.removeAllDecoderSSRCs(ssrcs)
+		return
+	}
+	clamped := clampAudioLevelInterval(interval)
+	c.levelMu.Lock()
+	if c.levelClosed {
+		c.levelMu.Unlock()
+		return
+	}
+	c.levelHandler = fn
+	intervalChanged := c.levelInterval != clamped
+	c.levelInterval = clamped
+	if c.levelLastFlushMs == 0 {
+		c.levelLastFlushMs = c.nowMs()
+	}
+	c.levelActive.Store(true)
+	startNew := c.levelStop == nil
+	var stopCh, doneCh chan struct{}
+	var resetCh chan time.Duration
+	if startNew {
+		stopCh = make(chan struct{})
+		doneCh = make(chan struct{})
+		resetCh = make(chan time.Duration, 1)
+		c.levelStop = stopCh
+		c.levelDone = doneCh
+		c.levelResetCh = resetCh
+	} else if intervalChanged && c.levelResetCh != nil {
+		select {
+		case <-c.levelResetCh:
+		default:
+		}
+		c.levelResetCh <- clamped
+	}
+	c.levelMu.Unlock()
+
+	if startNew {
+		go c.runAudioLevelLoop(clamped, stopCh, doneCh, resetCh)
+	}
+}
+
+// ObservePCM feeds decoded remote PCM samples for participantID/trackID into the
+// audio level meter. Ignored when disabled or when RFC 6464 extensions are active
+// for that track.
+func (c *Call) ObservePCM(participantID, trackID uint32, pcm []float32) {
+	if !c.levelActive.Load() || len(pcm) == 0 {
+		return
+	}
+	gen := c.levelGen.Load()
+	sessionID := c.client.store.ParticipantSessionID(participantID)
+	rms := computePCMRMS(pcm)
+	c.levelMu.Lock()
+	if c.levelHandler == nil || c.levelClosed || c.levelGen.Load() != gen {
+		c.levelMu.Unlock()
+		return
+	}
+	if sessionID != "" {
+		if _, muted := c.levelMutedSessions[sessionID]; muted {
+			c.levelMu.Unlock()
+			return
+		}
+	}
+	nowMs := c.nowMs()
+	displaced := c.levelMeter.recordRMS(participantID, trackID, 0, sessionID, rms, true, nowMs)
+	c.levelMu.Unlock()
+	if displaced != 0 {
+		c.removeDecoderSSRC(displaced)
+	}
+}
+
+// ObserveLocalPCM feeds local microphone PCM samples into the audio level meter.
+// Ignored when disabled or locally muted.
+func (c *Call) ObserveLocalPCM(pcm []float32) {
+	if !c.levelActive.Load() || len(pcm) == 0 {
+		return
+	}
+	rms := computePCMRMS(pcm)
+	c.levelMu.Lock()
+	if c.levelHandler == nil || c.levelClosed || c.levelLocalMuted {
+		c.levelMu.Unlock()
+		return
+	}
+	c.levelMeter.recordLocalRMS(rms)
+	c.levelMu.Unlock()
+}
+
+func (c *Call) isLevelWorkerGID(gid uint64) bool {
+	if gid == 0 {
+		return false
+	}
+	c.levelMu.Lock()
+	_, ok := c.levelWorkerGIDs[gid]
+	c.levelMu.Unlock()
+	return ok
+}
+
+func (c *Call) runAudioLevelLoop(interval time.Duration, stopCh, doneCh chan struct{}, resetCh <-chan time.Duration) {
+	gid := currentGID()
+	if gid != 0 {
+		c.levelMu.Lock()
+		if c.levelWorkerGIDs == nil {
+			c.levelWorkerGIDs = make(map[uint64]struct{})
+		}
+		c.levelWorkerGIDs[gid] = struct{}{}
+		c.levelMu.Unlock()
+	}
+	defer func() {
+		if gid != 0 {
+			c.levelMu.Lock()
+			delete(c.levelWorkerGIDs, gid)
+			c.levelMu.Unlock()
+		}
+		close(doneCh)
+	}()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case next := <-resetCh:
+			t.Reset(next)
+		case <-t.C:
+			c.flushAudioLevels(stopCh)
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+		}
+	}
+}
+
+func (c *Call) flushAudioLevels(stopCh chan struct{}) {
+	nowMs := c.nowMs()
+	c.mu.Lock()
+	localPID := c.selfParticipantID
+	localSID := c.sessionID
+	c.mu.Unlock()
+
+	c.levelMu.Lock()
+	fn := c.levelHandler
+	if fn == nil || c.levelClosed || c.levelStop != stopCh {
+		c.levelMu.Unlock()
+		return
+	}
+	dtMs := uint32(c.levelInterval / time.Millisecond)
+	if c.levelLastFlushMs != 0 && nowMs > c.levelLastFlushMs {
+		elapsed := nowMs - c.levelLastFlushMs
+		if elapsed > 2000 {
+			elapsed = 2000
+		}
+		dtMs = uint32(elapsed)
+	}
+	c.levelLastFlushMs = nowMs
+	levels := c.levelMeter.flush(dtMs, localPID, localSID, c.audio.TrackID, c.audio.SSRC)
+	c.levelMu.Unlock()
+	if len(levels) == 0 {
+		return
+	}
+	sortAudioLevels(levels)
+	snap := c.client.Snapshot()
+	if len(snap.Participants) > 0 {
+		if len(levels) > 1 && len(snap.Participants) > 8 {
+			byID := make(map[uint32]ParticipantView, len(snap.Participants))
+			for _, p := range snap.Participants {
+				byID[p.ParticipantID] = p
+			}
+			for i := range levels {
+				if p, ok := byID[levels[i].ParticipantID]; ok {
+					levels[i].UserID = p.UserID
+					if levels[i].SessionID == "" {
+						levels[i].SessionID = p.SessionID
+					}
+				}
+			}
+		} else {
+			for i := range levels {
+				pid := levels[i].ParticipantID
+				if pid == 0 {
+					continue
+				}
+				for _, p := range snap.Participants {
+					if p.ParticipantID == pid {
+						levels[i].UserID = p.UserID
+						if levels[i].SessionID == "" {
+							levels[i].SessionID = p.SessionID
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	fn(levels)
+}
+
+func (c *Call) syncLevelMute(rev uint64, muted bool) {
+	c.levelMu.Lock()
+	if rev >= c.levelMuteRev {
+		c.levelMuteRev = rev
+		c.levelLocalMuted = muted
+		if muted {
+			c.levelMeter.forceLocalSilence()
+		}
+	}
+	c.levelMu.Unlock()
+}
+
+func (c *Call) stopAudioLevels(ctx context.Context, wait bool) {
+	c.levelMu.Lock()
+	c.levelGen.Add(1)
+	c.levelClosed = true
+	c.levelHandler = nil
+	c.levelActive.Store(false)
+	ssrcs := c.levelMeter.allSSRCs()
+	c.levelMeter.reset()
+	clear(c.levelMutedSessions)
+	stopCh := c.levelStop
+	doneCh := c.levelDone
+	c.levelStop = nil
+	c.levelDone = nil
+	c.levelResetCh = nil
+	c.levelMu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if wait && doneCh != nil {
+		gid := currentGID()
+		if !c.isLevelWorkerGID(gid) {
+			if ctx == nil {
+				<-doneCh
+			} else {
+				select {
+				case <-doneCh:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}
+	c.removeAllDecoderSSRCs(ssrcs)
+}
+
+func (c *Call) removeDecoderSSRC(ssrc uint32) {
+	if c.audio.AudioLevelDecoder == nil || ssrc == 0 {
+		return
+	}
+	c.levelDecMu.Lock()
+	c.levelMu.Lock()
+	active := !c.levelClosed && c.levelHandler != nil && c.levelMeter.hasSSRC(ssrc)
+	c.levelMu.Unlock()
+	if !active {
+		c.audio.AudioLevelDecoder.RemoveSSRC(ssrc)
+	}
+	c.levelDecMu.Unlock()
+}
+
+func (c *Call) removeAllDecoderSSRCs(ssrcs []uint32) {
+	if c.audio.AudioLevelDecoder == nil || len(ssrcs) == 0 {
+		return
+	}
+	c.levelDecMu.Lock()
+	for _, ssrc := range ssrcs {
+		if ssrc == 0 {
+			continue
+		}
+		c.levelMu.Lock()
+		active := !c.levelClosed && c.levelHandler != nil && c.levelMeter.hasSSRC(ssrc)
+		c.levelMu.Unlock()
+		if !active {
+			c.audio.AudioLevelDecoder.RemoveSSRC(ssrc)
+		}
+	}
+	c.levelDecMu.Unlock()
+}
+
+func (c *Call) parseAudioLevelExt(raw []byte) (quicmedia.AudioLevelExt, bool) {
+	if !c.levelActive.Load() || c.audio.DisableAudioLevelExt || c.audio.AudioLevelExtID == 0 {
+		return quicmedia.AudioLevelExt{}, false
+	}
+	return quicmedia.ParseAudioLevelExt(raw, c.audio.AudioLevelExtID)
 }
 
 // State returns a unified, deep-copied snapshot of the call state.
@@ -1157,7 +1518,10 @@ func (c *Call) handleAttached(info AttachedInfo) {
 	c.selfParticipantID = info.SelfParticipantID
 	c.lastAttachedUpd = info.SessionUpdate
 	_, clearTracks := c.applySessionUpdateLocked(info.SessionUpdate)
+	isMuted := c.muted
+	muteRev := c.muteRev
 	c.mu.Unlock()
+	c.syncLevelMute(muteRev, isMuted)
 	if clearTracks {
 		c.client.clearLocalTracks()
 	}
@@ -1176,7 +1540,10 @@ func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
 	}
 	c.lastAttachedUpd = nil
 	changed, clearTracks := c.applySessionUpdateLocked(upd)
+	isMuted := c.muted
+	muteRev := c.muteRev
 	c.mu.Unlock()
+	c.syncLevelMute(muteRev, isMuted)
 	if clearTracks {
 		c.client.clearLocalTracks()
 	}
@@ -1210,6 +1577,7 @@ func (c *Call) handleClosed() {
 	if stopCh != nil {
 		close(stopCh)
 	}
+	c.stopAudioLevels(nil, false)
 	c.emitState()
 }
 
@@ -1241,9 +1609,11 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 			}
 		}
 	}
-	if len(c.dedup) > 0 || len(c.rxTracks) > 0 {
-		activeSessions := make(map[string]struct{}, len(snap.Participants))
-		activeIDs := make(map[uint32]struct{}, len(snap.Participants))
+	var activeSessions map[string]struct{}
+	var activeIDs map[uint32]struct{}
+	if len(c.dedup) > 0 || len(c.rxTracks) > 0 || c.levelActive.Load() {
+		activeSessions = make(map[string]struct{}, len(snap.Participants))
+		activeIDs = make(map[uint32]struct{}, len(snap.Participants))
 		for _, p := range snap.Participants {
 			if p.SessionID != "" {
 				activeSessions[p.SessionID] = struct{}{}
@@ -1271,6 +1641,13 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	}
 	subs := slices.Clone(c.partSubs)
 	c.mu.Unlock()
+
+	if c.levelActive.Load() {
+		c.levelMu.Lock()
+		removedSSRCs := c.levelMeter.retainActive(activeSessions, activeIDs)
+		c.levelMu.Unlock()
+		c.removeAllDecoderSSRCs(removedSSRCs)
+	}
 
 	for i, s := range subs {
 		parts := snap.Participants
@@ -1443,10 +1820,11 @@ func (c *Call) handleRTP(raw []byte) {
 		outRoute.IsRTX = false
 		outRoute.IsRED = false
 		outRoute.PayloadType = primaryPT
-		c.deliverAudioRTPWithNack(outRoute, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false)
+		c.deliverAudioRTPWithNack(outRoute, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false, quicmedia.AudioLevelExt{}, false, false)
 		return
 	}
 	if route.IsRED {
+		outerExt, hasOuterExt := c.parseAudioLevelExt(raw)
 		primarySSRC, primaryPT, hasPT := c.resolvePrimaryForRoute(route)
 		if primarySSRC == 0 {
 			primarySSRC = ssrc
@@ -1489,7 +1867,13 @@ func (c *Call) handleRTP(raw []byte) {
 			outRoute.IsRTX = false
 			outRoute.IsRED = false
 			outRoute.PayloadType = spPT
-			if c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true) && redCount < len(redSeqs) {
+			var blockExt quicmedia.AudioLevelExt
+			var hasBlockExt bool
+			if !isRec {
+				blockExt, hasBlockExt = outerExt, hasOuterExt
+			}
+			suppressDecode := hasOuterExt && isRec
+			if c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true, blockExt, hasBlockExt, suppressDecode) && redCount < len(redSeqs) {
 				redSeqs[redCount] = spSeq
 				if !isRec {
 					primaryIdx = redCount
@@ -1532,7 +1916,8 @@ func (c *Call) handleRTP(raw []byte) {
 		}
 		return
 	}
-	c.deliverAudioRTPWithNack(route, raw, ssrc, seq, ts, pt, marker, false, false)
+	ext, hasExt := c.parseAudioLevelExt(raw)
+	c.deliverAudioRTPWithNack(route, raw, ssrc, seq, ts, pt, marker, false, false, ext, hasExt, false)
 }
 
 func (c *Call) deliverAudioRTPWithNack(
@@ -1545,6 +1930,9 @@ func (c *Call) deliverAudioRTPWithNack(
 	marker bool,
 	isRecovered bool,
 	skipNack bool,
+	ext quicmedia.AudioLevelExt,
+	hasExt bool,
+	suppressDecode bool,
 ) bool {
 	sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
 	var key dedupKey
@@ -1715,6 +2103,76 @@ func (c *Call) deliverAudioRTPWithNack(
 	}
 
 	c.rxPackets.Add(1)
+	if c.levelActive.Load() && !suppressDecode {
+		gen := c.levelGen.Load()
+		if hasExt {
+			c.levelMu.Lock()
+			var displaced uint32
+			if c.levelHandler != nil && !c.levelClosed && c.levelGen.Load() == gen {
+				if _, muted := c.levelMutedSessions[sessionID]; sessionID == "" || !muted {
+					nowMs := c.nowMs()
+					displaced = c.levelMeter.recordExt(route.ParticipantID, route.TrackID, primarySSRC, sessionID, ext.DBov, ext.Voice, nowMs)
+				}
+			}
+			c.levelMu.Unlock()
+			if displaced != 0 {
+				c.removeDecoderSSRC(displaced)
+			}
+		} else if c.audio.AudioLevelDecoder != nil {
+			if payload, ok := quicmedia.RTPPayload(raw); ok && !opusSilence(payload) {
+				c.levelDecMu.Lock()
+				c.levelMu.Lock()
+				nowMs := c.nowMs()
+				skipPCM := c.levelHandler == nil || c.levelClosed || c.levelGen.Load() != gen || c.levelMeter.isUsingExt(route.ParticipantID, route.TrackID, nowMs)
+				if !skipPCM && sessionID != "" {
+					_, skipPCM = c.levelMutedSessions[sessionID]
+				}
+				c.levelMu.Unlock()
+				if !skipPCM {
+					if c.levelDecScratch == nil {
+						c.levelDecScratch = make([]float32, 5760)
+					}
+					n, err := c.audio.AudioLevelDecoder.DecodePCM(primarySSRC, pt, payload, c.levelDecScratch)
+					var rms float32
+					decodedOK := err == nil && n > 0
+					if decodedOK {
+						if n > len(c.levelDecScratch) {
+							n = len(c.levelDecScratch)
+						}
+						rms = computePCMRMS(c.levelDecScratch[:n])
+					}
+					c.levelMu.Lock()
+					nowMs = c.nowMs()
+					var removeSSRC uint32
+					stale := c.levelHandler == nil || c.levelClosed || c.levelGen.Load() != gen
+					if !stale && sessionID != "" {
+						_, stale = c.levelMutedSessions[sessionID]
+					}
+					if !decodedOK {
+						if stale || !c.levelMeter.tracksSSRC(route.ParticipantID, route.TrackID, primarySSRC) {
+							removeSSRC = primarySSRC
+						}
+					} else if stale {
+						removeSSRC = primarySSRC
+					} else if c.levelMeter.isUsingExt(route.ParticipantID, route.TrackID, nowMs) {
+						if !c.levelMeter.tracksSSRC(route.ParticipantID, route.TrackID, primarySSRC) {
+							removeSSRC = primarySSRC
+						}
+					} else {
+						removeSSRC = c.levelMeter.recordRMS(route.ParticipantID, route.TrackID, primarySSRC, sessionID, rms, false, nowMs)
+					}
+					if removeSSRC != 0 && !c.levelClosed && c.levelHandler != nil && c.levelMeter.hasSSRC(removeSSRC) {
+						removeSSRC = 0
+					}
+					c.levelMu.Unlock()
+					if removeSSRC != 0 {
+						c.audio.AudioLevelDecoder.RemoveSSRC(removeSSRC)
+					}
+				}
+				c.levelDecMu.Unlock()
+			}
+		}
+	}
 	if len(subs) == 0 {
 		return true
 	}

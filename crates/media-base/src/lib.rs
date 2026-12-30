@@ -9,6 +9,7 @@ extern crate std;
 mod delay;
 pub mod engine;
 pub mod jitter;
+pub mod level;
 pub mod mixer;
 pub mod packetizer;
 #[cfg(feature = "tsm")]

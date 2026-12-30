@@ -155,6 +155,7 @@ public final class AudioEngine: @unchecked Sendable {
     private var sinkNode: AVAudioSinkNode?
     let workQueue = DispatchQueue(label: "io.getstream.piccolo.audio", qos: .userInteractive)
     private let workQueueKey = DispatchSpecificKey<Bool>()
+    private let levelCallbackQueue = DispatchQueue(label: "io.getstream.piccolo.audio.levels", qos: .userInitiated)
 
     private let monoFormat: AVAudioFormat
     private let captureRing = FloatRing(capacity: 48_000)
@@ -263,6 +264,20 @@ public final class AudioEngine: @unchecked Sendable {
     var encodeScratch = [Float](repeating: 0, count: frameSamples)
     private var renderScratch = [Float](repeating: 0, count: frameSamples)
     private var statsScratch = [QAMediaTrackStats](repeating: QAMediaTrackStats(), count: maxReceivers)
+    private static let maxAudioLevelEntries = 2 * maxReceivers + 1
+    private struct AudioLevelKey: Hashable, Sendable {
+        let isLocal: Bool
+        let participantID: UInt32
+        let trackID: UInt32
+    }
+    private var audioLevelScratch = [QAMediaAudioLevel](repeating: QAMediaAudioLevel(), count: maxAudioLevelEntries)
+    private var audioLevelIntervalMs: UInt32 = 0
+    private var pendingLevelLock = os_unfair_lock()
+    private var pendingLevels: [AudioLevelKey: ParticipantAudioLevel] = [:]
+    private var pendingLevelHandler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
+    private var pendingLevelGen: UInt64 = 0
+    private var pendingLevelIntervalMs: UInt32 = 0
+    private var levelDrainScheduled = false
     private var lastStatsPublishMs: UInt64 = 0
 
     var sendSSRC: UInt32 = 0
@@ -616,6 +631,32 @@ public final class AudioEngine: @unchecked Sendable {
 
     public func setProcessor(_ processor: AudioProcessor?) {
         workQueue.async { self.captureProcessor = processor }
+    }
+
+    /// Registers the single smoothed audio level handler (local + remote). Passing `nil` disables metering.
+    public func setAudioLevelHandler(
+        intervalMs: UInt32 = 100,
+        _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
+    ) {
+        let clamped: UInt32 = handler == nil ? 0 : (intervalMs == 0 ? 100 : min(2_000, max(20, intervalMs)))
+        os_unfair_lock_lock(&pendingLevelLock)
+        pendingLevelGen &+= 1
+        let gen = pendingLevelGen
+        pendingLevelHandler = handler
+        pendingLevelIntervalMs = clamped
+        if handler == nil {
+            pendingLevels.removeAll(keepingCapacity: true)
+        }
+        os_unfair_lock_unlock(&pendingLevelLock)
+        workQueue.async {
+            os_unfair_lock_lock(&self.pendingLevelLock)
+            let isLatest = self.pendingLevelGen == gen
+            let targetInterval = self.pendingLevelIntervalMs
+            os_unfair_lock_unlock(&self.pendingLevelLock)
+            guard isLatest else { return }
+            self.audioLevelIntervalMs = targetInterval
+            qa_signal_media_set_audio_level_interval_ms(self.media, targetInterval)
+        }
     }
 
     public func configureRedundancy(
@@ -986,6 +1027,9 @@ public final class AudioEngine: @unchecked Sendable {
                self.captureRing.available() > 0 || (self.frameFIFO.count - self.frameFIFOReadOffset) >= Self.frameSamples {
                 self.drainCaptureRing(activeGen: activeGen)
             }
+            if self.started, self.sessionGen == activeGen {
+                self.pollAudioLevelsLocked()
+            }
         }
         timer.resume()
         self.audioTimer = timer
@@ -1150,6 +1194,9 @@ public final class AudioEngine: @unchecked Sendable {
                 initial_ts: 0
             )
             _ = qa_signal_media_configure_tx(media, &offTx)
+            if audioLevelIntervalMs > 0 {
+                pollAudioLevelsLocked(force: true)
+            }
             onRTP = nil
         }
         awaitingInitialMedia = false
@@ -1828,5 +1875,81 @@ public final class AudioEngine: @unchecked Sendable {
         os_unfair_lock_lock(&statsLock)
         cachedStats = StatsSnapshot(tracks: trackStats, health: health)
         os_unfair_lock_unlock(&statsLock)
+    }
+
+    func pollAudioLevelsLocked(nowMs: UInt64? = nil, force: Bool = false) {
+        guard audioLevelIntervalMs > 0 else { return }
+        let ts = nowMs ?? nowMsProvider()
+        let count = audioLevelScratch.withUnsafeMutableBufferPointer { buf in
+            qa_signal_media_poll_audio_levels(media, ts, force, buf.baseAddress, buf.count)
+        }
+        guard count > 0 else { return }
+        let take = min(count, audioLevelScratch.count)
+        var shouldSchedule = false
+        os_unfair_lock_lock(&pendingLevelLock)
+        if pendingLevelHandler != nil {
+            for i in 0..<take {
+                let lv = audioLevelScratch[i]
+                let key = AudioLevelKey(
+                    isLocal: lv.is_local,
+                    participantID: lv.participant_id,
+                    trackID: lv.track_id
+                )
+                if pendingLevels[key] == nil && pendingLevels.count >= Self.maxAudioLevelEntries {
+                    continue
+                }
+                pendingLevels[key] = ParticipantAudioLevel(
+                    participantID: lv.participant_id,
+                    userID: "",
+                    sessionID: "",
+                    trackID: lv.track_id,
+                    ssrc: lv.ssrc,
+                    level: lv.level,
+                    dbov: lv.dbov,
+                    isSpeaking: lv.is_speaking,
+                    isLocal: lv.is_local,
+                    fromExtension: lv.from_extension
+                )
+            }
+            if !pendingLevels.isEmpty && !levelDrainScheduled {
+                levelDrainScheduled = true
+                shouldSchedule = true
+            }
+        }
+        os_unfair_lock_unlock(&pendingLevelLock)
+        if shouldSchedule {
+            levelCallbackQueue.async { [weak self] in
+                self?.drainPendingAudioLevels()
+            }
+        }
+    }
+
+    private func drainPendingAudioLevels() {
+        while true {
+            os_unfair_lock_lock(&pendingLevelLock)
+            guard !pendingLevels.isEmpty, let handler = pendingLevelHandler else {
+                levelDrainScheduled = false
+                os_unfair_lock_unlock(&pendingLevelLock)
+                return
+            }
+            let expectedGen = pendingLevelGen
+            let rawValues = Array(pendingLevels.values)
+            pendingLevels.removeAll(keepingCapacity: true)
+            os_unfair_lock_unlock(&pendingLevelLock)
+
+            let snapshot = rawValues.sorted { a, b in
+                if a.level != b.level { return a.level > b.level }
+                if a.isLocal != b.isLocal { return a.isLocal }
+                if a.participantID != b.participantID { return a.participantID < b.participantID }
+                if a.trackID != b.trackID { return a.trackID < b.trackID }
+                return a.ssrc < b.ssrc
+            }
+            os_unfair_lock_lock(&pendingLevelLock)
+            let stillValid = pendingLevelGen == expectedGen && pendingLevelHandler != nil
+            os_unfair_lock_unlock(&pendingLevelLock)
+            if stillValid {
+                handler(snapshot)
+            }
+        }
     }
 }

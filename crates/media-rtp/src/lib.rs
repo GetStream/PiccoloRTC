@@ -12,7 +12,7 @@ pub mod rtp;
 pub mod rtx;
 pub mod source;
 
-pub use rtp::{RawRtp, RtpHeader, RtpPacket};
+pub use rtp::{parse_audio_level_ext, AudioLevelExt, RawRtp, RtpHeader, RtpPacket};
 pub use rtx::RtpFixedHeader;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

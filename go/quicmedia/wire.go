@@ -1054,3 +1054,84 @@ func ParseStatsReportInto(b []byte, dst []TrackRxStats) (StatsReport, error) {
 	}
 	return out, nil
 }
+
+// AudioLevelExt holds a parsed RFC 6464 client-to-mixer audio level extension.
+type AudioLevelExt struct {
+	DBov  uint8 // 0 = loudest (0 dBov), 127 = digital silence
+	Voice bool  // RFC 6464 voice activity bit
+}
+
+// ParseAudioLevelExt extracts the RFC 6464 audio level extension with extID
+// from raw RTP bytes using RFC 8285 one-byte (0xBEDE) or two-byte (0x1000)
+// framing. Zero heap allocations.
+func ParseAudioLevelExt(raw []byte, extID uint8) (AudioLevelExt, bool) {
+	if extID == 0 || len(raw) < MinRTP || raw[0]>>6 != 2 || raw[0]&0x10 == 0 {
+		return AudioLevelExt{}, false
+	}
+	off := MinRTP + 4*int(raw[0]&0x0f)
+	if len(raw) < off+4 {
+		return AudioLevelExt{}, false
+	}
+	profile := binary.BigEndian.Uint16(raw[off : off+2])
+	extBytes := 4 * int(binary.BigEndian.Uint16(raw[off+2:off+4]))
+	off += 4
+	if len(raw) < off+extBytes {
+		return AudioLevelExt{}, false
+	}
+	payloadStart := off + extBytes
+	if raw[0]&0x20 != 0 {
+		if payloadStart >= len(raw) {
+			return AudioLevelExt{}, false
+		}
+		pad := int(raw[len(raw)-1])
+		if pad == 0 || payloadStart+pad > len(raw) {
+			return AudioLevelExt{}, false
+		}
+	}
+	oneByte := profile == 0xBEDE
+	if !oneByte && profile&0xFFF0 != 0x1000 {
+		return AudioLevelExt{}, false
+	}
+	data := raw[off:payloadStart]
+	const maxExts = 32
+	extCount := 0
+	var found AudioLevelExt
+	hasFound := false
+	for len(data) > 0 {
+		tag := data[0]
+		data = data[1:]
+		if tag == 0 {
+			continue
+		}
+		var id uint8
+		var length int
+		if oneByte {
+			id = tag >> 4
+			if id == 0 || id == 15 {
+				break
+			}
+			length = int(tag&0x0f) + 1
+		} else {
+			if len(data) == 0 {
+				return AudioLevelExt{}, false
+			}
+			id = tag
+			length = int(data[0])
+			data = data[1:]
+		}
+		if extCount >= maxExts || len(data) < length {
+			return AudioLevelExt{}, false
+		}
+		val := data[:length]
+		data = data[length:]
+		extCount++
+		if !hasFound && id == extID && length == 1 {
+			found = AudioLevelExt{
+				DBov:  val[0] & 0x7f,
+				Voice: val[0]&0x80 != 0,
+			}
+			hasFound = true
+		}
+	}
+	return found, hasFound
+}
