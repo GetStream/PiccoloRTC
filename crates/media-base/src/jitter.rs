@@ -500,6 +500,10 @@ impl JitterBuffer {
 
     /// Insert a decrypted packet. `arrival_ms` is a local monotonic clock.
     pub fn push(&mut self, p: Packet, arrival_ms: u64) {
+        let _ = self.push_checked(p, arrival_ms);
+    }
+
+    pub(crate) fn push_checked(&mut self, p: Packet, arrival_ms: u64) -> bool {
         if let Some(nt) = self.next_ts {
             // Negative sub-frame timestamp slip on the immediate next frame (clock rounding).
             if p.timestamp < nt
@@ -538,7 +542,7 @@ impl JitterBuffer {
         {
             self.grow = true;
         }
-        self.insert(p, arrival_ms);
+        self.insert(p, arrival_ms)
     }
 
     /// Insert a packet that was requested again (NACK). Its arrival time reflects the
@@ -584,22 +588,24 @@ impl JitterBuffer {
                     .is_some_and(|n| ts < n + self.held as u64 * FRAME_TS))
     }
 
-    fn insert(&mut self, p: Packet, arrival_ms: u64) {
+    fn insert(&mut self, p: Packet, arrival_ms: u64) -> bool {
         self.stats.received += 1;
         if !self.accepts(p.timestamp) {
             self.stats.late += 1;
             self.recycle(p.payload);
-            return;
+            return false;
         }
         if self.buf.contains_key(&p.timestamp) {
             self.stats.duplicate += 1;
             self.recycle(p.payload);
-            return;
+            return false;
         }
         if self.started_at_ms.is_none() {
             self.started_at_ms = Some(arrival_ms);
         }
+        let ts = p.timestamp;
         self.enqueue(p);
+        self.has(ts)
     }
 
     fn enqueue(&mut self, p: Packet) {
@@ -2573,5 +2579,21 @@ mod tests {
             }
         }
         assert!(saw_silence, "expected silence re-anchor on +19200 DTX jump");
+    }
+
+    #[test]
+    fn push_checked_returns_false_when_overflow_evicts_inserted_packet() {
+        let cfg = JitterConfig {
+            max_packets: 4,
+            ..JitterConfig::default()
+        };
+        let mut jb = JitterBuffer::new(cfg);
+        for seq in 2..=5u64 {
+            assert!(jb.push_checked(pkt(seq, seq), seq * 20));
+        }
+        // A reordered packet sorting to the front of a full buffer is evicted by discard(1).
+        assert!(!jb.push_checked(pkt(1, 1), 120));
+        assert!(!jb.has(1_000_000 + FRAME_TS));
+        assert!(jb.has(1_000_000 + 2 * FRAME_TS));
     }
 }

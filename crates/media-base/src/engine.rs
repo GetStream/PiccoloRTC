@@ -18,7 +18,7 @@ use media_rtp::rtcp::{
     for_each_feedback, ntp_from_monotonic_ms, rtt_ms_from_rr, write_nack_compound,
     write_receiver_report, write_sender_report, ReportBlock,
 };
-use media_rtp::rtp::RtpPacket;
+use media_rtp::rtp::{parse_audio_level_ext, RtpPacket};
 use media_rtp::rtx::{
     pack_red_multi_into, pack_rtx_into, unpack_red, unwrap_rtx, AdaptiveRed, NackTracker,
     RtxHistory, NACK_MAX_BATCH, NACK_WINDOW_CAP, RED_MAX_REDUNDANT_BLOCKS, RTX_HISTORY_CAP,
@@ -26,6 +26,10 @@ use media_rtp::rtx::{
 use media_rtp::source::{SeqUpdate, SourceStats};
 
 use crate::jitter::{JitterBuffer, JitterConfig, Packet, Playout, PlayoutDelay};
+use crate::level::{
+    sqrt_f32, LevelTracker, TrackAudioLevel, DEFAULT_AUDIO_LEVEL_EXT_ID,
+    MAX_AUDIO_LEVEL_INTERVAL_MS, MIN_AUDIO_LEVEL_INTERVAL_MS,
+};
 use crate::mixer::Mixer;
 use crate::packetizer::Packetizer;
 use crate::{FRAME_SAMPLES, FRAME_TS, SAMPLE_RATE};
@@ -41,6 +45,8 @@ pub const FRAME_MS: u64 = 20;
 pub const RTCP_INTERVAL_MS: u64 = 500;
 /// Upper bound on simultaneous decoded remote audio tracks.
 pub const MAX_RX_TRACKS: usize = 16;
+/// Upper bound on entries returned by one audio level flush (active + removed + local).
+pub const MAX_AUDIO_LEVEL_ENTRIES: usize = 2 * MAX_RX_TRACKS + 1;
 /// Upper bound on tracked remote RTCP reporter SSRCs for cumulative-loss outage detection.
 const MAX_RTCP_REPORTERS: usize = 64;
 /// Maximum RFC 6716 Opus packet duration at 48 kHz (120 ms).
@@ -233,19 +239,6 @@ pub fn encode_rtp_into(
     out[8..12].copy_from_slice(&ssrc.to_be_bytes());
     out[12..total].copy_from_slice(payload);
     Some(total)
-}
-
-/// `#![no_std]` square root (Newton-Raphson) for RMS metering.
-fn sqrt_f32(x: f32) -> f32 {
-    if !x.is_finite() || x <= 0.0 {
-        return 0.0;
-    }
-    // IEEE-754 exponent halving keeps the initial guess accurate for quiet signals.
-    let mut g = f32::from_bits((x.to_bits() >> 1) + (0x3f80_0000 >> 1));
-    for _ in 0..8 {
-        g = 0.5 * (g + x / g);
-    }
-    g
 }
 
 /// Compute clamped RMS `[0.0, 1.0]` over mono float PCM.
@@ -740,6 +733,7 @@ pub struct RxTrack {
     pub pcm_fifo: VecDeque<f32>,
     pub tsm_scratch: Vec<f32>,
     pub last_tsm_ms: u64,
+    pub level: LevelTracker,
 }
 
 impl RxTrack {
@@ -795,6 +789,7 @@ impl RxTrack {
             pcm_fifo: VecDeque::with_capacity(4 * FRAME_SAMPLES),
             tsm_scratch: Vec::with_capacity(2 * FRAME_SAMPLES),
             last_tsm_ms: 0,
+            level: LevelTracker::new(),
         }
     }
 
@@ -1020,10 +1015,7 @@ impl RxTrack {
                     self.jitter.push_retransmit(pkt, arrival_ms);
                     is_new
                 }
-                RxFrameKind::Primary => {
-                    self.jitter.push(pkt, arrival_ms);
-                    true
-                }
+                RxFrameKind::Primary => self.jitter.push_checked(pkt, arrival_ms),
             }
         };
         (kept, ext_ts)
@@ -1087,6 +1079,11 @@ pub struct MediaEngine<C: AudioCodec> {
     pub rx_rtx_recovered: u64,
     pub last_tx_rms: f32,
     pub last_rx_rms: f32,
+    pub audio_level_interval_ms: u32,
+    pub audio_level_ext_id: u8,
+    tx_level: LevelTracker,
+    last_level_flush_ms: Option<u64>,
+    removed_levels: Vec<TrackAudioLevel>,
 }
 
 impl<C: AudioCodec> MediaEngine<C> {
@@ -1143,6 +1140,11 @@ impl<C: AudioCodec> MediaEngine<C> {
             rx_rtx_recovered: 0,
             last_tx_rms: 0.0,
             last_rx_rms: 0.0,
+            audio_level_interval_ms: 0,
+            audio_level_ext_id: DEFAULT_AUDIO_LEVEL_EXT_ID,
+            tx_level: LevelTracker::new(),
+            last_level_flush_ms: None,
+            removed_levels: Vec::with_capacity(MAX_RX_TRACKS),
         }
     }
 
@@ -1172,6 +1174,9 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.last_report_loss.clear();
         self.last_sr_ms = 0;
         self.last_encode_ms = None;
+        if !self.publish_audio {
+            self.tx_level.force_silence();
+        }
     }
 
     pub fn configure_tx(&mut self, tx: TxConfig) {
@@ -1227,6 +1232,50 @@ impl<C: AudioCodec> MediaEngine<C> {
         }
     }
 
+    pub fn set_audio_level_interval_ms(&mut self, interval_ms: u32) {
+        if interval_ms == 0 {
+            self.audio_level_interval_ms = 0;
+            self.last_level_flush_ms = None;
+            self.tx_level.reset();
+            for tr in self.rx_tracks.values_mut() {
+                tr.level.reset();
+            }
+            self.removed_levels.clear();
+            return;
+        }
+        let clamped = interval_ms.clamp(MIN_AUDIO_LEVEL_INTERVAL_MS, MAX_AUDIO_LEVEL_INTERVAL_MS);
+        if self.audio_level_interval_ms == 0 {
+            self.last_level_flush_ms = None;
+        }
+        self.audio_level_interval_ms = clamped;
+    }
+
+    pub fn set_audio_level_ext_id(&mut self, ext_id: u8) {
+        self.audio_level_ext_id = ext_id;
+    }
+
+    fn queue_removed_level(interval_ms: u32, removed: &mut Vec<TrackAudioLevel>, tr: &RxTrack) {
+        if interval_ms == 0 || !tr.level.emitted_active() || removed.len() >= MAX_RX_TRACKS {
+            return;
+        }
+        if removed
+            .iter()
+            .any(|e| e.participant_id == tr.participant_id && e.track_id == tr.track_id)
+        {
+            return;
+        }
+        removed.push(TrackAudioLevel {
+            participant_id: tr.participant_id,
+            track_id: tr.track_id,
+            ssrc: tr.primary_ssrc,
+            level: 0.0,
+            dbov: 127,
+            is_speaking: false,
+            is_local: false,
+            from_extension: false,
+        });
+    }
+
     pub fn set_base_bitrate(&mut self, bps: u32) {
         let clamped = bps.clamp(MIN_OPUS_BPS, MAX_OPUS_BPS);
         self.bwe.set_base_bitrate(clamped);
@@ -1265,6 +1314,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             self.clear_red_history();
             self.in_dtx_silence = false;
             self.last_tx_rms = 0.0;
+            self.tx_level.force_silence();
         }
     }
 
@@ -1284,8 +1334,10 @@ impl<C: AudioCodec> MediaEngine<C> {
     }
 
     pub fn reset_rebuffer(&mut self) {
+        self.tx_level.force_silence();
         for (&id, tr) in &mut self.rx_tracks {
             tr.reset_rebuffer();
+            tr.level.force_silence();
             self.codec.reset_decoder(id);
         }
     }
@@ -1298,7 +1350,9 @@ impl<C: AudioCodec> MediaEngine<C> {
 
     pub fn evict_key(&mut self, key: u32) {
         self.codec.close_decoder(key);
-        self.rx_tracks.remove(&key);
+        if let Some(tr) = self.rx_tracks.remove(&key) {
+            Self::queue_removed_level(self.audio_level_interval_ms, &mut self.removed_levels, &tr);
+        }
         self.ssrc_alias.retain(|_, v| *v != key);
     }
 
@@ -1318,7 +1372,8 @@ impl<C: AudioCodec> MediaEngine<C> {
     }
 
     pub fn clear_receivers(&mut self) {
-        for &id in self.rx_tracks.keys() {
+        for (&id, tr) in &self.rx_tracks {
+            Self::queue_removed_level(self.audio_level_interval_ms, &mut self.removed_levels, tr);
             self.codec.close_decoder(id);
         }
         self.rx_tracks.clear();
@@ -1402,10 +1457,14 @@ impl<C: AudioCodec> MediaEngine<C> {
             self.clear_red_history();
             self.in_dtx_silence = false;
             self.last_tx_rms = 0.0;
+            self.tx_level.force_silence();
             self.packetizer.skip_frame();
             return;
         }
         self.last_tx_rms = compute_rms(pcm);
+        if self.audio_level_interval_ms > 0 {
+            self.tx_level.record_rms(self.last_tx_rms);
+        }
 
         let decision = self.rate_decision(is_quic, now_ms);
         let target_depth = decision.red_depth as usize;
@@ -1966,6 +2025,15 @@ impl<C: AudioCodec> MediaEngine<C> {
             return;
         }
 
+        let ext_level = if self.audio_level_interval_ms > 0
+            && self.audio_level_ext_id != 0
+            && !raw.is_empty()
+            && (raw[0] & 0x10) != 0
+        {
+            parse_audio_level_ext(raw, self.audio_level_ext_id)
+        } else {
+            None
+        };
         let red;
         let (pkt_ssrc, pkt_seq, pkt_ts, primary_payload, red_opt) = if meta.is_red {
             let Some(blocks) = unpack_red(raw) else {
@@ -2045,6 +2113,13 @@ impl<C: AudioCodec> MediaEngine<C> {
                                 tr.reset_rebuffer();
                                 ssrc_reset = true;
                             }
+                        }
+                        if tr.participant_id != meta.participant_id && tr.level.emitted_active() {
+                            Self::queue_removed_level(
+                                self.audio_level_interval_ms,
+                                &mut self.removed_levels,
+                                tr,
+                            );
                         }
                         tr.receiver_id = meta.receiver_id;
                         tr.participant_id = meta.participant_id;
@@ -2151,8 +2226,9 @@ impl<C: AudioCodec> MediaEngine<C> {
                     ss.update_jitter(pkt_ts, arrival_rtp_ts);
                 }
             }
-            restart
+            (restart, skip_jitter)
         };
+        let (is_restart, duplicate_highest) = is_restart;
         if is_restart {
             let epoch = self.alloc_source_epoch();
             if let Some(tr) = self.rx_tracks.get_mut(&decoder_key) {
@@ -2211,7 +2287,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
             }
         }
-        let (_, ref_ext_ts) = tr.push_frame(
+        let (kept, ref_ext_ts) = tr.push_frame(
             pkt_seq,
             pkt_ts,
             primary_payload,
@@ -2219,6 +2295,11 @@ impl<C: AudioCodec> MediaEngine<C> {
             arrival_ms,
             RxFrameKind::Primary,
         );
+        if let Some(ext) = ext_level {
+            if kept && !duplicate_highest {
+                tr.level.record_ext(ext.dbov, ext.voice, now_ms);
+            }
+        }
         if is_quic {
             Self::emit_nack_for(
                 &mut self.rtcp_buf,
@@ -2254,6 +2335,9 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
             }
             if !tr.session_key.is_empty() && is_muted_session(&tr.session_key) {
+                if self.audio_level_interval_ms > 0 {
+                    tr.level.force_silence();
+                }
                 if let Some(vj) = tr.var_jitter.as_mut() {
                     let _ = vj.render_20ms(
                         now_ms,
@@ -2304,10 +2388,16 @@ impl<C: AudioCodec> MediaEngine<C> {
                 match res {
                     VarPlayout::Played => {
                         self.mixer.add(&self.dec_buf, 1.0);
+                        if self.audio_level_interval_ms > 0 && !tr.level.using_ext(now_ms) {
+                            tr.level.record_rms(compute_rms(&self.dec_buf));
+                        }
                         tr.note_played();
                     }
                     VarPlayout::Concealed { lost, underrun } => {
                         self.mixer.add(&self.dec_buf, 1.0);
+                        if self.audio_level_interval_ms > 0 && !tr.level.using_ext(now_ms) {
+                            tr.level.record_rms(compute_rms(&self.dec_buf));
+                        }
                         tr.note_concealed(lost, underrun);
                     }
                     VarPlayout::StarvationSilence => {
@@ -2438,6 +2528,9 @@ impl<C: AudioCodec> MediaEngine<C> {
                     *slot = tr.pcm_fifo.pop_front().unwrap_or(0.0);
                 }
                 self.mixer.add(&self.dec_buf, 1.0);
+                if self.audio_level_interval_ms > 0 && !tr.level.using_ext(now_ms) {
+                    tr.level.record_rms(compute_rms(&self.dec_buf));
+                }
                 if concealed_this_tick {
                     tr.note_concealed(lost_this_tick, underrun_this_tick);
                 } else if fec_this_tick {
@@ -2459,6 +2552,9 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
                 fade_tail_to_zero(&mut self.dec_buf[..avail]);
                 self.mixer.add(&self.dec_buf, 1.0);
+                if self.audio_level_interval_ms > 0 && !tr.level.using_ext(now_ms) {
+                    tr.level.record_rms(compute_rms(&self.dec_buf));
+                }
                 tr.note_played();
             } else if silence_hit && tr.jitter.next_ts().is_some() && !tr.jitter.in_silence() {
                 tr.note_starvation_silence();
@@ -2467,6 +2563,116 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.mixer.finish(out_pcm);
         self.last_rx_rms = compute_rms(out_pcm);
         self.last_rx_rms
+    }
+
+    /// Flush smoothed per-track audio levels (local + remote) when `audio_level_interval_ms`
+    /// has elapsed. Returns `0` when disabled, before the next interval, or when idle.
+    pub fn poll_audio_levels(&mut self, now_ms: u64, out: &mut Vec<TrackAudioLevel>) -> usize {
+        self.poll_audio_levels_with_force(now_ms, false, out)
+    }
+
+    /// Force an immediate flush of any pending audio levels without advancing the clock artificially.
+    pub fn flush_audio_levels(&mut self, now_ms: u64, out: &mut Vec<TrackAudioLevel>) -> usize {
+        self.poll_audio_levels_with_force(now_ms, true, out)
+    }
+
+    /// Flush smoothed per-track audio levels (local + remote). When `force` is `false`,
+    /// respects `audio_level_interval_ms` and resets timing if `now_ms` moves backward.
+    pub fn poll_audio_levels_with_force(
+        &mut self,
+        now_ms: u64,
+        force: bool,
+        out: &mut Vec<TrackAudioLevel>,
+    ) -> usize {
+        out.clear();
+        let interval = self.audio_level_interval_ms;
+        if interval == 0 {
+            return 0;
+        }
+        let dt_ms = if force {
+            let pending = self.tx_level.has_pending()
+                || !self.removed_levels.is_empty()
+                || self.rx_tracks.values().any(|t| t.level.has_pending());
+            if !pending {
+                self.last_level_flush_ms = Some(now_ms);
+                return 0;
+            }
+            match self.last_level_flush_ms {
+                Some(last) => now_ms
+                    .saturating_sub(last)
+                    .clamp(1, MAX_AUDIO_LEVEL_INTERVAL_MS as u64)
+                    as u32,
+                None => interval,
+            }
+        } else {
+            match self.last_level_flush_ms {
+                Some(last) => {
+                    if now_ms < last {
+                        self.last_level_flush_ms = Some(now_ms);
+                        return 0;
+                    }
+                    let elapsed = now_ms - last;
+                    if elapsed < interval as u64 {
+                        return 0;
+                    }
+                    elapsed.min(MAX_AUDIO_LEVEL_INTERVAL_MS as u64) as u32
+                }
+                None => {
+                    let pending = self.tx_level.has_pending()
+                        || !self.removed_levels.is_empty()
+                        || self.rx_tracks.values().any(|t| t.level.has_pending());
+                    if !pending {
+                        self.last_level_flush_ms = Some(now_ms);
+                        return 0;
+                    }
+                    interval
+                }
+            }
+        };
+        self.last_level_flush_ms = Some(now_ms);
+
+        if let Some(lv) = self.tx_level.flush(dt_ms) {
+            out.push(TrackAudioLevel {
+                participant_id: 0,
+                track_id: 0,
+                ssrc: self.packetizer.ssrc,
+                level: lv.level,
+                dbov: lv.dbov,
+                is_speaking: lv.is_speaking,
+                is_local: true,
+                from_extension: false,
+            });
+        }
+        for tr in self.rx_tracks.values_mut() {
+            if let Some(lv) = tr.level.flush(dt_ms) {
+                out.push(TrackAudioLevel {
+                    participant_id: tr.participant_id,
+                    track_id: tr.track_id,
+                    ssrc: tr.primary_ssrc,
+                    level: lv.level,
+                    dbov: lv.dbov,
+                    is_speaking: lv.is_speaking,
+                    is_local: false,
+                    from_extension: lv.from_extension,
+                });
+            }
+        }
+        for rem in self.removed_levels.drain(..) {
+            if !out.iter().any(|e| {
+                !e.is_local && e.participant_id == rem.participant_id && e.track_id == rem.track_id
+            }) {
+                out.push(rem);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.level
+                .total_cmp(&a.level)
+                .then_with(|| b.is_local.cmp(&a.is_local))
+                .then_with(|| a.participant_id.cmp(&b.participant_id))
+                .then_with(|| a.track_id.cmp(&b.track_id))
+                .then_with(|| a.ssrc.cmp(&b.ssrc))
+        });
+        out.len()
     }
 
     /// Collect deduplicated per-receiver stats (newest first) and health counters.
@@ -4658,5 +4864,439 @@ mod tests {
             1200,
             "expected ordered VarJitter to hold 1200 ms without premature trim"
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_rtp_with_audio_level(
+        pt: u8,
+        seq: u16,
+        ts: u32,
+        ssrc: u32,
+        ext_id: u8,
+        voice: bool,
+        dbov: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(20 + payload.len());
+        out.push(0x90);
+        out.push(pt);
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(&ts.to_be_bytes());
+        out.extend_from_slice(&ssrc.to_be_bytes());
+        out.extend_from_slice(&0xBEDEu16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[ext_id << 4, (u8::from(voice) << 7) | (dbov & 0x7f), 0, 0]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn audio_levels_ext_precedence_pcm_fallback_local_mute_and_removal() {
+        let mut engine = MediaEngine::new(
+            MockCodec::new(),
+            TxConfig {
+                ssrc: 0x9999,
+                publish: true,
+                ..TxConfig::default()
+            },
+        );
+        let mut out_pcm = [0.0f32; FRAME_SAMPLES];
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+        // Disabled by default.
+        assert_eq!(engine.poll_audio_levels(100, &mut levels), 0);
+
+        engine.set_audio_level_interval_ms(100);
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-a",
+        };
+        let opus = [0x68, 1, 2, 3];
+        // Feed remote packets with RFC 6464 dbov=3 (very loud, overrides MockCodec 0.25 ~= 12 dBov).
+        for i in 0..6u16 {
+            let pkt = build_rtp_with_audio_level(
+                111,
+                i,
+                u32::from(i) * FRAME_TS as u32,
+                0x2222,
+                1,
+                true,
+                3,
+                &opus,
+            );
+            let t = u64::from(i) * 20;
+            engine.ingest_rtp(&pkt, meta, 1, false, None, t, t, None, |_| false);
+            let _ = engine.render_frame(t, &mut out_pcm, |_| false);
+        }
+        // Feed local TX frame.
+        let loud = [0.5f32; FRAME_SAMPLES];
+        engine.encode_frame(&loud, false, None, 100, |_| true);
+        let n = engine.poll_audio_levels(100, &mut levels);
+        assert_eq!(n, 2);
+        let rx = levels.iter().find(|l| !l.is_local).unwrap();
+        let tx = levels.iter().find(|l| l.is_local).unwrap();
+        assert!(rx.from_extension);
+        assert_eq!(rx.participant_id, 2);
+        assert_eq!(rx.track_id, 7);
+        assert!(rx.level > tx.level);
+        assert_eq!(tx.ssrc, 0x9999);
+        assert!(!tx.from_extension);
+
+        // Local mute emits immediate trailing zero.
+        engine.set_muted(true);
+        let _ = engine.poll_audio_levels(200, &mut levels);
+        let tx_zero = levels.iter().find(|l| l.is_local).unwrap();
+        assert_eq!(tx_zero.level, 0.0);
+        assert!(!tx_zero.is_speaking);
+
+        // Handover SSRC rebind keeps a single continuous entry.
+        let rebound_pkt =
+            build_rtp_with_audio_level(111, 6, 6 * FRAME_TS as u32, 0x3333, 1, true, 6, &opus);
+        let rebound_meta = RxMeta {
+            generation: 2,
+            ..meta
+        };
+        engine.ingest_rtp(
+            &rebound_pkt,
+            rebound_meta,
+            2,
+            false,
+            None,
+            220,
+            220,
+            None,
+            |_| false,
+        );
+        let n = engine.poll_audio_levels(300, &mut levels);
+        let remote_entries: Vec<_> = levels[..n].iter().filter(|l| !l.is_local).collect();
+        assert_eq!(remote_entries.len(), 1);
+        assert_eq!(remote_entries[0].ssrc, 0x3333);
+
+        // Eviction queues a trailing zero.
+        engine.drop_session("sess-a");
+        let n = engine.poll_audio_levels(400, &mut levels);
+        assert_eq!(n, 1);
+        assert_eq!(levels[0].participant_id, 2);
+        assert_eq!(levels[0].level, 0.0);
+        assert!(!levels[0].is_speaking);
+
+        // Subsequent idle poll returns 0.
+        assert_eq!(engine.poll_audio_levels(500, &mut levels), 0);
+
+        // PCM fallback works when no RFC 6464 extension is present.
+        let mut plain_buf = [0u8; 32];
+        for i in 0..6u16 {
+            let len = encode_rtp_into(
+                111,
+                false,
+                i,
+                u32::from(i) * FRAME_TS as u32,
+                0x4444,
+                &opus,
+                &mut plain_buf,
+            )
+            .unwrap();
+            let t = 600 + u64::from(i) * 20;
+            engine.ingest_rtp(
+                &plain_buf[..len],
+                RxMeta {
+                    receiver_id: 2,
+                    participant_id: 5,
+                    track_id: 9,
+                    generation: 2,
+                    is_rtx: false,
+                    is_red: false,
+                    session_key: "sess-b",
+                },
+                2,
+                false,
+                None,
+                t,
+                t,
+                None,
+                |_| false,
+            );
+            let _ = engine.render_frame(t, &mut out_pcm, |_| false);
+        }
+        let n = engine.poll_audio_levels(720, &mut levels);
+        assert_eq!(n, 1);
+        assert_eq!(levels[0].participant_id, 5);
+        assert!(!levels[0].from_extension);
+        assert!(levels[0].level > 0.0);
+
+        // Disabling resets cleanly.
+        engine.set_audio_level_interval_ms(0);
+        assert_eq!(engine.poll_audio_levels(900, &mut levels), 0);
+
+        // Backward clock resets timing instead of freezing future polls.
+        engine.set_muted(false);
+        engine.set_audio_level_interval_ms(100);
+        engine.encode_frame(&loud, false, None, 1_000, |_| true);
+        assert_eq!(engine.poll_audio_levels(1_000, &mut levels), 1);
+        assert_eq!(engine.poll_audio_levels(500, &mut levels), 0);
+        engine.encode_frame(&loud, false, None, 600, |_| true);
+        assert_eq!(engine.poll_audio_levels(600, &mut levels), 1);
+    }
+
+    #[test]
+    fn red_uses_outer_ext_and_rtx_does_not() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.set_audio_level_interval_ms(100);
+        let frame = [0x68, 1, 2, 3];
+        let mut red = [0u8; 80];
+        let n = pack_red_multi_into(
+            63,
+            111,
+            false,
+            10,
+            10 * FRAME_TS as u32,
+            0x5555,
+            &[(9 * FRAME_TS as u32, &frame)],
+            &frame,
+            &mut red,
+        )
+        .unwrap();
+        // Inject RFC 8285 one-byte audio level extension (id=1, V=1, dbov=8) into outer RED packet.
+        let mut red_ext = Vec::with_capacity(n + 8);
+        red_ext.push(red[0] | 0x10);
+        red_ext.extend_from_slice(&red[1..12]);
+        red_ext.extend_from_slice(&0xBEDEu16.to_be_bytes());
+        red_ext.extend_from_slice(&1u16.to_be_bytes());
+        red_ext.extend_from_slice(&[0x10, 0x80 | 8, 0, 0]);
+        red_ext.extend_from_slice(&red[12..n]);
+        let red_meta = RxMeta {
+            receiver_id: 3,
+            participant_id: 9,
+            track_id: 4,
+            generation: 1,
+            is_rtx: false,
+            is_red: true,
+            session_key: "sess-red",
+        };
+        engine.ingest_rtp(&red_ext, red_meta, 1, false, None, 20, 20, None, |_| false);
+        // RTX packet carrying an extension must not override or add ext level.
+        let mut rtx = [0u8; 40];
+        let rn = pack_rtx_into(
+            112,
+            false,
+            1,
+            11 * FRAME_TS as u32,
+            0x6666,
+            11,
+            &frame,
+            &mut rtx,
+        )
+        .unwrap();
+        let mut rtx_ext = Vec::with_capacity(rn + 8);
+        rtx_ext.push(rtx[0] | 0x10);
+        rtx_ext.extend_from_slice(&rtx[1..12]);
+        rtx_ext.extend_from_slice(&0xBEDEu16.to_be_bytes());
+        rtx_ext.extend_from_slice(&1u16.to_be_bytes());
+        rtx_ext.extend_from_slice(&[0x10, 0x80, 0, 0]);
+        rtx_ext.extend_from_slice(&rtx[12..rn]);
+        let rtx_meta = RxMeta {
+            is_rtx: true,
+            is_red: false,
+            ..red_meta
+        };
+        engine.ingest_rtp(
+            &rtx_ext,
+            rtx_meta,
+            1,
+            false,
+            None,
+            40,
+            40,
+            Some(0x5555),
+            |_| false,
+        );
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+        let count = engine.poll_audio_levels(100, &mut levels);
+        assert_eq!(count, 1);
+        assert!(levels[0].from_extension);
+        let mut expected = LevelTracker::new();
+        expected.record_ext(8, true, 20);
+        let expected_out = expected.flush(100).unwrap();
+        assert!(
+            (levels[0].level - expected_out.level).abs() < 1e-6,
+            "got {} expected {}",
+            levels[0].level,
+            expected_out.level
+        );
+    }
+
+    #[test]
+    fn audio_level_silenced_on_unpublish_and_reset_tx() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.configure_tx(TxConfig {
+            ssrc: 0x9999,
+            publish: true,
+            ..TxConfig::default()
+        });
+        engine.set_audio_level_interval_ms(100);
+        let loud = [0.5f32; FRAME_SAMPLES];
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+
+        engine.encode_frame(&loud, false, None, 100, |_| true);
+        assert_eq!(engine.poll_audio_levels(100, &mut levels), 1);
+        assert!(levels[0].is_local && levels[0].level > 0.0);
+
+        // Non-preserve-clock configure_tx with publish=false silences tx_level immediately.
+        engine.configure_tx(TxConfig {
+            ssrc: 0x9999,
+            publish: false,
+            preserve_clock: false,
+            ..TxConfig::default()
+        });
+        assert_eq!(engine.poll_audio_levels(200, &mut levels), 1);
+        assert!(levels[0].is_local);
+        assert_eq!(levels[0].level, 0.0);
+        assert!(!levels[0].is_speaking);
+        assert_eq!(engine.poll_audio_levels(300, &mut levels), 0);
+
+        // Android apply_publication(None) path: publish_audio=false followed by reset_tx_state().
+        engine.configure_tx(TxConfig {
+            ssrc: 0x9999,
+            publish: true,
+            ..TxConfig::default()
+        });
+        engine.encode_frame(&loud, false, None, 400, |_| true);
+        assert_eq!(engine.poll_audio_levels(400, &mut levels), 1);
+        assert!(levels[0].level > 0.0);
+        engine.publish_audio = false;
+        engine.reset_tx_state();
+        assert_eq!(engine.poll_audio_levels(500, &mut levels), 1);
+        assert!(levels[0].is_local);
+        assert_eq!(levels[0].level, 0.0);
+        assert!(!levels[0].is_speaking);
+        assert_eq!(engine.poll_audio_levels(600, &mut levels), 0);
+    }
+
+    #[test]
+    fn duplicate_and_late_primary_ext_levels_are_ignored() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.set_audio_level_interval_ms(100);
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 3,
+            track_id: 5,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-dup",
+        };
+        let opus = [0x68, 1, 2, 3];
+        // Accept seq 1 and seq 2 with quiet ext (dbov=50, below speaking threshold).
+        let pkt1 = build_rtp_with_audio_level(111, 1, FRAME_TS as u32, 0x3333, 1, false, 50, &opus);
+        let pkt2 =
+            build_rtp_with_audio_level(111, 2, 2 * FRAME_TS as u32, 0x3333, 1, false, 50, &opus);
+        engine.ingest_rtp(&pkt1, meta, 1, false, None, 20, 20, None, |_| false);
+        engine.ingest_rtp(&pkt2, meta, 1, false, None, 40, 40, None, |_| false);
+
+        // Duplicate older seq 1 carrying loud ext (dbov=0) must be ignored.
+        let dup1 = build_rtp_with_audio_level(111, 1, FRAME_TS as u32, 0x3333, 1, true, 0, &opus);
+        engine.ingest_rtp(&dup1, meta, 1, false, None, 60, 60, None, |_| false);
+
+        // Play out frames so seq 1 is also behind last_played_ts (late).
+        let mut out_pcm = [0.0f32; FRAME_SAMPLES];
+        for t in [60, 80, 100, 120] {
+            let _ = engine.render_frame(t, &mut out_pcm, |_| false);
+        }
+        let late0 = build_rtp_with_audio_level(111, 0, 0, 0x3333, 1, true, 0, &opus);
+        engine.ingest_rtp(&late0, meta, 1, false, None, 120, 120, None, |_| false);
+
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+        let n = engine.poll_audio_levels(120, &mut levels);
+        assert_eq!(n, 1);
+        let mut expected = LevelTracker::new();
+        expected.record_ext(50, false, 20);
+        expected.record_ext(50, false, 40);
+        let expected_out = expected.flush(100).unwrap();
+        assert!(
+            (levels[0].level - expected_out.level).abs() < 1e-6,
+            "got {} expected {}",
+            levels[0].level,
+            expected_out.level
+        );
+        assert_eq!(levels[0].is_speaking, expected_out.is_speaking);
+        assert!(!levels[0].is_speaking);
+    }
+
+    #[test]
+    fn rebind_queues_zero_for_old_participant_and_reset_rebuffer_silences() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.configure_tx(TxConfig {
+            ssrc: 0x1111,
+            publish: true,
+            ..TxConfig::default()
+        });
+        engine.set_audio_level_interval_ms(100);
+        let opus = [0x68, 1, 2, 3];
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+
+        let pkt1 = build_rtp_with_audio_level(111, 1, FRAME_TS as u32, 0x2222, 1, true, 5, &opus);
+        engine.ingest_rtp(
+            &pkt1,
+            RxMeta {
+                receiver_id: 1,
+                participant_id: 2,
+                track_id: 7,
+                generation: 1,
+                is_rtx: false,
+                is_red: false,
+                session_key: "sess-rebind",
+            },
+            1,
+            false,
+            None,
+            20,
+            20,
+            None,
+            |_| false,
+        );
+        let loud = [0.5f32; FRAME_SAMPLES];
+        engine.encode_frame(&loud, false, None, 100, |_| true);
+        let n = engine.poll_audio_levels(100, &mut levels);
+        assert_eq!(n, 2);
+
+        // Rebind same logical session_key + track_id to participant 9.
+        let pkt2 =
+            build_rtp_with_audio_level(111, 2, 2 * FRAME_TS as u32, 0x2222, 1, true, 6, &opus);
+        engine.ingest_rtp(
+            &pkt2,
+            RxMeta {
+                receiver_id: 1,
+                participant_id: 9,
+                track_id: 7,
+                generation: 2,
+                is_rtx: false,
+                is_red: false,
+                session_key: "sess-rebind",
+            },
+            2,
+            false,
+            None,
+            120,
+            120,
+            None,
+            |_| false,
+        );
+        let n = engine.poll_audio_levels(200, &mut levels);
+        assert!(levels[..n]
+            .iter()
+            .any(|l| !l.is_local && l.participant_id == 2 && l.level == 0.0 && !l.is_speaking));
+        assert!(levels[..n]
+            .iter()
+            .any(|l| !l.is_local && l.participant_id == 9 && l.level > 0.0));
+
+        // reset_rebuffer forces immediate trailing zeros for active local and remote entries.
+        engine.reset_rebuffer();
+        let n = engine.poll_audio_levels_with_force(210, true, &mut levels);
+        assert_eq!(n, 2);
+        assert!(levels[..n].iter().all(|l| l.level == 0.0 && !l.is_speaking));
     }
 }

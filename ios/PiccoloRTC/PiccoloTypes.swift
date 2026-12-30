@@ -233,6 +233,43 @@ public struct AudioLevels: Sendable, Equatable {
     }
 }
 
+public struct ParticipantAudioLevel: Sendable, Equatable {
+    public let participantID: UInt32
+    public let userID: String
+    public let sessionID: String
+    public let trackID: UInt32
+    public let ssrc: UInt32
+    public let level: Float
+    public let dbov: UInt8
+    public let isSpeaking: Bool
+    public let isLocal: Bool
+    public let fromExtension: Bool
+
+    public init(
+        participantID: UInt32,
+        userID: String,
+        sessionID: String,
+        trackID: UInt32,
+        ssrc: UInt32,
+        level: Float,
+        dbov: UInt8,
+        isSpeaking: Bool,
+        isLocal: Bool,
+        fromExtension: Bool
+    ) {
+        self.participantID = participantID
+        self.userID = userID
+        self.sessionID = sessionID
+        self.trackID = trackID
+        self.ssrc = ssrc
+        self.level = level
+        self.dbov = dbov
+        self.isSpeaking = isSpeaking
+        self.isLocal = isLocal
+        self.fromExtension = fromExtension
+    }
+}
+
 public enum ConnectionQuality: String, Sendable, Equatable {
     case excellent
     case good

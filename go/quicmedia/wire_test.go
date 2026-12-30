@@ -691,3 +691,69 @@ func TestParseREDRejectsZeroAndNonDecreasingOffsets(t *testing.T) {
 	require.False(t, ValidRED(incOff))
 	require.Nil(t, SplitRED(incOff, DefaultPayloadType))
 }
+
+func TestParseAudioLevelExt(t *testing.T) {
+	// One-byte profile with 2 CSRCs, id=1 len=1 (0x10), voice=1 dbov=42.
+	oneByte := []byte{
+		0x92, 111, 0, 1, 0, 0, 3, 192, 0, 0, 0, 7,
+		0, 0, 0, 1, 0, 0, 0, 2,
+		0xBE, 0xDE, 0, 1,
+		0x10, 0x80 | 42, 0, 0,
+		1, 2, 3,
+	}
+	ext, ok := ParseAudioLevelExt(oneByte, 1)
+	require.True(t, ok)
+	require.Equal(t, AudioLevelExt{DBov: 42, Voice: true}, ext)
+	_, ok = ParseAudioLevelExt(oneByte, 2)
+	require.False(t, ok)
+	_, ok = ParseAudioLevelExt(oneByte, 0)
+	require.False(t, ok)
+
+	// Two-byte profile: id=12 len=1, voice=0 dbov=127.
+	twoByte := []byte{
+		0x90, 111, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7,
+		0x10, 0x00, 0, 1,
+		12, 1, 127, 0,
+		1, 2, 3,
+	}
+	ext, ok = ParseAudioLevelExt(twoByte, 12)
+	require.True(t, ok)
+	require.Equal(t, AudioLevelExt{DBov: 127, Voice: false}, ext)
+
+	// X=0 fast path, wrong length, truncated block, bad version.
+	noExt := []byte{0x80, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 1}
+	_, ok = ParseAudioLevelExt(noExt, 1)
+	require.False(t, ok)
+	_, ok = ParseAudioLevelExt(noExt[:8], 1)
+	require.False(t, ok)
+
+	wrongLen := []byte{
+		0x90, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7,
+		0xBE, 0xDE, 0, 1,
+		0x11, 10, 20, 0,
+	}
+	_, ok = ParseAudioLevelExt(wrongLen, 1)
+	require.False(t, ok)
+	_, ok = ParseAudioLevelExt(oneByte[:22], 1)
+	require.False(t, ok)
+
+	// Valid audio-level extension followed by a truncated trailing extension must fail.
+	malformedTail := []byte{
+		0x90, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7,
+		0xBE, 0xDE, 0, 1,
+		0x10, 0x80 | 12, 0x23, 0x01,
+		1, 2, 3,
+	}
+	_, ok = ParseAudioLevelExt(malformedTail, 1)
+	require.False(t, ok)
+
+	// Invalid padding byte past payload start must fail.
+	badPad := []byte{
+		0xB0, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7,
+		0xBE, 0xDE, 0, 1,
+		0x10, 0x80 | 12, 0, 0,
+		1, 9,
+	}
+	_, ok = ParseAudioLevelExt(badPad, 1)
+	require.False(t, ok)
+}

@@ -452,6 +452,17 @@ typedef struct {
     uint32_t uplink_drops;
 } QAMediaHealthStats;
 
+typedef struct {
+    uint32_t participant_id;
+    uint32_t track_id;
+    uint32_t ssrc;
+    float level;
+    uint8_t dbov;
+    bool is_speaking;
+    bool is_local;
+    bool from_extension;
+} QAMediaAudioLevel;
+
 /* Media engine calls are not re-entrant: do not call qa_signal_media_* from emit callbacks. */
 QAMedia *qa_signal_media_new(const QAMediaCodecVTable *vtable, uint32_t base_bitrate_bps);
 void qa_signal_media_free(QAMedia *m);
@@ -502,6 +513,17 @@ size_t qa_signal_media_stats(QAMedia *m,
                              QAMediaTrackStats *out_tracks,
                              size_t out_cap,
                              QAMediaHealthStats *out_health);
+/* Set audio level callback interval in ms (0 disables; non-zero clamped to 20..=2000). */
+void qa_signal_media_set_audio_level_interval_ms(QAMedia *m, uint32_t interval_ms);
+/* Flush smoothed per-track audio levels (local + remote). When force is false,
+ * flushes only once the configured interval has elapsed. Returns the total count
+ * produced (at most 2 * 16 + 1 = 33), writing min(returned, out_cap) entries.
+ * Returns 0 without flushing on invalid output args or when disabled/idle. */
+size_t qa_signal_media_poll_audio_levels(QAMedia *m,
+                                         uint64_t now_ms,
+                                         bool force,
+                                         QAMediaAudioLevel *out_levels,
+                                         size_t out_cap);
 
 #ifdef __cplusplus
 }

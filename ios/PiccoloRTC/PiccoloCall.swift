@@ -16,6 +16,7 @@ public protocol PiccoloAudioAdapter: AnyObject, Sendable {
     func setRoute(_ route: AudioRoute)
     func setEchoCancellation(_ enabled: Bool)
     func setProcessor(_ processor: AudioEngine.AudioProcessor?)
+    func setAudioLevelHandler(intervalMs: UInt32, _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?)
     func configureRedundancy(
         red: Bool,
         rtx: Bool,
@@ -46,6 +47,7 @@ public extension PiccoloAudioAdapter {
     func setOutputDevice(_ id: String?) {}
     func setEchoCancellation(_ enabled: Bool) {}
     func setProcessor(_ processor: AudioEngine.AudioProcessor?) {}
+    func setAudioLevelHandler(intervalMs: UInt32, _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?) {}
     func configureRedundancy(
         red: Bool,
         rtx: Bool,
@@ -93,6 +95,12 @@ public final class DefaultAudioAdapter: PiccoloAudioAdapter, @unchecked Sendable
     public func setRoute(_ route: AudioRoute) { engine.setRoute(route) }
     public func setEchoCancellation(_ enabled: Bool) { engine.setEchoCancellation(enabled) }
     public func setProcessor(_ processor: AudioEngine.AudioProcessor?) { engine.setProcessor(processor) }
+    public func setAudioLevelHandler(
+        intervalMs: UInt32,
+        _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
+    ) {
+        engine.setAudioLevelHandler(intervalMs: intervalMs, handler)
+    }
     public func onPathChanged() { engine.onPathChanged() }
     public func setAwaitingInitialMedia(_ waiting: Bool) { engine.setAwaitingInitialMedia(waiting) }
     public func configureRedundancy(
@@ -1134,6 +1142,7 @@ public final class PiccoloCall: @unchecked Sendable {
     }
 
     private var lock = os_unfair_lock()
+    private let audioLevelConfigLock = NSLock()
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var leaveTask: Task<Void, Never>?
@@ -1145,6 +1154,11 @@ public final class PiccoloCall: @unchecked Sendable {
     private var _transport: TransportKind?
     private var _participants: [Participant] = []
     private var _participantSessions: [UInt32: String] = [:]
+    private var _participantIdentity: [UInt32: (userID: String, sessionID: String)] = [:]
+    private var _lastKnownParticipantIdentity: [UInt32: (userID: String, sessionID: String, seq: UInt64)] = [:]
+    private var _departedIdentitySeq: UInt64 = 0
+    private var _localUserID: String = ""
+    private var _audioLevelToken: UInt64 = 0
     private var _grants: CallGrants?
     private var _qst1Seq: UInt64 = 0
     private var _subscribedSessions: [String] = []
@@ -1228,6 +1242,7 @@ public final class PiccoloCall: @unchecked Sendable {
         eventBridge.finish()
         eventTask?.cancel()
         cancelStatsTask()
+        audio.adapter.setAudioLevelHandler(intervalMs: 0, nil)
         audio.stopAndReset()
         watcher?.stop()
         continuation.finish()
@@ -1403,6 +1418,83 @@ public final class PiccoloCall: @unchecked Sendable {
         sendUnreliable(name, data: try JSONSerialization.data(withJSONObject: json))
     }
 
+    /// Registers the single smoothed audio level handler (local + remote). Passing `nil` disables metering.
+    public func setAudioLevelHandler(
+        intervalMs: UInt32 = 100,
+        _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
+    ) {
+        audioLevelConfigLock.withLock {
+            let token = withLock { () -> UInt64 in
+                _audioLevelToken &+= 1
+                return _audioLevelToken
+            }
+            guard let handler else {
+                audio.adapter.setAudioLevelHandler(intervalMs: 0, nil)
+                return
+            }
+            let localTrackID = config.audio.trackID
+            audio.adapter.setAudioLevelHandler(intervalMs: intervalMs) { [weak self] raw in
+                guard let self else { return }
+                let enriched = self.enrichAudioLevels(raw, expectedToken: token, localTrackID: localTrackID)
+                guard let enriched else { return }
+                handler(enriched)
+            }
+        }
+    }
+
+    private func enrichAudioLevels(
+        _ raw: [ParticipantAudioLevel],
+        expectedToken: UInt64,
+        localTrackID: UInt32
+    ) -> [ParticipantAudioLevel]? {
+        let (valid, selfPID, selfSID, localUID, identities, lastKnown) = withLock {
+            (_audioLevelToken == expectedToken, _selfParticipantID, _sessionID, _localUserID, _participantIdentity, _lastKnownParticipantIdentity)
+        }
+        guard valid else { return nil }
+        var evicted: [UInt32] = []
+        let out = raw.map { entry in
+            if entry.isLocal {
+                return ParticipantAudioLevel(
+                    participantID: selfPID,
+                    userID: localUID,
+                    sessionID: selfSID,
+                    trackID: localTrackID,
+                    ssrc: entry.ssrc,
+                    level: entry.level,
+                    dbov: entry.dbov,
+                    isSpeaking: entry.isSpeaking,
+                    isLocal: true,
+                    fromExtension: false
+                )
+            }
+            let live = identities[entry.participantID]
+            let departed = lastKnown[entry.participantID]
+            if live == nil && departed != nil && entry.level == 0 && !entry.isSpeaking {
+                evicted.append(entry.participantID)
+            }
+            return ParticipantAudioLevel(
+                participantID: entry.participantID,
+                userID: live?.userID ?? departed?.userID ?? entry.userID,
+                sessionID: live?.sessionID ?? departed?.sessionID ?? entry.sessionID,
+                trackID: entry.trackID,
+                ssrc: entry.ssrc,
+                level: entry.level,
+                dbov: entry.dbov,
+                isSpeaking: entry.isSpeaking,
+                isLocal: false,
+                fromExtension: entry.fromExtension
+            )
+        }
+        if !evicted.isEmpty {
+            withLock {
+                for pid in evicted where _participantIdentity[pid] == nil {
+                    _lastKnownParticipantIdentity.removeValue(forKey: pid)
+                }
+            }
+        }
+        return out
+    }
+
     @discardableResult
     public func onState(_ handler: @escaping @Sendable (PiccoloCallState) -> Void) -> @Sendable () -> Void {
         let id = UUID()
@@ -1528,9 +1620,36 @@ public final class PiccoloCall: @unchecked Sendable {
                 },
                 uniquingKeysWith: { _, latest in latest }
             )
+            let identityMap = Dictionary(
+                cs.participants.map { p in
+                    (p.participantID, (userID: p.userID, sessionID: p.sessionID))
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
             withLock {
+                let previousIdentities = _participantIdentity
                 _participants = cs.participants
                 _participantSessions = sessionMap
+                _participantIdentity = identityMap
+                for (pid, id) in previousIdentities where identityMap[pid] == nil {
+                    _departedIdentitySeq &+= 1
+                    _lastKnownParticipantIdentity[pid] = (userID: id.userID, sessionID: id.sessionID, seq: _departedIdentitySeq)
+                }
+                for pid in identityMap.keys {
+                    _lastKnownParticipantIdentity.removeValue(forKey: pid)
+                }
+                if _lastKnownParticipantIdentity.count > 512 {
+                    let dropCount = _lastKnownParticipantIdentity.count - 512
+                    let oldest = _lastKnownParticipantIdentity
+                        .sorted { $0.value.seq < $1.value.seq }
+                        .prefix(dropCount)
+                    for entry in oldest {
+                        _lastKnownParticipantIdentity.removeValue(forKey: entry.key)
+                    }
+                }
+                if _selfParticipantID != 0, let me = identityMap[_selfParticipantID] {
+                    _localUserID = me.userID
+                }
             }
             notifyStateChange()
             await reconcileSubscriptions(cs)
@@ -1551,6 +1670,10 @@ public final class PiccoloCall: @unchecked Sendable {
             for entry in handlers { entry.fn(data) }
         case .closed:
             cancelStatsTask()
+            audioLevelConfigLock.withLock {
+                withLock { _audioLevelToken &+= 1 }
+                audio.adapter.setAudioLevelHandler(intervalMs: 0, nil)
+            }
             audio.stopAndReset()
             watcher?.stop()
             clearSessionState()
@@ -1577,6 +1700,10 @@ public final class PiccoloCall: @unchecked Sendable {
             _transport = nil
             _participants = []
             _participantSessions = [:]
+            _participantIdentity = [:]
+            _lastKnownParticipantIdentity = [:]
+            _departedIdentitySeq = 0
+            _localUserID = ""
             _grants = nil
             _subscribedSessions = []
         }

@@ -2007,4 +2007,127 @@ final class PiccoloCallTests: XCTestCase {
         )))
         XCTAssertEqual(adapter.pathChangeCount, 1)
     }
+
+    func testCallAudioLevelHandlerEnrichesIdentityReplacesAndDisables() async throws {
+        final class LevelSpyAdapter: PiccoloAudioAdapter, @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
+            var lastInterval: UInt32 = 0
+            func setMuted(_ muted: Bool) {}
+            func setDTX(_ enabled: Bool) {}
+            func setOutputMuted(_ muted: Bool) {}
+            func start(ssrc: UInt32, payloadType: UInt8, onRTP: @escaping @Sendable (Data) -> Bool) throws {}
+            func stop() {}
+            func enqueueInboundRTP(_ pkt: InboundRTPPacket) {}
+            func qst1Snapshot() -> ([RxStats], AudioHealth) { ([], AudioHealth()) }
+            func setAudioLevelHandler(intervalMs: UInt32, _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?) {
+                os_unfair_lock_lock(&lock)
+                self.lastInterval = intervalMs
+                self.handler = handler
+                os_unfair_lock_unlock(&lock)
+            }
+            func emit(_ batch: [ParticipantAudioLevel]) {
+                os_unfair_lock_lock(&lock)
+                let cb = handler
+                os_unfair_lock_unlock(&lock)
+                cb?(batch)
+            }
+        }
+        final class BatchBox: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var items: [[ParticipantAudioLevel]] = []
+            func append(_ b: [ParticipantAudioLevel]) {
+                os_unfair_lock_lock(&lock)
+                items.append(b)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [[ParticipantAudioLevel]] {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return items
+            }
+        }
+
+        let adapter = LevelSpyAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        await call.handle(.attached(AttachedInfo(
+            sessionID: "sess-local",
+            selfParticipantID: 1,
+            epoch: 1,
+            startedAtUnix: 1,
+            e2eeEnabled: false,
+            generation: 1,
+            url: "127.0.0.1:4433",
+            transport: .quic,
+            mediaCapable: true
+        )))
+        await call.handle(.callState(CallState(
+            epoch: 1,
+            version: 1,
+            truncated: false,
+            total: 2,
+            anonymous: 0,
+            pins: [],
+            participants: [
+                Participant(participantID: 1, backstage: false, userID: "user-me", sessionID: "sess-local", tracks: [], metadata: nil),
+                Participant(participantID: 9, backstage: false, userID: "user-peer", sessionID: "sess-peer", tracks: [], metadata: nil),
+            ]
+        )))
+
+        let first = BatchBox()
+        let second = BatchBox()
+        call.setAudioLevelHandler(intervalMs: 80) { first.append($0) }
+        call.setAudioLevelHandler(intervalMs: 120) { second.append($0) }
+        XCTAssertEqual(adapter.lastInterval, 120)
+
+        adapter.emit([
+            ParticipantAudioLevel(participantID: 0, userID: "", sessionID: "", trackID: 0, ssrc: 11, level: 0.7, dbov: 18, isSpeaking: true, isLocal: true, fromExtension: false),
+            ParticipantAudioLevel(participantID: 9, userID: "", sessionID: "", trackID: 4, ssrc: 22, level: 0.5, dbov: 30, isSpeaking: true, isLocal: false, fromExtension: true),
+        ])
+        XCTAssertTrue(first.all().isEmpty, "replacing handler must suppress previous handler")
+        let got = try XCTUnwrap(second.all().first)
+        XCTAssertEqual(got.count, 2)
+        XCTAssertEqual(got[0].participantID, 1)
+        XCTAssertEqual(got[0].userID, "user-me")
+        XCTAssertEqual(got[0].sessionID, "sess-local")
+        XCTAssertEqual(got[0].trackID, 1)
+        XCTAssertTrue(got[0].isLocal)
+        XCTAssertEqual(got[1].participantID, 9)
+        XCTAssertEqual(got[1].userID, "user-peer")
+        XCTAssertEqual(got[1].sessionID, "sess-peer")
+        XCTAssertTrue(got[1].fromExtension)
+
+        // After participant 9 leaves the call state, their trailing zero keeps last-known identity.
+        await call.handle(.callState(CallState(
+            epoch: 1,
+            version: 2,
+            truncated: false,
+            total: 1,
+            anonymous: 0,
+            pins: [],
+            participants: [
+                Participant(participantID: 1, backstage: false, userID: "user-me", sessionID: "sess-local", tracks: [], metadata: nil),
+            ]
+        )))
+        adapter.emit([
+            ParticipantAudioLevel(participantID: 9, userID: "", sessionID: "", trackID: 4, ssrc: 22, level: 0, dbov: 127, isSpeaking: false, isLocal: false, fromExtension: false),
+        ])
+        let departed = try XCTUnwrap(second.all().last)
+        XCTAssertEqual(departed.count, 1)
+        XCTAssertEqual(departed[0].userID, "user-peer")
+        XCTAssertEqual(departed[0].sessionID, "sess-peer")
+        XCTAssertEqual(departed[0].level, 0)
+
+        call.setAudioLevelHandler(nil)
+        XCTAssertEqual(adapter.lastInterval, 0)
+        XCTAssertNil(adapter.handler)
+    }
 }

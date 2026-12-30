@@ -10,6 +10,8 @@ Run `./examples/showcase/start.sh` to try the local demo with a 3-node SFU, Web 
 
 ## Why PiccoloRTC
 
+We built PiccoloRTC as a WebRTC replacement for [Stream Agents](https://getstream.io/agents/). WebRTC adds ~15 MB to iOS and Android apps, PiccoloRTC is more 10x smaller.
+
 - **Tiny footprint:** entire SDK fits in ~300 KiB on iOS with zero runtime dependencies.
 - **One connection:** Uses QUIC datagrams on iOS 16+, Android. Falling back to TLS/TCP and WebSocket on iOS 15 and locked-down networks. Post quantum TLS 1.3 with X25519MLKEM768.
 - **Voice-ready audio:** 48 kHz mono Opus with DTX, RED and RTX loss recovery on QUIC, adaptive bitrate coupled to RED depth, jitter buffering that holds delayed speech through short TCP stalls, built-in echo cancellation, local per-peer mute, and a hook for external noise cancellation like RNNoise or Krisp.
@@ -50,14 +52,32 @@ Enable `UIBackgroundModes: audio` for background calls. For custom audio pipelin
 
 ### Android (Kotlin)
 
-Requires Android 8+ (`minSdk 26`). Build the AAR locally with `cargo-ndk`, the Android SDK, and NDK:
+Requires Android 7+ (`minSdk 24`). Releases ship from [piccolo-rtc-android](https://github.com/GetStream/piccolo-rtc-android) to the [Stream Maven repository](https://browse.stream-io-repo.com/releases/). Add the repository to `settings.gradle.kts`:
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://stream-io-repo.com")
+    }
+}
+```
+
+Then add the dependency:
+
+```kotlin
+implementation("io.getstream.piccolo:piccolo-rtc-android:2.1.5")
+```
+
+For unreleased changes, build the AAR locally with `cargo-ndk`, the Android SDK, and NDK:
 
 ```sh
 cd android
-./gradlew :piccolo:assembleRelease :piccolo:publishReleasePublicationToBuildRepository
+./gradlew :piccolo:publishReleasePublicationToBuildRepository
 ```
 
-Add `android/piccolo/build/repo` as a Maven repository and depend on `io.getstream.piccolo:piccolo:0.1.0`:
+Then add `android/piccolo/build/repo` as a Maven repository and depend on `io.getstream.piccolo:piccolo:0.1.0`.
 
 ```kotlin
 import io.getstream.piccolo.*
@@ -161,16 +181,20 @@ On Apple silicon simulators, pass `ARCHS=arm64 ONLY_ACTIVE_ARCH=YES` because the
 
 For self-signed dev SFUs, pin the CA via `pinnedAnchor`, `caPem`, `tls.Config.RootCAs`, or `rustls::RootCertStore`.
 
-## Release the iOS package
+## Release
 
-Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. [release-ios.yml](.github/workflows/release-ios.yml) builds the XCFramework and publishes the same version to [piccolo-rtc-swift](https://github.com/GetStream/piccolo-rtc-swift). It pushes there with the `PICCOLO_RTC_SWIFT_DEPLOY_KEY` secret, a deploy key with write access to that repository only.
+Push a version tag without a `v` prefix, such as `1.0.0` or `1.1.0-beta.1`. The tag releases both iOS and Android.
+
+**iOS:** [release-ios.yml](.github/workflows/release-ios.yml) builds the XCFramework and publishes the same version to [piccolo-rtc-swift](https://github.com/GetStream/piccolo-rtc-swift). It pushes there with the `PICCOLO_RTC_SWIFT_DEPLOY_KEY` secret, a deploy key with write access to that repository only.
+
+**Android:** [release-android.yml](.github/workflows/release-android.yml) attaches the AAR to the GitHub release and starts the publish workflow in [piccolo-rtc-android](https://github.com/GetStream/piccolo-rtc-android). After an approval there, the version is published to `https://stream-io-repo.com`. A version with a suffix, such as `1.1.0-beta.1`, is published to `https://snapshots.stream-io-repo.com` as `1.1.0-beta.1-SNAPSHOT`.
 
 ## Status
 
 - Tagged releases (`0.1.0`, `1.0.0`, `1.0.1`).
 - Audio-only and SFU-only: no video capture, P2P, ICE, STUN, TURN, or SDP.
 - Echo cancellation uses platform VoiceProcessingIO on iOS and Android hardware `AcousticEchoCanceler` with an automatic pure-Rust SIMD AEC3 fallback (`crates/media-aec`, powered by `sonora`).
-- No SFrame E2EE yet. Rust crates are `publish = false`, the Android AAR builds from source, and iOS XCFrameworks ship `arm64` only.
+- No SFrame E2EE yet. Rust crates are `publish = false`, and iOS XCFrameworks ship `arm64` only.
 
 ## License
 

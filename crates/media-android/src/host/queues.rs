@@ -35,6 +35,9 @@ pub(super) enum EventPriority {
 
 pub(super) struct EventQueueInner {
     pub(super) reliable: VecDeque<(EventPriority, String)>,
+    pub(super) pending_audio_levels: Vec<media_base::level::TrackAudioLevel>,
+    pub(super) spare_audio_levels: Vec<media_base::level::TrackAudioLevel>,
+    pub(super) pending_audio_pub_track_id: u32,
     pub(super) resync_notice_needed: bool,
     pub(super) critical_dropped: u64,
     pub(super) closed: bool,
@@ -57,6 +60,11 @@ impl EventQueue {
         Arc::new(Self {
             inner: Mutex::new(EventQueueInner {
                 reliable: VecDeque::new(),
+                pending_audio_levels: Vec::with_capacity(
+                    media_base::engine::MAX_AUDIO_LEVEL_ENTRIES,
+                ),
+                spare_audio_levels: Vec::with_capacity(media_base::engine::MAX_AUDIO_LEVEL_ENTRIES),
+                pending_audio_pub_track_id: 1,
                 resync_notice_needed: false,
                 critical_dropped: 0,
                 closed: false,
@@ -102,14 +110,72 @@ impl EventQueue {
         }
     }
 
+    pub(super) fn push_audio_levels(
+        &self,
+        levels: &[media_base::level::TrackAudioLevel],
+        pub_track_id: u32,
+    ) {
+        if levels.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            if g.closed {
+                return;
+            }
+            g.pending_audio_pub_track_id = pub_track_id;
+            for lv in levels {
+                if let Some(existing) = g.pending_audio_levels.iter_mut().find(|e| {
+                    e.is_local == lv.is_local
+                        && e.participant_id == lv.participant_id
+                        && e.track_id == lv.track_id
+                }) {
+                    *existing = *lv;
+                } else if g.pending_audio_levels.len() < media_base::engine::MAX_AUDIO_LEVEL_ENTRIES
+                {
+                    g.pending_audio_levels.push(*lv);
+                }
+            }
+            self.cv.notify_one();
+        }
+    }
+
     pub(super) fn close(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.closed = true;
+            g.pending_audio_levels.clear();
             self.cv.notify_all();
         }
     }
 
+    #[cfg(test)]
     pub(super) fn poll(&self, timeout: Duration) -> Option<String> {
+        self.poll_with_levels(timeout, |levels, pub_track_id| {
+            let items: Vec<Value> = levels
+                .iter()
+                .map(|lv| {
+                    json!({
+                        "participant_id": lv.participant_id,
+                        "user_id": "",
+                        "session_id": "",
+                        "track_id": if lv.is_local { pub_track_id } else { lv.track_id },
+                        "ssrc": lv.ssrc,
+                        "level": lv.level,
+                        "dbov": lv.dbov,
+                        "is_speaking": lv.is_speaking,
+                        "is_local": lv.is_local,
+                        "from_extension": lv.from_extension,
+                    })
+                })
+                .collect();
+            json!({ "type": "audio_levels", "levels": items }).to_string()
+        })
+    }
+
+    pub(super) fn poll_with_levels(
+        &self,
+        timeout: Duration,
+        format_levels: impl FnOnce(&[media_base::level::TrackAudioLevel], u32) -> String,
+    ) -> Option<String> {
         let deadline = Instant::now() + timeout;
         let mut g = self.inner.lock().ok()?;
         loop {
@@ -141,6 +207,24 @@ impl EventQueue {
             }
             if g.closed {
                 return None;
+            }
+            if !g.pending_audio_levels.is_empty() {
+                let mut drained = std::mem::take(&mut g.spare_audio_levels);
+                drained.clear();
+                if drained.capacity() < media_base::engine::MAX_AUDIO_LEVEL_ENTRIES {
+                    drained.reserve(media_base::engine::MAX_AUDIO_LEVEL_ENTRIES);
+                }
+                std::mem::swap(&mut g.pending_audio_levels, &mut drained);
+                let pub_track_id = g.pending_audio_pub_track_id;
+                drop(g);
+                let formatted = format_levels(&drained, pub_track_id);
+                drained.clear();
+                if let Ok(mut g) = self.inner.lock() {
+                    if g.spare_audio_levels.capacity() < drained.capacity() {
+                        g.spare_audio_levels = drained;
+                    }
+                }
+                return Some(formatted);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -284,6 +368,102 @@ impl TokenProvider for TokenProviderBroker {
 // Signal v2 Listener -> JSON event queue + lifecycle/media signals
 // -----------------------------------------------------------------------------
 
+pub(super) const MAX_DEPARTED_IDENTITIES: usize = 512;
+
+#[derive(Default)]
+pub(super) struct ParticipantIdentityCache {
+    live: HashMap<u32, (String, String)>,
+    departed: HashMap<u32, (String, String, u64)>,
+    next_seq: u64,
+}
+
+impl ParticipantIdentityCache {
+    pub(super) fn apply_delta(&mut self, delta: &StateDelta) {
+        if delta.is_snapshot {
+            let mut prev_live = std::mem::take(&mut self.live);
+            for p in &delta.upserted {
+                prev_live.remove(&p.participant_id);
+                self.departed.remove(&p.participant_id);
+                self.live
+                    .insert(p.participant_id, (p.user_id.clone(), p.session_id.clone()));
+            }
+            for (pid, (u, s)) in prev_live {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.departed.insert(pid, (u, s, self.next_seq));
+            }
+        } else {
+            for pid in &delta.removed {
+                if let Some((u, s)) = self.live.remove(pid) {
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                    self.departed.insert(*pid, (u, s, self.next_seq));
+                }
+            }
+            for p in &delta.upserted {
+                self.departed.remove(&p.participant_id);
+                self.live
+                    .insert(p.participant_id, (p.user_id.clone(), p.session_id.clone()));
+            }
+        }
+        if self.departed.len() > MAX_DEPARTED_IDENTITIES {
+            let mut order: Vec<(u64, u32)> = self
+                .departed
+                .iter()
+                .map(|(&pid, (_, _, seq))| (*seq, pid))
+                .collect();
+            let drop_count = order.len() - MAX_DEPARTED_IDENTITIES;
+            order.select_nth_unstable_by_key(drop_count, |&(seq, _)| seq);
+            for &(_, pid) in &order[..drop_count] {
+                self.departed.remove(&pid);
+            }
+        }
+    }
+
+    pub(super) fn lookup(&self, pid: u32) -> Option<(&str, &str)> {
+        self.departed
+            .get(&pid)
+            .map(|(u, s, _)| (u.as_str(), s.as_str()))
+            .or_else(|| self.live.get(&pid).map(|(u, s)| (u.as_str(), s.as_str())))
+    }
+
+    pub(super) fn evict_departed(&mut self, pid: u32) {
+        self.departed.remove(&pid);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.live.clear();
+        self.departed.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_departed_for_test(&mut self, pid: u32, user_id: &str, session_id: &str) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.departed.insert(
+            pid,
+            (user_id.to_owned(), session_id.to_owned(), self.next_seq),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_len(&self) -> usize {
+        self.live.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn departed_len(&self) -> usize {
+        self.departed.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_live(&self, pid: u32) -> bool {
+        self.live.contains_key(&pid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_departed(&self, pid: u32) -> bool {
+        self.departed.contains_key(&pid)
+    }
+}
+
 pub(super) struct HostListener {
     pub(super) events: Arc<EventQueue>,
     pub(super) shutdown: Arc<Notify>,
@@ -295,6 +475,9 @@ pub(super) struct HostListener {
     pub(super) last_epoch: AtomicU32,
     pub(super) last_generation: AtomicU32,
     pub(super) last_session: Mutex<String>,
+    pub(super) self_participant_id: Arc<AtomicU32>,
+    pub(super) self_session_id: Arc<Mutex<String>>,
+    pub(super) participant_identities: Arc<Mutex<ParticipantIdentityCache>>,
     pub(super) closed_once: Arc<AtomicBool>,
 }
 
@@ -319,6 +502,15 @@ impl Listener for HostListener {
         let prev_epoch = self.last_epoch.swap(info.epoch, Ordering::AcqRel);
         self.last_generation
             .store(info.generation, Ordering::Release);
+        self.self_participant_id
+            .store(info.self_participant_id, Ordering::Release);
+        {
+            let mut sid = self
+                .self_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *sid = info.session_id.clone();
+        }
         let session_changed = {
             let mut s = self.last_session.lock().unwrap_or_else(|e| e.into_inner());
             let changed = !s.is_empty() && !info.session_id.is_empty() && *s != info.session_id;
@@ -369,6 +561,13 @@ impl Listener for HostListener {
     fn on_state_delta(&self, delta: StateDelta) {
         if delta.is_snapshot {
             self.has_snapshot.store(true, Ordering::Release);
+        }
+        if delta.is_snapshot || !delta.upserted.is_empty() || !delta.removed.is_empty() {
+            let mut ids = self
+                .participant_identities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ids.apply_delta(&delta);
         }
         self.inbound_dirty.store(true, Ordering::Release);
         let ev = json!({
@@ -430,6 +629,20 @@ impl Listener for HostListener {
     fn on_closed(&self, code: CloseCode) {
         self.transport_is_quic.store(false, Ordering::Release);
         self.has_snapshot.store(false, Ordering::Release);
+        self.self_participant_id.store(0, Ordering::Release);
+        {
+            let mut sid = self
+                .self_session_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sid.clear();
+        }
+        {
+            self.participant_identities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         if !self.closed_once.swap(true, Ordering::AcqRel) {
             if code == CloseCode::E2eeRequired && !self.media_blocked.swap(true, Ordering::AcqRel) {
                 self.events.push_reliable(
