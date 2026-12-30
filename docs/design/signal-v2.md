@@ -139,7 +139,7 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 334,528 B (326.7 KiB) | 153,231 B (149.6 KiB) | 181,832 B (177.6 KiB) | 56, all `_qa_signal_*` | 335,872 B |
+| `QuicAudioSignalCore.xcframework` | 343,392 B (335.3 KiB) | 156,495 B (152.8 KiB) | 185,476 B (181.1 KiB) | 56, all `_qa_signal_*` | 352,256 B |
 | `PiccoloOpusCore.xcframework` | 354,016 B (345.7 KiB) | 193,155 B (188.6 KiB) | 198,392 B (193.7 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.
