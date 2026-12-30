@@ -10,7 +10,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/GetStream/PiccoloRTC/go/piccolopb"
@@ -221,80 +221,196 @@ func (d DefaultConnector) Connect(ctx context.Context, target string) (ReliableC
 		return cc.ReliableConn(), qcMediaConn(qc), nil
 	}
 
-	// Happy-Eyeballs staggered QUIC/TCP race: give QUIC a 280 ms head-start so healthy
-	// and lossy cellular UDP handshakes win over TCP, while blackholed UDP falls back fast.
-	const quicTCPStagger = 280 * time.Millisecond
-	type dialResult struct {
-		isQUIC bool
-		fc     ReliableConn
-		mc     *quicmedia.Conn
-		err    error
-	}
-	raceCtx, raceCancel := context.WithCancel(ctx)
-	defer raceCancel()
-	qCtx, qCancel := context.WithTimeout(raceCtx, attemptTimeout)
-	defer qCancel()
+	// Separate warm-dialing TCP from committing to TCP so a single dropped QUIC
+	// handshake packet can recover on PTO instead of locking onto TCP.
+	// quic-go uses an initial RTT of 333 ms (PTO #1 around 1.0 s), so hold a
+	// faster TCP connection for up to 1.5 s while QUIC is still handshaking.
+	const quicTCPStagger = 450 * time.Millisecond
+	const quicPreferHold = 1500 * time.Millisecond
 
-	resCh := make(chan dialResult, 2)
-	var won atomic.Bool
-	go func() {
-		cc, qc, err := DialQUIC(qCtx, hostPort, tlsCfg)
-		if err != nil {
-			resCh <- dialResult{isQUIC: true, err: err}
-			return
+	var udpTargets []net.UDPAddr
+	if _, portStr, splitErr := net.SplitHostPort(hostPort); splitErr == nil && net.ParseIP(host) == nil {
+		port, pErr := net.LookupPort("udp", portStr)
+		if pErr != nil {
+			return nil, nil, pErr
 		}
-		fc, mc := cc.ReliableConn(), qcMediaConn(qc)
-		if !won.CompareAndSwap(false, true) {
-			(&clientLink{fc: fc, media: mc}).closeAll()
-			return
+		ips, lErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if lErr != nil {
+			return nil, nil, lErr
 		}
-		resCh <- dialResult{isQUIC: true, fc: fc, mc: mc}
-	}()
-
-	tcpStarted := false
-	pending := 1
-	startTCP := func() {
-		if tcpStarted {
-			return
+		udpTargets = interleaveUDPAddrs(ips, port)
+		if len(udpTargets) == 0 {
+			return nil, nil, fmt.Errorf("%w: no addresses for %q", ErrUnavailable, host)
 		}
-		tcpStarted = true
-		pending++
-		tCtx, tCancel := context.WithTimeout(raceCtx, attemptTimeout)
-		go func() {
-			defer tCancel()
-			fc, mc, err := dialTCP(tCtx)
-			if err == nil && !won.CompareAndSwap(false, true) {
-				(&clientLink{fc: fc, media: mc}).closeAll()
-				return
-			}
-			resCh <- dialResult{isQUIC: false, fc: fc, mc: mc, err: err}
-		}()
 	}
 
-	stagger := time.NewTimer(quicTCPStagger)
-	defer stagger.Stop()
-	for pending > 0 {
-		select {
-		case r := <-resCh:
-			pending--
-			if r.err == nil {
-				raceCancel()
-				return r.fc, r.mc, nil
-			}
-			if r.isQUIC && ctx.Err() == nil {
-				startTCP()
-			}
-		case <-stagger.C:
-			if ctx.Err() == nil {
-				startTCP()
-			}
+	preferHold := min(quicPreferHold, attemptTimeout)
+	stagger := min(quicTCPStagger, preferHold/2)
+
+	dialQUICFn := func(qCtx context.Context) (ReliableConn, *quicmedia.Conn, error) {
+		var (
+			cc   *ClientConn
+			qc   *quic.Conn
+			qErr error
+		)
+		if len(udpTargets) > 0 {
+			cc, qc, qErr = dialQUICAddrs(qCtx, udpTargets, tlsCfg)
+		} else {
+			cc, qc, qErr = DialQUIC(qCtx, hostPort, tlsCfg)
 		}
+		if qErr != nil {
+			return nil, nil, qErr
+		}
+		return cc.ReliableConn(), qcMediaConn(qc), nil
+	}
+
+	if fc, mc, ok := raceQUICTCP(ctx, stagger, preferHold, attemptTimeout, dialQUICFn, dialTCP); ok {
+		return fc, mc, nil
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
 
 	return dialWS()
+}
+
+type raceDialResult struct {
+	fc  ReliableConn
+	mc  *quicmedia.Conn
+	err error
+}
+
+func (r raceDialResult) close() {
+	if r.fc != nil || r.mc != nil {
+		(&clientLink{fc: r.fc, media: r.mc}).closeAll()
+	}
+}
+
+func raceQUICTCP(
+	ctx context.Context,
+	stagger, preferHold, attemptTimeout time.Duration,
+	dialQUICFn, dialTCPFn func(context.Context) (ReliableConn, *quicmedia.Conn, error),
+) (ReliableConn, *quicmedia.Conn, bool) {
+	if preferHold < stagger {
+		preferHold = stagger
+	}
+	raceCtx, raceCancel := context.WithCancel(ctx)
+	defer raceCancel()
+
+	var (
+		mu   sync.Mutex
+		done bool
+	)
+	finish := func(r raceDialResult, ch chan<- raceDialResult) {
+		mu.Lock()
+		if done {
+			mu.Unlock()
+			r.close()
+			return
+		}
+		ch <- r
+		mu.Unlock()
+	}
+	seal := func(drop *raceDialResult) {
+		mu.Lock()
+		done = true
+		mu.Unlock()
+		if drop != nil {
+			drop.close()
+		}
+	}
+
+	qCh := make(chan raceDialResult, 1)
+	tCh := make(chan raceDialResult, 1)
+	go func() {
+		qCtx, qCancel := context.WithTimeout(raceCtx, attemptTimeout)
+		defer qCancel()
+		fc, mc, err := dialQUICFn(qCtx)
+		finish(raceDialResult{fc: fc, mc: mc, err: err}, qCh)
+	}()
+
+	tcpStarted := false
+	tcpDone := false
+	quicDone := false
+	preferExpired := false
+	var heldTCP *raceDialResult
+	startTCP := func() {
+		if tcpStarted {
+			return
+		}
+		tcpStarted = true
+		go func() {
+			tCtx, tCancel := context.WithTimeout(raceCtx, attemptTimeout)
+			defer tCancel()
+			fc, mc, err := dialTCPFn(tCtx)
+			finish(raceDialResult{fc: fc, mc: mc, err: err}, tCh)
+		}()
+	}
+
+	staggerTimer := time.NewTimer(stagger)
+	defer staggerTimer.Stop()
+	preferTimer := time.NewTimer(preferHold)
+	defer preferTimer.Stop()
+	staggerC := staggerTimer.C
+	preferC := preferTimer.C
+
+	for !quicDone || (tcpStarted && !tcpDone) {
+		select {
+		case r := <-qCh:
+			quicDone = true
+			if r.err == nil {
+				seal(heldTCP)
+				heldTCP = nil
+				return r.fc, r.mc, true
+			}
+			if heldTCP != nil {
+				res := *heldTCP
+				heldTCP = nil
+				seal(nil)
+				return res.fc, res.mc, true
+			}
+			if ctx.Err() == nil && !tcpStarted {
+				staggerC = nil
+				startTCP()
+			}
+		case r := <-tCh:
+			tcpDone = true
+			if r.err == nil {
+				if quicDone || preferExpired {
+					seal(nil)
+					return r.fc, r.mc, true
+				}
+				rc := r
+				heldTCP = &rc
+			}
+		case <-staggerC:
+			staggerC = nil
+			if ctx.Err() == nil {
+				startTCP()
+			}
+		case <-preferC:
+			preferC = nil
+			preferExpired = true
+			if heldTCP != nil {
+				res := *heldTCP
+				heldTCP = nil
+				seal(nil)
+				return res.fc, res.mc, true
+			}
+		case <-ctx.Done():
+			seal(heldTCP)
+			heldTCP = nil
+			return nil, nil, false
+		}
+	}
+	if heldTCP != nil {
+		res := *heldTCP
+		heldTCP = nil
+		seal(nil)
+		return res.fc, res.mc, true
+	}
+	seal(nil)
+	return nil, nil, false
 }
 
 func qcMediaConn(qc *quic.Conn) *quicmedia.Conn {

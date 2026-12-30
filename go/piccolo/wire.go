@@ -1029,19 +1029,37 @@ func dialQUICHappyEyeballs(
 	return nil, nil, nil, nil, ErrUnavailable
 }
 
-// DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
-// Fails with ErrUnavailable if the peer did not negotiate RFC 9221 datagram support.
-func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
+func dialQUICAddrs(ctx context.Context, targets []net.UDPAddr, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
 	qCfg := &quic.Config{
 		EnableDatagrams:       true,
 		MaxIncomingUniStreams: MaxIncomingUniStreams,
 		MaxIdleTimeout:        15 * time.Second,
 		KeepAlivePeriod:       5 * time.Second,
 	}
-	var conn *quic.Conn
-	var stream *quic.Stream
-	var tr *quic.Transport
-	var pc net.PacketConn
+	conn, stream, tr, pc, err := dialQUICHappyEyeballs(ctx, targets, CloneTLS(tlsCfg, ALPN), qCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	closeResources := func(code quic.ApplicationErrorCode, msg string) error {
+		err := conn.CloseWithError(code, msg)
+		if tr != nil {
+			_ = tr.Close()
+		}
+		if pc != nil {
+			_ = pc.Close()
+		}
+		return err
+	}
+	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
+	fc := NewQUICStreamConn(conn, stream, dgram, func() error {
+		return closeResources(0, "closed")
+	})
+	return NewClientConn(fc), conn, nil
+}
+
+// DialQUIC opens a QUIC connection with ALPN "stream-sfu-v2", datagrams enabled, and one bidi control stream.
+// Fails with ErrUnavailable if the peer did not negotiate RFC 9221 datagram support.
+func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn, *quic.Conn, error) {
 	host, portStr, splitErr := net.SplitHostPort(addr)
 	if splitErr == nil && net.ParseIP(host) == nil {
 		port, pErr := net.LookupPort("udp", portStr)
@@ -1060,43 +1078,30 @@ func DialQUIC(ctx context.Context, addr string, tlsCfg *tls.Config) (*ClientConn
 		if tc.ServerName == "" {
 			tc.ServerName = host
 		}
-		var err error
-		conn, stream, tr, pc, err = dialQUICHappyEyeballs(ctx, targets, tc, qCfg)
-		if err != nil {
-			return nil, nil, err
-		}
-	} else {
-		var err error
-		conn, err = quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), qCfg)
-		if err != nil {
-			return nil, nil, err
-		}
+		return dialQUICAddrs(ctx, targets, tc)
 	}
-	closeResources := func(code quic.ApplicationErrorCode, msg string) error {
-		err := conn.CloseWithError(code, msg)
-		if tr != nil {
-			_ = tr.Close()
-		}
-		if pc != nil {
-			_ = pc.Close()
-		}
-		return err
+	qCfg := &quic.Config{
+		EnableDatagrams:       true,
+		MaxIncomingUniStreams: MaxIncomingUniStreams,
+		MaxIdleTimeout:        15 * time.Second,
+		KeepAlivePeriod:       5 * time.Second,
 	}
-	if stream == nil {
-		if !conn.ConnectionState().SupportsDatagrams.Remote {
-			_ = closeResources(1, "datagrams not supported")
-			return nil, nil, fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
-		}
-		var err error
-		stream, err = conn.OpenStreamSync(ctx)
-		if err != nil {
-			_ = closeResources(1, "open stream failed")
-			return nil, nil, err
-		}
+	conn, err := quic.DialAddr(ctx, addr, CloneTLS(tlsCfg, ALPN), qCfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !conn.ConnectionState().SupportsDatagrams.Remote {
+		_ = conn.CloseWithError(1, "datagrams not supported")
+		return nil, nil, fmt.Errorf("%w: remote peer does not support QUIC datagrams", ErrUnavailable)
+	}
+	stream, err := conn.OpenStreamSync(ctx)
+	if err != nil {
+		_ = conn.CloseWithError(1, "open stream failed")
+		return nil, nil, err
 	}
 	dgram := quicmedia.NewFlowDatagramSender(conn, quicmedia.FlowEphemeral)
 	fc := NewQUICStreamConn(conn, stream, dgram, func() error {
-		return closeResources(0, "closed")
+		return conn.CloseWithError(0, "closed")
 	})
 	return NewClientConn(fc), conn, nil
 }

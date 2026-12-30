@@ -7007,3 +7007,168 @@ async fn resume_expired_on_configured_url_allows_fresh_jwt_even_if_policy_reject
     );
     client.leave(None).await.unwrap();
 }
+
+fn loopback_tls_with_ip() -> (Arc<rustls::RootCertStore>, rustls::ServerConfig) {
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut scfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+    scfg.alpn_protocols = vec![ALPN.to_vec()];
+    (Arc::new(roots), scfg)
+}
+
+async fn bind_shared_loopback_port() -> (tokio::net::UdpSocket, TcpListener, u16) {
+    for _ in 0..16 {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)).await {
+            return (udp, tcp, port);
+        }
+    }
+    panic!("failed to bind matching UDP and TCP loopback port");
+}
+
+#[tokio::test]
+async fn default_connector_prefers_quic_over_tcp_on_initial_packet_loss() {
+    use media_signal::transport::DefaultConnector;
+
+    let (roots, scfg) = loopback_tls_with_ip();
+    let qscfg = quinn::crypto::rustls::QuicServerConfig::try_from(scfg.clone()).unwrap();
+    let srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(qscfg));
+    let ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let quic_backend = ep.local_addr().unwrap();
+
+    let (front_udp, tcp_listener, port) = bind_shared_loopback_port().await;
+    let front_udp = Arc::new(front_udp);
+    let tcp_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = tcp_listener.accept().await {
+            let acceptor = tcp_acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls) = acceptor.accept(tcp).await {
+                    let mut buf = [0u8; 64];
+                    let _ = tls.read(&mut buf).await;
+                }
+            });
+        }
+    });
+
+    let quic_task = tokio::spawn(async move {
+        if let Some(incoming) = ep.accept().await {
+            if let Ok(conn) = incoming.await {
+                if let Ok((_send, _recv)) = conn.accept_bi().await {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        }
+    });
+
+    // Drop the first client-to-server UDP packet and delay subsequent packets by 20 ms
+    // to simulate a single handshake packet loss on a lossy link.
+    let proxy_task = tokio::spawn({
+        let front = Arc::clone(&front_udp);
+        async move {
+            let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let mut client_addr: Option<std::net::SocketAddr> = None;
+            let mut c2s_seen = 0usize;
+            let mut buf_c = [0u8; 2048];
+            let mut buf_s = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    res = front.recv_from(&mut buf_c) => {
+                        let Ok((n, src)) = res else { break; };
+                        client_addr = Some(src);
+                        c2s_seen += 1;
+                        if c2s_seen == 1 {
+                            continue;
+                        }
+                        let pkt = buf_c[..n].to_vec();
+                        let b = Arc::clone(&back);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            let _ = b.send_to(&pkt, quic_backend).await;
+                        });
+                    }
+                    res = back.recv_from(&mut buf_s) => {
+                        let Ok((n, _)) = res else { break; };
+                        if let Some(dst) = client_addr {
+                            let pkt = buf_s[..n].to_vec();
+                            let f = Arc::clone(&front);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                let _ = f.send_to(&pkt, dst).await;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let connector = DefaultConnector::new(roots);
+    let target = format!("127.0.0.1:{port}");
+    let (mut link, media) =
+        tokio::time::timeout(Duration::from_secs(4), connector.connect(&target))
+            .await
+            .expect("connect timed out")
+            .expect("connect failed");
+
+    let transport = link.transport;
+    link.writer.close().await;
+    proxy_task.abort();
+    tcp_task.abort();
+    quic_task.abort();
+
+    assert_eq!(
+        transport, "quic",
+        "single initial packet loss must still connect over QUIC instead of falling back to TCP"
+    );
+    assert!(media.is_some());
+}
+
+#[tokio::test]
+async fn default_connector_falls_back_to_tcp_when_udp_blackholed() {
+    use media_signal::transport::DefaultConnector;
+
+    let (roots, scfg) = loopback_tls_with_ip();
+    let (_blackhole_udp, tcp_listener, port) = bind_shared_loopback_port().await;
+    let tcp_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(scfg));
+    let tcp_task = tokio::spawn(async move {
+        if let Ok((tcp, _)) = tcp_listener.accept().await {
+            if let Ok(mut tls) = tcp_acceptor.accept(tcp).await {
+                let mut buf = [0u8; 64];
+                let _ = tls.read(&mut buf).await;
+            }
+        }
+    });
+
+    let connector = DefaultConnector::new(roots);
+    let target = format!("127.0.0.1:{port}");
+    let start = tokio::time::Instant::now();
+    let (mut link, media) =
+        tokio::time::timeout(Duration::from_millis(2500), connector.connect(&target))
+            .await
+            .expect("blackholed UDP must fall back to TCP within 2.5s")
+            .expect("TCP fallback failed");
+    let elapsed = start.elapsed();
+
+    let transport = link.transport;
+    link.writer.close().await;
+    tcp_task.abort();
+
+    assert_eq!(transport, "tcp");
+    assert!(media.is_none());
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "TCP fallback took too long: {elapsed:?}"
+    );
+}
