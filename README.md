@@ -87,10 +87,31 @@ The receiver delays audio a little so that late and repaired packets still play.
 | Voice agent | 160 ms | 300 ms | Fewer words lost to speech recognition, for about 120 ms more delay on a clean link. |
 
 ```rust
-let config = HostConfig {
+use media_android::host::{HostConfig, PlayoutDelay};
+
+// User: low-latency default (40 to 200 ms)
+let user_config = HostConfig {
+    playout_delay: PlayoutDelay { min_ms: 40, max_ms: 200 }, // PlayoutDelay::DEFAULT
+    ..HostConfig::default()
+};
+
+// Voice agent: wait longer so late and repaired frames reach ASR (160 to 300 ms)
+let agent_config = HostConfig {
     playout_delay: PlayoutDelay { min_ms: 160, max_ms: 300 },
     ..HostConfig::default()
 };
+```
+
+When driving `MediaEngine` directly in `media-base`:
+
+```rust
+use media_base::jitter::PlayoutDelay;
+
+// User
+engine.set_playout_delay(PlayoutDelay { min_ms: 40, max_ms: 200 });
+
+// Voice agent
+engine.set_playout_delay(PlayoutDelay { min_ms: 160, max_ms: 300 });
 ```
 
 Measured with [webrtc-compare](bench/webrtc-compare/README.md) over four lossy scenarios (`burst_5pct`, `burst_15pct_reorder`, `long_haul`, `network_change`), 14 or 15 runs per setting of 37 words each:
