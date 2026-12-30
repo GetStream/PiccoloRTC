@@ -489,6 +489,7 @@ type Client struct {
 	tracks            []*piccolopb.Track
 	tracksSet         bool
 	tracksRev         uint64
+	earlyLnk          atomic.Pointer[clientLink] // sent an Attach that declares tracks, not installed yet
 	subs              []desiredSub
 	subsRev           uint64
 	userSubsRev       uint64
@@ -558,6 +559,7 @@ func (c *Client) closeStateLocked(code piccolopb.CloseCode) bool {
 	if c.state == StateClosed {
 		return false
 	}
+	c.earlyLnk.Store(nil)
 	c.winCloseCode = code
 	c.transitionLocked(StateClosed)
 	return true
@@ -747,7 +749,13 @@ func (c *Client) Transport() string {
 	lnk := c.lnk
 	closed := c.state == StateClosed
 	c.mu.Unlock()
-	if closed || lnk == nil || lnk.fc == nil {
+	if closed {
+		return ""
+	}
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
+	if lnk == nil || lnk.fc == nil {
 		return ""
 	}
 	if tr, ok := lnk.fc.(interface{ Transport() string }); ok {
@@ -774,7 +782,13 @@ func (c *Client) MaxDatagramSize() int {
 	lnk := c.lnk
 	closed := c.state == StateClosed
 	c.mu.Unlock()
-	if closed || lnk == nil || lnk.media == nil {
+	if closed {
+		return 0
+	}
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
+	if lnk == nil || lnk.media == nil {
 		return 0
 	}
 	return lnk.media.MaxDatagramSize()
@@ -787,10 +801,23 @@ func (c *Client) MaxRTPSize() int {
 	lnk := c.lnk
 	closed := c.state == StateClosed
 	c.mu.Unlock()
-	if closed || lnk == nil || lnk.media == nil {
+	if closed {
+		return 0
+	}
+	if lnk == nil {
+		lnk = c.earlyLnk.Load()
+	}
+	if lnk == nil || lnk.media == nil {
 		return 0
 	}
 	return lnk.media.MaxRTPSize()
+}
+
+func (c *Client) clearLocalTracks() {
+	c.mu.Lock()
+	c.tracks = nil
+	c.tracksSet = false
+	c.mu.Unlock()
 }
 
 // Snapshot returns the latest committed materialized CallSnapshot.
@@ -854,6 +881,9 @@ func (c *Client) SetMediaSink(s quicmedia.Sink) {
 func (c *Client) SendRTP(pkt []byte) bool {
 	c.mu.Lock()
 	lnk := c.lnk
+	if lnk == nil && c.state != StateClosed {
+		lnk = c.earlyLnk.Load()
+	}
 	var drain *clientLink
 	if c.drainingLnk != nil && c.overlapBicastLeft > 0 {
 		c.overlapBicastLeft--
@@ -867,6 +897,14 @@ func (c *Client) SendRTP(pkt []byte) bool {
 		}
 	}
 	return ok
+}
+
+// canSendAudio reports whether the server knows the published tracks on the current link: it is
+// attached, or its Attach declared them and Attached is still on its way.
+func (c *Client) canSendAudio() bool {
+	st := c.State()
+	return st == StateAttached || st == StateHandover ||
+		(st != StateClosed && c.earlyLnk.Load() != nil)
 }
 
 func (c *Client) detachDrainingLocked() (*clientLink, *time.Timer) {
@@ -1144,6 +1182,7 @@ func (c *Client) installLink(
 	expectedHandoverID uint64,
 	ownerAttempt uint64,
 ) (*clientLink, string, bool) {
+	defer c.earlyLnk.CompareAndSwap(lnk, nil)
 	c.mu.Lock()
 	if c.state == StateClosed || c.attempt != ownerAttempt {
 		c.mu.Unlock()

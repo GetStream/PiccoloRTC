@@ -62,6 +62,15 @@ Reliable `CustomEvent`s carry a 1 to 64 byte UTF-8 name and up to 256 KiB of dat
 
 `DefaultConnector` tries QUIC, then TLS/TCP, then WSS using budget splitting: `split_budget(deadline, 3, 2s)` for QUIC, `split_budget(deadline, 2, 2s)` for TLS/TCP, and the remaining connect deadline for WSS. On iOS, Apple `Network.framework` exposes RFC 9221 QUIC datagrams starting in iOS 16; on iOS 15, `PiccoloTransport` skips QUIC immediately with zero timeout penalty and connects over TLS/TCP or WSS.
 
+### Audio Before `Attached`
+
+An `Attach` that declares tracks lets RTP follow it at once, so the first mic packet leaves one round trip after the dial starts instead of two. This holds for a cold `Join` and for a reconnect. A handover keeps sending on the old link until the new one is attached.
+
+- Client: only RTP goes early. RTCP, `QST1` and custom events wait for `Attached`. An `Attach` without tracks sends nothing early.
+- Server: on QUIC, `quicmedia.Conn` leaves inbound datagrams in the QUIC receive queue (at most 128, bounded to 800 ms) until the first `SetSink`, so audio that beats the join decision is kept without replaying stale audio after a stalled attach. On TCP and WSS, `Attach` and tunneled RTP share one ordered stream (`Attach` is read and `SetSink` runs before subsequent tunneled frames are read); `tunnelConn.ReadFrame` calls `HandleDatagram` synchronously and drops any media frame that arrives before `SetSink`. A server without this hold drops early packets and nothing else changes.
+- Grants still decide. The server drops audio from a session that may not publish. iOS opens the mic during the dial only when the record permission is already granted and `autoPublishWhenGranted` is on, and closes it if `Attached` brings no publish grant.
+- QUIC 0-RTT stays disabled, because early data can be replayed.
+
 ## Media Plane, Redundancy, and `QST1` Stats
 
 Default audio uses Opus `PT 111` at 48 kHz mono and 32 kbps VOIP with `fmtp: minptime=10;useinbandfec=1`. Native clients suppress repeated one-byte DTX markers. Browsers disable DTX by default.
@@ -130,7 +139,7 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 325,032 B (317.4 KiB) | 149,403 B (145.9 KiB) | 177,032 B (172.9 KiB) | 56, all `_qa_signal_*` | 335,872 B |
+| `QuicAudioSignalCore.xcframework` | 343,392 B (335.3 KiB) | 156,495 B (152.8 KiB) | 185,476 B (181.1 KiB) | 56, all `_qa_signal_*` | 352,256 B |
 | `PiccoloOpusCore.xcframework` | 354,016 B (345.7 KiB) | 193,155 B (188.6 KiB) | 198,392 B (193.7 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
 TypeScript (`ts/src/**/*.ts`, zero runtime dependencies, zero WASM) is 294,135 B (287.2 KiB) raw and 66,357 B (64.8 KiB) gzipped before minification. No artifact contains test code.

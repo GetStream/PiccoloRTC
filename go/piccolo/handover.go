@@ -704,6 +704,7 @@ func (c *Client) dialAndAttach(
 	}
 	attached, staged, stagedOverflow, err := c.sendAttachAndWait(ctx, lnk, att)
 	if err != nil {
+		c.earlyLnk.CompareAndSwap(lnk, nil)
 		lnk.closeNonBlocking()
 		return nil, nil, nil, false, 0, err
 	}
@@ -718,6 +719,13 @@ func (c *Client) sendAttachAndWait(ctx context.Context, lnk *clientLink, att *pi
 	}
 	if err := lnk.fc.WriteFrame(ctx, raw); err != nil {
 		return nil, nil, false, err
+	}
+	if len(att.GetActiveTracks().GetTracks()) > 0 {
+		c.mu.Lock()
+		if c.lnk == nil && c.state != StateClosed {
+			c.earlyLnk.Store(lnk)
+		}
+		c.mu.Unlock()
 	}
 	rxBuf := make([]byte, 0, initialRxBufCap)
 	var staged []*piccolopb.CallState

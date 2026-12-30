@@ -191,6 +191,7 @@ type AudioController struct {
 // emits no state change if republishing fails.
 func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	c := a.call
+	conn := c.client.State()
 	c.mu.Lock()
 	prev := c.muted
 	changed := prev != muted
@@ -198,11 +199,14 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 	c.muteRev++
 	myRev := c.muteRev
 	if muted {
+		c.awaitingGrant = false
+		c.ignoresRevocation = false
 		c.txPrevLen = 0
 		c.inDTXSilence = false
 		c.nextMarker = true
 	}
-	pub := c.published
+	wasPublished := c.published
+	pub := wasPublished || (c.audio.Publish && !muted && conn == StateAttached && c.canPublishLocked(conn))
 	c.mu.Unlock()
 
 	if pub {
@@ -213,6 +217,14 @@ func (a *AudioController) SetMuted(ctx context.Context, muted bool) error {
 			}
 			c.mu.Unlock()
 			return err
+		}
+		if !wasPublished {
+			c.mu.Lock()
+			if c.muteRev == myRev && !c.closed {
+				c.published = true
+				changed = true
+			}
+			c.mu.Unlock()
 		}
 	}
 	if changed {
@@ -318,10 +330,10 @@ func (a *AudioController) WriteOpus(opusPayload []byte, durationSamples uint32) 
 		durationSamples = defaultOpusFrameSamples
 	}
 	c := a.call
-	conn := c.client.State()
-	if conn != StateAttached && conn != StateHandover {
+	if !c.client.canSendAudio() {
 		return false
 	}
+	conn := c.client.State()
 	c.mu.Lock()
 	if !c.published || !c.canPublishLocked(conn) {
 		c.txPrevLen = 0
@@ -551,7 +563,10 @@ type Call struct {
 	sessionID         string
 	selfParticipantID uint32
 	grants            *piccolopb.CallGrants
+	lastAttachedUpd   *piccolopb.SessionUpdate
 	published         bool
+	awaitingGrant     bool
+	ignoresRevocation bool
 	muted             bool
 	muteRev           uint64
 	outputMuted       bool
@@ -680,34 +695,48 @@ func NewCall(cfg CallConfig) *Call {
 	return c
 }
 
-// Join attaches to the call, publishes the configured Opus track if
-// Audio.Publish is true, and starts the periodic QST1 loop if enabled.
-// If publishing fails, Join leaves cleanly and returns the publish error.
+// Join attaches to the call and starts the periodic QST1 loop if enabled. With
+// Audio.Publish, Attach itself declares the Opus track, so WriteOpus works as soon
+// as Attach is sent, one round trip before Join returns.
 func (c *Call) Join(ctx context.Context) error {
+	if c.audio.Publish {
+		if err := c.declareAudio(ctx); err != nil {
+			return err
+		}
+	}
 	if err := c.client.Join(ctx); err != nil {
+		c.mu.Lock()
+		c.published = false
+		c.awaitingGrant = false
+		c.ignoresRevocation = false
+		c.mu.Unlock()
 		return err
 	}
 	if c.audio.Publish {
-		for {
-			c.mu.Lock()
-			muted := c.muted
-			c.mu.Unlock()
-			if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
-				_ = c.client.Leave(ctx, nil)
-				return err
-			}
-			c.mu.Lock()
-			if c.muted == muted {
-				c.published = true
-				c.mu.Unlock()
-				break
-			}
-			c.mu.Unlock()
-		}
 		c.emitState()
 	}
 	c.startStatsLoop()
 	return nil
+}
+
+func (c *Call) declareAudio(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		muted := c.muted
+		c.mu.Unlock()
+		if err := c.client.Publish(ctx, []*piccolopb.Track{c.audioTrack(muted)}); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		if c.muted == muted {
+			c.published = true
+			c.awaitingGrant = !muted
+			c.ignoresRevocation = false
+			c.mu.Unlock()
+			return nil
+		}
+		c.mu.Unlock()
+	}
 }
 
 // Leave idempotently stops the periodic QST1 loop, sends a final QST1 report
@@ -1045,14 +1074,29 @@ func (c *Call) buildStatsReport(final bool) quicmedia.StatsReport {
 	return report
 }
 
-func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
+func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) (changed bool, clearTracks bool) {
 	if upd == nil {
-		return false
+		return false, false
 	}
-	changed := false
-	if upd.Grants != nil && !proto.Equal(c.grants, upd.Grants) {
-		c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
-		changed = true
+	if upd.Grants != nil {
+		wasAwaiting := c.awaitingGrant
+		c.awaitingGrant = false
+		if !proto.Equal(c.grants, upd.Grants) {
+			c.grants = proto.Clone(upd.Grants).(*piccolopb.CallGrants)
+			changed = true
+		}
+		if !upd.Grants.CanPublishAudio {
+			if c.published {
+				c.published = false
+				clearTracks = true
+				changed = true
+			}
+			if wasAwaiting {
+				c.ignoresRevocation = true
+			}
+		} else {
+			c.ignoresRevocation = false
+		}
 	}
 	var hasSpecificOpt, specificPaused bool
 	var hasDefaultOpt, defaultPaused bool
@@ -1082,7 +1126,21 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 		}
 	}
 	for _, rm := range upd.GetRemoteMutes() {
-		if rm != nil && (rm.TrackId == 0 || rm.TrackId == c.audio.TrackID) && !c.muted {
+		if rm == nil || (rm.TrackId != 0 && rm.TrackId != c.audio.TrackID) {
+			continue
+		}
+		if rm.Reason == piccolopb.TrackUnpublishReason_TRACK_UNPUBLISH_REASON_PERMISSION_REVOKED {
+			if c.published {
+				c.published = false
+				clearTracks = true
+				changed = true
+			}
+			if c.ignoresRevocation {
+				c.ignoresRevocation = false
+				continue
+			}
+		}
+		if !c.muted {
 			c.muted = true
 			c.muteRev++
 			c.txPrevLen = 0
@@ -1090,15 +1148,19 @@ func (c *Call) applySessionUpdateLocked(upd *piccolopb.SessionUpdate) bool {
 			changed = true
 		}
 	}
-	return changed
+	return changed, clearTracks
 }
 
 func (c *Call) handleAttached(info AttachedInfo) {
 	c.mu.Lock()
 	c.sessionID = info.SessionID
 	c.selfParticipantID = info.SelfParticipantID
-	c.applySessionUpdateLocked(info.SessionUpdate)
+	c.lastAttachedUpd = info.SessionUpdate
+	_, clearTracks := c.applySessionUpdateLocked(info.SessionUpdate)
 	c.mu.Unlock()
+	if clearTracks {
+		c.client.clearLocalTracks()
+	}
 	c.emitState()
 }
 
@@ -1107,8 +1169,17 @@ func (c *Call) handleSessionUpdate(upd *piccolopb.SessionUpdate) {
 		return
 	}
 	c.mu.Lock()
-	changed := c.applySessionUpdateLocked(upd)
+	if c.lastAttachedUpd == upd {
+		c.lastAttachedUpd = nil
+		c.mu.Unlock()
+		return
+	}
+	c.lastAttachedUpd = nil
+	changed, clearTracks := c.applySessionUpdateLocked(upd)
 	c.mu.Unlock()
+	if clearTracks {
+		c.client.clearLocalTracks()
+	}
 	if changed {
 		c.emitState()
 	}
@@ -1120,7 +1191,10 @@ func (c *Call) handleClosed() {
 	c.sessionID = ""
 	c.selfParticipantID = 0
 	c.grants = nil
+	c.lastAttachedUpd = nil
 	c.published = false
+	c.awaitingGrant = false
+	c.ignoresRevocation = false
 	clear(c.mutedParticipants)
 	clear(c.dedup)
 	clear(c.nackTrackers)

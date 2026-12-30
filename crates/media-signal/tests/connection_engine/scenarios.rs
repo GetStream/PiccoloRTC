@@ -489,6 +489,84 @@ fn a_handover_rejected_with_a_static_token_keeps_the_old_link() {
     assert_eq!(s.primary(), old);
 }
 
+// ---- audio before Attached --------------------------------------------------------------------
+
+const RTP: [u8; 13] = [0x80, 111, 0, 1, 0, 0, 0, 1, 0, 0, 0, 9, 1];
+
+fn mic() -> Vec<Track> {
+    vec![Track {
+        track_id: 1,
+        track_type: TrackType::Audio,
+        ..Default::default()
+    }]
+}
+
+#[test]
+fn rtp_follows_an_attach_that_declares_tracks_without_waiting_for_attached() {
+    for mode in [TransportMode::Quic, TransportMode::Tcp, TransportMode::Ws] {
+        let mut s = Sim::new(EngineConfig {
+            transport_mode: mode,
+            ..cfg()
+        });
+        s.e.publish(mic()).unwrap();
+        s.e.join(Some(b"jwt".to_vec()), s.now).unwrap();
+        s.pump();
+        let id = s.dial().id;
+        assert!(!s.e.send_rtp(&RTP), "{mode:?}: sent before Attach");
+        assert_eq!(s.e.active_media_link_id(), None);
+
+        s.connect(id);
+        s.assert_state(Connecting);
+        assert_eq!(s.e.active_media_link_id(), Some(id));
+        assert_eq!(s.e.encode_rtp_into(&RTP, &mut vec![]), Some(id));
+        assert!(s.e.send_rtp(&RTP), "{mode:?}: not sent after Attach");
+        s.pump();
+        assert_eq!(s.datagrams, [id]);
+
+        // Everything else still needs the server's answer.
+        assert!(!s.e.send_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 9]));
+        assert_eq!(s.e.encode_rtcp_into(&[0x80, 201], &mut vec![]), None);
+        assert!(s.e.send_stats(1, false, &[], Default::default()).is_err());
+        assert!(s.e.send_event("x", b"y", false).is_err());
+
+        s.attach(id);
+        s.assert_state(Attached);
+        assert!(s.e.send_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 9]));
+    }
+}
+
+#[test]
+fn rtp_waits_for_attached_when_the_attach_declared_no_tracks() {
+    let mut s = Sim::joining(cfg());
+    let id = s.dial().id;
+    s.connect(id);
+    // Published after Attach left: the server does not know the track yet.
+    s.e.publish(mic()).unwrap();
+    assert!(!s.e.send_rtp(&RTP));
+    assert!(!s.e.media_capable());
+    s.attach(id);
+    assert!(s.e.send_rtp(&RTP));
+}
+
+#[test]
+fn rtp_resumes_with_the_attach_of_a_reconnect() {
+    let mut s = Sim::attached(cfg());
+    s.e.publish(mic()).unwrap();
+    s.pump();
+    s.fail(s.primary());
+    assert!(!s.e.send_rtp(&RTP));
+    s.wait_for_dial();
+    let id = s.dial().id;
+    s.connect(id);
+    s.assert_state(Reconnecting);
+    assert!(s.e.send_rtp(&RTP));
+    s.pump();
+    assert_eq!(s.datagrams, [id]);
+    // A dial that dies takes the early path with it.
+    s.fail(id);
+    assert!(!s.e.send_rtp(&RTP));
+}
+
 // ---- handover ---------------------------------------------------------------------------------
 
 #[test]

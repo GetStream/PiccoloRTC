@@ -100,8 +100,9 @@ public final class PiccoloClient: @unchecked Sendable {
             } else {
                 let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
                 let engineMediaCap = qa_signal_media_capable(handle)
-                let usable = (engineMediaCap && activeLinkID != 0)
-                    ? transport.usableDatagramSize(for: activeLinkID)
+                let mediaLinkID = qa_signal_active_link_id(handle)
+                let usable = (engineMediaCap && mediaLinkID != 0)
+                    ? transport.usableDatagramSize(for: mediaLinkID)
                     : 0
                 // MediaEngine::encode_frame accounts for the 1-byte QUIC flow prefix itself.
                 let maxMedia = usable
@@ -336,7 +337,7 @@ public final class PiccoloClient: @unchecked Sendable {
         ) -> SendResult {
             guard !closed else { return .dropped(.closed) }
             drain(engineQueue: engineQueue)
-            if let err = preflightMediaDatagram(payloadBytes: packet.count) {
+            if let err = preflightMediaDatagram(payloadBytes: packet.count, requireAttached: rtcp) {
                 return .dropped(err)
             }
             let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
@@ -347,17 +348,31 @@ public final class PiccoloClient: @unchecked Sendable {
             return drainSubmittedMedia(transport: tr, engineQueue: engineQueue)
         }
 
-        func preflightMediaDatagram(payloadBytes: Int?) -> PiccoloError? {
+        func preflightMediaDatagram(
+            payloadBytes: Int?,
+            requireAttached: Bool = true,
+            requireDatagrams: Bool = false
+        ) -> PiccoloError? {
             guard !closed else { return .closed }
             let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
+            if requireAttached {
+                let st = qa_signal_state(handle)
+                guard st == QA_SIGNAL_STATE_ATTACHED.rawValue || st == QA_SIGNAL_STATE_HANDOVER.rawValue else {
+                    return .mediaUnavailable(transport: tr)
+                }
+            }
             guard qa_signal_media_capable(handle) else {
                 return .mediaUnavailable(transport: tr)
             }
-            let usable = activeLinkID != 0 ? transport.usableDatagramSize(for: activeLinkID) : 0
+            if requireDatagrams && tr != .quic {
+                return .mediaUnavailable(transport: tr)
+            }
+            let linkID = qa_signal_active_link_id(handle)
+            let usable = linkID != 0 ? transport.usableDatagramSize(for: linkID) : 0
             guard usable > 0 else {
                 return .mediaUnavailable(transport: tr)
             }
-            if activeLinkID != 0 && transport.isMediaQueueFull(linkID: activeLinkID) {
+            if linkID != 0 && transport.isMediaQueueFull(linkID: linkID) {
                 return .transportFailed("media queue full")
             }
             if let bytes = payloadBytes {
@@ -461,9 +476,7 @@ public final class PiccoloClient: @unchecked Sendable {
                     drainingGeneration = 0
                 }
                 transport.closeLink(linkID: linkID)
-                if linkID == activeLinkID {
-                    updateTransportSnapshot()
-                }
+                updateTransportSnapshot()
             case Int32(QA_SIGNAL_CMD_REQUEST_TOKEN.rawValue):
                 let payload = data()
                 let reason = payload.isEmpty ? "join" : (String(data: payload, encoding: .utf8) ?? "join")
@@ -1189,9 +1202,15 @@ public final class PiccoloClient: @unchecked Sendable {
 
     private func preflightMediaDatagram(
         core: Core,
-        payloadBytes: Int?
+        payloadBytes: Int?,
+        requireAttached: Bool = true,
+        requireDatagrams: Bool = false
     ) -> PiccoloError? {
-        core.preflightMediaDatagram(payloadBytes: payloadBytes)
+        core.preflightMediaDatagram(
+            payloadBytes: payloadBytes,
+            requireAttached: requireAttached,
+            requireDatagrams: requireDatagrams
+        )
     }
 
     @discardableResult
@@ -1365,6 +1384,10 @@ public final class PiccoloClient: @unchecked Sendable {
         core.cachedTransportSnapshot().transport == .quic
     }
 
+    func cachedMediaCapable() -> Bool {
+        core.cachedTransportSnapshot().mediaCapable
+    }
+
     func cachedMaxMediaDatagramSize() -> Int {
         let snap = core.cachedTransportSnapshot()
         return snap.mediaCapable ? snap.maxMediaDatagramSize : 0
@@ -1377,7 +1400,9 @@ public final class PiccoloClient: @unchecked Sendable {
             }
             let rawTr = qa_signal_active_transport(core.handle)
             let tr = TransportKind(rawTransport: rawTr)
-            let engineMediaCap = qa_signal_media_capable(core.handle)
+            let st = qa_signal_state(core.handle)
+            let attached = st == QA_SIGNAL_STATE_ATTACHED.rawValue || st == QA_SIGNAL_STATE_HANDOVER.rawValue
+            let engineMediaCap = attached && qa_signal_media_capable(core.handle)
             let activeLinkID = qa_signal_active_link_id(core.handle)
             let usable = (engineMediaCap && activeLinkID != 0)
                 ? core.transport.usableDatagramSize(for: activeLinkID)

@@ -401,6 +401,7 @@ impl Drop for LeaveGuard {
             let (read_task, handover_cancel, handover_task, retire_tasks, draining, sink) = {
                 let mut st = lock_mu(&self.inner.mu);
                 st.state = ClientState::Closed;
+                st.early = Weak::new();
                 ClientInner::push_closed_locked(&mut st, self.prev, CloseCode::Leave);
                 (
                     st.read_task.take(),
@@ -491,6 +492,7 @@ impl Drop for ClientOwnerGuard {
                 return;
             }
             st.state = ClientState::Closed;
+            st.early = Weak::new();
             st.transition_queue.clear();
             st.transition_custom_bytes = 0;
             (
@@ -621,6 +623,8 @@ struct MutableState {
     active_url: String,
     resume_token: Vec<u8>,
     lnk: Option<Arc<ClientLink>>,
+    /// A dial whose `Attach` declared tracks: RTP may follow it before `Attached`.
+    early: Weak<ClientLink>,
     flaps: FlapGuard,
     draining: Option<DrainingState>,
     media_sink: Option<Arc<dyn MediaSink>>,
@@ -639,6 +643,19 @@ struct MutableState {
     transition_custom_bytes: usize,
     transition_draining: bool,
     closed_queued: bool,
+}
+
+impl MutableState {
+    /// Media of the installed link, or of a dial that may already carry RTP.
+    fn rtp_media(&self) -> Option<MediaTransport> {
+        if self.state == ClientState::Closed {
+            return None;
+        }
+        match &self.lnk {
+            Some(l) => l.media.clone(),
+            None => self.early.upgrade()?.media.clone(),
+        }
+    }
 }
 
 struct ClientInner {
@@ -1173,6 +1190,7 @@ impl ClientInner {
     fn close_locked(st: &mut MutableState, code: CloseCode) -> ClosedParts {
         let prev = st.state;
         st.state = ClientState::Closed;
+        st.early = Weak::new();
         Self::push_closed_locked(st, prev, code);
         if let Some(d) = Self::take_draining_locked(st) {
             d.retire_sync();
@@ -1406,6 +1424,12 @@ impl ClientInner {
                 .await;
             return Err(e);
         }
+        if !tracks.is_empty() {
+            let mut st = lock_mu(&self.mu);
+            if st.state != ClientState::Closed && st.lnk.is_none() {
+                st.early = Arc::downgrade(&lnk);
+            }
+        }
         match self.wait_for_attached(&mut raw_link.reader, deadline).await {
             Ok((att, staged, staged_overflow)) => {
                 dial_guard.lnk = None;
@@ -1424,6 +1448,12 @@ impl ClientInner {
                 ))
             }
             Err(e) => {
+                {
+                    let mut st = lock_mu(&self.mu);
+                    if st.early.ptr_eq(&Arc::downgrade(&lnk)) {
+                        st.early = Weak::new();
+                    }
+                }
                 let mut shutdown = self.shutdown_rx.clone();
                 lnk.close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, &mut shutdown)
                     .await;
@@ -1527,6 +1557,7 @@ impl ClientInner {
             st.flaps.on_attached(self.now_ms());
             self.rx_seen.store(true, Ordering::Relaxed);
             let old = st.lnk.replace(Arc::clone(&lnk));
+            st.early = Weak::new();
             let prev_gen = st.active_gen;
             if !active_url.is_empty() {
                 st.active_url = String::from(active_url);
@@ -2298,6 +2329,7 @@ impl Client {
                 active_url,
                 resume_token: Vec::new(),
                 lnk: None,
+                early: Weak::new(),
                 flaps: FlapGuard::default(),
                 draining: None,
                 media_sink: None,
@@ -2415,9 +2447,12 @@ impl Client {
         lock_mu(&self.inner.mu).active_gen
     }
 
-    /// Maximum media payload/datagram size permitted by the active link.
+    /// Maximum media payload/datagram size permitted by the active link, or by a dial that
+    /// may already carry RTP before `Attached`.
     pub fn max_datagram_size(&self) -> Option<usize> {
-        self.current_media().and_then(|m| m.max_datagram_size())
+        lock_mu(&self.inner.mu)
+            .rtp_media()
+            .and_then(|m| m.max_datagram_size())
     }
 
     /// Smoothed RTT of the active QUIC link, or `None` on TCP/WSS fallback.
@@ -2460,9 +2495,16 @@ impl Client {
             .and_then(|l| l.media.clone())
     }
 
+    /// Returns `true` when the server knows the published tracks on the current link: it is
+    /// attached, or its `Attach` declared them and `Attached` is still on its way.
+    pub fn can_send_rtp(&self) -> bool {
+        let st = lock_mu(&self.inner.mu);
+        st.state != ClientState::Closed && st.rtp_media().is_some()
+    }
+
     fn send_rtp_pair(&self) -> (Option<MediaTransport>, Option<MediaTransport>) {
         let mut st = lock_mu(&self.inner.mu);
-        let primary = st.lnk.as_ref().and_then(|l| l.media.clone());
+        let primary = st.rtp_media();
         let draining = st.draining.as_mut().and_then(|d| {
             if d.bicast_left > 0 {
                 d.bicast_left -= 1;
@@ -2952,6 +2994,7 @@ impl Client {
             }
             let prev = st.state;
             st.state = ClientState::Closed;
+            st.early = Weak::new();
             (
                 prev,
                 st.lnk.take(),

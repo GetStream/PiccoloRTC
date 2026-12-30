@@ -486,6 +486,38 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(tx.qst1Snapshot().1.uplinkDrops, 1)
     }
 
+    func testAwaitingInitialMediaSkipsPreConnectDrops() throws {
+        let client = try PiccoloClient()
+        let tx = AudioEngine()
+        let sink = PacketSink()
+        configureTx(tx, ssrc: 42, red: false, rtx: false, sink: sink)
+        tx.setAwaitingInitialMedia(true)
+        tx.workQueue.sync {
+            tx.mediaClient = client
+            tx.onRTP = { pkt in
+                let ok = client.sendRTP(pkt) == .accepted
+                if ok { sink.append(pkt) }
+                return ok
+            }
+            for i in 0..<5 {
+                fillSine(&tx.encodeScratch, frameIndex: i)
+                tx.encodeFrame()
+            }
+        }
+        tx.flushStatsSnapshot()
+        XCTAssertEqual(tx.qst1Snapshot().1.uplinkDrops, 0)
+        XCTAssertEqual(sink.all().count, 0)
+
+        // Once awaitingInitialMedia is cleared, unavailable transport counts drops again.
+        tx.setAwaitingInitialMedia(false)
+        tx.workQueue.sync {
+            fillSine(&tx.encodeScratch, frameIndex: 5)
+            tx.encodeFrame()
+        }
+        tx.flushStatsSnapshot()
+        XCTAssertEqual(tx.qst1Snapshot().1.uplinkDrops, 1)
+    }
+
     func testCapturePauseAdvancesTimestampWithoutSendingSilence() throws {
         let tx = AudioEngine()
         let sink = PacketSink()

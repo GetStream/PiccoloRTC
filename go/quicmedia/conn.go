@@ -311,6 +311,9 @@ type Conn struct {
 	readGID     atomic.Uint64
 	ephemGID    atomic.Uint64
 
+	sinkOnce  sync.Once
+	sinkBound chan struct{} // closed by the first non-nil SetSink
+
 	mu          sync.Mutex
 	sink        Sink
 	gen         uint32
@@ -352,6 +355,7 @@ func NewConn(qc *quic.Conn) *Conn {
 		cancel:      cancel,
 		outNotify:   make(chan struct{}, 1),
 		doneCh:      make(chan struct{}),
+		sinkBound:   make(chan struct{}),
 		stats:       newStatsGate(now),
 		rtcp:        newRTCPGate(now),
 		ephemNotify: make(chan struct{}, 1),
@@ -417,6 +421,7 @@ func (c *Conn) recordDatagramErr(err error) {
 
 // SetSink binds or replaces the inbound consumer and resets per-attachment stats seq
 // while preserving the per-connection token bucket and single FINAL bypass budget.
+// QUIC datagrams received before the first sink is bound are delivered to it.
 func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.mu.Lock()
 	c.sink = s
@@ -424,6 +429,9 @@ func (c *Conn) SetSink(s Sink, gen uint32) {
 	c.ephemQueue.reset()
 	c.stats.resetSeq()
 	c.mu.Unlock()
+	if s != nil && c.sinkBound != nil {
+		c.sinkOnce.Do(func() { close(c.sinkBound) })
+	}
 }
 
 // MaxRTPSize returns the maximum outbound RTP packet size currently permitted
@@ -808,9 +816,30 @@ func (c *Conn) handleDatagram(d []byte, statsScratch []TrackRxStats) {
 	}
 }
 
+// preSinkHold caps how long readLoop leaves inbound QUIC datagrams queued in
+// quic-go before the first non-nil SetSink. Once elapsed, readLoop drains and
+// discards stale pre-attach datagrams rather than delivering a multi-second
+// burst after a stalled attach.
+var preSinkHold = 800 * time.Millisecond
+
 func (c *Conn) readLoop() {
 	c.readGID.Store(currentGID())
 	defer c.wg.Done()
+	// A client sends audio right behind Attach, before the server has accepted it and bound a
+	// sink. Until then datagrams stay in quic-go's receive queue (at most 128), bounded by
+	// preSinkHold so a stalled attach never replays seconds of stale audio.
+	hold := preSinkHold
+	if hold > 0 {
+		timer := time.NewTimer(hold)
+		select {
+		case <-c.sinkBound:
+			timer.Stop()
+		case <-timer.C:
+		case <-c.ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
 	var statsScratch [MaxStatsTracks]TrackRxStats
 	for {
 		d, err := c.qc.ReceiveDatagram(c.ctx)

@@ -97,6 +97,43 @@ func testQUICPair(t testing.TB) (*quic.Conn, *quic.Conn) {
 	return srv, cli
 }
 
+func TestConnKeepsDatagramsSentBeforeSink(t *testing.T) {
+	srvQC, cliQC := testQUICPair(t)
+	srvConn := NewConn(srvQC)
+	t.Cleanup(srvConn.Close)
+	cliConn := NewConn(cliQC)
+	t.Cleanup(cliConn.Close)
+
+	const early = 10
+	for i := range early {
+		require.True(t, cliConn.SendRTP([]byte{0x80, DefaultPayloadType, 0, byte(i), 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}))
+	}
+	// The stream round trip proves the server has received the datagrams sent before it.
+	st, err := cliQC.OpenStream()
+	require.NoError(t, err)
+	_, err = st.Write([]byte{1})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	srvSt, err := srvQC.AcceptStream(ctx)
+	require.NoError(t, err)
+	_, err = srvSt.Read(make([]byte, 1))
+	require.NoError(t, err)
+
+	sink := &recordingSink{}
+	srvConn.SetSink(sink, 1)
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.rtps) == early
+	}, 2*time.Second, time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for i, pkt := range sink.rtps {
+		require.Equal(t, byte(i), pkt[3])
+	}
+}
+
 func TestConnMultiplexesAllFlowsAndRateLimitsStats(t *testing.T) {
 	srvQC, cliQC := testQUICPair(t)
 	srvConn := NewConn(srvQC)
@@ -744,4 +781,44 @@ func TestSendStatsNilQUICReturnsCanceledBeforeQueueError(t *testing.T) {
 	}
 	err := cc.SendStats(StatsReport{Seq: 1, Final: false})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestConnPreSinkHoldExpiresAndDiscardsStaleDatagrams(t *testing.T) {
+	prev := preSinkHold
+	preSinkHold = 40 * time.Millisecond
+	t.Cleanup(func() { preSinkHold = prev })
+
+	srvQC, cliQC := testQUICPair(t)
+	srv := NewConn(srvQC)
+	t.Cleanup(func() {
+		srv.Close()
+		srv.Wait()
+	})
+	cli := NewConn(cliQC)
+	t.Cleanup(func() {
+		cli.Close()
+		cli.Wait()
+	})
+
+	stale := []byte{0x80, DefaultPayloadType, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}
+	require.True(t, cli.SendRTP(stale))
+
+	// Wait past preSinkHold so readLoop drains and discards the stale datagram before SetSink.
+	time.Sleep(120 * time.Millisecond)
+
+	sink := &recordingSink{}
+	srv.SetSink(sink, 1)
+
+	fresh := []byte{0x80, DefaultPayloadType, 0, 2, 0, 0, 0, 0x40, 0, 0, 0, 0x99, 0xfe}
+	require.True(t, cli.SendRTP(fresh))
+
+	require.Eventually(t, func() bool {
+		sink.mu.Lock()
+		defer sink.mu.Unlock()
+		return len(sink.rtps) >= 1
+	}, 2*time.Second, 5*time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	require.Len(t, sink.rtps, 1)
+	require.Equal(t, byte(2), sink.rtps[0][3], "stale pre-SetSink datagram should have been discarded after preSinkHold")
 }

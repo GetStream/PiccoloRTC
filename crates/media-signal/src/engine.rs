@@ -289,6 +289,8 @@ struct Link {
     unviable_until_ms: Option<u64>,
     rx_since_unviable: bool,
     attach_tracks_rev: u64,
+    /// The `Attach` on this link declared tracks, so RTP may follow it before `Attached`.
+    attach_sent_tracks: bool,
     attach_subs_rev: u64,
     attach_sent_subs: bool,
     reader: VarintFrameReader,
@@ -341,6 +343,7 @@ impl Link {
             unviable_until_ms: None,
             rx_since_unviable: false,
             attach_tracks_rev: 0,
+            attach_sent_tracks: false,
             attach_subs_rev: 0,
             attach_sent_subs: false,
             reader: VarintFrameReader::new(),
@@ -366,6 +369,10 @@ impl Link {
             self.unviable_until_ms = Some(now_ms.saturating_add(LINK_GRACE_MS));
             self.rx_since_unviable = false;
         }
+    }
+
+    fn can_send_rtp(&self) -> bool {
+        (self.attached || self.attach_sent_tracks) && self.transport.media_capable()
     }
 
     fn can_fall_back(&self, now_ms: u64) -> bool {
@@ -581,11 +588,12 @@ impl SignalEngine {
         self.primary.as_ref().map(|l| l.transport)
     }
 
-    /// Return the active attached, media-capable primary `link_id` without allocating.
+    /// Return the primary `link_id` that accepts RTP, without allocating: it is attached, or
+    /// its `Attach` declared tracks and `Attached` is still on its way.
     pub fn active_media_link_id(&self) -> Option<u32> {
         self.primary
             .as_ref()
-            .filter(|p| p.attached && p.transport.media_capable())
+            .filter(|p| p.can_send_rtp())
             .map(|p| p.id)
     }
 
@@ -693,7 +701,8 @@ impl SignalEngine {
 
     fn encode_flow_into(&self, flow: u64, payload: &[u8], dst: &mut Vec<u8>) -> Option<u32> {
         let p = self.primary.as_ref()?;
-        if !p.attached || !p.transport.media_capable() || payload.is_empty() {
+        let ready = p.attached || flow == FLOW_RTP;
+        if !ready || !p.can_send_rtp() || payload.is_empty() {
             return None;
         }
         if !p.transport.uses_datagrams()
@@ -1206,6 +1215,7 @@ impl SignalEngine {
             l.connected = true;
             l.gen = gen;
             l.attach_tracks_rev = tracks_rev;
+            l.attach_sent_tracks = !tracks.is_empty();
             l.attach_subs_rev = attach_subs_rev;
             l.attach_sent_subs = sent_subs;
             l.url = url;
@@ -2623,7 +2633,8 @@ impl SignalEngine {
     }
 
     fn send_flow(&mut self, flow: u64, payload: &[u8]) -> bool {
-        let Some(p) = self.primary.as_ref().filter(|p| p.attached) else {
+        let ready = |p: &&Link| p.attached || (flow == FLOW_RTP && p.can_send_rtp());
+        let Some(p) = self.primary.as_ref().filter(ready) else {
             return false;
         };
         let (link_id, transport) = (p.id, p.transport);

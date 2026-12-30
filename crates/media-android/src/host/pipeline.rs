@@ -560,11 +560,7 @@ impl AudioPipeline {
     pub(super) fn capture_frame(&mut self, pcm: &[f32], client: &SigClient, now_ms: u64) {
         if !self.engine.publish_audio
             || self.media_blocked.load(Ordering::Acquire)
-            || !client.media_capable()
-            || !matches!(
-                client.state(),
-                ClientState::Attached | ClientState::Handover
-            )
+            || !client.can_send_rtp()
         {
             return;
         }

@@ -1505,6 +1505,172 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertEqual(adapter.captureEnabledHistory, [true], "subsequent grantsChanged must not restart the engine")
     }
 
+    /// A call whose join is stuck dialing a port that never answers, with the mic permission granted.
+    private func makeJoiningCall(
+        _ adapter: MockAudioAdapter,
+        micGranted: Bool = true
+    ) async throws -> (PiccoloCall, Task<Void, Error>) {
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { micGranted }
+        call.audio.requestRecordPermission = { micGranted }
+        let joining = Task { try await call.join(url: "192.0.2.1:443", callCID: "default:early") }
+        try await waitUntil { call.connection == .connecting }
+        return (call, joining)
+    }
+
+    private func waitUntil(_ cond: () -> Bool, line: UInt = #line) async throws {
+        let deadline = Date().addingTimeInterval(2)
+        while !cond() && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(cond(), "timed out", line: line)
+    }
+
+    private func attachedInfo(granted: Bool) throws -> AttachedInfo {
+        let json = """
+        {"type":"attached","session_id":"s1","self_participant_id":7,"epoch":1,"started_at_unix":1,\
+        "e2ee_enabled":false,"generation":1,"url":"192.0.2.1:443","transport":"quic","media_capable":true,\
+        "has_session_update":true,"can_publish_audio":\(granted)}
+        """
+        guard case let .attached(info)? = CallEvent.parseEvents(json: json).first else {
+            throw PiccoloError.invalidState
+        }
+        return info
+    }
+
+    func testMicStartsWhileConnectingAndIsKeptWhenAttachedGrantsPublish() async throws {
+        let adapter = MockAudioAdapter()
+        let (call, joining) = try await makeJoiningCall(adapter)
+        try await waitUntil { adapter.captureEnabledHistory == [true] && adapter.mutedHistory.last == false }
+        XCTAssertEqual(call.connection, .connecting)
+        XCTAssertFalse(call.audio.canPublish, "the server has not granted anything yet")
+
+        await call.handle(.attached(try attachedInfo(granted: true)))
+        XCTAssertTrue(call.audio.canPublish)
+        XCTAssertEqual(adapter.captureEnabledHistory, [true], "attach must not restart the engine")
+        XCTAssertEqual(adapter.mutedHistory.last, false)
+
+        await call.leave()
+        _ = await joining.result
+        XCTAssertTrue(adapter.stopped)
+    }
+
+    func testMicStartedWhileConnectingClosesWhenAttachedDeniesPublish() async throws {
+        let adapter = MockAudioAdapter()
+        let (call, joining) = try await makeJoiningCall(adapter)
+        try await waitUntil { adapter.captureEnabledHistory == [true] }
+
+        await call.handle(.attached(try attachedInfo(granted: false)))
+        XCTAssertTrue(adapter.stopped)
+        XCTAssertEqual(adapter.captureEnabledHistory, [true, false], "back to listening only")
+        XCTAssertEqual(adapter.mutedHistory.last, true)
+        XCTAssertFalse(call.audio.canPublish)
+
+        // The server refuses the declared track. That is not a mute: a later grant goes on air.
+        await call.handle(.remoteMuted(RemoteMute(trackID: 1, reason: 2)))
+        XCTAssertFalse(call.audio.isMuted)
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        try await waitUntil {
+            adapter.captureEnabledHistory == [true, false, true] && adapter.mutedHistory.last == false
+        }
+
+        // A revocation while on air still mutes.
+        await call.handle(.remoteMuted(RemoteMute(trackID: 1, reason: 2)))
+        XCTAssertTrue(call.audio.isMuted)
+
+        await call.leave()
+        _ = await joining.result
+    }
+
+    func testMutingWhileConnectingSilencesTheEarlyMic() async throws {
+        let adapter = MockAudioAdapter()
+        let (call, joining) = try await makeJoiningCall(adapter)
+        try await waitUntil { adapter.captureEnabledHistory == [true] && adapter.mutedHistory.last == false }
+        await call.audio.setMuted(true)
+        XCTAssertEqual(adapter.mutedHistory.last, true)
+        await call.handle(.attached(try attachedInfo(granted: true)))
+        XCTAssertEqual(adapter.mutedHistory.last, true)
+        await call.leave()
+        _ = await joining.result
+    }
+
+    func testMicStaysClosedWhileConnectingWithoutPermission() async throws {
+        let adapter = MockAudioAdapter()
+        let (call, joining) = try await makeJoiningCall(adapter, micGranted: false)
+        await call.handle(.attached(try attachedInfo(granted: false)))
+        XCTAssertEqual(adapter.captureEnabledHistory, [false])
+        await call.leave()
+        _ = await joining.result
+    }
+
+    func testFailedJoinClosesTheEarlyMic() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(auth: .token("jwt"), autoSubscribe: .none, watchNetwork: false),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        do {
+            try await call.join(url: "bad\0url", callCID: "default:early")
+            XCTFail("join must throw")
+        } catch {}
+        XCTAssertTrue(adapter.stopped)
+        XCTAssertFalse(call.audio.isRunning)
+    }
+
+    func testEarlyDenialWithoutRemoteMuteDoesNotSwallowLaterRevocation() async throws {
+        let adapter = MockAudioAdapter()
+        let (call, joining) = try await makeJoiningCall(adapter)
+        try await waitUntil { adapter.captureEnabledHistory == [true] }
+
+        // Server denies publish without sending RemoteMute(reason: 2).
+        await call.handle(.attached(try attachedInfo(granted: false)))
+        XCTAssertFalse(call.audio.canPublish)
+
+        // Later the user is granted publish permission and goes on air.
+        await call.handle(.grantsChanged(CallGrants(canPublishAudio: true, canPublishVideo: false, canScreenshare: false)))
+        try await waitUntil {
+            adapter.captureEnabledHistory == [true, false, true] && adapter.mutedHistory.last == false
+        }
+
+        // A real revocation must mute and not be eaten by a stale early-refusal flag.
+        await call.handle(.remoteMuted(RemoteMute(trackID: 1, reason: 2)))
+        XCTAssertTrue(call.audio.isMuted)
+
+        await call.leave()
+        _ = await joining.result
+    }
+
+    func testStartMutedDoesNotOpenMicEarly() async throws {
+        let adapter = MockAudioAdapter()
+        let call = try PiccoloCall(
+            config: .init(
+                options: ClientOptions(e2ee: false, requireMediaCapable: false),
+                auth: .token("jwt"),
+                audio: .init(startMuted: true),
+                autoSubscribe: .none,
+                watchNetwork: false
+            ),
+            audio: adapter
+        )
+        call.audio.isRecordPermissionGranted = { true }
+        call.audio.requestRecordPermission = { true }
+        let joining = Task { try await call.join(url: "192.0.2.1:443", callCID: "default:early-muted") }
+        try await waitUntil { call.connection == .connecting }
+        XCTAssertTrue(adapter.captureEnabledHistory.isEmpty, "startMuted should not open the mic while dialing")
+        await call.leave()
+        _ = await joining.result
+    }
+
     func testAttachedEventWaitsForFullDuplexAudioStartWhenGranted() async throws {
         let adapter = MockAudioAdapter()
         let call = try PiccoloCall(

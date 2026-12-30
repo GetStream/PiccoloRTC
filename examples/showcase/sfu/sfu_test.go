@@ -389,6 +389,111 @@ func TestShowcaseCAAndStatusAndAriaAudio(t *testing.T) {
 	})
 }
 
+// delayedUDP forwards datagrams to dst and back, each way taking oneWay.
+func delayedUDP(t *testing.T, dst string, oneWay time.Duration) string {
+	t.Helper()
+	front, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := net.Dial("udp", dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = front.Close(); _ = back.Close() })
+	type datagram struct {
+		due time.Time
+		b   []byte
+	}
+	var client atomic.Value
+	forward := func(read func([]byte) (int, error), write func([]byte)) {
+		q := make(chan datagram, 1024)
+		defer close(q)
+		go func() {
+			for d := range q {
+				time.Sleep(time.Until(d.due))
+				write(d.b)
+			}
+		}()
+		buf := make([]byte, 2048)
+		for {
+			n, err := read(buf)
+			if err != nil {
+				return
+			}
+			q <- datagram{time.Now().Add(oneWay), append([]byte(nil), buf[:n]...)}
+		}
+	}
+	go forward(func(b []byte) (int, error) {
+		n, from, err := front.ReadFrom(b)
+		if err == nil {
+			client.Store(from)
+		}
+		return n, err
+	}, func(b []byte) { _, _ = back.Write(b) })
+	go forward(back.Read, func(b []byte) {
+		if addr, ok := client.Load().(net.Addr); ok {
+			_, _ = front.WriteTo(b, addr)
+		}
+	})
+	return front.LocalAddr().String()
+}
+
+func TestAudioSentBeforeAttachedReachesOthers(t *testing.T) {
+	env := startShowcaseEnv(t)
+	listener := joinTestPeer(t, env, "listener", "Listener", "sfu-a", "quic")
+
+	const ssrc = 0x0EA12700
+	var heard atomic.Int64
+	listener.client.SetMediaSink(&countSSRC{testPeer: listener, ssrc: ssrc, n: &heard})
+
+	conn := &hintedConnector{tlsCfg: env.ca.ClientTLSConfig("localhost")}
+	conn.SetPreferred("quic")
+	call := piccolo.NewCall(piccolo.CallConfig{
+		URL:       delayedUDP(t, env.hub.Node("sfu-a").Addr(), 40*time.Millisecond),
+		CallCID:   "default:test-showcase",
+		Connector: conn,
+		Tokens:    piccolo.StaticToken([]byte(`{"user_id":"speaker","name":"Speaker"}`)),
+		Audio:     piccolo.CallAudioConfig{Publish: true, SSRC: ssrc},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	joined := make(chan error, 1)
+	go func() { joined <- call.Join(ctx) }()
+
+	sent := int64(0)
+	for waiting := true; waiting; {
+		select {
+		case err := <-joined:
+			if err != nil {
+				t.Fatalf("join: %v", err)
+			}
+			waiting = false
+		case <-time.After(5 * time.Millisecond):
+			if call.Audio.WriteOpus([]byte{0x78, 1, 2, 3}, 960) {
+				sent++
+			}
+		}
+	}
+	defer func() { _ = call.Leave(ctx) }()
+	if sent == 0 {
+		t.Fatal("no audio left before Attached")
+	}
+	waitUntil(t, 2*time.Second, "all early audio at the other participant", func() bool { return heard.Load() == sent })
+}
+
+type countSSRC struct {
+	*testPeer
+	ssrc uint32
+	n    *atomic.Int64
+}
+
+func (c *countSSRC) OnRTP(pkt []byte) {
+	if len(pkt) >= 12 && binary.BigEndian.Uint32(pkt[8:12]) == c.ssrc {
+		c.n.Add(1)
+	}
+}
+
 func TestShowcaseMigrationCrossNodeAndTransport(t *testing.T) {
 	env := startShowcaseEnv(t)
 	alice := joinTestPeer(t, env, "alice", "Alice", "sfu-a", "quic")

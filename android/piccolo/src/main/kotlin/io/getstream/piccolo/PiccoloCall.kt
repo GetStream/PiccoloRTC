@@ -329,6 +329,8 @@ class PiccoloAudioController internal constructor(
 
     @Volatile var canPublish: Boolean = false
         private set
+    @Volatile private var awaitingGrant: Boolean = config.publish && !config.startMuted
+    @Volatile private var ignoresRevocation: Boolean = false
     @Volatile var isMuted: Boolean = config.startMuted
         private set
     @Volatile var isOutputMuted: Boolean = config.startOutputMuted
@@ -370,16 +372,21 @@ class PiccoloAudioController internal constructor(
         } else {
             driver?.preferredRoute = config.defaultRoute
         }
-        driver?.inputMuted = true
+        val initialEffectiveMuted = isMuted || !awaitingGrant
+        driver?.inputMuted = initialEffectiveMuted
         driver?.echoCancellation = config.echoCancellation
-        client.setMuted(true)
+        client.setMuted(initialEffectiveMuted)
     }
 
     fun setMuted(muted: Boolean) {
         val changed = synchronized(muteLock) {
             val didChange = isMuted != muted
             isMuted = muted
-            val effectiveMuted = muted || !canPublish
+            if (muted) {
+                awaitingGrant = false
+                ignoresRevocation = false
+            }
+            val effectiveMuted = muted || (!canPublish && !awaitingGrant)
             driver?.inputMuted = effectiveMuted
             client.setMuted(effectiveMuted)
             didChange
@@ -449,10 +456,22 @@ class PiccoloAudioController internal constructor(
         driver?.stop()
     }
 
+    internal fun resetOnJoinFailed() {
+        synchronized(muteLock) {
+            awaitingGrant = false
+            ignoresRevocation = false
+            driver?.inputMuted = true
+            client.setMuted(true)
+        }
+        driver?.stop()
+    }
+
     internal fun resetOnClosed(notify: Boolean = true) {
         mutedParticipants.clear()
         synchronized(muteLock) {
             canPublish = false
+            awaitingGrant = false
+            ignoresRevocation = false
             driver?.inputMuted = true
             client.setMuted(true)
         }
@@ -462,8 +481,15 @@ class PiccoloAudioController internal constructor(
 
     internal fun applyGrants(grants: CallGrants): Boolean {
         val changed = synchronized(muteLock) {
+            val wasAwaiting = awaitingGrant
+            awaitingGrant = false
             val didChange = canPublish != grants.canPublishAudio
             canPublish = grants.canPublishAudio
+            if (grants.canPublishAudio) {
+                ignoresRevocation = false
+            } else if (wasAwaiting) {
+                ignoresRevocation = true
+            }
             val effectiveMuted = isMuted || !canPublish
             driver?.inputMuted = effectiveMuted
             client.setMuted(effectiveMuted)
@@ -475,12 +501,19 @@ class PiccoloAudioController internal constructor(
 
     internal fun applyRemoteMute(mute: RemoteMute) {
         if (mute.trackId == 1 || mute.trackId == 0) {
-            synchronized(muteLock) {
+            val ignored = synchronized(muteLock) {
+                if (mute.reason == 2 && ignoresRevocation) {
+                    ignoresRevocation = false
+                    return@synchronized true
+                }
                 isMuted = true
+                awaitingGrant = false
+                ignoresRevocation = false
                 driver?.inputMuted = true
                 client.setMuted(true)
+                false
             }
-            onStateChange?.invoke()
+            if (!ignored) onStateChange?.invoke()
         }
     }
 }
@@ -617,6 +650,7 @@ class PiccoloCall @JvmOverloads constructor(
     fun join() {
         check(!closed && connection != ConnectionState.CLOSED) { "call is closed" }
         if (!audio.start()) {
+            runCatching { audio.resetOnJoinFailed() }
             if (!closed && connection != ConnectionState.CLOSED) {
                 emitError(CallEvent.Error("audio_start_failed", "audio driver failed to start", ""))
             }
@@ -624,20 +658,20 @@ class PiccoloCall @JvmOverloads constructor(
         }
         if (closed || connection == ConnectionState.CLOSED) {
             runCatching { watcher?.stop() }
-            runCatching { audio.stop() }
+            runCatching { audio.resetOnJoinFailed() }
             return
         }
         try {
             watcher?.start()
             if (closed || connection == ConnectionState.CLOSED) {
                 runCatching { watcher?.stop() }
-                runCatching { audio.stop() }
+                runCatching { audio.resetOnJoinFailed() }
                 return
             }
             client.join()
         } catch (t: Throwable) {
             runCatching { watcher?.stop() }
-            runCatching { audio.stop() }
+            runCatching { audio.resetOnJoinFailed() }
             failPendingJoins(t)
             throw t
         }
