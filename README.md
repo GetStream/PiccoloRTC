@@ -77,6 +77,33 @@ call.join()
 Request `RECORD_AUDIO` at runtime and run a `microphone|mediaPlayback` foreground service during active calls.
 
 
+## Jitter buffer
+
+The receiver delays audio a little so that late and repaired packets still play. The Rust core keeps that delay between a minimum and a maximum, set with `HostConfig::playout_delay` or `MediaEngine::set_playout_delay`. The iOS and Android SDKs do not expose it yet.
+
+| Receiver | Minimum | Maximum | Why |
+| --- | ---: | ---: | --- |
+| User | 40 ms | 200 ms | The default. A person notices added delay more than a rare glitch. |
+| Voice agent | 160 ms | 300 ms | Fewer words lost to speech recognition, for about 120 ms more delay on a clean link. |
+
+```rust
+let config = HostConfig {
+    playout_delay: PlayoutDelay { min_ms: 160, max_ms: 300 },
+    ..HostConfig::default()
+};
+```
+
+Measured with [webrtc-compare](bench/webrtc-compare/README.md) over four lossy scenarios (`burst_5pct`, `burst_15pct_reorder`, `long_haul`, `network_change`), 14 or 15 runs per setting of 37 words each:
+
+| Delay range | Word error rate | Mean WB-PESQ | Median latency, `burst_5pct` |
+| --- | ---: | ---: | ---: |
+| 40 to 200 ms | 4.0% | 2.64 | 164 ms |
+| 100 to 300 ms | 4.1% | 2.85 | 180 ms |
+| 160 to 300 ms | 1.5% | 2.89 | 225 ms |
+| 200 to 400 ms | 1.6% | 2.96 | 267 ms |
+
+The minimum matters most. Going above 160 ms adds delay without fewer word errors.
+
 ## Repo layout
 
 ```text
