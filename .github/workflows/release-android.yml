@@ -3,6 +3,8 @@ name: Release Android
 # A version tag builds the io.getstream.piccolo:piccolo AAR (arm64-v8a, armeabi-v7a, x86_64),
 # attaches it to the GitHub Release, and publishes the Maven repository layout to the `maven`
 # branch so downstream Gradle builds can resolve io.getstream.piccolo:piccolo:<version>.
+# It then starts GetStream/piccolo-rtc-android, which signs the AAR and publishes it to
+# stream-io-repo.com after an approval there.
 on:
   push:
     tags:
@@ -158,3 +160,50 @@ jobs:
           git add -A
           git diff --cached --quiet || git commit -m "Publish io.getstream.piccolo:piccolo:$VERSION"
           git push origin HEAD:maven
+
+  # Separate job: it holds the bot key and no write access to this repository. Rerun it alone if
+  # it fails; the downstream workflow skips a version that is already published.
+  trigger-android-release:
+    needs: publish
+    runs-on: { group: github-public-amd64 }
+    environment: android-release
+    permissions:
+      id-token: write # exchanged for read access to the bot key
+    steps:
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: projects/274750220422/locations/global/workloadIdentityPools/github/providers/github-actions
+          export_environment_variables: false
+      - name: Read the bot key
+        id: bot
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+          GOOGLE_CLOUD_PROJECT: stream-secrets-github
+        with:
+          secrets: |-
+            client_id:stream-secrets-github/webrtc-bot__CLIENT_ID
+            private_key:stream-secrets-github/webrtc-bot__PRIVATE_KEY
+      - name: Generate a token for piccolo-rtc-android
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ steps.bot.outputs.client_id }}
+          private-key: ${{ steps.bot.outputs.private_key }}
+          owner: GetStream
+          repositories: piccolo-rtc-android
+          permission-actions: write
+      - name: Start the piccolo-rtc-android release
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          pre_release=false
+          case "$VERSION" in *-*) pre_release=true ;; esac
+          gh workflow run publish-from-piccolo.yml \
+            --repo GetStream/piccolo-rtc-android \
+            --field "piccolo_release_url=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${VERSION}" \
+            --field "pre_release=${pre_release}"
