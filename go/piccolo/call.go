@@ -876,10 +876,24 @@ func (c *Call) SetAudioLevelHandler(interval time.Duration, fn func([]AudioLevel
 		return
 	}
 	clamped := clampAudioLevelInterval(interval)
+	snap := c.client.Snapshot()
 	c.levelMu.Lock()
 	if c.levelClosed {
 		c.levelMu.Unlock()
 		return
+	}
+	if len(snap.Participants) > 0 {
+		if c.levelIdentities == nil {
+			c.levelIdentities = make(map[uint32]struct{ userID, sessionID string }, len(snap.Participants))
+		}
+		for _, p := range snap.Participants {
+			if _, exists := c.levelIdentities[p.ParticipantID]; !exists {
+				c.levelIdentities[p.ParticipantID] = struct{ userID, sessionID string }{
+					userID:    p.UserID,
+					sessionID: p.SessionID,
+				}
+			}
+		}
 	}
 	c.levelHandler = fn
 	intervalChanged := c.levelInterval != clamped
@@ -1045,6 +1059,7 @@ func (c *Call) flushAudioLevels(stopCh chan struct{}) {
 			}
 		}
 	}
+	var evict []uint32
 	for i := range levels {
 		pid := levels[i].ParticipantID
 		if pid == 0 {
@@ -1063,9 +1078,12 @@ func (c *Call) flushAudioLevels(stopCh chan struct{}) {
 				levels[i].SessionID = cached.sessionID
 			}
 			if !levels[i].IsLocal && levels[i].Level == 0 && !levels[i].IsSpeaking {
-				delete(c.levelIdentities, pid)
+				evict = append(evict, pid)
 			}
 		}
+	}
+	for _, pid := range evict {
+		delete(c.levelIdentities, pid)
 	}
 	c.levelMu.Unlock()
 	fn(levels)
@@ -1649,8 +1667,9 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	subs := slices.Clone(c.partSubs)
 	c.mu.Unlock()
 
-	if c.levelActive.Load() {
-		c.levelMu.Lock()
+	var removedSSRCs []uint32
+	c.levelMu.Lock()
+	if !c.levelClosed {
 		if len(snap.Participants) > 0 {
 			if c.levelIdentities == nil {
 				c.levelIdentities = make(map[uint32]struct{ userID, sessionID string }, len(snap.Participants))
@@ -1669,8 +1688,12 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 				}
 			}
 		}
-		removedSSRCs := c.levelMeter.retainActive(activeSessions, activeIDs)
-		c.levelMu.Unlock()
+		if c.levelActive.Load() {
+			removedSSRCs = c.levelMeter.retainActive(activeSessions, activeIDs)
+		}
+	}
+	c.levelMu.Unlock()
+	if len(removedSSRCs) > 0 {
 		c.removeAllDecoderSSRCs(removedSSRCs)
 	}
 

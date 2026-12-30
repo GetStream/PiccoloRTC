@@ -338,7 +338,7 @@ pub struct Host {
     has_snapshot: Arc<AtomicBool>,
     self_participant_id: Arc<AtomicU32>,
     self_session_id: Arc<Mutex<String>>,
-    participant_identities: Arc<Mutex<HashMap<u32, (String, String)>>>,
+    participant_identities: Arc<Mutex<HashMap<u32, CachedIdentity>>>,
     capture: Endpoint<rtrb::Producer<f32>>,
     capture_notify: Arc<Notify>,
     capture_dropped_samples: Arc<AtomicU64>,

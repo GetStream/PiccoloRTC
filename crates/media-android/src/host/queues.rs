@@ -368,6 +368,13 @@ impl TokenProvider for TokenProviderBroker {
 // Signal v2 Listener -> JSON event queue + lifecycle/media signals
 // -----------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedIdentity {
+    pub(super) user_id: String,
+    pub(super) session_id: String,
+    pub(super) live: bool,
+}
+
 pub(super) struct HostListener {
     pub(super) events: Arc<EventQueue>,
     pub(super) shutdown: Arc<Notify>,
@@ -381,7 +388,7 @@ pub(super) struct HostListener {
     pub(super) last_session: Mutex<String>,
     pub(super) self_participant_id: Arc<AtomicU32>,
     pub(super) self_session_id: Arc<Mutex<String>>,
-    pub(super) participant_identities: Arc<Mutex<HashMap<u32, (String, String)>>>,
+    pub(super) participant_identities: Arc<Mutex<HashMap<u32, CachedIdentity>>>,
     pub(super) closed_once: Arc<AtomicBool>,
 }
 
@@ -466,18 +473,34 @@ impl Listener for HostListener {
         if delta.is_snapshot {
             self.has_snapshot.store(true, Ordering::Release);
         }
-        if !delta.upserted.is_empty() {
+        if delta.is_snapshot || !delta.upserted.is_empty() || !delta.removed.is_empty() {
             let mut ids = self
                 .participant_identities
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for p in &delta.upserted {
-                if ids.len() >= 512 && !ids.contains_key(&p.participant_id) {
-                    if let Some(k) = ids.keys().next().copied() {
-                        ids.remove(&k);
+            if delta.is_snapshot {
+                for entry in ids.values_mut() {
+                    entry.live = false;
+                }
+            } else {
+                for pid in &delta.removed {
+                    if let Some(entry) = ids.get_mut(pid) {
+                        entry.live = false;
                     }
                 }
-                ids.insert(p.participant_id, (p.user_id.clone(), p.session_id.clone()));
+            }
+            for p in &delta.upserted {
+                ids.insert(
+                    p.participant_id,
+                    CachedIdentity {
+                        user_id: p.user_id.clone(),
+                        session_id: p.session_id.clone(),
+                        live: true,
+                    },
+                );
+            }
+            if ids.len() > 512 {
+                ids.retain(|_, entry| entry.live);
             }
         }
         self.inbound_dirty.store(true, Ordering::Release);

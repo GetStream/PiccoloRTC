@@ -552,8 +552,9 @@ impl JitterBuffer {
         if self.started_at_ms.is_none() {
             self.started_at_ms = Some(arrival_ms);
         }
+        let ts = p.timestamp;
         self.enqueue(p);
-        true
+        self.has(ts)
     }
 
     fn enqueue(&mut self, p: Packet) {
@@ -2526,5 +2527,20 @@ mod tests {
             }
         }
         assert!(saw_silence, "expected silence re-anchor on +19200 DTX jump");
+    }
+
+    #[test]
+    fn push_checked_returns_false_when_overflow_evicts_inserted_packet() {
+        let cfg = JitterConfig {
+            max_packets: 4,
+            ..JitterConfig::default()
+        };
+        let mut jb = JitterBuffer::new(cfg);
+        for seq in 2..=5u64 {
+            assert!(jb.push_checked(pkt(seq, seq), seq * 20));
+        }
+        // A reordered packet sorting to the front of a full buffer is evicted by discard(1).
+        assert!(!jb.push_checked(pkt(1, 1), 120));
+        assert!(!jb.has(FRAME_TS));
     }
 }
