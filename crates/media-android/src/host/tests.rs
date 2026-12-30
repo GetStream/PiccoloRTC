@@ -5386,7 +5386,7 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
         .lock()
         .unwrap()
         .insert(99, ("user-left".to_owned(), "sess-left".to_owned()));
-    let departed_zero = [TrackAudioLevel {
+    let departed_zero = [media_base::level::TrackAudioLevel {
         participant_id: 99,
         track_id: 3,
         ssrc: 0x9999,
