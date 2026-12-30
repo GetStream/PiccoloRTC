@@ -786,13 +786,19 @@ func TestSendStatsNilQUICReturnsCanceledBeforeQueueError(t *testing.T) {
 func TestConnPreSinkHoldExpiresAndDiscardsStaleDatagrams(t *testing.T) {
 	prev := preSinkHold
 	preSinkHold = 40 * time.Millisecond
-	defer func() { preSinkHold = prev }()
+	t.Cleanup(func() { preSinkHold = prev })
 
 	srvQC, cliQC := testQUICPair(t)
 	srv := NewConn(srvQC)
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		srv.Close()
+		srv.Wait()
+	})
 	cli := NewConn(cliQC)
-	t.Cleanup(cli.Close)
+	t.Cleanup(func() {
+		cli.Close()
+		cli.Wait()
+	})
 
 	stale := []byte{0x80, DefaultPayloadType, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0x99, 0xfe}
 	require.True(t, cli.SendRTP(stale))
