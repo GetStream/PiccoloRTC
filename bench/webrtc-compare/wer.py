@@ -38,8 +38,6 @@ def main() -> None:
 
     def transcribe(path: Path) -> list[str]:
         rate, pcm = wavfile.read(path)
-        if pcm.ndim > 1:
-            pcm = pcm.mean(axis=1)
         if pcm.dtype == np.int16:
             samples = pcm.astype(np.float64) / 32768.0
         elif pcm.dtype == np.int32:
@@ -48,6 +46,8 @@ def main() -> None:
             samples = (pcm.astype(np.float64) - 128.0) / 128.0
         else:
             samples = pcm.astype(np.float64)
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
         mono = scipy.signal.resample_poly(samples, 16_000, rate).astype(np.float32)
         segments, _ = model.transcribe(mono, language="en", condition_on_previous_text=False)
         return words(" ".join(s.text for s in segments))

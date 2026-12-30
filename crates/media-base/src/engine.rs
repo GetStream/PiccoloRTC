@@ -4839,6 +4839,10 @@ mod tests {
             vj.level_ms()
         );
 
+        // Ordered playout exists only with the tsm feature.
+        if !cfg!(feature = "tsm") {
+            return;
+        }
         // Ordered mode with 300..400 ms allows up to 1200 ms (400 + 800 ms stall headroom).
         let mut ord = RxTrack::new(2, 1, 2, 1, 0);
         ord.jitter.set_ordered(true);
