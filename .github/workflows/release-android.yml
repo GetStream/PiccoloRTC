@@ -1,8 +1,8 @@
 name: Release Android
 
-# A version tag builds the io.getstream.piccolo:piccolo AAR (arm64-v8a, armeabi-v7a, x86_64),
-# attaches it to the GitHub Release, and publishes the Maven repository layout to the `maven`
-# branch so downstream Gradle builds can resolve io.getstream.piccolo:piccolo:<version>.
+# A version tag builds the PiccoloRTC AAR (arm64-v8a, armeabi-v7a, x86_64) and attaches it to
+# the GitHub release. It then starts GetStream/piccolo-rtc-android, which signs the AAR and
+# publishes it to stream-io-repo.com after an approval there.
 on:
   push:
     tags:
@@ -39,7 +39,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
-      - name: Build, lint, and stage Maven publication
+      - name: Build and lint the AAR
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
@@ -52,15 +52,9 @@ jobs:
           ./gradlew --no-daemon \
             :piccolo:assembleRelease \
             :piccolo:lintRelease \
-            :piccolo:publishReleasePublicationToBuildRepository \
             -Ppiccolo.version="$VERSION" \
             -Ppiccolo.abis=arm64-v8a,armeabi-v7a,x86_64
           unzip -p piccolo/build/outputs/aar/piccolo-release.aar META-INF/com/android/build/gradle/aar-metadata.properties | grep -Fx "minCompileSdk=24"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: piccolo-android-maven
-          path: android/piccolo/build/repo
-          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: piccolo-android-aar
@@ -81,10 +75,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: piccolo-android-maven
-          path: target/maven-new
-      - uses: actions/download-artifact@v8
-        with:
           name: piccolo-android-aar
           path: target/aar-new
       - name: Attach AAR to the GitHub release
@@ -96,65 +86,50 @@ jobs:
           gh release view "$VERSION" >/dev/null 2>&1 ||
             gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes "${flags[@]}"
           gh release upload "$VERSION" "target/aar-new/piccolo-${VERSION}.aar" --clobber
-      - name: Publish Maven repository to maven branch
+
+  # Separate job: it holds the bot key and no write access to this repository. Rerun it alone if
+  # it fails; the downstream workflow skips a version that is already published.
+  trigger-android-release:
+    needs: publish
+    runs-on: { group: github-public-amd64 }
+    environment: android-release
+    permissions:
+      id-token: write # exchanged for read access to the bot key
+    steps:
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: projects/274750220422/locations/global/workloadIdentityPools/github/providers/github-actions
+          export_environment_variables: false
+      - name: Read the bot key
+        id: bot
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ steps.auth.outputs.credentials_file_path }}
+          GOOGLE_CLOUD_PROJECT: stream-secrets-github
+        with:
+          secrets: |-
+            client_id:stream-secrets-github/webrtc-bot__CLIENT_ID
+            private_key:stream-secrets-github/webrtc-bot__PRIVATE_KEY
+      - name: Generate a token for piccolo-rtc-android
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ steps.bot.outputs.client_id }}
+          private-key: ${{ steps.bot.outputs.private_key }}
+          owner: GetStream
+          repositories: piccolo-rtc-android
+          permission-actions: write
+      - name: Start the piccolo-rtc-android release
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          VERSION: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          rm -rf target/maven-branch
-          mkdir -p target/maven-branch
-          cd target/maven-branch
-          git init
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if git ls-remote --exit-code --heads origin maven >/dev/null 2>&1; then
-            git fetch --depth 1 origin maven
-            git checkout -B maven FETCH_HEAD
-          else
-            git checkout --orphan maven
-          fi
-          COORDS="io/getstream/piccolo/piccolo"
-          mkdir -p "$COORDS"
-          rm -rf "$COORDS/$VERSION"
-          cp -R "../maven-new/$COORDS/$VERSION" "$COORDS/$VERSION"
-          python3 - "$COORDS" "$VERSION" <<'PY'
-          import datetime, os, sys, xml.etree.ElementTree as ET
-          coords, version = sys.argv[1], sys.argv[2]
-          versions = sorted(
-              d for d in os.listdir(coords)
-              if os.path.isdir(os.path.join(coords, d))
-          )
-          def ver_key(v):
-              core, _, pre = v.partition("-")
-              nums = tuple(int(p) if p.isdigit() else 0 for p in core.split("."))
-              return (nums, 1 if not pre else 0, pre)
-          versions.sort(key=ver_key)
-          latest = versions[-1]
-          stable = [v for v in versions if "-" not in v]
-          release = stable[-1] if stable else latest
-          updated = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
-          root = ET.Element("metadata")
-          ET.SubElement(root, "groupId").text = "io.getstream.piccolo"
-          ET.SubElement(root, "artifactId").text = "piccolo"
-          ver = ET.SubElement(root, "versioning")
-          ET.SubElement(ver, "latest").text = latest
-          ET.SubElement(ver, "release").text = release
-          vs = ET.SubElement(ver, "versions")
-          for v in versions:
-              ET.SubElement(vs, "version").text = v
-          ET.SubElement(ver, "lastUpdated").text = updated
-          ET.indent(root, space="  ")
-          out = os.path.join(coords, "maven-metadata.xml")
-          ET.ElementTree(root).write(out, encoding="UTF-8", xml_declaration=True)
-          PY
-          python3 - "$COORDS/maven-metadata.xml" <<'PY'
-          import hashlib, sys
-          p = sys.argv[1]
-          data = open(p, "rb").read()
-          for alg in ("md5", "sha1", "sha256", "sha512"):
-              h = getattr(hashlib, alg)(data).hexdigest()
-              with open(f"{p}.{alg}", "w", encoding="ascii") as f:
-                  f.write(h)
-          PY
-          git add -A
-          git diff --cached --quiet || git commit -m "Publish io.getstream.piccolo:piccolo:$VERSION"
-          git push origin HEAD:maven
+          pre_release=false
+          case "$VERSION" in *-*) pre_release=true ;; esac
+          gh workflow run publish-from-piccolo.yml \
+            --repo GetStream/piccolo-rtc-android \
+            --field "piccolo_release_url=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${VERSION}" \
+            --field "pre_release=${pre_release}"
