@@ -1535,19 +1535,6 @@ func (c *Call) handleRTP(raw []byte) {
 	c.deliverAudioRTPWithNack(route, raw, ssrc, seq, ts, pt, marker, false, false)
 }
 
-func (c *Call) deliverAudioRTP(
-	route ResolvedMediaRoute,
-	raw []byte,
-	primarySSRC uint32,
-	seq uint16,
-	ts uint32,
-	pt uint8,
-	marker bool,
-	isRecovered bool,
-) {
-	c.deliverAudioRTPWithNack(route, raw, primarySSRC, seq, ts, pt, marker, isRecovered, false)
-}
-
 func (c *Call) deliverAudioRTPWithNack(
 	route ResolvedMediaRoute,
 	raw []byte,

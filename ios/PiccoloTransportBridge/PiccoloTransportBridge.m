@@ -126,6 +126,7 @@ struct PiccoloFloatRing {
     _Alignas(64) _Atomic uint64_t write_idx;
     _Alignas(64) _Atomic uint64_t read_idx;
     _Alignas(64) _Atomic uint32_t overflow_count;
+    _Alignas(64) _Atomic uint32_t underflow_count;
     _Alignas(64) _Atomic uint32_t max_read_frames;
 };
 
@@ -166,6 +167,7 @@ PiccoloFloatRing * _Nullable PiccoloFloatRingCreate(size_t minCapacity) {
     atomic_init(&ring->write_idx, 0);
     atomic_init(&ring->read_idx, 0);
     atomic_init(&ring->overflow_count, 0);
+    atomic_init(&ring->underflow_count, 0);
     atomic_init(&ring->max_read_frames, 0);
     return ring;
 }
@@ -185,6 +187,7 @@ void PiccoloFloatRingReset(PiccoloFloatRing *ring) {
     atomic_store_explicit(&ring->write_idx, 0, memory_order_release);
     atomic_store_explicit(&ring->read_idx, 0, memory_order_release);
     atomic_store_explicit(&ring->overflow_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&ring->underflow_count, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->max_read_frames, 0, memory_order_relaxed);
 }
 
@@ -240,10 +243,14 @@ size_t PiccoloFloatRingRead(PiccoloFloatRing *ring, float *dst, size_t count) {
     uint64_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
     uint64_t w = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
     if (w <= r || (w - r) > ring->capacity) {
+        atomic_fetch_add_explicit(&ring->underflow_count, 1, memory_order_relaxed);
         return 0;
     }
     uint64_t avail = w - r;
     size_t toRead = count < (size_t)avail ? count : (size_t)avail;
+    if (toRead < count) {
+        atomic_fetch_add_explicit(&ring->underflow_count, 1, memory_order_relaxed);
+    }
     size_t ri = (size_t)r & ring->mask;
     size_t first = ring->capacity - ri;
     if (first > toRead) {
@@ -272,6 +279,13 @@ uint32_t PiccoloFloatRingTakeOverflowCount(PiccoloFloatRing *ring) {
         return 0;
     }
     return atomic_exchange_explicit(&ring->overflow_count, 0, memory_order_relaxed);
+}
+
+uint32_t PiccoloFloatRingTakeUnderflowCount(PiccoloFloatRing *ring) {
+    if (ring == NULL) {
+        return 0;
+    }
+    return atomic_exchange_explicit(&ring->underflow_count, 0, memory_order_relaxed);
 }
 
 size_t PiccoloFloatRingMaxRead(const PiccoloFloatRing *ring) {

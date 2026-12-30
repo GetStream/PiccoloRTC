@@ -560,6 +560,7 @@ final class AudioEngineTests: XCTestCase {
 
         var maxRMS: Float = 0
         rx.workQueue.sync {
+            rx.isQUICTransport = { true }
             rx.nowMsProvider = { clock.get() }
             // Interleave arrival and playout so WSOLA does not treat a 200 ms burst as excess backlog.
             for (i, pkt) in sent.enumerated() {
@@ -599,6 +600,7 @@ final class AudioEngineTests: XCTestCase {
         var firstPLCRMS: Float = 0
         var postCapZero = true
         rx.workQueue.sync {
+            rx.isQUICTransport = { true }
             rx.nowMsProvider = { clock.get() }
             for i in 0..<6 {
                 clock.set(1_000 + UInt64(i * 20))
@@ -1370,6 +1372,7 @@ final class AudioEngineTests: XCTestCase {
         let clock = TestClock(1_000)
 
         audio.workQueue.sync {
+            audio.isQUICTransport = { true }
             audio.nowMsProvider = { clock.get() }
             audio.started = true
             audio.sessionGen = 3
@@ -1829,5 +1832,207 @@ final class AudioEngineTests: XCTestCase {
         #else
         throw XCTSkip("iOS-only restart test")
         #endif
+    }
+
+    func testMediaServicesWereResetWhileInterruptedDefersRestartUntilEnded() throws {
+        #if os(iOS)
+        // Case 1: Interruption still active (immediate restart throws); defers cleanly until .ended without failing.
+        let audio = AudioEngine()
+        defer { audio.stop() }
+        audio.managesAudioSession = false
+        let startCount = TestClock(0)
+        let failureCalled = BoolBox(false)
+        let stillInterrupted = BoolBox(true)
+        audio.onEngineFailure = { _ in failureCalled.set(true) }
+        audio.workQueue.sync {
+            audio.started = true
+            audio.captureEnabled = false
+            audio.interrupted = true
+            audio.sessionGen = 4
+            audio.restartRetryDelaysMs = []
+            audio.onRTP = { _ in true }
+            audio.startEngine = { _ in
+                startCount.set(startCount.get() + 1)
+                if stillInterrupted.get() {
+                    throw NSError(domain: "AudioTest", code: -1)
+                }
+            }
+
+            audio.handleMediaServicesWereReset(expectedGen: 4)
+            XCTAssertTrue(audio.started, "Reset while interrupted must keep started for .ended recovery")
+            XCTAssertTrue(audio.interrupted)
+            XCTAssertTrue(audio.pendingConfigChange)
+            XCTAssertEqual(startCount.get(), 1, "Reset tries a single immediate restart")
+            XCTAssertFalse(failureCalled.get(), "Failed probe while interrupted must not report engine failure")
+            let genAfterReset = audio.sessionGen
+            XCTAssertNotEqual(genAfterReset, 4)
+
+            stillInterrupted.set(false)
+            audio.handleInterruption(began: false, expectedGen: genAfterReset)
+            XCTAssertTrue(audio.started)
+            XCTAssertFalse(audio.interrupted)
+            XCTAssertFalse(audio.pendingConfigChange)
+            XCTAssertEqual(startCount.get(), 2, "Interruption ended must restart reset engine")
+        }
+
+        // Case 2: Reset cleared interruption without sending .ended; immediate restart succeeds.
+        let recovered = AudioEngine()
+        defer { recovered.stop() }
+        recovered.managesAudioSession = false
+        let recoveredStarts = TestClock(0)
+        recovered.workQueue.sync {
+            recovered.started = true
+            recovered.captureEnabled = false
+            recovered.interrupted = true
+            recovered.sessionGen = 9
+            recovered.restartRetryDelaysMs = []
+            recovered.onRTP = { _ in true }
+            recovered.startEngine = { _ in recoveredStarts.set(recoveredStarts.get() + 1) }
+
+            recovered.handleMediaServicesWereReset(expectedGen: 9)
+            XCTAssertTrue(recovered.started)
+            XCTAssertFalse(recovered.interrupted)
+            XCTAssertFalse(recovered.pendingConfigChange)
+            XCTAssertEqual(recoveredStarts.get(), 1)
+        }
+
+        // Deferred reset while interrupted fails to start, then recovers on pre-reset .ended.
+        let deferred = AudioEngine()
+        deferred.managesAudioSession = false
+        let shouldFail = TestClock(1)
+        let deferredStarts = TestClock(0)
+        deferred.workQueue.sync {
+            deferred.started = true
+            deferred.interrupted = true
+            deferred.sessionGen = 12
+            deferred.captureEnabled = false
+            deferred.onRTP = { _ in true }
+            deferred.startEngine = { _ in
+                if shouldFail.get() != 0 {
+                    throw PiccoloError.audioStartFailed("transient reset failure")
+                }
+                deferredStarts.set(deferredStarts.get() + 1)
+            }
+
+            deferred.handleMediaServicesWereReset(expectedGen: 12)
+            XCTAssertTrue(deferred.started)
+            XCTAssertTrue(deferred.interrupted)
+            XCTAssertTrue(deferred.pendingConfigChange)
+
+            shouldFail.set(0)
+            deferred.handleInterruption(began: false, expectedGen: 12)
+            XCTAssertTrue(deferred.started)
+            XCTAssertFalse(deferred.interrupted)
+            XCTAssertFalse(deferred.pendingConfigChange)
+            XCTAssertEqual(deferredStarts.get(), 1)
+        }
+        #else
+        throw XCTSkip("iOS-only media services reset test")
+        #endif
+    }
+
+    func testInterruptionEndedIgnoredWhenNotInterrupted() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = false
+        let startCount = TestClock(0)
+        audio.workQueue.sync {
+            audio.started = true
+            audio.interrupted = false
+            audio.sessionGen = 5
+            audio.startEngine = { _ in startCount.set(startCount.get() + 1) }
+            let samples = [Float](repeating: 0.25, count: 160)
+            _ = samples.withUnsafeBufferPointer { audio.playoutRing.write(from: $0.baseAddress!, count: $0.count) }
+
+            audio.handleInterruption(began: false, expectedGen: 5)
+            XCTAssertEqual(audio.playoutRing.available(), 160, "Spurious interruption ended must not reset playout ring")
+            XCTAssertEqual(startCount.get(), 0)
+        }
+        #else
+        throw XCTSkip("iOS-only interruption test")
+        #endif
+    }
+
+    func testHasAudioHardwareChangedDetectsPortUIDSwapAndBufferDurationChange() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = false
+        let session = AVAudioSession.sharedInstance()
+        audio.workQueue.sync {
+            audio.captureEnabled = false
+            audio.lastRouteSnapshot = audio.currentRoute
+            audio.lastIOBufferDuration = session.ioBufferDuration
+            audio.lastInputPortUID = session.currentRoute.inputs.first?.uid
+            audio.lastOutputPortUID = session.currentRoute.outputs.first?.uid
+            audio.lastOutputSampleRate = 48_000
+            audio.lastOutputChannels = 2
+
+            audio.lastOutputPortUID = "different-headset-uid"
+            XCTAssertTrue(audio.hasAudioHardwareChanged(), "Same route type with different output port UID must trigger reconfigure")
+            audio.lastOutputPortUID = session.currentRoute.outputs.first?.uid
+
+            audio.lastIOBufferDuration = session.ioBufferDuration + 0.01
+            XCTAssertTrue(audio.hasAudioHardwareChanged(), "IO buffer duration change must trigger reconfigure")
+        }
+        #else
+        throw XCTSkip("iOS-only hardware change test")
+        #endif
+    }
+
+    func testRouteChangeNewDeviceAvailableClearsPinnedEarpiece() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = true
+        audio.workQueue.sync {
+            audio.preferredRoute = .earpiece
+            audio.handleRouteChange(reason: .categoryChange)
+            XCTAssertEqual(audio.preferredRoute, .earpiece)
+
+            audio.handleRouteChange(reason: .newDeviceAvailable)
+            XCTAssertNil(audio.preferredRoute, "New device available must clear pinned earpiece route")
+
+            audio.preferredRoute = .speaker
+            audio.handleRouteChange(reason: .newDeviceAvailable)
+            XCTAssertEqual(audio.preferredRoute, .speaker)
+        }
+        #else
+        throw XCTSkip("iOS-only route change test")
+        #endif
+    }
+
+    func testFloatRingUnderflowCountTracksShortReadsAndResets() {
+        let ring = AudioEngine.FloatRing(capacity: 1024)
+        let samples: [Float] = [1, 2, 3, 4]
+        samples.withUnsafeBufferPointer { src in
+            XCTAssertEqual(ring.write(from: src.baseAddress!, count: src.count), 4)
+        }
+        var out = [Float](repeating: 0, count: 8)
+        out.withUnsafeMutableBufferPointer { dst in
+            XCTAssertEqual(ring.read(into: dst.baseAddress!, count: 8), 4)
+            XCTAssertEqual(ring.read(into: dst.baseAddress!, count: 4), 0)
+        }
+        XCTAssertEqual(ring.takeUnderflowCount(), 2)
+        XCTAssertEqual(ring.takeUnderflowCount(), 0)
+        samples.withUnsafeBufferPointer { src in
+            XCTAssertEqual(ring.write(from: src.baseAddress!, count: src.count), 4)
+        }
+        out.withUnsafeMutableBufferPointer { dst in
+            XCTAssertEqual(ring.read(into: dst.baseAddress!, count: 4), 4)
+        }
+        XCTAssertEqual(ring.takeUnderflowCount(), 0)
+    }
+
+    func testPreserveReceiversRestartRetainsPlayoutRingSamples() throws {
+        let audio = AudioEngine()
+        audio.workQueue.sync {
+            let pcm = [Float](repeating: 0.25, count: AudioEngine.frameSamples)
+            pcm.withUnsafeBufferPointer { src in
+                XCTAssertEqual(audio.playoutRing.write(from: src.baseAddress!, count: pcm.count), pcm.count)
+            }
+            audio.stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+            XCTAssertEqual(audio.playoutRing.available(), AudioEngine.frameSamples)
+            audio.stopLocked(deactivateSession: false, preserveReceivers: false, cancelRetries: true)
+            XCTAssertEqual(audio.playoutRing.available(), 0)
+        }
     }
 }

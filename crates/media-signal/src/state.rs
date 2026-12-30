@@ -282,15 +282,18 @@ fn resolve_ssrc_media_in(
     res.track_type = track.track_type;
     if !track.encodings.is_empty() {
         for enc in &track.encodings {
+            if route.is_rtx {
+                if enc.rtx_payload_type != 0 && u32::from(payload_type) == enc.rtx_payload_type {
+                    res.is_rtx = true;
+                    res.codec = enc.codec;
+                    return Some(res);
+                }
+                continue;
+            }
             if (enc.payload_type != 0 || enc.codec == CodecId::Pcmu)
                 && u32::from(payload_type) == enc.payload_type
             {
                 res.is_rtx = false;
-                res.codec = enc.codec;
-                return Some(res);
-            }
-            if enc.rtx_payload_type != 0 && u32::from(payload_type) == enc.rtx_payload_type {
-                res.is_rtx = true;
                 res.codec = enc.codec;
                 return Some(res);
             }
@@ -2575,6 +2578,10 @@ mod tests {
         );
         let rtx = store.resolve_ssrc_media(1002, 112).unwrap();
         assert!(rtx.is_rtx && !rtx.is_red);
+        // RTX SSRC must reject primary and RED payload types; primary SSRC must reject RTX PT.
+        assert!(store.resolve_ssrc_media(1002, 111).is_none());
+        assert!(store.resolve_ssrc_media(1002, 63).is_none());
+        assert!(store.resolve_ssrc_media(1001, 112).is_none());
         let red = store.resolve_ssrc_media(1001, 63).unwrap();
         assert!(red.is_red && !red.is_rtx);
         // Unlisted PT rejected when explicit encodings exist.

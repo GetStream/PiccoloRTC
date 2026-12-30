@@ -217,18 +217,44 @@ func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
 	return nil
 }
 
-// statsGate is the pure deterministic QST1 admission state machine:
-// monotonic seq per attachment, burst 4 / 1/s remainder-preserving refill,
-// and at most one FINAL bypass per connection.
-type statsGate struct {
-	lastSeq    uint64
-	finalSeen  bool
+type tokenBucket struct {
 	tokens     int
 	lastRefill time.Time
 }
 
+func (b *tokenBucket) take(now time.Time, burst int, step time.Duration) bool {
+	if now.After(b.lastRefill) {
+		elapsed := now.Sub(b.lastRefill)
+		if elapsed >= time.Duration(burst)*step {
+			b.tokens = burst
+			b.lastRefill = now
+		} else if add := int(elapsed / step); add > 0 {
+			b.tokens = min(burst, b.tokens+add)
+			if b.tokens == burst {
+				b.lastRefill = now
+			} else {
+				b.lastRefill = b.lastRefill.Add(time.Duration(add) * step)
+			}
+		}
+	}
+	if b.tokens <= 0 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// statsGate is the pure deterministic QST1 admission state machine:
+// monotonic seq per attachment, burst 4 / 1/s remainder-preserving refill,
+// and at most one FINAL bypass per connection.
+type statsGate struct {
+	tokenBucket
+	lastSeq   uint64
+	finalSeen bool
+}
+
 func newStatsGate(now time.Time) statsGate {
-	return statsGate{tokens: statsBurst, lastRefill: now}
+	return statsGate{tokenBucket: tokenBucket{tokens: statsBurst, lastRefill: now}}
 }
 
 func (g *statsGate) resetSeq() {
@@ -239,25 +265,8 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 	if seq <= g.lastSeq {
 		return false
 	}
-	if !final || g.finalSeen {
-		if now.After(g.lastRefill) {
-			elapsed := now.Sub(g.lastRefill)
-			if elapsed >= statsBurst*statsRefillInterval {
-				g.tokens = statsBurst
-				g.lastRefill = now
-			} else if add := int(elapsed / statsRefillInterval); add > 0 {
-				g.tokens = min(statsBurst, g.tokens+add)
-				if g.tokens == statsBurst {
-					g.lastRefill = now
-				} else {
-					g.lastRefill = g.lastRefill.Add(time.Duration(add) * statsRefillInterval)
-				}
-			}
-		}
-		if g.tokens <= 0 {
-			return false
-		}
-		g.tokens--
+	if (!final || g.finalSeen) && !g.take(now, statsBurst, statsRefillInterval) {
+		return false
 	}
 	if final {
 		g.finalSeen = true
@@ -267,34 +276,15 @@ func (g *statsGate) allow(seq uint64, final bool, now time.Time) bool {
 }
 
 type rtcpGate struct {
-	tokens     int
-	lastRefill time.Time
+	tokenBucket
 }
 
 func newRTCPGate(now time.Time) rtcpGate {
-	return rtcpGate{tokens: rtcpBurst, lastRefill: now}
+	return rtcpGate{tokenBucket: tokenBucket{tokens: rtcpBurst, lastRefill: now}}
 }
 
 func (g *rtcpGate) allow(now time.Time) bool {
-	if now.After(g.lastRefill) {
-		elapsed := now.Sub(g.lastRefill)
-		if elapsed >= rtcpBurst*rtcpRefillStep {
-			g.tokens = rtcpBurst
-			g.lastRefill = now
-		} else if add := int(elapsed / rtcpRefillStep); add > 0 {
-			g.tokens = min(rtcpBurst, g.tokens+add)
-			if g.tokens == rtcpBurst {
-				g.lastRefill = now
-			} else {
-				g.lastRefill = g.lastRefill.Add(time.Duration(add) * rtcpRefillStep)
-			}
-		}
-	}
-	if g.tokens <= 0 {
-		return false
-	}
-	g.tokens--
-	return true
+	return g.take(now, rtcpBurst, rtcpRefillStep)
 }
 
 // Conn multiplexes datagram-only FlowRTP (0), FlowRTCP (1), FlowStats (2), and
@@ -504,7 +494,7 @@ func (c *Conn) SendDatagram(frame []byte) error {
 		return ErrTruncated
 	}
 	maxSize := c.MaxRTPSize()
-	if len(frame) > MaxRTPDatagram || (maxSize > 0 && len(frame) > maxSize) {
+	if maxSize == 0 || len(frame) > MaxRTPDatagram || len(frame) > maxSize {
 		return ErrTooLong
 	}
 	if !c.SendEphemeral(frame) {

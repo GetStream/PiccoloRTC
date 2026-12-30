@@ -325,6 +325,7 @@ class PiccoloAudioController internal constructor(
     private val onStateChange: (() -> Unit)? = null,
 ) {
     private val mutedParticipants: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val muteLock = Any()
 
     @Volatile var canPublish: Boolean = false
         private set
@@ -378,15 +379,18 @@ class PiccoloAudioController internal constructor(
     }
 
     fun setMuted(muted: Boolean) {
-        val changed = isMuted != muted
-        isMuted = muted
-        if (muted) {
-            awaitingGrant = false
-            ignoresRevocation = false
+        val changed = synchronized(muteLock) {
+            val didChange = isMuted != muted
+            isMuted = muted
+            if (muted) {
+                awaitingGrant = false
+                ignoresRevocation = false
+            }
+            val effectiveMuted = muted || (!canPublish && !awaitingGrant)
+            driver?.inputMuted = effectiveMuted
+            client.setMuted(effectiveMuted)
+            didChange
         }
-        val effectiveMuted = muted || (!canPublish && !awaitingGrant)
-        driver?.inputMuted = effectiveMuted
-        client.setMuted(effectiveMuted)
         if (changed) onStateChange?.invoke()
     }
 
@@ -453,52 +457,63 @@ class PiccoloAudioController internal constructor(
     }
 
     internal fun resetOnJoinFailed() {
-        awaitingGrant = false
-        ignoresRevocation = false
-        driver?.inputMuted = true
-        client.setMuted(true)
+        synchronized(muteLock) {
+            awaitingGrant = false
+            ignoresRevocation = false
+            driver?.inputMuted = true
+            client.setMuted(true)
+        }
         driver?.stop()
     }
 
     internal fun resetOnClosed(notify: Boolean = true) {
-        canPublish = false
-        awaitingGrant = false
-        ignoresRevocation = false
         mutedParticipants.clear()
-        driver?.inputMuted = true
+        synchronized(muteLock) {
+            canPublish = false
+            awaitingGrant = false
+            ignoresRevocation = false
+            driver?.inputMuted = true
+            client.setMuted(true)
+        }
         driver?.stop()
         if (notify) onStateChange?.invoke()
     }
 
     internal fun applyGrants(grants: CallGrants): Boolean {
-        val wasAwaiting = awaitingGrant
-        awaitingGrant = false
-        val changed = canPublish != grants.canPublishAudio
-        canPublish = grants.canPublishAudio
-        if (grants.canPublishAudio) {
-            ignoresRevocation = false
-        } else if (wasAwaiting) {
-            ignoresRevocation = true
+        val changed = synchronized(muteLock) {
+            val wasAwaiting = awaitingGrant
+            awaitingGrant = false
+            val didChange = canPublish != grants.canPublishAudio
+            canPublish = grants.canPublishAudio
+            if (grants.canPublishAudio) {
+                ignoresRevocation = false
+            } else if (wasAwaiting) {
+                ignoresRevocation = true
+            }
+            val effectiveMuted = isMuted || !canPublish
+            driver?.inputMuted = effectiveMuted
+            client.setMuted(effectiveMuted)
+            didChange
         }
-        val effectiveMuted = isMuted || !canPublish
-        driver?.inputMuted = effectiveMuted
-        client.setMuted(effectiveMuted)
         if (changed) onStateChange?.invoke()
         return changed
     }
 
     internal fun applyRemoteMute(mute: RemoteMute) {
         if (mute.trackId == 1 || mute.trackId == 0) {
-            if (mute.reason == 2 && ignoresRevocation) {
+            val ignored = synchronized(muteLock) {
+                if (mute.reason == 2 && ignoresRevocation) {
+                    ignoresRevocation = false
+                    return@synchronized true
+                }
+                isMuted = true
+                awaitingGrant = false
                 ignoresRevocation = false
-                return
+                driver?.inputMuted = true
+                client.setMuted(true)
+                false
             }
-            isMuted = true
-            awaitingGrant = false
-            ignoresRevocation = false
-            driver?.inputMuted = true
-            client.setMuted(true)
-            onStateChange?.invoke()
+            if (!ignored) onStateChange?.invoke()
         }
     }
 }

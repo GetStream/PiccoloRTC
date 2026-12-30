@@ -233,13 +233,23 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 		idx = (t.mediaHead + t.mediaCount) % tunnelMediaQueueCap
 		t.mediaCount++
 	} else {
-		// Evict only the oldest queued RTP frame so fresh audio, RTCP, stats, and
-		// ephemeral control frames survive congestion.
+		// Evict oldest FlowEphemeral first; non-ephemeral frames may also evict
+		// oldest FlowRTP, preserving FlowRTCP and FlowStats under congestion.
 		victim := -1
-		for off := 0; off < t.mediaCount; off++ {
-			pos := (t.mediaHead + off) % tunnelMediaQueueCap
-			if (*t.mediaBuf[pos].bp)[0] == quicmedia.FlowRTP {
-				victim = pos
+		targets := [2]byte{quicmedia.FlowEphemeral, quicmedia.FlowRTP}
+		search := targets[:]
+		if frame[0] == quicmedia.FlowEphemeral {
+			search = targets[:1]
+		}
+		for _, targetFlow := range search {
+			for off := 0; off < t.mediaCount; off++ {
+				pos := (t.mediaHead + off) % tunnelMediaQueueCap
+				if (*t.mediaBuf[pos].bp)[0] == targetFlow {
+					victim = pos
+					break
+				}
+			}
+			if victim >= 0 {
 				break
 			}
 		}
@@ -282,6 +292,17 @@ func (t *tunnelConn) enqueueMedia(frame []byte) bool {
 	return true
 }
 
+func mediaFlowRank(flow byte) int {
+	switch flow {
+	case quicmedia.FlowRTCP, quicmedia.FlowStats:
+		return 0
+	case quicmedia.FlowRTP:
+		return 1
+	default:
+		return 2
+	}
+}
+
 func (t *tunnelConn) popMedia() (tunnelMediaItem, bool) {
 	t.mediaMu.Lock()
 	defer t.mediaMu.Unlock()
@@ -293,9 +314,33 @@ func (t *tunnelConn) popMedia() (tunnelMediaItem, bool) {
 		t.pendingFinal = nil
 		return tunnelMediaItem{bp: bp}, true
 	}
-	item := t.mediaBuf[t.mediaHead]
-	t.mediaBuf[t.mediaHead] = tunnelMediaItem{}
-	t.mediaHead = (t.mediaHead + 1) % tunnelMediaQueueCap
+	pick := t.mediaHead
+	bestRank := mediaFlowRank((*t.mediaBuf[pick].bp)[0])
+	if bestRank > 0 {
+		for off := 1; off < t.mediaCount; off++ {
+			pos := (t.mediaHead + off) % tunnelMediaQueueCap
+			if r := mediaFlowRank((*t.mediaBuf[pos].bp)[0]); r < bestRank {
+				pick = pos
+				bestRank = r
+				if bestRank == 0 {
+					break
+				}
+			}
+		}
+	}
+	item := t.mediaBuf[pick]
+	if pick == t.mediaHead {
+		t.mediaBuf[pick] = tunnelMediaItem{}
+		t.mediaHead = (t.mediaHead + 1) % tunnelMediaQueueCap
+	} else {
+		tail := (t.mediaHead + t.mediaCount - 1) % tunnelMediaQueueCap
+		for pos := pick; pos != tail; {
+			next := (pos + 1) % tunnelMediaQueueCap
+			t.mediaBuf[pos] = t.mediaBuf[next]
+			pos = next
+		}
+		t.mediaBuf[tail] = tunnelMediaItem{}
+	}
 	t.mediaCount--
 	if t.mediaCount > 0 || t.pendingFinal != nil {
 		select {
@@ -456,6 +501,8 @@ func (t *tunnelConn) writerLoop() {
 			for {
 				select {
 				case <-t.stopCh:
+					return
+				case <-t.ctx.Done():
 					return
 				case req := <-t.sigCh:
 					if err := t.writeSig(req); err != nil {

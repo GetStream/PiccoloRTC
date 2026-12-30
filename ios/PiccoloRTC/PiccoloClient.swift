@@ -36,8 +36,8 @@ public final class PiccoloClient: @unchecked Sendable {
         var closed = false
         var isDraining = false
         var drainPending = false
-        var onTerminal: (@Sendable () -> Void)?
-        var onNetworkChange: (@Sendable () -> Void)?
+        let onTerminal: (@Sendable () -> Void)?
+        let onNetworkChange: (@Sendable () -> Void)?
         var pendingUniCompletion: ((Error?) -> Void)?
         var sessionByPID: [UInt32: String] = [:]
         var drainingSessionByPID: [UInt32: String] = [:]
@@ -50,56 +50,32 @@ public final class PiccoloClient: @unchecked Sendable {
         static let maxPreAttachUniFramesPerLink = 16
         var pendingUniFrames: [UInt32: [Data]] = [:]
 
-        private struct MediaRing<Element> {
-            private var buffer: [Element?]
-            private var head = 0
-            private var count = 0
-            let capacity: Int
-
-            init(capacity: Int) {
-                self.capacity = max(1, capacity)
-                self.buffer = Array(repeating: nil, count: self.capacity)
-            }
-
-            mutating func pushOverwriteOldest(_ element: Element) {
-                if count == capacity {
-                    buffer[head] = element
-                    head = (head + 1) % capacity
-                } else {
-                    buffer[(head + count) % capacity] = element
-                    count += 1
-                }
-            }
-
-            mutating func pop() -> Element? {
-                guard count > 0 else { return nil }
-                let item = buffer[head]
-                buffer[head] = nil
-                head = (head + 1) % capacity
-                count -= 1
-                return item
-            }
-
-            var isEmpty: Bool { count == 0 }
-
-            mutating func clear() {
-                for i in 0..<count {
-                    buffer[(head + i) % capacity] = nil
-                }
-                head = 0
-                count = 0
-            }
-        }
-
         private static let maxInboundRTPQueue = 256
         private static let maxInboundRTCPQueue = 64
         private static let maxInboundMediaBatch = 64
+        static let maxOutboundRTPQueue = 24
+        static let maxOutboundRTCPQueue = 16
+        static let maxOutboundMediaAgeNs: UInt64 = 300_000_000
+        private static let maxOutboundDrainBatch = 32
+
+        struct OutboundMediaItem {
+            let data: Data
+            let enqueuedNs: UInt64
+        }
+
         private var inboundMediaLock = os_unfair_lock()
-        private var inboundRTPQueue = MediaRing<InboundRTPPacket>(capacity: maxInboundRTPQueue)
-        private var inboundRTCPQueue = MediaRing<Data>(capacity: maxInboundRTCPQueue)
+        private var inboundRTPQueue = BoundedRing<InboundRTPPacket>(capacity: maxInboundRTPQueue)
+        private var inboundRTCPQueue = BoundedRing<Data>(capacity: maxInboundRTCPQueue)
         private var inboundMediaDrainScheduled = false
         private var mediaRTPCallback: ((InboundRTPPacket) -> Void)?
         private var mediaRTCPCallback: ((Data) -> Void)?
+
+        private var outboundMediaLock = os_unfair_lock()
+        private var outboundClosed = false
+        private var outboundRTPQueue = BoundedRing<OutboundMediaItem>(capacity: maxOutboundRTPQueue)
+        private var outboundRTCPQueue = BoundedRing<Data>(capacity: maxOutboundRTCPQueue)
+        private var outboundMediaDrainScheduled = false
+        private var onOutboundMediaDrop: (@Sendable () -> Void)?
 
         struct TransportSnapshot: Sendable {
             var transport: TransportKind?
@@ -231,7 +207,9 @@ public final class PiccoloClient: @unchecked Sendable {
             callbacks: ClientCallbacks,
             callbackQueue: DispatchQueue,
             continuation: AsyncStream<CallEvent>.Continuation,
-            requireMediaCapable: Bool
+            requireMediaCapable: Bool,
+            onTerminal: (@Sendable () -> Void)? = nil,
+            onNetworkChange: (@Sendable () -> Void)? = nil
         ) {
             self.handle = handle
             self.transport = transport
@@ -239,10 +217,173 @@ public final class PiccoloClient: @unchecked Sendable {
             self.callbackQueue = callbackQueue
             self.continuation = continuation
             self.requireMediaCapable = requireMediaCapable
+            self.onTerminal = onTerminal
+            self.onNetworkChange = onNetworkChange
             self.mediaRTPCallback = callbacks.onInboundRTP
             self.mediaRTCPCallback = callbacks.onInboundRTCP
             let start = DispatchTime.now().uptimeNanoseconds
             nowMs = { (DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000 }
+        }
+
+        func setOutboundMediaDropHandler(_ handler: (@Sendable () -> Void)?) {
+            os_unfair_lock_lock(&outboundMediaLock)
+            onOutboundMediaDrop = handler
+            os_unfair_lock_unlock(&outboundMediaLock)
+        }
+
+        func enqueueOutboundMedia(_ data: Data, rtcp: Bool, engineQueue: DispatchQueue) -> Bool {
+            let snap = cachedTransportSnapshot()
+            guard snap.mediaCapable else { return false }
+            if snap.maxMediaDatagramSize > 0 {
+                let checkedSize = snap.transport == .quic ? (data.count + 1) : data.count
+                if checkedSize > snap.maxMediaDatagramSize {
+                    return false
+                }
+            }
+            var evicted = false
+            var dropHandler: (@Sendable () -> Void)?
+            var shouldSchedule = false
+            os_unfair_lock_lock(&outboundMediaLock)
+            if outboundClosed {
+                os_unfair_lock_unlock(&outboundMediaLock)
+                return false
+            }
+            if rtcp {
+                outboundRTCPQueue.pushOverwriteOldest(data)
+            } else {
+                evicted = outboundRTPQueue.isFull
+                dropHandler = evicted ? onOutboundMediaDrop : nil
+                outboundRTPQueue.pushOverwriteOldest(
+                    OutboundMediaItem(data: data, enqueuedNs: DispatchTime.now().uptimeNanoseconds)
+                )
+            }
+            if !outboundMediaDrainScheduled {
+                outboundMediaDrainScheduled = true
+                shouldSchedule = true
+            }
+            os_unfair_lock_unlock(&outboundMediaLock)
+            if evicted {
+                dropHandler?()
+            }
+            if shouldSchedule {
+                engineQueue.async { [weak self] in self?.drainOutboundMedia(engineQueue: engineQueue) }
+            }
+            return true
+        }
+
+        func drainOutboundMedia(engineQueue: DispatchQueue) {
+            var processed = 0
+            while processed < Self.maxOutboundDrainBatch {
+                let nextRTCP: Data?
+                let nextRTP: OutboundMediaItem?
+                let dropHandler: (@Sendable () -> Void)?
+                os_unfair_lock_lock(&outboundMediaLock)
+                if outboundClosed || closed {
+                    outboundRTPQueue.clear()
+                    outboundRTCPQueue.clear()
+                    outboundMediaDrainScheduled = false
+                    os_unfair_lock_unlock(&outboundMediaLock)
+                    return
+                }
+                if let rtcp = outboundRTCPQueue.pop() {
+                    nextRTCP = rtcp
+                    nextRTP = nil
+                    dropHandler = nil
+                } else if let rtp = outboundRTPQueue.pop() {
+                    nextRTCP = nil
+                    nextRTP = rtp
+                    dropHandler = onOutboundMediaDrop
+                } else {
+                    outboundMediaDrainScheduled = false
+                    os_unfair_lock_unlock(&outboundMediaLock)
+                    return
+                }
+                os_unfair_lock_unlock(&outboundMediaLock)
+                processed += 1
+                if let rtcp = nextRTCP {
+                    _ = rtcp.withUnsafeBytes {
+                        sendMediaOnEngineQueue($0.bindMemory(to: UInt8.self), rtcp: true, engineQueue: engineQueue)
+                    }
+                } else if let rtp = nextRTP {
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    if nowNs >= rtp.enqueuedNs && (nowNs - rtp.enqueuedNs) > Self.maxOutboundMediaAgeNs {
+                        dropHandler?()
+                        continue
+                    }
+                    let res = rtp.data.withUnsafeBytes {
+                        sendMediaOnEngineQueue($0.bindMemory(to: UInt8.self), rtcp: false, engineQueue: engineQueue)
+                    }
+                    if case .dropped = res {
+                        dropHandler?()
+                    }
+                }
+            }
+            var hasMore = false
+            os_unfair_lock_lock(&outboundMediaLock)
+            hasMore = !outboundClosed && !closed && (!outboundRTCPQueue.isEmpty || !outboundRTPQueue.isEmpty)
+            if !hasMore {
+                outboundMediaDrainScheduled = false
+            }
+            os_unfair_lock_unlock(&outboundMediaLock)
+            if hasMore {
+                engineQueue.async { [weak self] in self?.drainOutboundMedia(engineQueue: engineQueue) }
+            }
+        }
+
+        func sendMediaOnEngineQueue(
+            _ packet: UnsafeBufferPointer<UInt8>,
+            rtcp: Bool,
+            engineQueue: DispatchQueue
+        ) -> SendResult {
+            guard !closed else { return .dropped(.closed) }
+            drain(engineQueue: engineQueue)
+            if let err = preflightMediaDatagram(payloadBytes: packet.count, requireAttached: rtcp) {
+                return .dropped(err)
+            }
+            let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
+            let send = rtcp ? qa_signal_send_rtcp : qa_signal_send_rtp
+            guard send(handle, packet.baseAddress, packet.count) else {
+                return .dropped(.mediaUnavailable(transport: tr))
+            }
+            return drainSubmittedMedia(transport: tr, engineQueue: engineQueue)
+        }
+
+        func preflightMediaDatagram(
+            payloadBytes: Int?,
+            requireAttached: Bool = true,
+            requireDatagrams: Bool = false
+        ) -> PiccoloError? {
+            guard !closed else { return .closed }
+            let tr = TransportKind(rawTransport: qa_signal_active_transport(handle))
+            if requireAttached {
+                let st = qa_signal_state(handle)
+                guard st == QA_SIGNAL_STATE_ATTACHED.rawValue || st == QA_SIGNAL_STATE_HANDOVER.rawValue else {
+                    return .mediaUnavailable(transport: tr)
+                }
+            }
+            guard qa_signal_media_capable(handle) else {
+                return .mediaUnavailable(transport: tr)
+            }
+            if requireDatagrams && tr != .quic {
+                return .mediaUnavailable(transport: tr)
+            }
+            let linkID = qa_signal_active_link_id(handle)
+            let usable = linkID != 0 ? transport.usableDatagramSize(for: linkID) : 0
+            guard usable > 0 else {
+                return .mediaUnavailable(transport: tr)
+            }
+            if linkID != 0 && transport.isMediaQueueFull(linkID: linkID) {
+                return .transportFailed("media queue full")
+            }
+            if let bytes = payloadBytes {
+                // QUIC datagrams count the 1-byte flow ID prefix against usableDatagramFrameSize;
+                // TCP/WSS tunnels allow a full MAX_TUNNEL_MEDIA_FRAME (1,400-byte) payload before the prefix.
+                let checkedSize = tr == .quic ? (bytes + 1) : bytes
+                if checkedSize > usable {
+                    return .datagramTooLarge(size: checkedSize, max: usable)
+                }
+            }
+            return nil
         }
 
         func shutdownTerminal() {
@@ -262,9 +403,14 @@ public final class PiccoloClient: @unchecked Sendable {
             mediaRTCPCallback = nil
             inboundMediaDrainScheduled = false
             os_unfair_lock_unlock(&inboundMediaLock)
+            os_unfair_lock_lock(&outboundMediaLock)
+            outboundClosed = true
+            outboundRTPQueue.clear()
+            outboundRTCPQueue.clear()
+            outboundMediaDrainScheduled = false
+            onOutboundMediaDrop = nil
+            os_unfair_lock_unlock(&outboundMediaLock)
             let terminal = onTerminal
-            onTerminal = nil
-            onNetworkChange = nil
             callbacks = ClientCallbacks()
             let cont = continuation
             callbackQueue.async {
@@ -572,6 +718,8 @@ public final class PiccoloClient: @unchecked Sendable {
                     } else {
                         pktBytes = Data(bytes: ptr, count: dgRes.payload_len)
                     }
+                    let arrivalMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
+                    let ingressIsQUIC = transport.transportKind(for: linkID).map { $0 == .quic }
                     let pkt = InboundRTPPacket(
                         generation: dgRes.generation,
                         ssrc: dgRes.ssrc,
@@ -585,7 +733,9 @@ public final class PiccoloClient: @unchecked Sendable {
                         isRTX: dgRes.has_route && dgRes.route.is_rtx,
                         isRED: dgRes.has_route && dgRes.route.is_red,
                         publisherSessionID: dgRes.has_route ? resolvePublisherSession(dgRes.route.participant_id, generation: dgRes.generation) : "",
-                        data: pktBytes
+                        data: pktBytes,
+                        arrivalMs: arrivalMs,
+                        isQUIC: ingressIsQUIC
                     )
                     enqueueInboundRTP(pkt)
                 }
@@ -665,9 +815,18 @@ public final class PiccoloClient: @unchecked Sendable {
         }
     }
 
-    public init(
+    public convenience init(
         options: ClientOptions = .init(),
         callbacks: ClientCallbacks = .init()
+    ) throws {
+        try self.init(options: options, callbacks: callbacks, onTerminal: nil, onNetworkChange: nil)
+    }
+
+    init(
+        options: ClientOptions,
+        callbacks: ClientCallbacks,
+        onTerminal: (@Sendable () -> Void)?,
+        onNetworkChange: (@Sendable () -> Void)?
     ) throws {
         if options.e2ee {
             throw PiccoloError.e2eeUnsupported
@@ -713,7 +872,9 @@ public final class PiccoloClient: @unchecked Sendable {
             callbacks: callbacks,
             callbackQueue: callbackQueue,
             continuation: streamCont,
-            requireMediaCapable: options.requireMediaCapable
+            requireMediaCapable: options.requireMediaCapable,
+            onTerminal: onTerminal,
+            onNetworkChange: onNetworkChange
         )
         self.core = core
         engineQueue.setSpecific(key: engineQueueKey, value: true)
@@ -1045,37 +1206,11 @@ public final class PiccoloClient: @unchecked Sendable {
         requireAttached: Bool = true,
         requireDatagrams: Bool = false
     ) -> PiccoloError? {
-        guard !core.closed else { return .closed }
-        let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
-        if requireAttached {
-            let st = qa_signal_state(core.handle)
-            guard st == QA_SIGNAL_STATE_ATTACHED.rawValue || st == QA_SIGNAL_STATE_HANDOVER.rawValue else {
-                return .mediaUnavailable(transport: tr)
-            }
-        }
-        guard qa_signal_media_capable(core.handle) else {
-            return .mediaUnavailable(transport: tr)
-        }
-        if requireDatagrams && tr != .quic {
-            return .mediaUnavailable(transport: tr)
-        }
-        let activeLinkID = qa_signal_active_link_id(core.handle)
-        let usable = activeLinkID != 0 ? core.transport.usableDatagramSize(for: activeLinkID) : 0
-        guard usable > 0 else {
-            return .mediaUnavailable(transport: tr)
-        }
-        if activeLinkID != 0 && core.transport.isMediaQueueFull(linkID: activeLinkID) {
-            return .transportFailed("media queue full")
-        }
-        if let bytes = payloadBytes {
-            // QUIC datagrams count the 1-byte flow ID prefix against usableDatagramFrameSize;
-            // TCP/WSS tunnels allow a full MAX_TUNNEL_MEDIA_FRAME (1,400-byte) payload before the prefix.
-            let checkedSize = tr == .quic ? (bytes + 1) : bytes
-            if checkedSize > usable {
-                return .datagramTooLarge(size: checkedSize, max: usable)
-            }
-        }
-        return nil
+        core.preflightMediaDatagram(
+            payloadBytes: payloadBytes,
+            requireAttached: requireAttached,
+            requireDatagrams: requireDatagrams
+        )
     }
 
     @discardableResult
@@ -1088,19 +1223,21 @@ public final class PiccoloClient: @unchecked Sendable {
         packet.withUnsafeBytes { sendMedia($0.bindMemory(to: UInt8.self), rtcp: true) }
     }
 
+    func enqueueRTPAsync(_ packet: Data) -> Bool {
+        core.enqueueOutboundMedia(packet, rtcp: false, engineQueue: engineQueue)
+    }
+
+    func enqueueRTCPAsync(_ packet: Data) -> Bool {
+        core.enqueueOutboundMedia(packet, rtcp: true, engineQueue: engineQueue)
+    }
+
+    func setOutboundMediaDropHandler(_ handler: (@Sendable () -> Void)?) {
+        core.setOutboundMediaDropHandler(handler)
+    }
+
     func sendMedia(_ packet: UnsafeBufferPointer<UInt8>, rtcp: Bool) -> SendResult {
         onEngineQueueSync { core in
-            guard !core.closed else { return .dropped(.closed) }
-            core.drain(engineQueue: engineQueue)
-            if let err = preflightMediaDatagram(core: core, payloadBytes: packet.count, requireAttached: rtcp) {
-                return .dropped(err)
-            }
-            let tr = TransportKind(rawTransport: qa_signal_active_transport(core.handle))
-            let send = rtcp ? qa_signal_send_rtcp : qa_signal_send_rtp
-            guard send(core.handle, packet.baseAddress, packet.count) else {
-                return .dropped(.mediaUnavailable(transport: tr))
-            }
-            return core.drainSubmittedMedia(transport: tr, engineQueue: engineQueue)
+            core.sendMediaOnEngineQueue(packet, rtcp: rtcp, engineQueue: engineQueue)
         }
     }
 
