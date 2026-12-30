@@ -853,6 +853,7 @@ func (c *Call) SetAudioLevelHandler(interval time.Duration, fn func([]AudioLevel
 		c.levelGen.Add(1)
 		c.levelHandler = nil
 		c.levelActive.Store(false)
+		c.levelLastFlushMs = 0
 		ssrcs := c.levelMeter.allSSRCs()
 		c.levelMeter.reset()
 		stopCh := c.levelStop
@@ -1084,6 +1085,7 @@ func (c *Call) stopAudioLevels(ctx context.Context, wait bool) {
 	c.levelClosed = true
 	c.levelHandler = nil
 	c.levelActive.Store(false)
+	c.levelLastFlushMs = 0
 	ssrcs := c.levelMeter.allSSRCs()
 	c.levelMeter.reset()
 	clear(c.levelMutedSessions)

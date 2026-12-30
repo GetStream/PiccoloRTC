@@ -982,10 +982,7 @@ impl RxTrack {
                     self.jitter.push_retransmit(pkt, arrival_ms);
                     is_new
                 }
-                RxFrameKind::Primary => {
-                    self.jitter.push(pkt, arrival_ms);
-                    true
-                }
+                RxFrameKind::Primary => self.jitter.push_checked(pkt, arrival_ms),
             }
         };
         (kept, ext_ts)
@@ -1141,6 +1138,9 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.last_report_loss.clear();
         self.last_sr_ms = 0;
         self.last_encode_ms = None;
+        if !self.publish_audio {
+            self.tx_level.force_silence();
+        }
     }
 
     pub fn configure_tx(&mut self, tx: TxConfig) {
@@ -1192,7 +1192,6 @@ impl<C: AudioCodec> MediaEngine<C> {
             if !tx.publish {
                 self.reset_tx_state();
                 self.packetizer.set_silence();
-                self.tx_level.force_silence();
             }
         }
     }
@@ -4474,5 +4473,102 @@ mod tests {
             levels[0].level,
             expected_out.level
         );
+    }
+
+    #[test]
+    fn audio_level_silenced_on_unpublish_and_reset_tx() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.configure_tx(TxConfig {
+            ssrc: 0x9999,
+            publish: true,
+            ..TxConfig::default()
+        });
+        engine.set_audio_level_interval_ms(100);
+        let loud = [0.5f32; FRAME_SAMPLES];
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+
+        engine.encode_frame(&loud, false, None, 100, |_| true);
+        assert_eq!(engine.poll_audio_levels(100, &mut levels), 1);
+        assert!(levels[0].is_local && levels[0].level > 0.0);
+
+        // Non-preserve-clock configure_tx with publish=false silences tx_level immediately.
+        engine.configure_tx(TxConfig {
+            ssrc: 0x9999,
+            publish: false,
+            preserve_clock: false,
+            ..TxConfig::default()
+        });
+        assert_eq!(engine.poll_audio_levels(200, &mut levels), 1);
+        assert!(levels[0].is_local);
+        assert_eq!(levels[0].level, 0.0);
+        assert!(!levels[0].is_speaking);
+        assert_eq!(engine.poll_audio_levels(300, &mut levels), 0);
+
+        // Android apply_publication(None) path: publish_audio=false followed by reset_tx_state().
+        engine.configure_tx(TxConfig {
+            ssrc: 0x9999,
+            publish: true,
+            ..TxConfig::default()
+        });
+        engine.encode_frame(&loud, false, None, 400, |_| true);
+        assert_eq!(engine.poll_audio_levels(400, &mut levels), 1);
+        assert!(levels[0].level > 0.0);
+        engine.publish_audio = false;
+        engine.reset_tx_state();
+        assert_eq!(engine.poll_audio_levels(500, &mut levels), 1);
+        assert!(levels[0].is_local);
+        assert_eq!(levels[0].level, 0.0);
+        assert!(!levels[0].is_speaking);
+        assert_eq!(engine.poll_audio_levels(600, &mut levels), 0);
+    }
+
+    #[test]
+    fn duplicate_and_late_primary_ext_levels_are_ignored() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        engine.set_audio_level_interval_ms(100);
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 3,
+            track_id: 5,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-dup",
+        };
+        let opus = [0x68, 1, 2, 3];
+        // Accept seq 1 and seq 2 with quiet ext (dbov=50, below speaking threshold).
+        let pkt1 = build_rtp_with_audio_level(111, 1, FRAME_TS as u32, 0x3333, 1, false, 50, &opus);
+        let pkt2 =
+            build_rtp_with_audio_level(111, 2, 2 * FRAME_TS as u32, 0x3333, 1, false, 50, &opus);
+        engine.ingest_rtp(&pkt1, meta, 1, false, None, 20, 20, None, |_| false);
+        engine.ingest_rtp(&pkt2, meta, 1, false, None, 40, 40, None, |_| false);
+
+        // Duplicate older seq 1 carrying loud ext (dbov=0) must be ignored.
+        let dup1 = build_rtp_with_audio_level(111, 1, FRAME_TS as u32, 0x3333, 1, true, 0, &opus);
+        engine.ingest_rtp(&dup1, meta, 1, false, None, 60, 60, None, |_| false);
+
+        // Play out frames so seq 1 is also behind last_played_ts (late).
+        let mut out_pcm = [0.0f32; FRAME_SAMPLES];
+        for t in [60, 80, 100, 120] {
+            let _ = engine.render_frame(t, &mut out_pcm, |_| false);
+        }
+        let late0 = build_rtp_with_audio_level(111, 0, 0, 0x3333, 1, true, 0, &opus);
+        engine.ingest_rtp(&late0, meta, 1, false, None, 120, 120, None, |_| false);
+
+        let mut levels = Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES);
+        let n = engine.poll_audio_levels(120, &mut levels);
+        assert_eq!(n, 1);
+        let mut expected = LevelTracker::new();
+        expected.record_ext(50, false, 20);
+        expected.record_ext(50, false, 40);
+        let expected_out = expected.flush(100).unwrap();
+        assert!(
+            (levels[0].level - expected_out.level).abs() < 1e-6,
+            "got {} expected {}",
+            levels[0].level,
+            expected_out.level
+        );
+        assert_eq!(levels[0].is_speaking, expected_out.is_speaking);
+        assert!(!levels[0].is_speaking);
     }
 }

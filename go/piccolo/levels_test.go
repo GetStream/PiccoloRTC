@@ -420,9 +420,12 @@ func TestCallAudioLevelsDisableAndSSRCReplacementRemoveSSRCs(t *testing.T) {
 	call.handleRTP(makePlainRTP(111, 2, 1920, 0x2222, opus))
 	require.Contains(t, dec.removedSSRCs(), uint32(0x1111))
 
-	// Disabling the handler must release the currently tracked SSRC.
+	// Disabling the handler must release the currently tracked SSRC and clear last flush timestamp.
 	call.SetAudioLevelHandler(0, nil)
 	require.Contains(t, dec.removedSSRCs(), uint32(0x2222))
+	call.levelMu.Lock()
+	require.Zero(t, call.levelLastFlushMs)
+	call.levelMu.Unlock()
 }
 
 func TestCallAudioLevelsColdTrackREDWithOuterExtSkipsDecode(t *testing.T) {
