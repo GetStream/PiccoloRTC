@@ -648,9 +648,15 @@ type Call struct {
 	levelLastFlushMs   uint64
 	levelLocalMuted    bool
 	levelMuteRev       uint64
-	levelMutedSessions map[string]struct{}
-	levelIdentities    map[uint32]struct{ userID, sessionID string }
-	levelStop          chan struct{}
+	levelMutedSessions      map[string]struct{}
+	levelLiveIdentities     map[uint32]struct{ userID, sessionID string }
+	levelDepartedIdentities map[uint32]struct {
+		userID    string
+		sessionID string
+		seq       uint64
+	}
+	levelDepartedSeq uint64
+	levelStop        chan struct{}
 	levelDone          chan struct{}
 	levelResetCh       chan time.Duration
 	levelClosed        bool
@@ -882,19 +888,7 @@ func (c *Call) SetAudioLevelHandler(interval time.Duration, fn func([]AudioLevel
 		c.levelMu.Unlock()
 		return
 	}
-	if len(snap.Participants) > 0 {
-		if c.levelIdentities == nil {
-			c.levelIdentities = make(map[uint32]struct{ userID, sessionID string }, len(snap.Participants))
-		}
-		for _, p := range snap.Participants {
-			if _, exists := c.levelIdentities[p.ParticipantID]; !exists {
-				c.levelIdentities[p.ParticipantID] = struct{ userID, sessionID string }{
-					userID:    p.UserID,
-					sessionID: p.SessionID,
-				}
-			}
-		}
-	}
+	c.seedLevelIdentitiesLocked(snap.Participants)
 	c.levelHandler = fn
 	intervalChanged := c.levelInterval != clamped
 	c.levelInterval = clamped
@@ -1052,13 +1046,6 @@ func (c *Call) flushAudioLevels(stopCh chan struct{}) {
 		byID[p.ParticipantID] = p
 	}
 	c.levelMu.Lock()
-	if len(c.levelIdentities) > 512 {
-		for pid := range c.levelIdentities {
-			if _, live := byID[pid]; !live {
-				delete(c.levelIdentities, pid)
-			}
-		}
-	}
 	var evict []uint32
 	for i := range levels {
 		pid := levels[i].ParticipantID
@@ -1070,7 +1057,7 @@ func (c *Call) flushAudioLevels(stopCh chan struct{}) {
 			if levels[i].SessionID == "" {
 				levels[i].SessionID = p.SessionID
 			}
-		} else if cached, ok := c.levelIdentities[pid]; ok {
+		} else if cached, ok := c.levelDepartedIdentities[pid]; ok {
 			if levels[i].UserID == "" {
 				levels[i].UserID = cached.userID
 			}
@@ -1080,10 +1067,17 @@ func (c *Call) flushAudioLevels(stopCh chan struct{}) {
 			if !levels[i].IsLocal && levels[i].Level == 0 && !levels[i].IsSpeaking {
 				evict = append(evict, pid)
 			}
+		} else if cached, ok := c.levelLiveIdentities[pid]; ok {
+			if levels[i].UserID == "" {
+				levels[i].UserID = cached.userID
+			}
+			if levels[i].SessionID == "" {
+				levels[i].SessionID = cached.sessionID
+			}
 		}
 	}
 	for _, pid := range evict {
-		delete(c.levelIdentities, pid)
+		delete(c.levelDepartedIdentities, pid)
 	}
 	c.levelMu.Unlock()
 	fn(levels)
@@ -1111,7 +1105,8 @@ func (c *Call) stopAudioLevels(ctx context.Context, wait bool) {
 	ssrcs := c.levelMeter.allSSRCs()
 	c.levelMeter.reset()
 	clear(c.levelMutedSessions)
-	clear(c.levelIdentities)
+	clear(c.levelLiveIdentities)
+	clear(c.levelDepartedIdentities)
 	stopCh := c.levelStop
 	doneCh := c.levelDone
 	c.levelStop = nil
@@ -1670,24 +1665,7 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	var removedSSRCs []uint32
 	c.levelMu.Lock()
 	if !c.levelClosed {
-		if len(snap.Participants) > 0 {
-			if c.levelIdentities == nil {
-				c.levelIdentities = make(map[uint32]struct{ userID, sessionID string }, len(snap.Participants))
-			}
-			for _, p := range snap.Participants {
-				c.levelIdentities[p.ParticipantID] = struct{ userID, sessionID string }{
-					userID:    p.UserID,
-					sessionID: p.SessionID,
-				}
-			}
-			if len(c.levelIdentities) > 512 {
-				for pid := range c.levelIdentities {
-					if _, live := activeIDs[pid]; !live {
-						delete(c.levelIdentities, pid)
-					}
-				}
-			}
-		}
+		c.updateLevelIdentitiesLocked(snap.Participants)
 		if c.levelActive.Load() {
 			removedSSRCs = c.levelMeter.retainActive(activeSessions, activeIDs)
 		}
@@ -1705,6 +1683,79 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 		s.fn(parts)
 	}
 	c.emitState()
+}
+
+func (c *Call) seedLevelIdentitiesLocked(participants []ParticipantView) {
+	if len(participants) == 0 {
+		return
+	}
+	if c.levelLiveIdentities == nil {
+		c.levelLiveIdentities = make(map[uint32]struct{ userID, sessionID string }, len(participants))
+	}
+	for _, p := range participants {
+		if _, exists := c.levelLiveIdentities[p.ParticipantID]; !exists {
+			c.levelLiveIdentities[p.ParticipantID] = struct{ userID, sessionID string }{
+				userID:    p.UserID,
+				sessionID: p.SessionID,
+			}
+			delete(c.levelDepartedIdentities, p.ParticipantID)
+		}
+	}
+}
+
+func (c *Call) updateLevelIdentitiesLocked(participants []ParticipantView) {
+	nextLive := make(map[uint32]struct{ userID, sessionID string }, len(participants))
+	for _, p := range participants {
+		nextLive[p.ParticipantID] = struct{ userID, sessionID string }{
+			userID:    p.UserID,
+			sessionID: p.SessionID,
+		}
+		delete(c.levelDepartedIdentities, p.ParticipantID)
+	}
+	for pid, prev := range c.levelLiveIdentities {
+		if _, stillLive := nextLive[pid]; !stillLive {
+			if c.levelDepartedIdentities == nil {
+				c.levelDepartedIdentities = make(map[uint32]struct {
+					userID    string
+					sessionID string
+					seq       uint64
+				})
+			}
+			c.levelDepartedSeq++
+			c.levelDepartedIdentities[pid] = struct {
+				userID    string
+				sessionID string
+				seq       uint64
+			}{
+				userID:    prev.userID,
+				sessionID: prev.sessionID,
+				seq:       c.levelDepartedSeq,
+			}
+		}
+	}
+	c.levelLiveIdentities = nextLive
+	if len(c.levelDepartedIdentities) > 512 {
+		type seqEntry struct {
+			pid uint32
+			seq uint64
+		}
+		order := make([]seqEntry, 0, len(c.levelDepartedIdentities))
+		for pid, entry := range c.levelDepartedIdentities {
+			order = append(order, seqEntry{pid: pid, seq: entry.seq})
+		}
+		slices.SortFunc(order, func(a, b seqEntry) int {
+			if a.seq < b.seq {
+				return -1
+			}
+			if a.seq > b.seq {
+				return 1
+			}
+			return 0
+		})
+		for _, e := range order[:len(order)-512] {
+			delete(c.levelDepartedIdentities, e.pid)
+		}
+	}
 }
 
 func (c *Call) handleCustomEvent(ev CustomEvent) {

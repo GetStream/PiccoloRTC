@@ -21,7 +21,7 @@ pub(super) fn format_audio_levels_json(
     client: &SigClient,
     self_participant_id: &AtomicU32,
     self_session_id: &Mutex<String>,
-    participant_identities: &Mutex<HashMap<u32, CachedIdentity>>,
+    participant_identities: &Mutex<ParticipantIdentityCache>,
 ) -> String {
     let mut sorted = levels.to_vec();
     sorted.sort_by(|a, b| {
@@ -51,9 +51,6 @@ pub(super) fn format_audio_levels_json(
     let mut last_known = participant_identities
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if last_known.len() > 512 {
-        last_known.retain(|pid, _| identities.contains_key(pid));
-    }
     let mut evict: Vec<u32> = Vec::new();
     let items: Vec<Value> = sorted
         .iter()
@@ -66,10 +63,7 @@ pub(super) fn format_audio_levels_json(
             let live = identities.get(&pid).copied();
             let (user_id, snap_sid) = match live {
                 Some((u, s)) => (u, s),
-                None => last_known
-                    .get(&pid)
-                    .map(|id| (id.user_id.as_str(), id.session_id.as_str()))
-                    .unwrap_or(("", "")),
+                None => last_known.lookup(pid).unwrap_or(("", "")),
             };
             let session_id = if lv.is_local {
                 self_sid.as_str()
@@ -100,7 +94,7 @@ pub(super) fn format_audio_levels_json(
         })
         .collect();
     for pid in evict {
-        last_known.remove(&pid);
+        last_known.evict_departed(pid);
     }
     drop(last_known);
     json!({ "type": "audio_levels", "levels": items }).to_string()

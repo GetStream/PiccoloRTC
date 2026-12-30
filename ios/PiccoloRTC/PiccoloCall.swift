@@ -1155,7 +1155,8 @@ public final class PiccoloCall: @unchecked Sendable {
     private var _participants: [Participant] = []
     private var _participantSessions: [UInt32: String] = [:]
     private var _participantIdentity: [UInt32: (userID: String, sessionID: String)] = [:]
-    private var _lastKnownParticipantIdentity: [UInt32: (userID: String, sessionID: String)] = [:]
+    private var _lastKnownParticipantIdentity: [UInt32: (userID: String, sessionID: String, seq: UInt64)] = [:]
+    private var _departedIdentitySeq: UInt64 = 0
     private var _localUserID: String = ""
     private var _audioLevelToken: UInt64 = 0
     private var _grants: CallGrants?
@@ -1467,14 +1468,14 @@ public final class PiccoloCall: @unchecked Sendable {
                 )
             }
             let live = identities[entry.participantID]
-            let identity = live ?? lastKnown[entry.participantID]
-            if live == nil && lastKnown[entry.participantID] != nil && entry.level == 0 && !entry.isSpeaking {
+            let departed = lastKnown[entry.participantID]
+            if live == nil && departed != nil && entry.level == 0 && !entry.isSpeaking {
                 evicted.append(entry.participantID)
             }
             return ParticipantAudioLevel(
                 participantID: entry.participantID,
-                userID: identity?.userID ?? entry.userID,
-                sessionID: identity?.sessionID ?? entry.sessionID,
+                userID: live?.userID ?? departed?.userID ?? entry.userID,
+                sessionID: live?.sessionID ?? departed?.sessionID ?? entry.sessionID,
                 trackID: entry.trackID,
                 ssrc: entry.ssrc,
                 level: entry.level,
@@ -1626,14 +1627,25 @@ public final class PiccoloCall: @unchecked Sendable {
                 uniquingKeysWith: { _, latest in latest }
             )
             withLock {
+                let previousIdentities = _participantIdentity
                 _participants = cs.participants
                 _participantSessions = sessionMap
                 _participantIdentity = identityMap
-                for (pid, id) in identityMap {
-                    _lastKnownParticipantIdentity[pid] = id
+                for (pid, id) in previousIdentities where identityMap[pid] == nil {
+                    _departedIdentitySeq &+= 1
+                    _lastKnownParticipantIdentity[pid] = (userID: id.userID, sessionID: id.sessionID, seq: _departedIdentitySeq)
+                }
+                for pid in identityMap.keys {
+                    _lastKnownParticipantIdentity.removeValue(forKey: pid)
                 }
                 if _lastKnownParticipantIdentity.count > 512 {
-                    _lastKnownParticipantIdentity = _lastKnownParticipantIdentity.filter { identityMap[$0.key] != nil }
+                    let dropCount = _lastKnownParticipantIdentity.count - 512
+                    let oldest = _lastKnownParticipantIdentity
+                        .sorted { $0.value.seq < $1.value.seq }
+                        .prefix(dropCount)
+                    for entry in oldest {
+                        _lastKnownParticipantIdentity.removeValue(forKey: entry.key)
+                    }
                 }
                 if _selfParticipantID != 0, let me = identityMap[_selfParticipantID] {
                     _localUserID = me.userID
@@ -1690,6 +1702,7 @@ public final class PiccoloCall: @unchecked Sendable {
             _participantSessions = [:]
             _participantIdentity = [:]
             _lastKnownParticipantIdentity = [:]
+            _departedIdentitySeq = 0
             _localUserID = ""
             _grants = nil
             _subscribedSessions = []

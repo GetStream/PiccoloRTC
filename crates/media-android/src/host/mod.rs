@@ -338,7 +338,7 @@ pub struct Host {
     has_snapshot: Arc<AtomicBool>,
     self_participant_id: Arc<AtomicU32>,
     self_session_id: Arc<Mutex<String>>,
-    participant_identities: Arc<Mutex<HashMap<u32, CachedIdentity>>>,
+    participant_identities: Arc<Mutex<ParticipantIdentityCache>>,
     capture: Endpoint<rtrb::Producer<f32>>,
     capture_notify: Arc<Notify>,
     capture_dropped_samples: Arc<AtomicU64>,
@@ -437,7 +437,7 @@ impl Host {
         let has_snapshot = Arc::new(AtomicBool::new(false));
         let self_participant_id = Arc::new(AtomicU32::new(0));
         let self_session_id = Arc::new(Mutex::new(String::new()));
-        let participant_identities = Arc::new(Mutex::new(HashMap::new()));
+        let participant_identities = Arc::new(Mutex::new(ParticipantIdentityCache::default()));
         let closed_once = Arc::new(AtomicBool::new(false));
         let done = DoneSignal::new();
 

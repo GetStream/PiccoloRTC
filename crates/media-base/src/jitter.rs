@@ -2541,6 +2541,7 @@ mod tests {
         }
         // A reordered packet sorting to the front of a full buffer is evicted by discard(1).
         assert!(!jb.push_checked(pkt(1, 1), 120));
-        assert!(!jb.has(FRAME_TS));
+        assert!(!jb.has(1_000_000 + FRAME_TS));
+        assert!(jb.has(1_000_000 + 2 * FRAME_TS));
     }
 }

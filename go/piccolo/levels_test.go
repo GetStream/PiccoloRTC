@@ -1040,7 +1040,7 @@ func TestLevelTrackerClickRejectionNoisyRoomAndDepartedIdentity(t *testing.T) {
 	require.True(t, released, "expected adaptive noise floor to release steady -50 dBov noise")
 
 	// Departed participant with two tracks keeps last-known UserID and SessionID on both
-	// trailing zeros, even when the handler is enabled after the initial snapshot.
+	// trailing zeros, even with >512 live participants and late handler enable (nil activeIDs).
 	call := NewCall(CallConfig{
 		URL:           "wss://sfu.example:4433",
 		CallCID:       "default:go-levels-departed",
@@ -1048,37 +1048,52 @@ func TestLevelTrackerClickRejectionNoisyRoomAndDepartedIdentity(t *testing.T) {
 	})
 	defer call.Leave(context.Background())
 
-	call.client.store.Apply(&piccolopb.CallState{
-		Epoch:      1,
-		Version:    1,
-		IsSnapshot: true,
-		Participants: []*piccolopb.Participant{{
-			ParticipantId: 42,
-			UserId:        "user-departed",
-			SessionId:     "sess-departed",
-			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{
-				{
-					TrackId:   3,
-					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
-					Encodings: []*piccolopb.Encoding{{
-						Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
-						PayloadType: 111,
-					}},
-					Layers: []*piccolopb.Layer{{Ssrc: 0x4242}},
-				},
-				{
-					TrackId:   4,
-					TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
-					Encodings: []*piccolopb.Encoding{{
-						Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
-						PayloadType: 111,
-					}},
-					Layers: []*piccolopb.Layer{{Ssrc: 0x4243}},
-				},
-			}},
+	initialParticipants := make([]*piccolopb.Participant, 0, 520)
+	initialParticipants = append(initialParticipants, &piccolopb.Participant{
+		ParticipantId: 42,
+		UserId:        "user-departed",
+		SessionId:     "sess-departed",
+		Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{
+			{
+				TrackId:   3,
+				TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: 111,
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: 0x4242}},
+			},
+			{
+				TrackId:   4,
+				TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:       piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType: 111,
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: 0x4243}},
+			},
 		}},
 	})
+	remainingParticipants := make([]*piccolopb.Participant, 0, 519)
+	for i := uint32(100); i < 619; i++ {
+		p := &piccolopb.Participant{
+			ParticipantId: i,
+			UserId:        "user-live",
+			SessionId:     "sess-live",
+		}
+		initialParticipants = append(initialParticipants, p)
+		remainingParticipants = append(remainingParticipants, p)
+	}
+	call.client.store.Apply(&piccolopb.CallState{
+		Epoch:        1,
+		Version:      1,
+		IsSnapshot:   true,
+		Participants: initialParticipants,
+	})
 	call.handleStateChanged(call.client.Snapshot())
+	call.levelMu.Lock()
+	require.Len(t, call.levelLiveIdentities, 520, "nil activeIDs must not wipe live identities")
+	call.levelMu.Unlock()
 
 	gotZeros := make(chan []AudioLevel, 1)
 	call.SetAudioLevelHandler(20*time.Millisecond, func(levels []AudioLevel) {
@@ -1105,12 +1120,12 @@ func TestLevelTrackerClickRejectionNoisyRoomAndDepartedIdentity(t *testing.T) {
 	call.levelMu.Unlock()
 	call.flushAudioLevels(stopCh)
 
-	// Remove participant from snapshot -> triggers retainActive trailing zeros for both tracks.
+	// Remove participant 42 while 519 remain live -> triggers retainActive trailing zeros for both tracks.
 	call.client.store.Apply(&piccolopb.CallState{
 		Epoch:        1,
 		Version:      2,
 		IsSnapshot:   true,
-		Participants: nil,
+		Participants: remainingParticipants,
 	})
 	call.handleStateChanged(call.client.Snapshot())
 
@@ -1126,7 +1141,7 @@ func TestLevelTrackerClickRejectionNoisyRoomAndDepartedIdentity(t *testing.T) {
 		t.Fatal("timed out waiting for departed participant trailing zeros")
 	}
 	call.levelMu.Lock()
-	_, stillCached := call.levelIdentities[42]
+	_, stillCached := call.levelDepartedIdentities[42]
 	call.levelMu.Unlock()
 	require.False(t, stillCached, "departed participant identity should be evicted after trailing zeros")
 }

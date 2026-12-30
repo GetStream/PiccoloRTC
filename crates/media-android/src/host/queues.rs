@@ -368,11 +368,100 @@ impl TokenProvider for TokenProviderBroker {
 // Signal v2 Listener -> JSON event queue + lifecycle/media signals
 // -----------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CachedIdentity {
-    pub(super) user_id: String,
-    pub(super) session_id: String,
-    pub(super) live: bool,
+pub(super) const MAX_DEPARTED_IDENTITIES: usize = 512;
+
+#[derive(Default)]
+pub(super) struct ParticipantIdentityCache {
+    live: HashMap<u32, (String, String)>,
+    departed: HashMap<u32, (String, String, u64)>,
+    next_seq: u64,
+}
+
+impl ParticipantIdentityCache {
+    pub(super) fn apply_delta(&mut self, delta: &StateDelta) {
+        if delta.is_snapshot {
+            let mut prev_live = std::mem::take(&mut self.live);
+            for p in &delta.upserted {
+                prev_live.remove(&p.participant_id);
+                self.departed.remove(&p.participant_id);
+                self.live
+                    .insert(p.participant_id, (p.user_id.clone(), p.session_id.clone()));
+            }
+            for (pid, (u, s)) in prev_live {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.departed.insert(pid, (u, s, self.next_seq));
+            }
+        } else {
+            for pid in &delta.removed {
+                if let Some((u, s)) = self.live.remove(pid) {
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                    self.departed.insert(*pid, (u, s, self.next_seq));
+                }
+            }
+            for p in &delta.upserted {
+                self.departed.remove(&p.participant_id);
+                self.live
+                    .insert(p.participant_id, (p.user_id.clone(), p.session_id.clone()));
+            }
+        }
+        if self.departed.len() > MAX_DEPARTED_IDENTITIES {
+            let mut order: Vec<(u64, u32)> = self
+                .departed
+                .iter()
+                .map(|(&pid, (_, _, seq))| (*seq, pid))
+                .collect();
+            let drop_count = order.len() - MAX_DEPARTED_IDENTITIES;
+            order.select_nth_unstable_by_key(drop_count, |&(seq, _)| seq);
+            for &(_, pid) in &order[..drop_count] {
+                self.departed.remove(&pid);
+            }
+        }
+    }
+
+    pub(super) fn lookup(&self, pid: u32) -> Option<(&str, &str)> {
+        self.departed
+            .get(&pid)
+            .map(|(u, s, _)| (u.as_str(), s.as_str()))
+            .or_else(|| self.live.get(&pid).map(|(u, s)| (u.as_str(), s.as_str())))
+    }
+
+    pub(super) fn evict_departed(&mut self, pid: u32) {
+        self.departed.remove(&pid);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.live.clear();
+        self.departed.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_departed_for_test(&mut self, pid: u32, user_id: &str, session_id: &str) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.departed.insert(
+            pid,
+            (user_id.to_owned(), session_id.to_owned(), self.next_seq),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_len(&self) -> usize {
+        self.live.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn departed_len(&self) -> usize {
+        self.departed.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_live(&self, pid: u32) -> bool {
+        self.live.contains_key(&pid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_departed(&self, pid: u32) -> bool {
+        self.departed.contains_key(&pid)
+    }
 }
 
 pub(super) struct HostListener {
@@ -388,7 +477,7 @@ pub(super) struct HostListener {
     pub(super) last_session: Mutex<String>,
     pub(super) self_participant_id: Arc<AtomicU32>,
     pub(super) self_session_id: Arc<Mutex<String>>,
-    pub(super) participant_identities: Arc<Mutex<HashMap<u32, CachedIdentity>>>,
+    pub(super) participant_identities: Arc<Mutex<ParticipantIdentityCache>>,
     pub(super) closed_once: Arc<AtomicBool>,
 }
 
@@ -478,30 +567,7 @@ impl Listener for HostListener {
                 .participant_identities
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if delta.is_snapshot {
-                for entry in ids.values_mut() {
-                    entry.live = false;
-                }
-            } else {
-                for pid in &delta.removed {
-                    if let Some(entry) = ids.get_mut(pid) {
-                        entry.live = false;
-                    }
-                }
-            }
-            for p in &delta.upserted {
-                ids.insert(
-                    p.participant_id,
-                    CachedIdentity {
-                        user_id: p.user_id.clone(),
-                        session_id: p.session_id.clone(),
-                        live: true,
-                    },
-                );
-            }
-            if ids.len() > 512 {
-                ids.retain(|_, entry| entry.live);
-            }
+            ids.apply_delta(&delta);
         }
         self.inbound_dirty.store(true, Ordering::Release);
         let ev = json!({

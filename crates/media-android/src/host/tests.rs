@@ -1426,7 +1426,7 @@ fn on_state_delta_marks_inbound_dirty() {
         last_session: Mutex::new("s1".into()),
         self_participant_id: Arc::new(AtomicU32::new(0)),
         self_session_id: Arc::new(Mutex::new(String::new())),
-        participant_identities: Arc::new(Mutex::new(HashMap::new())),
+        participant_identities: Arc::new(Mutex::new(ParticipantIdentityCache::default())),
         closed_once: Arc::new(AtomicBool::new(false)),
     };
     listener.on_state_delta(StateDelta {
@@ -5183,7 +5183,7 @@ fn control_overflow_emits_single_terminal_event() {
         last_session: Mutex::new(String::new()),
         self_participant_id: Arc::new(AtomicU32::new(0)),
         self_session_id: Arc::new(Mutex::new(String::new())),
-        participant_identities: Arc::new(Mutex::new(HashMap::new())),
+        participant_identities: Arc::new(Mutex::new(ParticipantIdentityCache::default())),
         closed_once: Arc::clone(&closed_once),
     };
     listener.on_closed(CloseCode::Leave);
@@ -5323,7 +5323,7 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
     let events = EventQueue::new();
     let self_pid = Arc::new(AtomicU32::new(7));
     let self_sid = Arc::new(Mutex::new("sess-local".to_owned()));
-    let identities = Arc::new(Mutex::new(HashMap::new()));
+    let identities = Arc::new(Mutex::new(ParticipantIdentityCache::default()));
     let mut audio = AudioPipeline::new(
         OpusCodec::new(32_000).unwrap(),
         0x1111,
@@ -5382,14 +5382,10 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
     assert_eq!(v["levels"][0]["is_speaking"], false);
 
     // Departed participant with two tracks keeps last-known user_id/session_id on both zeros, then evicts cache.
-    identities.lock().unwrap().insert(
-        99,
-        CachedIdentity {
-            user_id: "user-left".to_owned(),
-            session_id: "sess-left".to_owned(),
-            live: false,
-        },
-    );
+    identities
+        .lock()
+        .unwrap()
+        .insert_departed_for_test(99, "user-left", "sess-left");
     let departed_zeros = [
         media_base::level::TrackAudioLevel {
             participant_id: 99,
@@ -5427,7 +5423,7 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
         assert_eq!(entry["user_id"], "user-left");
         assert_eq!(entry["session_id"], "sess-left");
     }
-    assert!(!identities.lock().unwrap().contains_key(&99));
+    assert!(!identities.lock().unwrap().has_departed(99));
 
     // Idle poll emits nothing.
     audio.maybe_emit_audio_levels(300, &events, &mut scratch);
@@ -5436,7 +5432,7 @@ fn audio_pipeline_emits_enriched_local_and_remote_audio_levels() {
 
 #[test]
 fn identity_cap_prunes_only_departed_participants() {
-    let identities = Arc::new(Mutex::new(HashMap::new()));
+    let identities = Arc::new(Mutex::new(ParticipantIdentityCache::default()));
     let listener = HostListener {
         events: EventQueue::new(),
         shutdown: Arc::new(Notify::new()),
@@ -5463,27 +5459,68 @@ fn identity_cap_prunes_only_departed_participants() {
             metadata: None,
         })
     };
-    let live_participants: Vec<_> = (1..=300).map(make_participant).collect();
+    let live_participants: Vec<_> = (1..=600).map(make_participant).collect();
     listener.on_state_delta(StateDelta {
         epoch: 1,
         version: 1,
         is_snapshot: true,
         truncated: false,
-        total: 300,
+        total: 600,
         anonymous: 0,
         pins_changed: false,
         pins: vec![],
         upserted: live_participants,
         removed: vec![],
     });
-    let transient: Vec<_> = (1001..=1250).map(make_participant).collect();
-    let removed: Vec<u32> = (1001..=1250).collect();
+    // Removing one participant from a >512 live call preserves its departed identity for trailing zero.
     listener.on_state_delta(StateDelta {
         epoch: 1,
         version: 2,
         is_snapshot: false,
         truncated: false,
-        total: 550,
+        total: 599,
+        anonymous: 0,
+        pins_changed: false,
+        pins: vec![],
+        upserted: vec![],
+        removed: vec![42],
+    });
+    {
+        let map = identities.lock().unwrap();
+        assert_eq!(map.live_len(), 599);
+        assert!(map.has_departed(42));
+    }
+    let conn = Arc::new(MockConnector::new());
+    let mut sig_cfg = SigClientConfig::new("wss://sfu.example:4433", "default:cap", conn);
+    sig_cfg.codecs = vec![CodecId::Opus];
+    let client = SigClient::new(sig_cfg);
+    let self_pid = Arc::new(AtomicU32::new(0));
+    let self_sid = Arc::new(Mutex::new(String::new()));
+    let zero_42 = [media_base::level::TrackAudioLevel {
+        participant_id: 42,
+        track_id: 1,
+        ssrc: 0x42,
+        level: 0.0,
+        dbov: 127,
+        is_speaking: false,
+        is_local: false,
+        from_extension: false,
+    }];
+    let raw = format_audio_levels_json(&zero_42, 1, &client, &self_pid, &self_sid, &identities);
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["levels"][0]["user_id"], "u-42");
+    assert_eq!(v["levels"][0]["session_id"], "s-42");
+    assert!(!identities.lock().unwrap().has_departed(42));
+
+    // Departed cache caps at 512 oldest-first without touching any live entries.
+    let transient: Vec<_> = (1001..=1600).map(make_participant).collect();
+    let removed: Vec<u32> = (1001..=1600).collect();
+    listener.on_state_delta(StateDelta {
+        epoch: 1,
+        version: 3,
+        is_snapshot: false,
+        truncated: false,
+        total: 1199,
         anonymous: 0,
         pins_changed: false,
         pins: vec![],
@@ -5492,10 +5529,10 @@ fn identity_cap_prunes_only_departed_participants() {
     });
     listener.on_state_delta(StateDelta {
         epoch: 1,
-        version: 3,
+        version: 4,
         is_snapshot: false,
         truncated: false,
-        total: 300,
+        total: 599,
         anonymous: 0,
         pins_changed: false,
         pins: vec![],
@@ -5503,14 +5540,14 @@ fn identity_cap_prunes_only_departed_participants() {
         removed,
     });
     let map = identities.lock().unwrap();
-    assert_eq!(map.len(), 300);
-    for pid in 1..=300u32 {
-        assert!(map.contains_key(&pid), "live participant {pid} was evicted");
+    assert_eq!(map.live_len(), 599);
+    for pid in 1..=600u32 {
+        if pid == 42 {
+            continue;
+        }
+        assert!(map.has_live(pid), "live participant {pid} was evicted");
     }
-    for pid in 1001..=1250u32 {
-        assert!(
-            !map.contains_key(&pid),
-            "departed transient participant {pid} should be pruned"
-        );
-    }
+    assert_eq!(map.departed_len(), MAX_DEPARTED_IDENTITIES);
+    assert!(!map.has_departed(1001), "oldest departed should be pruned");
+    assert!(map.has_departed(1600), "newest departed should be retained");
 }
