@@ -1028,12 +1028,14 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertEqual(burstSink.all().count, 2)
 
             // Remaining retries until all 25 seqs exhaust max 3 attempts each.
-            for round in 1...7 {
+            // seq 16 is held up to probe_wait_ms (300 ms) for its 2nd attempt while
+            // repair_rtt_ms is unknown, so step through t = 1400 ms (75 total NACKs).
+            for round in 1...10 {
                 burstClock.set(1_000 + UInt64(round * 40))
                 burstRx.handleInboundRTP(makeInbound(ssrc: ssrc, data: makeRTPBytes(seq: 26, ts: 26 * Self.frameTS, ssrc: ssrc, payload: frames[1])))
             }
         }
-        XCTAssertEqual(burstSink.all().map(countNACKSeqs), [16, 9, 16, 16, 9, 9])
+        XCTAssertEqual(burstSink.all().map(countNACKSeqs), [16, 9, 15, 16, 9, 8, 1, 1])
 
         // 3. Malformed RED packet does not advance seq or trigger NACKs.
         let badREDRx = AudioEngine()
@@ -1156,8 +1158,10 @@ final class AudioEngineTests: XCTestCase {
                     qa_signal_media_ingest_rtcp(media, raw.bindMemory(to: UInt8.self).baseAddress, raw.count, true, 0, srMs + 100, ctx, collectRawPacketThunk)
                 }
             }
+            // Encode past the 1 s settle + 4 s spare-RED probe window [3_100, 7_100) while
+            // the control path remains inside its [5_100, 8_600) congestion hold.
             _ = pcm.withUnsafeBufferPointer { src in
-                qa_signal_media_encode_frame(media, src.baseAddress, src.count, true, 0, 5_120, ctx, collectRawPacketThunk)
+                qa_signal_media_encode_frame(media, src.baseAddress, src.count, true, 0, 7_120, ctx, collectRawPacketThunk)
             }
             return CodecSpy.shared.lastBitrate
         }
