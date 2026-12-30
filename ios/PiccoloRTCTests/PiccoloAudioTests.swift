@@ -2035,4 +2035,265 @@ final class AudioEngineTests: XCTestCase {
             XCTAssertEqual(audio.playoutRing.available(), 0)
         }
     }
+
+    func testAudioLevelHandlerReportsLocalAndRemoteAndDisablesOnNil() throws {
+        let audio = AudioEngine()
+        let clock = TestClock(100)
+        audio.nowMsProvider = { clock.get() }
+        let exp = expectation(description: "received local audio level")
+        let expMute = expectation(description: "received trailing zero on mute")
+        final class LevelBox: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var batches: [[ParticipantAudioLevel]] = []
+            func append(_ b: [ParticipantAudioLevel]) {
+                os_unfair_lock_lock(&lock)
+                batches.append(b)
+                os_unfair_lock_unlock(&lock)
+            }
+            func all() -> [[ParticipantAudioLevel]] {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return batches
+            }
+        }
+        let box = LevelBox()
+        let fulfilledActive = BoolBox(false)
+        let fulfilledZero = BoolBox(false)
+        audio.setAudioLevelHandler(intervalMs: 100) { levels in
+            box.append(levels)
+            if !fulfilledActive.get(), levels.contains(where: { $0.isLocal && $0.level > 0 }) {
+                fulfilledActive.set(true)
+                exp.fulfill()
+            } else if fulfilledActive.get(), !fulfilledZero.get(),
+                      levels.contains(where: { $0.isLocal && $0.level == 0 && !$0.isSpeaking }) {
+                fulfilledZero.set(true)
+                expMute.fulfill()
+            }
+        }
+        audio.workQueue.sync {
+            audio.sendSSRC = 0x1234
+            audio.sendPT = 111
+            audio.captureEnabled = true
+            audio.onRTP = { _ in true }
+            XCTAssertTrue(audio.syncTxConfig(preserveClock: false))
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            audio.pollAudioLevelsLocked(nowMs: 100)
+        }
+        wait(for: [exp], timeout: 2.0)
+
+        audio.setMuted(true)
+        audio.workQueue.sync {
+            audio.pollAudioLevelsLocked(nowMs: 200)
+        }
+        wait(for: [expMute], timeout: 2.0)
+
+        let countBeforeClear = box.all().count
+        audio.setAudioLevelHandler(nil)
+        audio.workQueue.sync {
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            audio.pollAudioLevelsLocked(nowMs: 400)
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(box.all().count, countBeforeClear)
+    }
+
+    func testAudioLevelCoalescingPreservesTrailingZeroWhileBusy() throws {
+        let audio = AudioEngine()
+        let entered = expectation(description: "first callback entered")
+        let release = DispatchSemaphore(value: 0)
+        let gotSecond = expectation(description: "second coalesced callback received")
+        final class State: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var callCount = 0
+            var secondBatch: [ParticipantAudioLevel] = []
+            func record(_ b: [ParticipantAudioLevel]) -> Int {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                callCount += 1
+                if callCount == 2 { secondBatch = b }
+                return callCount
+            }
+            var captured: [ParticipantAudioLevel] {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return secondBatch
+            }
+        }
+        let state = State()
+        audio.setAudioLevelHandler(intervalMs: 100) { batch in
+            let n = state.record(batch)
+            if n == 1 {
+                entered.fulfill()
+                release.wait()
+            } else if n == 2 {
+                gotSecond.fulfill()
+            }
+        }
+        audio.workQueue.sync {
+            audio.sendSSRC = 0x1234
+            audio.sendPT = 111
+            audio.captureEnabled = true
+            audio.onRTP = { _ in true }
+            XCTAssertTrue(audio.syncTxConfig(preserveClock: false))
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            audio.pollAudioLevelsLocked(nowMs: 100, force: true)
+        }
+        wait(for: [entered], timeout: 2.0)
+
+        // While the handler is blocked, enqueue local trailing zero and a later remote update.
+        audio.workQueue.sync {
+            audio.setMuted(true)
+            audio.pollAudioLevelsLocked(nowMs: 200, force: true)
+        }
+        audio.workQueue.sync {
+            var pkt = [UInt8](repeating: 0, count: 24)
+            pkt[0] = 0x90; pkt[1] = 111; pkt[3] = 1
+            pkt[11] = 0x55
+            pkt[12] = 0xBE; pkt[13] = 0xDE; pkt[15] = 1
+            pkt[16] = 0x10; pkt[17] = 0x80 | 8
+            pkt[20] = 0x68; pkt[21] = 1
+            let inbound = InboundRTPPacket(
+                generation: 1, ssrc: 0x55, payloadType: 111, participantID: 7, trackID: 2,
+                receiverID: 7, layerIndex: 0, trackType: .audio, codec: .opus,
+                isRTX: false, isRED: false, publisherSessionID: "peer-coal", data: Data(pkt)
+            )
+            audio.handleInboundRTP(inbound)
+            audio.pollAudioLevelsLocked(nowMs: 300, force: true)
+        }
+        release.signal()
+        wait(for: [gotSecond], timeout: 2.0)
+        let merged = state.captured
+        XCTAssertTrue(merged.contains(where: { $0.isLocal && $0.level == 0 && !$0.isSpeaking }))
+        XCTAssertTrue(merged.contains(where: { !$0.isLocal && $0.participantID == 7 && $0.level > 0 }))
+        audio.setAudioLevelHandler(nil)
+    }
+
+    func testAudioLevelConcurrentToggleEndsDisabledThenReenables() async throws {
+        let audio = AudioEngine()
+        final class Counter: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var count = 0
+            func inc() {
+                os_unfair_lock_lock(&lock)
+                count += 1
+                os_unfair_lock_unlock(&lock)
+            }
+            var value: Int {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return count
+            }
+        }
+        let staleCounter = Counter()
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<8 {
+                group.addTask {
+                    for j in 0..<25 {
+                        if (i + j) % 2 == 0 {
+                            audio.setAudioLevelHandler(intervalMs: 50) { _ in
+                                staleCounter.inc()
+                            }
+                        } else {
+                            audio.setAudioLevelHandler(intervalMs: 0, nil)
+                        }
+                    }
+                }
+            }
+        }
+        audio.setAudioLevelHandler(intervalMs: 0, nil)
+        audio.workQueue.sync {
+            audio.sendSSRC = 0x5678
+            audio.sendPT = 111
+            audio.captureEnabled = true
+            audio.onRTP = { _ in true }
+            XCTAssertTrue(audio.syncTxConfig(preserveClock: false))
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            audio.pollAudioLevelsLocked(nowMs: 100, force: true)
+        }
+        let before = staleCounter.value
+        let gotLevel = expectation(description: "re-enabled handler receives level")
+        audio.setAudioLevelHandler(intervalMs: 20) { levels in
+            if levels.contains(where: { $0.isLocal && $0.level > 0 }) {
+                gotLevel.fulfill()
+            }
+        }
+        audio.workQueue.sync {
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            audio.pollAudioLevelsLocked(nowMs: 200, force: true)
+        }
+        await fulfillment(of: [gotLevel], timeout: 2.0)
+        XCTAssertEqual(staleCounter.value, before)
+        audio.setAudioLevelHandler(intervalMs: 0, nil)
+    }
+
+    func testAudioLevelInterruptionEmitsTrailingZeros() throws {
+        let audio = AudioEngine()
+        final class ZeroBox: @unchecked Sendable {
+            private var lock = os_unfair_lock()
+            var sawLocalZero = false
+            var sawRemoteZero = false
+            func record(_ batch: [ParticipantAudioLevel]) {
+                os_unfair_lock_lock(&lock)
+                for lv in batch {
+                    if lv.isLocal && lv.level == 0 && !lv.isSpeaking { sawLocalZero = true }
+                    if !lv.isLocal && lv.participantID == 12 && lv.level == 0 && !lv.isSpeaking { sawRemoteZero = true }
+                }
+                os_unfair_lock_unlock(&lock)
+            }
+            var both: Bool {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                return sawLocalZero && sawRemoteZero
+            }
+        }
+        let gotZeros = expectation(description: "interruption emits trailing zeros")
+        let box = ZeroBox()
+        audio.setAudioLevelHandler(intervalMs: 100) { batch in
+            box.record(batch)
+            if box.both { gotZeros.fulfill() }
+        }
+        audio.workQueue.sync {
+            audio.started = true
+            audio.sendSSRC = 0x4321
+            audio.sendPT = 111
+            audio.captureEnabled = true
+            audio.onRTP = { _ in true }
+            XCTAssertTrue(audio.syncTxConfig(preserveClock: false))
+            for i in 0..<AudioEngine.frameSamples {
+                audio.encodeScratch[i] = 0.5
+            }
+            audio.encodeFrame()
+            var pkt = [UInt8](repeating: 0, count: 24)
+            pkt[0] = 0x90; pkt[1] = 111; pkt[3] = 1
+            pkt[11] = 0x77
+            pkt[12] = 0xBE; pkt[13] = 0xDE; pkt[15] = 1
+            pkt[16] = 0x10; pkt[17] = 0x80 | 5
+            pkt[20] = 0x68; pkt[21] = 1
+            let inbound = InboundRTPPacket(
+                generation: 1, ssrc: 0x77, payloadType: 111, participantID: 12, trackID: 4,
+                receiverID: 12, layerIndex: 0, trackType: .audio, codec: .opus,
+                isRTX: false, isRED: false, publisherSessionID: "peer-int", data: Data(pkt)
+            )
+            audio.handleInboundRTP(inbound)
+            audio.pollAudioLevelsLocked(nowMs: 100, force: true)
+            audio.handleInterruption(began: true, expectedGen: audio.sessionGen)
+        }
+        wait(for: [gotZeros], timeout: 2.0)
+        audio.setAudioLevelHandler(intervalMs: 0, nil)
+    }
 }

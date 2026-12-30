@@ -2068,6 +2068,103 @@ object PiccoloJniTest {
             checkEq("10.0.0.2", seen[1].third, "null interfaceName omitted")
         }
 
+        test("audio_levels_jni_dispatch_coalesces_and_replaces_single_handler") {
+            val call = PiccoloCall(
+                PiccoloConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:levels-jni",
+                    initialToken = "dummy-jwt",
+                    publishAudio = true,
+                ).let {
+                    PiccoloCallConfig(
+                        url = it.url,
+                        callCid = it.callCid,
+                        auth = PiccoloAuth.token("dummy-jwt"),
+                        watchNetwork = false,
+                    )
+                },
+            )
+            try {
+                val first = mutableListOf<List<ParticipantAudioLevel>>()
+                val second = mutableListOf<List<ParticipantAudioLevel>>()
+                call.setAudioLevelHandler(intervalMs = 100) { first += it }
+                call.setAudioLevelHandler(intervalMs = 50) { second += it }
+
+                // Negative / zero / valid interval calls must be safe under -Xcheck:jni.
+                call.client.setAudioLevelIntervalMs(-5)
+                call.client.setAudioLevelIntervalMs(100)
+
+                val h = call.client.currentHandleForTest()
+                val gen = call.client.currentLifecycleGenForTest()
+                call.client.dispatchEvent(
+                    h,
+                    gen,
+                    """{"type":"audio_levels","levels":[{"participant_id":2,"user_id":"u1","session_id":"s1","track_id":1,"ssrc":10,"level":0.0,"dbov":127,"is_speaking":false,"is_local":false,"from_extension":false}]}""",
+                )
+                call.client.dispatchEvent(
+                    h,
+                    gen,
+                    """{"type":"audio_levels","levels":[{"participant_id":1,"user_id":"me","session_id":"s0","track_id":1,"ssrc":20,"level":0.8,"dbov":12,"is_speaking":true,"is_local":true,"from_extension":false}]}""",
+                )
+                Looper.getMainLooper().drainAll()
+                checkEq(0, first.size, "previous handler must not receive levels")
+                checkEq(1, second.size, "coalesced audio levels must deliver merged snapshot once")
+                checkEq(2, second[0].size, "participant trailing zero preserved alongside local speaker")
+                checkEq("me", second[0][0].userId, "highest level sorted first")
+                checkEq(true, second[0][0].isLocal, "isLocal preserved")
+                checkEq(true, second[0][0].isSpeaking, "isSpeaking preserved")
+                checkEq(2, second[0][1].participantId, "trailing zero participant preserved")
+                checkEq(0.0f, second[0][1].level, "trailing zero level preserved")
+                checkEq(false, second[0][1].isSpeaking, "trailing zero isSpeaking preserved")
+
+                call.setAudioLevelHandler(handler = null)
+                call.client.dispatchEvent(
+                    h,
+                    gen,
+                    """{"type":"audio_levels","levels":[{"participant_id":1,"user_id":"me","session_id":"s0","track_id":1,"ssrc":20,"level":0.9,"dbov":6,"is_speaking":true,"is_local":true,"from_extension":false}]}""",
+                )
+                Looper.getMainLooper().drainAll()
+                checkEq(1, second.size, "clearing handler must stop delivery")
+
+                // Concurrent enable/disable toggling ending with null leaves listener cleared.
+                val threads = (0 until 4).map { id ->
+                    Thread {
+                        for (j in 0 until 25) {
+                            if ((id + j) % 2 == 0) {
+                                call.setAudioLevelHandler(intervalMs = 40) {}
+                            } else {
+                                call.setAudioLevelHandler(handler = null)
+                            }
+                        }
+                    }.apply { start() }
+                }
+                threads.forEach { it.join() }
+                call.setAudioLevelHandler(handler = null)
+                checkEq(null, call.client.audioLevelListener, "listener must be null after final clear")
+                call.client.dispatchEvent(
+                    h,
+                    gen,
+                    """{"type":"audio_levels","levels":[{"participant_id":1,"user_id":"me","session_id":"s0","track_id":1,"ssrc":20,"level":0.9,"dbov":6,"is_speaking":true,"is_local":true,"from_extension":false}]}""",
+                )
+                Looper.getMainLooper().drainAll()
+                checkEq(1, second.size, "no stale handler may receive levels after clear")
+
+                // After terminal closed event, re-registration must be rejected.
+                call.client.dispatchEvent(h, gen, """{"type":"closed","code":"leave"}""")
+                call.setAudioLevelHandler(intervalMs = 50) { second += it }
+                checkEq(null, call.client.audioLevelListener, "listener must remain null after closed")
+                call.client.dispatchEvent(
+                    h,
+                    gen,
+                    """{"type":"audio_levels","levels":[{"participant_id":1,"user_id":"me","session_id":"s0","track_id":1,"ssrc":20,"level":0.9,"dbov":6,"is_speaking":true,"is_local":true,"from_extension":false}]}""",
+                )
+                Looper.getMainLooper().drainAll()
+                checkEq(1, second.size, "no levels may be delivered after terminal closed event")
+            } finally {
+                call.close()
+            }
+        }
+
         println("ALL $passed ANDROID JNI TESTS PASSED")
     }
 }

@@ -333,6 +333,20 @@ data class RemoteMute(
     val reason: Int,
 )
 
+/** Smoothed per-participant/per-track audio level sample emitted by Rust. */
+data class ParticipantAudioLevel(
+    val participantId: Int,
+    val userId: String,
+    val sessionId: String,
+    val trackId: Int,
+    val ssrc: Int,
+    val level: Float,
+    val dbov: Int,
+    val isSpeaking: Boolean,
+    val isLocal: Boolean,
+    val fromExtension: Boolean,
+)
+
 /** Typed events emitted by [PiccoloClient] on the main thread. */
 sealed class CallEvent {
     data class StateChanged(val from: String, val to: String, val rawJson: String) : CallEvent()
@@ -414,7 +428,10 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     private val nativeCloseDone = AtomicBoolean(false)
     private val terminalSeen = AtomicBoolean(false)
     private val closeLock = Any()
+    private val audioLevelLock = Any()
     private val pendingEvents = ArrayDeque<Pair<Long, CallEvent>>()
+    private val pendingAudioLevels = LinkedHashMap<Triple<Boolean, Int, Int>, ParticipantAudioLevel>()
+    private var pendingAudioLevelsGen = 0L
     private var criticalOverflowNoticeNeeded = false
     private var stateResyncNeeded = false
     private val drainScheduled = AtomicBoolean(false)
@@ -425,6 +442,9 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
 
     /** Typed callbacks delivered on the main thread. */
     @Volatile var listener: Listener? = null
+
+    /** Single smoothed audio level callback delivered on the main thread. */
+    @Volatile var audioLevelListener: ((List<ParticipantAudioLevel>) -> Unit)? = null
 
     /** True when the active link supports media flows (QUIC datagrams or TCP/WSS tunneling), and false when closed or blocked by E2EE. */
     val mediaCapable: Boolean
@@ -464,6 +484,31 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
     internal fun dispatchEvent(h: Long, gen: Long, raw: String) {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
         val type = obj.optString("type")
+
+        if (type == "audio_levels") {
+            val arr = obj.optJSONArray("levels") ?: return
+            val levels = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    add(
+                        ParticipantAudioLevel(
+                            participantId = item.optInt("participant_id"),
+                            userId = item.optString("user_id"),
+                            sessionId = item.optString("session_id"),
+                            trackId = item.optInt("track_id"),
+                            ssrc = item.optLong("ssrc").toInt(),
+                            level = item.optDouble("level", 0.0).toFloat(),
+                            dbov = item.optInt("dbov", 127),
+                            isSpeaking = item.optBoolean("is_speaking", false),
+                            isLocal = item.optBoolean("is_local", false),
+                            fromExtension = item.optBoolean("from_extension", false),
+                        ),
+                    )
+                }
+            }
+            postAudioLevels(h, gen, levels)
+            return
+        }
 
         if (type == "token_required") {
             val reqId = obj.optLong("request_id", 0L)
@@ -577,10 +622,21 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 rawJson = raw,
             )
             "closed" -> {
+                var terminal = false
                 synchronized(closeLock) {
                     if (h != 0L && handle == h && lifecycleGen.get() == gen) {
                         activeMediaCapable = false
                         terminalSeen.set(true)
+                        terminal = true
+                    }
+                }
+                if (terminal) {
+                    synchronized(audioLevelLock) {
+                        audioLevelListener = null
+                        synchronized(pendingEvents) {
+                            pendingAudioLevels.clear()
+                        }
+                        setAudioLevelIntervalMs(0)
                     }
                 }
                 CallEvent.Closed(
@@ -635,15 +691,40 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         }
     }
 
+    private fun postAudioLevels(h: Long, gen: Long, levels: List<ParticipantAudioLevel>) {
+        if (levels.isEmpty()) return
+        val scheduled = synchronized(closeLock) {
+            if (h == 0L || handle != h || lifecycleGen.get() != gen) return
+            synchronized(pendingEvents) {
+                if (pendingAudioLevelsGen != gen) {
+                    pendingAudioLevels.clear()
+                    pendingAudioLevelsGen = gen
+                }
+                for (lv in levels) {
+                    val key = Triple(lv.isLocal, lv.participantId, lv.trackId)
+                    if (key in pendingAudioLevels || pendingAudioLevels.size < MAX_AUDIO_LEVEL_ENTRIES) {
+                        pendingAudioLevels[key] = lv
+                    }
+                }
+            }
+            drainScheduled.compareAndSet(false, true)
+        }
+        if (scheduled) {
+            main.post(::drainPendingEvents)
+        }
+    }
+
     private fun drainPendingEvents() {
         while (true) {
             var resyncGen = 0L
+            var levelPair: Pair<Long, List<ParticipantAudioLevel>>? = null
             val next = synchronized(pendingEvents) {
                 val item = pendingEvents.removeFirstOrNull()
                 if (item != null) {
                     if (item.second is CallEvent.Closed) {
                         criticalOverflowNoticeNeeded = false
                         stateResyncNeeded = false
+                        pendingAudioLevels.clear()
                     } else if (item.second is CallEvent.StateUpdated) {
                         stateResyncNeeded = false
                     }
@@ -659,10 +740,38 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     stateResyncNeeded = false
                     resyncGen = lifecycleGen.get()
                     null
+                } else if (pendingAudioLevels.isNotEmpty()) {
+                    val snapshot = pendingAudioLevels.values.sortedWith(
+                        compareByDescending<ParticipantAudioLevel> { it.level }
+                            .thenByDescending { it.isLocal }
+                            .thenBy { it.participantId }
+                            .thenBy { it.trackId }
+                            .thenBy { it.ssrc },
+                    )
+                    levelPair = pendingAudioLevelsGen to snapshot
+                    pendingAudioLevels.clear()
+                    null
                 } else {
                     drainScheduled.set(false)
                     null
                 }
+            }
+            if (levelPair != null) {
+                val (gen, levels) = levelPair
+                if (lifecycleGen.get() != gen) continue
+                try {
+                    audioLevelListener?.invoke(levels)
+                } catch (t: Throwable) {
+                    synchronized(pendingEvents) {
+                        if (pendingEvents.isEmpty() && !criticalOverflowNoticeNeeded && !stateResyncNeeded && pendingAudioLevels.isEmpty()) {
+                            drainScheduled.set(false)
+                        } else {
+                            main.post(::drainPendingEvents)
+                        }
+                    }
+                    throw t
+                }
+                continue
             }
             val eventPair = if (next != null) {
                 next
@@ -678,7 +787,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 listener?.onEvent(event)
             } catch (t: Throwable) {
                 synchronized(pendingEvents) {
-                    if (pendingEvents.isEmpty() && !criticalOverflowNoticeNeeded && !stateResyncNeeded) {
+                    if (pendingEvents.isEmpty() && !criticalOverflowNoticeNeeded && !stateResyncNeeded && pendingAudioLevels.isEmpty()) {
                         drainScheduled.set(false)
                     } else {
                         main.post(::drainPendingEvents)
@@ -694,7 +803,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             drainPendingEvents()
         } catch (t: Throwable) {
             val more = synchronized(pendingEvents) {
-                pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded
+                pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded || pendingAudioLevels.isNotEmpty()
             }
             if (more) {
                 main.post { finishClosedDrain(expectedGen) }
@@ -705,6 +814,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     }
                     synchronized(pendingEvents) {
                         pendingEvents.clear()
+                        pendingAudioLevels.clear()
                         criticalOverflowNoticeNeeded = false
                         stateResyncNeeded = false
                     }
@@ -718,6 +828,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
             }
             synchronized(pendingEvents) {
                 pendingEvents.clear()
+                pendingAudioLevels.clear()
                 criticalOverflowNoticeNeeded = false
                 stateResyncNeeded = false
             }
@@ -915,6 +1026,33 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         if (h != 0L) NativeBridge.nativeSetSoftwareAec(h, enabled, delayMs)
     }
 
+    /** Set native audio level reporting interval in ms (`0` disables; non-zero clamped to `20..2000`). */
+    fun setAudioLevelIntervalMs(intervalMs: Int) {
+        val h = handle
+        if (h != 0L) NativeBridge.nativeSetAudioLevelIntervalMs(h, intervalMs.coerceAtLeast(0))
+    }
+
+    /** Atomically updates the single audio level handler and native reporting interval. */
+    fun setAudioLevelHandler(intervalMs: Int, listener: ((List<ParticipantAudioLevel>) -> Unit)?) {
+        synchronized(audioLevelLock) {
+            if (listener == null) {
+                audioLevelListener = null
+                synchronized(pendingEvents) {
+                    pendingAudioLevels.clear()
+                }
+                setAudioLevelIntervalMs(0)
+                return
+            }
+            if (closing.get() || terminalSeen.get() || handle == 0L) {
+                audioLevelListener = null
+                return
+            }
+            val clamped = if (intervalMs <= 0) 100 else intervalMs.coerceIn(20, 2_000)
+            audioLevelListener = listener
+            setAudioLevelIntervalMs(clamped)
+        }
+    }
+
     /**
      * Locally mute or unmute a remote participant by [sessionId].
      * Drops inbound RTP packets and clears decoder state natively, surviving migration and
@@ -1019,6 +1157,13 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
      */
     fun leave() {
         if (!closing.compareAndSet(false, true)) return
+        synchronized(audioLevelLock) {
+            audioLevelListener = null
+            synchronized(pendingEvents) {
+                pendingAudioLevels.clear()
+            }
+            setAudioLevelIntervalMs(0)
+        }
         closeDeadlineNs = System.nanoTime() + CLOSE_WAIT_NS
         activeMediaCapable = false
         try {
@@ -1052,7 +1197,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 val cur = handle
                 handle = 0L
                 val hasPending = !isMain && synchronized(pendingEvents) {
-                    pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded
+                    pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded || pendingAudioLevels.isNotEmpty()
                 }
                 if (hasPending) {
                     // Fence further native/poll enqueues via handle == 0L while preserving
@@ -1063,6 +1208,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     lifecycleGen.incrementAndGet()
                     synchronized(pendingEvents) {
                         pendingEvents.clear()
+                        pendingAudioLevels.clear()
                         criticalOverflowNoticeNeeded = false
                         stateResyncNeeded = false
                     }
@@ -1079,6 +1225,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
 
     companion object {
         private const val MAX_PENDING_EVENTS = 256
+        private const val MAX_AUDIO_LEVEL_ENTRIES = 64
         private const val CLOSE_WAIT_NS = 3_000_000_000L
         private const val CLOSE_JOIN_TIMEOUT_MS = 3_500L
 

@@ -39,6 +39,14 @@ pub struct RawRtp<'a> {
     pub payload_offset: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioLevelExt {
+    /// Attenuation level in dBov (0 = 0 dBov loudest, 127 = digital silence).
+    pub dbov: u8,
+    /// RFC 6464 voice activity bit.
+    pub voice: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtpPacket<'a> {
     pub header: RtpHeader,
@@ -158,6 +166,24 @@ impl<'a> RtpPacket<'a> {
             payload_offset: raw.payload_offset,
         })
     }
+}
+
+/// Extract the RFC 6464 client-to-mixer audio level extension (`ext_id`) without allocating.
+pub fn parse_audio_level_ext(buf: &[u8], ext_id: u8) -> Option<AudioLevelExt> {
+    if ext_id == 0 || buf.len() < RTP_FIXED_HEADER_LEN || (buf[0] & 0x10) == 0 {
+        return None;
+    }
+    let mut found = None;
+    parse_fields(buf, |id, val| {
+        if found.is_none() && id == ext_id && val.len() == 1 {
+            found = Some(AudioLevelExt {
+                dbov: val[0] & 0x7f,
+                voice: (val[0] & 0x80) != 0,
+            });
+        }
+    })
+    .ok()?;
+    found
 }
 
 /// Serializes test packets. `ext` is the RFC 8285 profile and its padded elements.
@@ -312,5 +338,69 @@ mod tests {
         let too_many = build(&h, Some((TWO_BYTE_PROFILE, &ext_data)), b"no");
         assert_eq!(RtpPacket::parse_raw(&too_many), Err(RtpError::Extension));
         assert_eq!(RtpPacket::parse(&too_many), Err(RtpError::Extension));
+    }
+
+    #[test]
+    fn parses_rfc6464_audio_level_extension() {
+        let h = RtpHeader {
+            payload_type: 111,
+            sequence: 10,
+            timestamp: 960,
+            ssrc: 0x42,
+            csrcs: vec![0x1111, 0x2222],
+            extensions: vec![],
+            marker: false,
+        };
+        // One-byte profile: id=1 len=1 (0x10), voice=1 dbov=42 (0xAA), pad.
+        let one_byte = build(
+            &h,
+            Some((ONE_BYTE_PROFILE, &[0x10, 0x80 | 42, 0, 0])),
+            b"pcm",
+        );
+        assert_eq!(
+            parse_audio_level_ext(&one_byte, 1),
+            Some(AudioLevelExt {
+                dbov: 42,
+                voice: true
+            })
+        );
+        assert_eq!(parse_audio_level_ext(&one_byte, 2), None);
+        assert_eq!(parse_audio_level_ext(&one_byte, 0), None);
+
+        // Two-byte profile: id=12 len=1, voice=0 dbov=127, pad.
+        let two_byte = build(&h, Some((TWO_BYTE_PROFILE, &[12, 1, 127, 0])), b"pcm");
+        assert_eq!(
+            parse_audio_level_ext(&two_byte, 12),
+            Some(AudioLevelExt {
+                dbov: 127,
+                voice: false
+            })
+        );
+
+        // With RTP padding and dbov=0.
+        let mut padded = build(&h, Some((ONE_BYTE_PROFILE, &[0x10, 0x80, 0, 0])), b"abc");
+        padded[0] |= 0x20;
+        padded.extend_from_slice(&[0, 2]);
+        assert_eq!(
+            parse_audio_level_ext(&padded, 1),
+            Some(AudioLevelExt {
+                dbov: 0,
+                voice: true
+            })
+        );
+
+        // X=0 fast path and short buffer.
+        let no_ext = build(&h, None, b"abc");
+        assert_eq!(parse_audio_level_ext(&no_ext, 1), None);
+        assert_eq!(parse_audio_level_ext(&no_ext[..8], 1), None);
+
+        // Wrong extension length (len=2 instead of 1).
+        let wrong_len = build(&h, Some((ONE_BYTE_PROFILE, &[0x11, 10, 20, 0])), b"abc");
+        assert_eq!(parse_audio_level_ext(&wrong_len, 1), None);
+
+        // Malformed/truncated extension block.
+        let bad_ext = build(&h, Some((ONE_BYTE_PROFILE, &[0x1f, 1, 2, 3])), b"abc");
+        assert_eq!(parse_audio_level_ext(&bad_ext, 1), None);
+        assert_eq!(parse_audio_level_ext(&one_byte[..22], 1), None);
     }
 }

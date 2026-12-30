@@ -833,6 +833,26 @@ static void test_media_c_abi(void) {
     CHECK(stats[0].played_ms == 20);
     CHECK(health.uplink_drops == 0);
 
+    qa_signal_media_set_audio_level_interval_ms(m, 100);
+    EmitCapture lvl_cap = {0};
+    (void)qa_signal_media_encode_frame(m, pcm, 960, false, 0, 120, &lvl_cap, capture_emit);
+    QAMediaAudioLevel levels[4];
+    POISON(levels);
+    CHECK(qa_signal_media_poll_audio_levels(NULL, 160, false, levels, 4) == 0);
+    CHECK(qa_signal_media_poll_audio_levels(m, 160, false, NULL, 4) == 0);
+    CHECK(qa_signal_media_poll_audio_levels(m, 160, false, levels, 0) == 0);
+    size_t n_levels = qa_signal_media_poll_audio_levels(m, 160, false, levels, 4);
+    CHECK(n_levels >= 1);
+    bool saw_local = false;
+    for (size_t i = 0; i < n_levels; i++) {
+        if (levels[i].is_local && levels[i].level > 0.0f && levels[i].ssrc == 0x1001u) {
+            saw_local = true;
+        }
+    }
+    CHECK(saw_local);
+    qa_signal_media_set_audio_level_interval_ms(m, 0);
+    CHECK(qa_signal_media_poll_audio_levels(m, 400, true, levels, 4) == 0);
+
     qa_signal_media_on_path_changed(m);
     qa_signal_media_reset_rebuffer(m);
     qa_signal_media_drop_session(m, "peer-san");

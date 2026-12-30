@@ -10,9 +10,95 @@ pub(super) use media_base::engine::{
     VAR_JITTER_TARGET_DELAY_MS,
 };
 pub(super) use media_base::engine::{MediaEngine, RxMeta, RxTrack, TxConfig};
+use media_base::level::TrackAudioLevel;
 use media_rtp::rtp::RtpPacket;
 
 pub(super) const RT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+
+pub(super) fn format_audio_levels_json(
+    levels: &[TrackAudioLevel],
+    pub_track_id: u32,
+    client: &SigClient,
+    self_participant_id: &AtomicU32,
+    self_session_id: &Mutex<String>,
+    participant_identities: &Mutex<ParticipantIdentityCache>,
+) -> String {
+    let mut sorted = levels.to_vec();
+    sorted.sort_by(|a, b| {
+        b.level
+            .total_cmp(&a.level)
+            .then_with(|| b.is_local.cmp(&a.is_local))
+            .then_with(|| a.participant_id.cmp(&b.participant_id))
+            .then_with(|| a.track_id.cmp(&b.track_id))
+            .then_with(|| a.ssrc.cmp(&b.ssrc))
+    });
+    let self_pid = self_participant_id.load(Ordering::Acquire);
+    let self_sid = self_session_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let snap = client.snapshot();
+    let identities: HashMap<u32, (&str, &str)> = snap
+        .participants
+        .iter()
+        .map(|p| {
+            (
+                p.participant_id,
+                (p.user_id.as_str(), p.session_id.as_str()),
+            )
+        })
+        .collect();
+    let mut last_known = participant_identities
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut evict: Vec<u32> = Vec::new();
+    let items: Vec<Value> = sorted
+        .iter()
+        .map(|lv| {
+            let pid = if lv.is_local {
+                self_pid
+            } else {
+                lv.participant_id
+            };
+            let live = identities.get(&pid).copied();
+            let (user_id, snap_sid) = match live {
+                Some((u, s)) => (u, s),
+                None => last_known.lookup(pid).unwrap_or(("", "")),
+            };
+            let session_id = if lv.is_local {
+                self_sid.as_str()
+            } else {
+                snap_sid
+            };
+            let track_id = if lv.is_local {
+                pub_track_id
+            } else {
+                lv.track_id
+            };
+            let item = json!({
+                "participant_id": pid,
+                "user_id": user_id,
+                "session_id": session_id,
+                "track_id": track_id,
+                "ssrc": lv.ssrc,
+                "level": lv.level,
+                "dbov": lv.dbov,
+                "is_speaking": lv.is_speaking,
+                "is_local": lv.is_local,
+                "from_extension": lv.from_extension,
+            });
+            if !lv.is_local && live.is_none() && lv.level == 0.0 && !lv.is_speaking {
+                evict.push(pid);
+            }
+            item
+        })
+        .collect();
+    for pid in evict {
+        last_known.evict_departed(pid);
+    }
+    drop(last_known);
+    json!({ "type": "audio_levels", "levels": items }).to_string()
+}
 
 #[cfg(test)]
 pub(super) fn encode_rtp(
@@ -862,6 +948,18 @@ impl AudioPipeline {
             tracks.pop();
         }
         (tracks, health)
+    }
+
+    pub(super) fn maybe_emit_audio_levels(
+        &mut self,
+        now_ms: u64,
+        events: &EventQueue,
+        scratch: &mut Vec<TrackAudioLevel>,
+    ) {
+        if self.engine.poll_audio_levels(now_ms, scratch) == 0 {
+            return;
+        }
+        events.push_audio_levels(scratch, self.pub_track_id);
     }
 
     pub(super) fn maybe_send_stats(&mut self, now_ms: u64, client: &SigClient) {

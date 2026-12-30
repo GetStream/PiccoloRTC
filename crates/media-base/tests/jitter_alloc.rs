@@ -251,3 +251,60 @@ fn ingest_rtp_with_csrcs_and_extensions_does_not_allocate() {
         "steady-state ingest_rtp with CSRCs and extensions allocated {allocs} times"
     );
 }
+
+#[test]
+fn steady_state_audio_levels_do_not_allocate() {
+    let mut engine = MediaEngine::new(
+        NoopCodec,
+        TxConfig {
+            ssrc: 0x1234,
+            publish: true,
+            ..TxConfig::default()
+        },
+    );
+    engine.set_audio_level_interval_ms(100);
+    let meta = RxMeta {
+        receiver_id: 1,
+        participant_id: 1,
+        track_id: 1,
+        generation: 1,
+        is_rtx: false,
+        is_red: false,
+        session_key: "",
+    };
+    let opus = [0x68u8; 40];
+    let pcm = [0.25f32; 960];
+    let mut out_pcm = [0.0f32; 960];
+    let mut levels = Vec::with_capacity(media_base::engine::MAX_AUDIO_LEVEL_ENTRIES);
+
+    // Warm up track creation and level tracker state.
+    for seq in 0..5u16 {
+        let pkt = build_rtp_with_csrc_ext(111, seq, u32::from(seq) * 960, 7, &opus);
+        engine.ingest_rtp(
+            &pkt,
+            meta,
+            1,
+            false,
+            None,
+            u64::from(seq) * 20,
+            u64::from(seq) * 20,
+            None,
+            |_| false,
+        );
+        let _ = engine.render_frame(u64::from(seq) * 20, &mut out_pcm, |_| false);
+        engine.encode_frame(&pcm, false, None, u64::from(seq) * 20, |_| true);
+    }
+    let _ = engine.poll_audio_levels(100, &mut levels);
+
+    let pkt = build_rtp_with_csrc_ext(111, 5, 5 * 960, 7, &opus);
+    let allocs = measure_allocs(|| {
+        engine.ingest_rtp(&pkt, meta, 1, false, None, 120, 120, None, |_| false);
+        let _ = engine.render_frame(120, &mut out_pcm, |_| false);
+        engine.encode_frame(&pcm, false, None, 120, |_| true);
+        let _ = engine.poll_audio_levels(200, &mut levels);
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state audio levels allocated {allocs} times"
+    );
+}

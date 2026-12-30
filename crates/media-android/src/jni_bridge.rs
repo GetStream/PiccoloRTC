@@ -427,6 +427,25 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetSoftwareA
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetAudioLevelIntervalMs(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+    interval_ms: jint,
+) {
+    guard((), || {
+        if let Some(c) = get(h) {
+            let ms = if interval_ms <= 0 {
+                0
+            } else {
+                interval_ms as u32
+            };
+            c.set_audio_level_interval_ms(ms);
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeSetParticipantMuted<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,

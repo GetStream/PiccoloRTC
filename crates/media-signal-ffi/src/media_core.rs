@@ -12,8 +12,10 @@ use core::ffi::c_char;
 use core::mem::size_of;
 
 use media_base::engine::{
-    AudioCodec, HealthStats, MediaEngine, RxMeta, TrackStats, TxConfig, MAX_RX_TRACKS,
+    AudioCodec, HealthStats, MediaEngine, RxMeta, TrackStats, TxConfig, MAX_AUDIO_LEVEL_ENTRIES,
+    MAX_RX_TRACKS,
 };
+use media_base::level::TrackAudioLevel;
 use media_base::FRAME_SAMPLES;
 
 pub type QAMediaEncoderCreateFn =
@@ -119,6 +121,19 @@ pub struct QAMediaTrackStats {
 pub struct QAMediaHealthStats {
     pub max_glitch_ms: u32,
     pub uplink_drops: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QAMediaAudioLevel {
+    pub participant_id: u32,
+    pub track_id: u32,
+    pub ssrc: u32,
+    pub level: f32,
+    pub dbov: u8,
+    pub is_speaking: bool,
+    pub is_local: bool,
+    pub from_extension: bool,
 }
 
 struct FfiCodec {
@@ -301,6 +316,7 @@ struct CallbackGuard<'a> {
     busy: &'a Cell<bool>,
     engine: &'a mut MediaEngine<FfiCodec>,
     scratch: &'a mut Vec<TrackStats>,
+    levels_scratch: &'a mut Vec<TrackAudioLevel>,
 }
 
 unsafe fn enter<'a>(m: *mut QAMedia) -> Option<CallbackGuard<'a>> {
@@ -312,13 +328,20 @@ unsafe fn enter<'a>(m: *mut QAMedia) -> Option<CallbackGuard<'a>> {
     if unsafe { (*core::ptr::addr_of!((*m).in_callback)).replace(true) } {
         return None;
     }
-    // SAFETY: The flag excludes reentry until both exclusive borrows expire.
+    // SAFETY: The flag excludes reentry until all exclusive borrows expire.
     let m = unsafe { &*m };
-    let (engine, scratch) = unsafe { (&mut *m.engine.get(), &mut *m.stats_scratch.get()) };
+    let (engine, scratch, levels_scratch) = unsafe {
+        (
+            &mut *m.engine.get(),
+            &mut *m.stats_scratch.get(),
+            &mut *m.levels_scratch.get(),
+        )
+    };
     Some(CallbackGuard {
         busy: &m.in_callback,
         engine,
         scratch,
+        levels_scratch,
     })
 }
 
@@ -331,6 +354,7 @@ impl Drop for CallbackGuard<'_> {
 pub struct QAMedia {
     engine: UnsafeCell<MediaEngine<FfiCodec>>,
     stats_scratch: UnsafeCell<Vec<TrackStats>>,
+    levels_scratch: UnsafeCell<Vec<TrackAudioLevel>>,
     in_callback: Cell<bool>,
 }
 
@@ -377,6 +401,7 @@ pub unsafe extern "C" fn qa_signal_media_new(
     Box::into_raw(Box::new(QAMedia {
         engine: UnsafeCell::new(MediaEngine::new(FfiCodec::new(*vt), tx)),
         stats_scratch: UnsafeCell::new(Vec::with_capacity(MAX_RX_TRACKS)),
+        levels_scratch: UnsafeCell::new(Vec::with_capacity(MAX_AUDIO_LEVEL_ENTRIES)),
         in_callback: Cell::new(false),
     }))
 }
@@ -750,6 +775,54 @@ pub unsafe extern "C" fn qa_signal_media_stats(
     scratch.len()
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn qa_signal_media_set_audio_level_interval_ms(
+    m: *mut QAMedia,
+    interval_ms: u32,
+) {
+    // SAFETY: Single-owner live handle or NULL.
+    if let Some(m) = unsafe { enter(m) } {
+        m.engine.set_audio_level_interval_ms(interval_ms);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qa_signal_media_poll_audio_levels(
+    m_ptr: *mut QAMedia,
+    now_ms: u64,
+    force: bool,
+    out_levels: *mut QAMediaAudioLevel,
+    out_cap: usize,
+) -> usize {
+    // SAFETY: Single-owner live handle or NULL.
+    let Some(m) = (unsafe { enter(m_ptr) }) else {
+        return 0;
+    };
+    if out_levels.is_null() || out_cap == 0 || !valid_range(out_levels, out_cap) {
+        return 0;
+    }
+    let engine = &mut *m.engine;
+    let scratch = &mut *m.levels_scratch;
+    let total = engine.poll_audio_levels_with_force(now_ms, force, scratch);
+    let take = total.min(out_cap);
+    for (i, lv) in scratch.iter().take(take).enumerate() {
+        // SAFETY: The index is below the checked caller capacity and struct has no padding.
+        unsafe {
+            out_levels.add(i).write(QAMediaAudioLevel {
+                participant_id: lv.participant_id,
+                track_id: lv.track_id,
+                ssrc: lv.ssrc,
+                level: lv.level,
+                dbov: lv.dbov,
+                is_speaking: lv.is_speaking,
+                is_local: lv.is_local,
+                from_extension: lv.from_extension,
+            });
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,6 +1024,149 @@ mod tests {
             assert_eq!(stats[0].track_id, 42);
             assert_eq!(stats[0].played_ms, 20);
 
+            qa_signal_media_free(m);
+        }
+    }
+
+    #[test]
+    fn qa_media_audio_levels_validation_tx_rx_and_removal() {
+        assert_eq!(core::mem::size_of::<QAMediaAudioLevel>(), 20);
+        let vt = QAMediaCodecVTable {
+            struct_size: core::mem::size_of::<QAMediaCodecVTable>() as u32,
+            _pad: 0,
+            encoder_create: Some(enc_create),
+            encoder_destroy: Some(enc_destroy),
+            encoder_set_bitrate: Some(enc_ctl),
+            encoder_set_dtx: Some(enc_ctl),
+            encoder_set_packet_loss_perc: Some(enc_ctl),
+            encode_float: Some(enc_float),
+            decoder_create: Some(dec_create),
+            decoder_destroy: Some(dec_destroy),
+            decode_float: Some(dec_float),
+            decoder_reset: Some(dec_reset),
+        };
+        // SAFETY: All live buffers and callbacks outlast the test handle.
+        unsafe {
+            let mut levels = [QAMediaAudioLevel::default(); 4];
+            qa_signal_media_set_audio_level_interval_ms(core::ptr::null_mut(), 100);
+            assert_eq!(
+                qa_signal_media_poll_audio_levels(
+                    core::ptr::null_mut(),
+                    100,
+                    false,
+                    levels.as_mut_ptr(),
+                    levels.len()
+                ),
+                0
+            );
+            let m = qa_signal_media_new(&vt, 32_000);
+            assert!(!m.is_null());
+            let tx = QAMediaTxConfig {
+                struct_size: core::mem::size_of::<QAMediaTxConfig>() as u32,
+                ssrc: 0x1001,
+                rtx_ssrc: 0,
+                payload_type: 111,
+                rtx_pt: 0,
+                red_pt: 0,
+                red: false,
+                rtx: false,
+                publish: true,
+                dtx: false,
+                preserve_clock: false,
+                bitrate_bps: 32_000,
+                initial_seq: 1,
+                initial_rtx_seq: 0,
+                initial_ts: 960,
+            };
+            assert!(qa_signal_media_configure_tx(m, &tx));
+            qa_signal_media_set_audio_level_interval_ms(m, 100);
+
+            let pcm = [0.5f32; FRAME_SAMPLES];
+            let mut sent: Vec<Vec<u8>> = Vec::new();
+            let _ = qa_signal_media_encode_frame(
+                m,
+                pcm.as_ptr(),
+                pcm.len(),
+                false,
+                0,
+                100,
+                (&mut sent as *mut Vec<Vec<u8>>).cast(),
+                Some(emit_push),
+            );
+            // Invalid output args must not flush pending levels.
+            assert_eq!(
+                qa_signal_media_poll_audio_levels(m, 100, false, core::ptr::null_mut(), 4),
+                0
+            );
+            assert_eq!(
+                qa_signal_media_poll_audio_levels(m, 100, false, levels.as_mut_ptr(), 0),
+                0
+            );
+            let mut aligned = [QAMediaAudioLevel::default(); 2];
+            let misaligned = aligned
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(1)
+                .cast::<QAMediaAudioLevel>();
+            assert_eq!(
+                qa_signal_media_poll_audio_levels(m, 100, false, misaligned, 1),
+                0
+            );
+
+            let meta = QAMediaRxMeta {
+                struct_size: core::mem::size_of::<QAMediaRxMeta>() as u32,
+                receiver_id: 7,
+                participant_id: 3,
+                track_id: 2,
+                generation: 1,
+                current_gen: 1,
+                is_rtx: false,
+                is_red: false,
+                is_quic: false,
+                _pad: 0,
+                rtt_ms: 0,
+                fallback_rtx_primary_ssrc: 0,
+                session_key: c"peer-lvl".as_ptr(),
+            };
+            let mut pkt = sent[0].clone();
+            pkt[8..12].copy_from_slice(&0x7777u32.to_be_bytes());
+            for i in 0..3u16 {
+                pkt[2..4].copy_from_slice(&i.to_be_bytes());
+                pkt[4..8].copy_from_slice(&(i as u32 * 960).to_be_bytes());
+                qa_signal_media_ingest_rtp(
+                    m,
+                    pkt.as_ptr(),
+                    pkt.len(),
+                    &meta,
+                    i as u64 * 20,
+                    i as u64 * 20,
+                    core::ptr::null_mut(),
+                    None,
+                );
+            }
+            let mut out = [0.0f32; FRAME_SAMPLES];
+            let _ = qa_signal_media_render_frame(m, 60, out.as_mut_ptr(), out.len());
+
+            let count =
+                qa_signal_media_poll_audio_levels(m, 100, false, levels.as_mut_ptr(), levels.len());
+            assert_eq!(count, 2);
+            assert!(levels[..count].iter().any(|l| l.is_local && l.level > 0.0));
+            assert!(levels[..count]
+                .iter()
+                .any(|l| !l.is_local && l.participant_id == 3 && l.track_id == 2 && l.level > 0.0));
+
+            qa_signal_media_drop_session(m, c"peer-lvl".as_ptr());
+            let count =
+                qa_signal_media_poll_audio_levels(m, 120, true, levels.as_mut_ptr(), levels.len());
+            assert!(levels[..count]
+                .iter()
+                .any(|l| !l.is_local && l.participant_id == 3 && l.level == 0.0));
+
+            qa_signal_media_set_audio_level_interval_ms(m, 0);
+            assert_eq!(
+                qa_signal_media_poll_audio_levels(m, 400, true, levels.as_mut_ptr(), levels.len()),
+                0
+            );
             qa_signal_media_free(m);
         }
     }

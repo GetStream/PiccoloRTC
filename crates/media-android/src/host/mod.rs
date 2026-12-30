@@ -237,6 +237,7 @@ enum Ctl {
         enabled: bool,
         delay_ms: i32,
     },
+    SetAudioLevelInterval(u32),
 }
 
 struct DoneSignal {
@@ -335,6 +336,9 @@ pub struct Host {
     muted_participants: Arc<Mutex<HashSet<String>>>,
     has_muted_participants: Arc<AtomicBool>,
     has_snapshot: Arc<AtomicBool>,
+    self_participant_id: Arc<AtomicU32>,
+    self_session_id: Arc<Mutex<String>>,
+    participant_identities: Arc<Mutex<ParticipantIdentityCache>>,
     capture: Endpoint<rtrb::Producer<f32>>,
     capture_notify: Arc<Notify>,
     capture_dropped_samples: Arc<AtomicU64>,
@@ -431,6 +435,9 @@ impl Host {
         let inbound_dirty = Arc::new(AtomicBool::new(false));
         let inbound_auth_gen = Arc::new(AtomicU64::new(0));
         let has_snapshot = Arc::new(AtomicBool::new(false));
+        let self_participant_id = Arc::new(AtomicU32::new(0));
+        let self_session_id = Arc::new(Mutex::new(String::new()));
+        let participant_identities = Arc::new(Mutex::new(ParticipantIdentityCache::default()));
         let closed_once = Arc::new(AtomicBool::new(false));
         let done = DoneSignal::new();
 
@@ -447,6 +454,9 @@ impl Host {
             last_epoch: AtomicU32::new(0),
             last_generation: AtomicU32::new(0),
             last_session: Mutex::new(String::new()),
+            self_participant_id: Arc::clone(&self_participant_id),
+            self_session_id: Arc::clone(&self_session_id),
+            participant_identities: Arc::clone(&participant_identities),
             closed_once: Arc::clone(&closed_once),
         });
         let codecs = if cfg.publish_audio {
@@ -506,6 +516,7 @@ impl Host {
             .build()?;
 
         let ev_q = Arc::clone(&events);
+        let ev_q_loop = Arc::clone(&events);
         let tok_b = Arc::clone(&tokens);
         let done_sig = Arc::clone(&done);
         let client_for_loop = client.clone();
@@ -549,6 +560,7 @@ impl Host {
                         cap_notify_loop,
                         ren_tx,
                         ren_notify_loop,
+                        ev_q_loop,
                     ));
                 });
                 if res.is_err() && !closed_once_loop.swap(true, Ordering::AcqRel) {
@@ -585,6 +597,9 @@ impl Host {
             muted_participants,
             has_muted_participants,
             has_snapshot,
+            self_participant_id,
+            self_session_id,
+            participant_identities,
             capture: Endpoint::new(cap_tx),
             capture_notify,
             capture_dropped_samples,
@@ -767,6 +782,11 @@ impl Host {
         self.enqueue(Ctl::SetSoftwareAec { enabled, delay_ms });
     }
 
+    /// Set audio level reporting interval in ms (`0` disables; non-zero clamped to `20..=2000`).
+    pub fn set_audio_level_interval_ms(&self, interval_ms: u32) {
+        self.enqueue(Ctl::SetAudioLevelInterval(interval_ms));
+    }
+
     /// Locally mute or unmute a remote participant by `session_id`.
     /// Drops inbound RTP packets and evicts decoder state independently of `Subscribe`
     /// and survives cross-SFU migration.
@@ -891,7 +911,17 @@ impl Host {
     /// Next JSON event from the host, waiting up to `timeout`.
     /// Returns `None` on timeout or once closed and all queued reliable events have been drained.
     pub fn poll_event(&self, timeout: Duration) -> Option<String> {
-        self.events.poll(timeout)
+        self.events
+            .poll_with_levels(timeout, |levels, pub_track_id| {
+                format_audio_levels_json(
+                    levels,
+                    pub_track_id,
+                    &self.client,
+                    &self.self_participant_id,
+                    &self.self_session_id,
+                    &self.participant_identities,
+                )
+            })
     }
 
     /// Gracefully send final `QST1` stats + `Close(LEAVE)`, drain, and wait for the host thread
@@ -1052,12 +1082,14 @@ async fn host_loop(
     capture_notify: Arc<Notify>,
     mut render: rtrb::Producer<f32>,
     render_notify: Arc<Notify>,
+    events: Arc<EventQueue>,
 ) {
     let t0 = Instant::now();
     let now_ms = || t0.elapsed().as_millis() as u64;
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut frame = vec![0f32; FRAME_SAMPLES];
+    let mut levels_scratch = Vec::with_capacity(media_base::engine::MAX_AUDIO_LEVEL_ENTRIES);
     let mut joined = false;
     let mut explicit_publish = false;
     let mut published_tracks: Option<Vec<Track>> = None;
@@ -1277,6 +1309,9 @@ async fn host_loop(
                 Some(Ctl::SetSoftwareAec { enabled, delay_ms }) => {
                     audio.set_software_aec(enabled, delay_ms);
                 }
+                Some(Ctl::SetAudioLevelInterval(interval_ms)) => {
+                    audio.engine.set_audio_level_interval_ms(interval_ms);
+                }
                 None => break,
             },
             res = async {
@@ -1316,6 +1351,7 @@ async fn host_loop(
                 }
                 refill_render(&mut audio, &mut render, t);
                 audio.maybe_send_stats(t, &client);
+                audio.maybe_emit_audio_levels(t, &events, &mut levels_scratch);
             }
             _ = rtp_notified => {
                 let t = now_ms();
