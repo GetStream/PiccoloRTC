@@ -638,16 +638,16 @@ type Call struct {
 	statsSeq          atomic.Uint64
 	lastRTTNanos      atomic.Int64
 
-	levelActive        atomic.Bool
-	levelGen           atomic.Uint64
-	levelMu            sync.Mutex
-	levelWorkerGIDs    map[uint64]struct{}
-	levelMeter         levelMeter
-	levelHandler       func([]AudioLevel)
-	levelInterval      time.Duration
-	levelLastFlushMs   uint64
-	levelLocalMuted    bool
-	levelMuteRev       uint64
+	levelActive             atomic.Bool
+	levelGen                atomic.Uint64
+	levelMu                 sync.Mutex
+	levelWorkerGIDs         map[uint64]struct{}
+	levelMeter              levelMeter
+	levelHandler            func([]AudioLevel)
+	levelInterval           time.Duration
+	levelLastFlushMs        uint64
+	levelLocalMuted         bool
+	levelMuteRev            uint64
 	levelMutedSessions      map[string]struct{}
 	levelLiveIdentities     map[uint32]struct{ userID, sessionID string }
 	levelDepartedIdentities map[uint32]struct {
@@ -657,11 +657,11 @@ type Call struct {
 	}
 	levelDepartedSeq uint64
 	levelStop        chan struct{}
-	levelDone          chan struct{}
-	levelResetCh       chan time.Duration
-	levelClosed        bool
-	levelDecMu         sync.Mutex
-	levelDecScratch    []float32
+	levelDone        chan struct{}
+	levelResetCh     chan time.Duration
+	levelClosed      bool
+	levelDecMu       sync.Mutex
+	levelDecScratch  []float32
 }
 
 // NewCall constructs a Call in StateIdle. Call Join to connect.
