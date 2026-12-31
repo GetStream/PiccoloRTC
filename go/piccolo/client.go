@@ -1538,6 +1538,19 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 						resolvedChanged = true
 					}
 				}
+			} else if canResolve && sid == "" && origEp == newEpoch &&
+				sub.ParticipantId != 0 && sub.TrackId == 0 &&
+				tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
+				if p, ok := c.store.Participant(sub.ParticipantId); ok {
+					if rtid, rtt := resolveTrackOnParticipant(p, 0, tt); rtid != 0 {
+						sub.TrackId = rtid
+						sub.SessionId = ""
+						sub.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
+						tt = rtt
+						changed = true
+						resolvedChanged = true
+					}
+				}
 			}
 			next[i] = desiredSub{sessionID: sid, trackType: tt, originEpoch: origEp, sub: sub}
 			if sub.ParticipantId != 0 && sub.TrackId != 0 {

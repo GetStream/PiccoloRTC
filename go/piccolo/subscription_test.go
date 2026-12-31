@@ -795,3 +795,70 @@ func TestResolveTrackOnParticipantAndSameEpochRemap(t *testing.T) {
 		return len(cli.subs) == 1 && cli.subs[0].sub.ParticipantId == 40 && cli.subs[0].sub.TrackId == 0
 	}, 2*time.Second, 5*time.Millisecond)
 }
+
+func TestSessionlessNumericSubscriptionResolvesOnLaterDelta(t *testing.T) {
+	c1, s1 := newPipePair()
+	cli := NewClient(ClientConfig{
+		URL:      "wss://entry.example/signal/v2",
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return c1, nil, nil
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	go func() {
+		_ = readMockReq(t, s1)
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
+			CallState: &piccolopb.CallState{
+				Epoch: 1, Version: 1, IsSnapshot: true,
+				Participants: []*piccolopb.Participant{
+					{
+						ParticipantId: 10, UserId: "alice", SessionId: "sa",
+						Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 1, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
+					},
+					{
+						ParticipantId: 7, UserId: "no-sess", SessionId: "",
+					},
+				},
+			},
+		})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	// Mix an already-resolved subscription (so deferSend=false and subsNeedRemap=false)
+	// with a sessionless numeric intent whose VIDEO track arrives in a later same-epoch delta.
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
+		{SessionId: "sa", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
+		{ParticipantId: 7, TrackId: 0, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
+	}))
+	sub1 := readMockReq(t, s1).GetSubscribe().GetSubscriptions()
+	require.Len(t, sub1, 1)
+	require.Equal(t, uint32(10), sub1[0].ParticipantId)
+	require.Equal(t, uint32(1), sub1[0].TrackId)
+
+	// Later same-epoch delta publishes pid 7's VIDEO track (SessionId stays empty).
+	sendMockEv(t, s1, &testSfuEvent{
+		CallState: &piccolopb.CallState{
+			Epoch: 1, Version: 2,
+			Participants: []*piccolopb.Participant{
+				{
+					ParticipantId: 7, UserId: "no-sess", SessionId: "",
+					Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 14, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
+				},
+			},
+		},
+	})
+	sub2 := readMockReq(t, s1).GetSubscribe().GetSubscriptions()
+	require.Len(t, sub2, 2)
+	require.Equal(t, uint32(10), sub2[0].ParticipantId)
+	require.Equal(t, uint32(1), sub2[0].TrackId)
+	require.Equal(t, uint32(7), sub2[1].ParticipantId)
+	require.Equal(t, uint32(14), sub2[1].TrackId)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED, sub2[1].TrackType)
+}
