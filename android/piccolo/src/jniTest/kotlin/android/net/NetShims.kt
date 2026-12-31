@@ -12,6 +12,8 @@ class LinkProperties(
 open class Network
 
 open class ConnectivityManager {
+    open var activeNetwork: Network? = null
+
     open class NetworkCallback {
         open fun onAvailable(network: Network) {}
         open fun onLost(network: Network) {}

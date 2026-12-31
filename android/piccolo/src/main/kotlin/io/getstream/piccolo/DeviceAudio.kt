@@ -10,6 +10,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -216,6 +217,7 @@ class DeviceAudio @JvmOverloads constructor(
         var renderThread: Thread? = null,
         var captureAvailable: Boolean = false,
         var callbackRegistered: Boolean = false,
+        var routingListener: AudioRouting.OnRoutingChangedListener? = null,
     ) {
         fun hasLiveWorkers(): Boolean =
             captureThread?.isAlive == true || renderThread?.isAlive == true
@@ -250,13 +252,13 @@ class DeviceAudio @JvmOverloads constructor(
     private var btScoStarted = false
     private val retiredRuns = mutableListOf<RunState>()
     private var previousMode = AudioManager.MODE_NORMAL
-    private var focusRequest: AudioFocusRequest? = null
+    @Volatile private var focusRequest: AudioFocusRequest? = null
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
             val hasNewExternal = synchronized(knownExternalOutputIds) {
                 var added = false
                 for (dev in addedDevices) {
-                    if (dev.type in EXTERNAL_DEVICE_TYPES && knownExternalOutputIds.add(dev.id)) {
+                    if (dev.isSink && dev.type in EXTERNAL_DEVICE_TYPES && knownExternalOutputIds.add(dev.id)) {
                         added = true
                     }
                 }
@@ -268,17 +270,26 @@ class DeviceAudio @JvmOverloads constructor(
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            val hasRemovedSink = removedDevices.any { it.isSink }
             synchronized(knownExternalOutputIds) {
                 for (dev in removedDevices) {
-                    knownExternalOutputIds.remove(dev.id)
+                    if (dev.isSink) {
+                        knownExternalOutputIds.remove(dev.id)
+                    }
                 }
             }
+            if (!hasRemovedSink) return
             val selectedId = preferredOutputDeviceId
-            if (selectedId != null && Build.VERSION.SDK_INT >= 31 &&
-                am.availableCommunicationDevices.none { it.id.toString() == selectedId }
-            ) {
-                preferredOutputDeviceId = null
-                explicitRoute = false
+            if (selectedId != null) {
+                val stillPresent = if (Build.VERSION.SDK_INT >= 31) {
+                    am.availableCommunicationDevices.any { it.id.toString() == selectedId }
+                } else {
+                    am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.id.toString() == selectedId }
+                }
+                if (!stillPresent) {
+                    preferredOutputDeviceId = null
+                    explicitRoute = false
+                }
             }
             routeChanged()
         }
@@ -376,6 +387,12 @@ class DeviceAudio @JvmOverloads constructor(
                 }
                 am.registerAudioDeviceCallback(deviceCallback, main)
                 run.callbackRegistered = true
+                val routingListener = AudioRouting.OnRoutingChangedListener {
+                    if (!running || currentRun !== run) return@OnRoutingChangedListener
+                    emit("route", mapOf("route" to routeDescription))
+                }
+                t.addOnRoutingChangedListener(routingListener, main)
+                run.routingListener = routingListener
                 applyRoute()
                 t.play()
                 r?.startRecording()
@@ -433,6 +450,10 @@ class DeviceAudio @JvmOverloads constructor(
             startingRun = null
         }
         run.token.set(false)
+        run.routingListener?.let { listener ->
+            runCatching { run.track?.removeOnRoutingChangedListener(listener) }
+            run.routingListener = null
+        }
         if (!run.tornDown.compareAndSet(false, true)) return
         // Stopping first unblocks a read() or write() the audio threads are stuck in (a
         // stalled Bluetooth route, say); release only once they are out of it.
@@ -486,7 +507,7 @@ class DeviceAudio @JvmOverloads constructor(
                         @Suppress("DEPRECATION")
                         if (btScoStarted) {
                             am.isBluetoothScoOn = false
-                            am.stopBluetoothSco()
+                            runCatching { am.stopBluetoothSco() }
                             btScoStarted = false
                         }
                         @Suppress("DEPRECATION")
@@ -762,7 +783,8 @@ class DeviceAudio @JvmOverloads constructor(
 
     private fun requestFocus() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+            lateinit var req: AudioFocusRequest
+            req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -770,6 +792,7 @@ class DeviceAudio @JvmOverloads constructor(
                         .build(),
                 )
                 .setOnAudioFocusChangeListener({ focusChange ->
+                    if (!running || focusRequest !== req) return@setOnAudioFocusChangeListener
                     when (focusChange) {
                         AudioManager.AUDIOFOCUS_LOSS,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
@@ -779,6 +802,10 @@ class DeviceAudio @JvmOverloads constructor(
                         }
                         AudioManager.AUDIOFOCUS_GAIN -> {
                             focusLost = false
+                            if (manageAudioFocus) {
+                                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                                applyRoute()
+                            }
                             emit("focus", mapOf("focus" to "gained"))
                         }
                     }
@@ -833,30 +860,41 @@ class DeviceAudio @JvmOverloads constructor(
         if (!manageAudioFocus) return
         if (Build.VERSION.SDK_INT >= 31) {
             val target = selectOutputDevice(am.availableCommunicationDevices)
-            if (target != null) am.setCommunicationDevice(target) else am.clearCommunicationDevice()
+            if (target != null) {
+                val applied = runCatching { am.setCommunicationDevice(target) }.getOrDefault(false)
+                if (!applied) runCatching { am.clearCommunicationDevice() }
+            } else {
+                runCatching { am.clearCommunicationDevice() }
+            }
         } else {
             val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val selected = preferredOutputDeviceId?.let { id ->
+                outputs.firstOrNull { it.id.toString() == id }
+            }
             val firstExternal = outputs.firstOrNull { it.type in EXTERNAL_DEVICE_TYPES }
             val hasBtSco = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            val targetRoute = selected?.let { routeForType(it.type) } ?: _preferredRoute
+            val isExplicit = selected != null || explicitRoute
             val wantBtSco = hasBtSco && (
-                _preferredRoute == AudioRoute.BLUETOOTH ||
-                    (!explicitRoute && firstExternal?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+                targetRoute == AudioRoute.BLUETOOTH ||
+                    (!isExplicit && firstExternal?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
                 )
             @Suppress("DEPRECATION")
             if (wantBtSco) {
                 am.isSpeakerphoneOn = false
                 if (!btScoStarted) {
-                    am.startBluetoothSco()
-                    btScoStarted = true
+                    if (runCatching { am.startBluetoothSco() }.isSuccess) {
+                        btScoStarted = true
+                    }
                 }
-                am.isBluetoothScoOn = true
+                am.isBluetoothScoOn = btScoStarted
             } else {
                 if (btScoStarted) {
                     am.isBluetoothScoOn = false
-                    am.stopBluetoothSco()
+                    runCatching { am.stopBluetoothSco() }
                     btScoStarted = false
                 }
-                am.isSpeakerphoneOn = (_preferredRoute == AudioRoute.SPEAKER) && (explicitRoute || firstExternal == null)
+                am.isSpeakerphoneOn = (targetRoute == AudioRoute.SPEAKER) && (isExplicit || firstExternal == null)
             }
         }
     }

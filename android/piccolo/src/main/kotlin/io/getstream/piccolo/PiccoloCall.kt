@@ -971,6 +971,13 @@ class PiccoloCall @JvmOverloads constructor(
                 return
             }
         }
-        callListeners.forEach { it(ev) }
+        try {
+            callListeners.forEach { it(ev) }
+        } finally {
+            if (ev is CallEvent.Closed) {
+                client.listener = null
+                client.close()
+            }
+        }
     }
 }

@@ -66,6 +66,7 @@ object PiccoloJniTest {
     }
 
     private class FakeConnectivityManager : ConnectivityManager() {
+        override var activeNetwork: Network? = Network()
         val callbacks = mutableListOf<NetworkCallback>()
         var failNext = false
         val context = object : Context() {
@@ -2163,6 +2164,387 @@ object PiccoloJniTest {
             } finally {
                 call.close()
             }
+        }
+
+        // P0: applyRoute catches exceptions and false return from setCommunicationDevice and legacy SCO APIs.
+        test("device_audio_apply_route_recovers_from_comm_device_and_sco_errors") {
+            val spk = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 301, productName = "Speaker")
+            val ear = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, id = 302, productName = "Earpiece")
+            val bt = AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 303, productName = "BT")
+            val am = AudioManager().apply {
+                mode = AudioManager.MODE_NORMAL
+                availableCommunicationDevices = listOf(spk, ear)
+                outputDevices = arrayOf(spk, ear)
+            }
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = n
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            try {
+                // setCommunicationDevice returning false falls back to clearCommunicationDevice.
+                AudioFaults.setCommDeviceReturnFalse = true
+                checkTrue(da.start(), "start succeeds when setCommunicationDevice returns false")
+                checkEq(1, AudioFaults.clearCommDeviceCalls, "clearCommunicationDevice called when set returns false")
+                checkEq(null, am.communicationDevice, "communicationDevice cleared after false return")
+
+                // setCommunicationDevice throwing IllegalArgumentException falls back to clearCommunicationDevice.
+                AudioFaults.setCommDeviceReturnFalse = false
+                AudioFaults.throwIllegalArgOnSetCommDevice = true
+                da.preferredRoute = AudioRoute.EARPIECE
+                checkEq(2, AudioFaults.clearCommDeviceCalls, "clearCommunicationDevice called on IllegalArgumentException")
+            } finally {
+                da.stop()
+            }
+
+            // API 24-30: startBluetoothSco / stopBluetoothSco throwing must not crash or leave isBluetoothScoOn true.
+            val prevSdk = Build.VERSION.SDK_INT
+            Build.VERSION.SDK_INT = 30
+            AudioFaults.reset()
+            val am30 = AudioManager().apply {
+                outputDevices = arrayOf(spk, bt)
+            }
+            val da30 = DeviceAudio(Context(am30), io, manageAudioFocus = true)
+            try {
+                AudioFaults.throwOnStartBluetoothSco = true
+                checkTrue(da30.start(), "start succeeds when startBluetoothSco throws")
+                @Suppress("DEPRECATION")
+                checkTrue(!am30.isBluetoothScoOn, "isBluetoothScoOn stays false when startBluetoothSco throws")
+
+                // Now succeed start, then fail stopBluetoothSco on route switch and teardown.
+                AudioFaults.throwOnStartBluetoothSco = false
+                da30.preferredRoute = AudioRoute.BLUETOOTH
+                @Suppress("DEPRECATION")
+                checkTrue(am30.isBluetoothScoOn, "isBluetoothScoOn true after successful startBluetoothSco")
+                AudioFaults.throwOnStopBluetoothSco = true
+                da30.preferredRoute = AudioRoute.SPEAKER
+                @Suppress("DEPRECATION")
+                checkTrue(!am30.isBluetoothScoOn, "isBluetoothScoOn cleared even when stopBluetoothSco throws")
+                @Suppress("DEPRECATION")
+                checkTrue(am30.isSpeakerphoneOn, "speakerphone enabled after switching from BT with throwing stop")
+            } finally {
+                da30.stop()
+                Build.VERSION.SDK_INT = prevSdk
+            }
+        }
+
+        // P1: Input-only external devices (isSink = false) must not hijack explicit speaker/earpiece routes.
+        test("device_audio_ignores_input_only_external_devices_in_callbacks") {
+            val spk = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 401, productName = "Speaker")
+            val btIn = AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 402, productName = "BT Input", isSink = false)
+            val btOut = AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 403, productName = "BT Output", isSink = true)
+            val am = AudioManager().apply {
+                mode = AudioManager.MODE_NORMAL
+                availableCommunicationDevices = listOf(spk)
+                outputDevices = arrayOf(spk)
+            }
+            val events = mutableListOf<String>()
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = n
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            da.onEvent = { name, _ -> events += name }
+            da.preferredRoute = AudioRoute.SPEAKER
+            try {
+                checkTrue(da.start(), "DeviceAudio starts")
+                checkEq(401, am.communicationDevice?.id, "speaker active on start")
+                events.clear()
+
+                val cb = am.lastCallback ?: throw AssertionError("expected AudioDeviceCallback")
+                cb.onAudioDevicesAdded(arrayOf(btIn))
+                checkEq(401, am.communicationDevice?.id, "input-only BT add must not override explicit speaker")
+                checkTrue(events.isEmpty(), "input-only BT add must not emit route event, got $events")
+
+                cb.onAudioDevicesRemoved(arrayOf(btIn))
+                checkEq(401, am.communicationDevice?.id, "input-only BT remove must keep explicit speaker")
+                checkTrue(events.isEmpty(), "input-only BT remove must not emit route event, got $events")
+
+                am.availableCommunicationDevices = listOf(spk, btOut)
+                cb.onAudioDevicesAdded(arrayOf(btOut))
+                checkEq(403, am.communicationDevice?.id, "sink BT add clears explicit speaker and routes to BT")
+                checkTrue("route" in events, "sink BT add emits route event")
+            } finally {
+                da.stop()
+            }
+        }
+
+        // P1: Stale audio focus listener from a previous run cannot mute a new run; AUDIOFOCUS_GAIN restores mode and route.
+        test("device_audio_fences_stale_focus_callbacks_and_restores_mode_and_route_on_gain") {
+            val spk = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 501, productName = "Speaker")
+            val am = AudioManager().apply {
+                mode = AudioManager.MODE_NORMAL
+                availableCommunicationDevices = listOf(spk)
+                outputDevices = arrayOf(spk)
+            }
+            val focusEvents = mutableListOf<String>()
+            val sawNonZeroOnRun2 = AtomicBoolean(false)
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int {
+                    for (i in 0 until n) {
+                        if (pcm[i] != 0f) sawNonZeroOnRun2.set(true)
+                    }
+                    return n
+                }
+
+                override fun pullRender(out: FloatArray, n: Int): Int = n
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            da.tap = AudioTap { render, pcm, n ->
+                if (!render) pcm.fill(0.25f, 0, n)
+            }
+            da.onEvent = { name, info ->
+                if (name == "focus") focusEvents += info["focus"].toString()
+            }
+            try {
+                checkTrue(da.start(), "run 1 starts")
+                val staleListener = am.lastFocusListener ?: throw AssertionError("expected run 1 focus listener")
+                da.stop()
+
+                checkTrue(da.start(), "run 2 starts")
+                val activeListener = am.lastFocusListener ?: throw AssertionError("expected run 2 focus listener")
+                checkTrue(staleListener !== activeListener, "run 2 registers a distinct focus listener")
+
+                staleListener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                checkTrue(focusEvents.isEmpty(), "stale focus loss must be ignored")
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                while (!sawNonZeroOnRun2.get() && System.nanoTime() < deadline) {
+                    Thread.sleep(5)
+                }
+                checkTrue(sawNonZeroOnRun2.get(), "stale focus loss must not mute run 2 capture")
+
+                activeListener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                checkEq(listOf("lost"), focusEvents, "active focus loss delivered")
+
+                am.mode = AudioManager.MODE_NORMAL
+                am.communicationDevice = null
+                activeListener.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+                checkEq(listOf("lost", "gained"), focusEvents, "active focus gain delivered")
+                checkEq(AudioManager.MODE_IN_COMMUNICATION, am.mode, "AUDIOFOCUS_GAIN restores MODE_IN_COMMUNICATION")
+                checkEq(501, am.communicationDevice?.id, "AUDIOFOCUS_GAIN restores communication device route")
+            } finally {
+                da.stop()
+            }
+        }
+
+        // P1: API 24-30 honors preferredOutputDeviceId and clears it when removed from GET_DEVICES_OUTPUTS.
+        test("device_audio_api_below_31_honors_and_clears_preferred_output_device_id") {
+            val prevSdk = Build.VERSION.SDK_INT
+            Build.VERSION.SDK_INT = 30
+            AudioFaults.reset()
+            val spk = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 601, productName = "Speaker")
+            val ear = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, id = 602, productName = "Earpiece")
+            val bt = AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 603, productName = "BT")
+            val am = AudioManager().apply {
+                outputDevices = arrayOf(spk, ear, bt)
+            }
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = n
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            try {
+                checkTrue(da.start(), "DeviceAudio starts on API 30")
+                @Suppress("DEPRECATION")
+                checkTrue(am.isBluetoothScoOn, "auto-routes to BT SCO on API 30")
+
+                da.setOutputDevice("601")
+                @Suppress("DEPRECATION")
+                checkTrue(!am.isBluetoothScoOn, "selecting speaker id disables BT SCO")
+                @Suppress("DEPRECATION")
+                checkTrue(am.isSpeakerphoneOn, "selecting speaker id enables speakerphone")
+
+                da.setOutputDevice("603")
+                @Suppress("DEPRECATION")
+                checkTrue(am.isBluetoothScoOn, "selecting BT id enables BT SCO")
+                @Suppress("DEPRECATION")
+                checkTrue(!am.isSpeakerphoneOn, "selecting BT id disables speakerphone")
+
+                da.setOutputDevice("602")
+                @Suppress("DEPRECATION")
+                checkTrue(!am.isBluetoothScoOn, "selecting earpiece id disables BT SCO")
+                @Suppress("DEPRECATION")
+                checkTrue(!am.isSpeakerphoneOn, "selecting earpiece id disables speakerphone")
+
+                da.setOutputDevice("603")
+                @Suppress("DEPRECATION")
+                checkTrue(am.isBluetoothScoOn, "re-selecting BT id enables BT SCO")
+                am.outputDevices = arrayOf(spk, ear)
+                val cb = am.lastCallback ?: throw AssertionError("expected AudioDeviceCallback")
+                cb.onAudioDevicesRemoved(arrayOf(bt))
+                checkEq(null, da.preferredOutputDeviceId, "removed preferredOutputDeviceId cleared on API 30")
+                @Suppress("DEPRECATION")
+                checkTrue(!am.isBluetoothScoOn, "BT SCO disabled after selected BT removed")
+                @Suppress("DEPRECATION")
+                checkTrue(am.isSpeakerphoneOn, "falls back to speaker after selected BT removed")
+            } finally {
+                da.stop()
+                Build.VERSION.SDK_INT = prevSdk
+            }
+        }
+
+        // P1: AudioRouting.OnRoutingChangedListener emits route on async HAL updates and is fenced after stop.
+        test("device_audio_emits_route_on_audio_routing_changed_and_fences_after_stop") {
+            val spk = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, id = 701, productName = "Speaker")
+            val am = AudioManager().apply {
+                availableCommunicationDevices = listOf(spk)
+                outputDevices = arrayOf(spk)
+            }
+            val routes = mutableListOf<String>()
+            val io = object : AudioIO {
+                override fun pushCapture(pcm: FloatArray, n: Int): Int = n
+                override fun pullRender(out: FloatArray, n: Int): Int = n
+            }
+            val da = DeviceAudio(Context(am), io, manageAudioFocus = true)
+            da.onEvent = { name, info ->
+                if (name == "route") routes += info["route"].toString()
+            }
+            try {
+                checkTrue(da.start(), "DeviceAudio starts")
+                val track = AudioFaults.lastTrack ?: throw AssertionError("expected AudioTrack")
+                checkEq(1, AudioFaults.routingListenersRegistered, "routing listener registered on start")
+                val staleListener = track.routingListeners.single()
+
+                routes.clear()
+                track.routedDevice = AudioDeviceInfo(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, id = 702)
+                track.notifyRoutingChangedForTest()
+                checkEq(1, routes.size, "route event emitted on AudioRouting change")
+                checkTrue(routes[0].endsWith("BLUETOOTH_SCO"), "route reflects updated track routedDevice, got ${routes[0]}")
+
+                da.stop()
+                checkEq(1, AudioFaults.routingListenersUnregistered, "routing listener unregistered on stop")
+                routes.clear()
+                staleListener.onRoutingChanged(track)
+                checkTrue(routes.isEmpty(), "stale routing callback after stop is ignored")
+
+                checkTrue(da.start(), "DeviceAudio restarts")
+                routes.clear()
+                staleListener.onRoutingChanged(track)
+                checkTrue(routes.isEmpty(), "stale routing callback from prior run is ignored during new run")
+            } finally {
+                da.stop()
+            }
+        }
+
+        // P1: Background close() sees drainScheduled.get() and waits to bump lifecycleGen while drainPendingEvents is in-flight.
+        test("piccolo_client_bg_close_preserves_in_flight_drained_closed_event") {
+            val client = newClient()
+            val h = client.currentHandleForTest()
+            val gen = client.currentLifecycleGenForTest()
+            val genDuringCallback = AtomicReference<Long?>(null)
+            val closedDelivered = AtomicBoolean(false)
+            client.listener = PiccoloClient.Listener { ev ->
+                if (ev is CallEvent.Closed) {
+                    closedDelivered.set(true)
+                    // pendingEvents is now empty, while drainScheduled is still true.
+                    val err = AtomicReference<Throwable?>(null)
+                    val bg = Thread {
+                        Looper.setMyLooperForTest(null)
+                        try {
+                            client.close()
+                        } catch (t: Throwable) {
+                            err.set(t)
+                        }
+                    }
+                    bg.start()
+                    bg.join(5_000)
+                    checkEq(null, err.get(), "background close threw")
+                    genDuringCallback.set(client.currentLifecycleGenForTest())
+                }
+            }
+            client.dispatchEvent(h, gen, """{"type":"closed","code":"leave"}""")
+            Looper.getMainLooper().drainAll()
+            checkTrue(closedDelivered.get(), "Closed event delivered on main")
+            checkEq(gen, genDuringCallback.get(), "lifecycleGen must not advance while drainPendingEvents is in-flight")
+            checkTrue(client.currentLifecycleGenForTest() > gen, "lifecycleGen advances after finishClosedDrain completes")
+        }
+
+        // P1: Dropping an incoming StateUpdated under critical-queue saturation triggers stateResyncNeeded.
+        test("piccolo_client_state_updated_dropped_under_critical_saturation_triggers_resync") {
+            val client = newClient()
+            try {
+                var stateUpdatedCount = 0
+                var grantsCount = 0
+                client.listener = PiccoloClient.Listener { ev ->
+                    when (ev) {
+                        is CallEvent.GrantsChanged -> grantsCount++
+                        is CallEvent.StateUpdated -> stateUpdatedCount++
+                        else -> Unit
+                    }
+                }
+                val h = client.currentHandleForTest()
+                val gen = client.currentLifecycleGenForTest()
+                repeat(256) {
+                    client.dispatchEvent(
+                        h,
+                        gen,
+                        """{"type":"session_update","grants":{"can_publish_audio":true,"can_publish_video":false,"can_screenshare":false}}""",
+                    )
+                }
+                // Queue is full of 256 non-droppable/non-replaceable critical events; StateUpdated is dropped.
+                client.dispatchEvent(h, gen, """{"type":"state_delta"}""")
+                Looper.getMainLooper().drainAll()
+                checkEq(256, grantsCount, "all 256 critical grants delivered")
+                checkEq(1, stateUpdatedCount, "dropped StateUpdated triggers resync snapshot after drain")
+            } finally {
+                client.close()
+            }
+        }
+
+        // P1: Server-initiated closed shuts down tokenExecutor immediately and closes PiccoloClient handle after callListeners.
+        test("piccolo_client_closed_shuts_down_token_executor_and_call_closed_closes_client") {
+            val call = PiccoloCall(
+                PiccoloCallConfig(
+                    url = "wss://sfu.example:4433",
+                    callCid = "default:server-closed",
+                    auth = PiccoloAuth.token("dummy-jwt"),
+                    watchNetwork = false,
+                ),
+            )
+            try {
+                var sawClosedListener = false
+                var handleDuringListener = 0L
+                call.onCallEvent { ev ->
+                    if (ev is CallEvent.Closed) {
+                        sawClosedListener = true
+                        handleDuringListener = call.client.currentHandleForTest()
+                    }
+                }
+                val h = call.client.currentHandleForTest()
+                val gen = call.client.currentLifecycleGenForTest()
+                call.client.dispatchEvent(h, gen, """{"type":"closed","code":"kicked"}""")
+                checkTrue(call.client.isTokenExecutorShutdownForTest(), "tokenExecutor shut down on closed dispatch")
+                Looper.getMainLooper().drainAll()
+                checkTrue(sawClosedListener, "call listener notified of Closed")
+                checkTrue(handleDuringListener != 0L, "client handle still open while call listener runs")
+                checkEq(0L, call.client.currentHandleForTest(), "client handle closed after CallEvent.Closed")
+                checkEq(ConnectionState.CLOSED, call.connection, "call connection is CLOSED")
+            } finally {
+                call.close()
+            }
+        }
+
+        // P1: NetworkWatcher emits offline baseline when activeNetwork is null on start (and not if registration fails).
+        test("network_watcher_emits_offline_on_start_when_no_active_network") {
+            val cm = FakeConnectivityManager().apply { activeNetwork = null }
+            val seen = mutableListOf<Triple<Boolean, String, String?>>()
+            val watcher = NetworkWatcher(cm.context) { online, network, addresses ->
+                seen += Triple(online, network, addresses)
+            }
+            cm.failNext = true
+            expectThrows(SecurityException::class.java, "registration failure propagates") { watcher.start() }
+            checkTrue(seen.isEmpty(), "must not emit offline when registerDefaultNetworkCallback fails")
+
+            watcher.start()
+            checkEq(listOf(Triple(false, "", null)), seen, "offline baseline emitted on start when activeNetwork is null")
+            val wifi = Network()
+            cm.callbacks.single().onAvailable(wifi)
+            checkEq(
+                listOf(Triple(false, "", null), Triple(true, wifi.toString(), null)),
+                seen,
+                "first onAvailable follows offline baseline",
+            )
+            watcher.stop()
         }
 
         println("ALL $passed ANDROID JNI TESTS PASSED")

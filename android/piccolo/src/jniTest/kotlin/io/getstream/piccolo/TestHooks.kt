@@ -14,6 +14,8 @@ private inline fun <reified T> Any.privateField(name: String): T =
 internal fun PiccoloClient.currentHandleForTest(): Long = privateField("handle")
 internal fun PiccoloClient.currentLifecycleGenForTest(): Long =
     privateField<AtomicLong>("lifecycleGen").get()
+internal fun PiccoloClient.isTokenExecutorShutdownForTest(): Boolean =
+    privateField<ExecutorService>("tokenExecutor").isShutdown
 
 internal val PiccoloCall.lastSubscribedTargetsForTest: List<SubscriptionTarget>?
     get() = privateField("lastSubscribedTargets")
