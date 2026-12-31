@@ -628,6 +628,7 @@ type Call struct {
 	statsStop    chan struct{}
 	statsDone    chan struct{}
 	closed       bool
+	joinStarted  bool
 	left         bool
 	leaveGID     uint64
 	leaveDone    chan struct{}
@@ -757,8 +758,18 @@ func NewCall(cfg CallConfig) *Call {
 // Audio.Publish, Attach itself declares the Opus track, so WriteOpus works as soon
 // as Attach is sent, one round trip before Join returns.
 func (c *Call) Join(ctx context.Context) error {
+	c.mu.Lock()
+	if c.joinStarted || c.left || c.closed || c.client.State() != StateIdle {
+		c.mu.Unlock()
+		return ErrInvalid
+	}
+	c.joinStarted = true
+	c.mu.Unlock()
 	if c.audio.Publish {
 		if err := c.declareAudio(ctx); err != nil {
+			c.mu.Lock()
+			c.joinStarted = false
+			c.mu.Unlock()
 			return err
 		}
 	}
@@ -1667,6 +1678,16 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	if !c.levelClosed {
 		c.updateLevelIdentitiesLocked(snap.Participants)
 		if c.levelActive.Load() {
+			if activeIDs == nil {
+				activeSessions = make(map[string]struct{}, len(snap.Participants))
+				activeIDs = make(map[uint32]struct{}, len(snap.Participants))
+				for _, p := range snap.Participants {
+					if p.SessionID != "" {
+						activeSessions[p.SessionID] = struct{}{}
+					}
+					activeIDs[p.ParticipantID] = struct{}{}
+				}
+			}
 			removedSSRCs = c.levelMeter.retainActive(activeSessions, activeIDs)
 		}
 	}
@@ -1872,19 +1893,6 @@ func (c *Call) handleRTCP(pkts []rtcp.Packet) {
 	}
 }
 
-func (c *Call) resolvePrimaryForRoute(route ResolvedMediaRoute) (primarySSRC uint32, primaryPT uint8, hasPT bool) {
-	if route.ReceiverID != 0 {
-		if it, ok := c.client.InboundTrack(route.ReceiverID); ok && it.SSRC != 0 {
-			primarySSRC = it.SSRC
-		}
-	}
-	storeSSRC, storePT, storeHasPT := c.client.store.resolveTrackPrimaryRoute(route.ParticipantID, route.TrackID, route.LayerIndex, route.Codec)
-	if primarySSRC == 0 {
-		primarySSRC = storeSSRC
-	}
-	return primarySSRC, storePT, storeHasPT
-}
-
 func (c *Call) handleRTP(raw []byte) {
 	if _, ok := quicmedia.RTPPayload(raw); !ok {
 		return
@@ -1895,15 +1903,19 @@ func (c *Call) handleRTP(raw []byte) {
 	ts := binary.BigEndian.Uint32(raw[4:8])
 	ssrc := binary.BigEndian.Uint32(raw[8:12])
 
-	route, ok := c.client.ResolveSSRCMedia(ssrc, pt)
+	c.mu.Lock()
+	wantPart := !c.outputMuted && len(c.audioSubs) > 0
+	c.mu.Unlock()
+	mctx, ok := c.client.resolveMediaContext(ssrc, pt, wantPart)
 	if !ok {
 		return
 	}
+	route := mctx.route
 	if route.TrackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED && route.TrackType != piccolopb.TrackType_TRACK_TYPE_AUDIO {
 		return
 	}
 	if route.IsRTX {
-		primarySSRC, primaryPT, hasPT := c.resolvePrimaryForRoute(route)
+		primarySSRC, primaryPT, hasPT := mctx.primarySSRC, mctx.primaryPT, mctx.hasPT
 		if primarySSRC == 0 {
 			return
 		}
@@ -1919,12 +1931,12 @@ func (c *Call) handleRTP(raw []byte) {
 		outRoute.IsRTX = false
 		outRoute.IsRED = false
 		outRoute.PayloadType = primaryPT
-		c.deliverAudioRTPWithNack(outRoute, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false, quicmedia.AudioLevelExt{}, false, false)
+		c.deliverAudioRTPWithContext(outRoute, mctx.sessionID, mctx.participant, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false, quicmedia.AudioLevelExt{}, false, false)
 		return
 	}
 	if route.IsRED {
 		outerExt, hasOuterExt := c.parseAudioLevelExt(raw)
-		primarySSRC, primaryPT, hasPT := c.resolvePrimaryForRoute(route)
+		primarySSRC, primaryPT, hasPT := mctx.primarySSRC, mctx.primaryPT, mctx.hasPT
 		if primarySSRC == 0 {
 			primarySSRC = ssrc
 		}
@@ -1972,7 +1984,7 @@ func (c *Call) handleRTP(raw []byte) {
 				blockExt, hasBlockExt = outerExt, hasOuterExt
 			}
 			suppressDecode := hasOuterExt && isRec
-			if c.deliverAudioRTPWithNack(outRoute, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true, blockExt, hasBlockExt, suppressDecode) && redCount < len(redSeqs) {
+			if c.deliverAudioRTPWithContext(outRoute, mctx.sessionID, mctx.participant, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true, blockExt, hasBlockExt, suppressDecode) && redCount < len(redSeqs) {
 				redSeqs[redCount] = spSeq
 				if !isRec {
 					primaryIdx = redCount
@@ -1981,7 +1993,7 @@ func (c *Call) handleRTP(raw []byte) {
 			}
 		}
 		if c.client.Transport() == "quic" && primarySSRC != 0 && primaryIdx >= 0 {
-			sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
+			sessionID := mctx.sessionID
 			var missingBuf [quicmedia.DefaultNackMaxPerBurst]uint16
 			var missing []uint16
 			c.mu.Lock()
@@ -2016,7 +2028,7 @@ func (c *Call) handleRTP(raw []byte) {
 		return
 	}
 	ext, hasExt := c.parseAudioLevelExt(raw)
-	c.deliverAudioRTPWithNack(route, raw, ssrc, seq, ts, pt, marker, false, false, ext, hasExt, false)
+	c.deliverAudioRTPWithContext(route, mctx.sessionID, mctx.participant, raw, ssrc, seq, ts, pt, marker, false, false, ext, hasExt, false)
 }
 
 func (c *Call) deliverAudioRTPWithNack(
@@ -2034,6 +2046,29 @@ func (c *Call) deliverAudioRTPWithNack(
 	suppressDecode bool,
 ) bool {
 	sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
+	var part *ParticipantView
+	if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
+		part = &p
+	}
+	return c.deliverAudioRTPWithContext(route, sessionID, part, raw, primarySSRC, seq, ts, pt, marker, isRecovered, skipNack, ext, hasExt, suppressDecode)
+}
+
+func (c *Call) deliverAudioRTPWithContext(
+	route ResolvedMediaRoute,
+	sessionID string,
+	part *ParticipantView,
+	raw []byte,
+	primarySSRC uint32,
+	seq uint16,
+	ts uint32,
+	pt uint8,
+	marker bool,
+	isRecovered bool,
+	skipNack bool,
+	ext quicmedia.AudioLevelExt,
+	hasExt bool,
+	suppressDecode bool,
+) bool {
 	var key dedupKey
 	if sessionID != "" {
 		key = dedupKey{sessionID: sessionID, trackID: route.TrackID}
@@ -2274,10 +2309,6 @@ func (c *Call) deliverAudioRTPWithNack(
 	}
 	if len(subs) == 0 {
 		return true
-	}
-	var part *ParticipantView
-	if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
-		part = &p
 	}
 	rawCopy := bytes.Clone(raw)
 	payloadCopy, _ := quicmedia.RTPPayload(rawCopy)

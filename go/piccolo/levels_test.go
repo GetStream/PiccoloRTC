@@ -1145,3 +1145,46 @@ func TestLevelTrackerClickRejectionNoisyRoomAndDepartedIdentity(t *testing.T) {
 	call.levelMu.Unlock()
 	require.False(t, stillCached, "departed participant identity should be evicted after trailing zeros")
 }
+
+func TestHandleStateChangedPopulatesActiveIDsOnLevelActiveTOCTOU(t *testing.T) {
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:level-toctou",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+	})
+	defer call.Leave(context.Background())
+
+	snap := CallSnapshot{
+		Epoch:   1,
+		Version: 1,
+		Participants: []ParticipantView{{
+			ParticipantID: 7,
+			UserID:        "alice",
+			SessionID:     "sess-alice",
+		}},
+	}
+	// Ensure dedup/rxTracks are empty and levelActive is false when handleStateChanged reads c.mu.
+	call.levelMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call.handleStateChanged(snap)
+	}()
+	// Wait until handleStateChanged has passed c.mu (which leaves activeIDs nil) and blocks on c.levelMu.
+	// Since it executes quickly, spin briefly until we acquire nothing extra — better: check deterministic
+	// state by enabling levelActive + recording a live tracker while holding levelMu.
+	call.levelActive.Store(true)
+	call.levelHandler = func([]AudioLevel) {}
+	call.levelMeter.recordExt(7, 1, 0x7777, "sess-alice", 5, true, call.nowMs())
+	require.True(t, call.levelMeter.hasSSRC(0x7777))
+	// Give the goroutine a moment to reach levelMu.Lock() while levelActive was flipped.
+	time.Sleep(15 * time.Millisecond)
+	call.levelMu.Unlock()
+	<-done
+
+	call.levelMu.Lock()
+	stillTracked := call.levelMeter.hasSSRC(0x7777)
+	call.levelMu.Unlock()
+	require.True(t, stillTracked, "handleStateChanged TOCTOU must not pass nil activeIDs and wipe live audio levels")
+}

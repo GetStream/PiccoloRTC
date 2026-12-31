@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1921,4 +1922,139 @@ func TestCallQST1AccumulatesActualOpusDuration(t *testing.T) {
 	report := call.buildStatsReport(false)
 	require.Len(t, report.Tracks, 1)
 	require.Equal(t, uint32(100), report.Tracks[0].PlayedMs)
+}
+
+func TestCallDrainingRouteResolvesEpoch1IdentityAndRTXPrimary(t *testing.T) {
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:draining-ctx",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+	})
+	defer call.Leave(context.Background())
+
+	// Epoch 1 state -> snapshot into drainingRoutes.
+	const (
+		pid       uint32 = 2
+		tid       uint32 = 7
+		rxID      uint32 = 1
+		e1Primary uint32 = 0x1111
+		e1RTX     uint32 = 0x1112
+		e2Primary uint32 = 0x2222
+		e2RTX     uint32 = 0x2223
+	)
+	call.client.store.ApplyAttachedSession(1, "self-1", &piccolopb.InboundTracks{
+		IsSnapshot: true,
+		Tracks: []*piccolopb.InboundTrack{{
+			ReceiverId: rxID, ParticipantId: pid, TrackId: tid, Ssrc: e1Primary, RtxSsrc: e1RTX,
+		}},
+	})
+	call.client.store.Apply(&piccolopb.CallState{
+		Epoch: 1, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: pid, UserId: "u1", SessionId: "epoch1-sess",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: tid, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:          piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType:    111,
+					RtxPayloadType: 112,
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: e1Primary}},
+			}}},
+		}},
+	})
+	drainingSnap := call.client.store.snapshotRoutes()
+
+	// Advance live store to epoch 2 reusing the exact same ParticipantID and ReceiverID.
+	call.client.store.ApplyAttachedSession(2, "self-2", &piccolopb.InboundTracks{
+		IsSnapshot: true,
+		Tracks: []*piccolopb.InboundTrack{{
+			ReceiverId: rxID, ParticipantId: pid, TrackId: tid, Ssrc: e2Primary, RtxSsrc: e2RTX,
+		}},
+	})
+	call.client.store.Apply(&piccolopb.CallState{
+		Epoch: 2, Version: 1, IsSnapshot: true,
+		Participants: []*piccolopb.Participant{{
+			ParticipantId: pid, UserId: "u2", SessionId: "epoch2-sess",
+			Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{
+				TrackId: tid, TrackType: piccolopb.TrackType_TRACK_TYPE_AUDIO,
+				Encodings: []*piccolopb.Encoding{{
+					Codec:          piccolopb.CodecId_CODEC_ID_OPUS,
+					PayloadType:    111,
+					RtxPayloadType: 112,
+				}},
+				Layers: []*piccolopb.Layer{{Ssrc: e2Primary}},
+			}}},
+		}},
+	})
+
+	call.client.mu.Lock()
+	call.client.drainingLnk = &clientLink{}
+	call.client.drainingRoutes = drainingSnap
+	call.client.drainingActive.Store(true)
+	call.client.mu.Unlock()
+
+	var got []InboundAudioPacket
+	call.Audio.OnAudio(func(p InboundAudioPacket) {
+		got = append(got, p)
+	})
+
+	// Build an RTX packet carrying OSN=42 on epoch 1's draining RTX SSRC.
+	var rtxPkt [quicmedia.MinRTP + 5]byte
+	rtxPkt[0], rtxPkt[1] = 0x80, 112
+	binary.BigEndian.PutUint16(rtxPkt[2:4], 900)
+	binary.BigEndian.PutUint32(rtxPkt[4:8], 42*960)
+	binary.BigEndian.PutUint32(rtxPkt[8:12], e1RTX)
+	binary.BigEndian.PutUint16(rtxPkt[12:14], 42)
+	rtxPkt[14], rtxPkt[15], rtxPkt[16] = 0x48, 0x01, 0x02
+
+	call.handleRTP(rtxPkt[:])
+	require.Len(t, got, 1)
+	require.Equal(t, e1Primary, got[0].SSRC, "draining RTX must unpack to epoch 1 primary SSRC")
+	require.Equal(t, uint16(42), got[0].Seq)
+	require.NotNil(t, got[0].Participant)
+	require.Equal(t, "epoch1-sess", got[0].Participant.SessionID, "draining packet must use epoch 1 sessionID")
+}
+
+func TestCallDuplicateJoinReturnsErrInvalid(t *testing.T) {
+	cliFC, cliMC, srv := newCallTestServer(t)
+	dialStarted := make(chan struct{})
+	allowDial := make(chan struct{})
+	var dialCount atomic.Int32
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:dup-join",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+		Audio:         CallAudioConfig{Publish: true},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			if dialCount.Add(1) == 1 {
+				close(dialStarted)
+				<-allowDial
+			}
+			return cliFC, cliMC, nil
+		}),
+	})
+	defer call.Leave(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- call.Join(ctx) }()
+	<-dialStarted
+
+	// Concurrent second Join must fail immediately without clearing published or dialing again.
+	require.ErrorIs(t, call.Join(ctx), ErrInvalid)
+	call.mu.Lock()
+	require.True(t, call.published, "duplicate Join must not disturb published flag")
+	call.mu.Unlock()
+	require.Equal(t, int32(1), dialCount.Load())
+
+	close(allowDial)
+	srv.acceptJoin(t, 1, nil)
+	require.NoError(t, <-firstErr)
+
+	// Calling Join again after already attached also returns ErrInvalid.
+	require.ErrorIs(t, call.Join(ctx), ErrInvalid)
 }

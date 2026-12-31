@@ -17,8 +17,9 @@ class PcmPlayout extends AudioWorkletProcessor {
     this.read = this.write = this.count = this.phase = 0;
     this.played = this.underruns = this.blocks = 0;
     this.fade = this.last = this.tail = 0;
-    this.active = this.dtx = false;
+    this.active = this.dtx = this.stopped = false;
     this.port.onmessage = ({ data }) => {
+      if (data?.type === "stop") { this.stopped = true; return; }
       if (data?.type === "dtx") { this.dtx = true; return; }
       if (!(data instanceof Float32Array)) return;
       this.dtx = false;
@@ -36,6 +37,7 @@ class PcmPlayout extends AudioWorkletProcessor {
   }
 
   process(_, outputs) {
+    if (this.stopped) return false;
     const out = outputs[0]?.[0];
     if (!out) return true;
     if (!this.active && (this.count >= 2880 || (this.dtx && this.count > 0))) {
@@ -79,7 +81,23 @@ class PcmPlayout extends AudioWorkletProcessor {
   }
 }
 registerProcessor("pcm-playout", PcmPlayout);`;
-const MIC_TAP_WORKLET = `class PcmTap extends AudioWorkletProcessor{process(i){const c=i[0]?.[0];if(c)this.port.postMessage(c.slice());return true;}}registerProcessor("pcm-tap",PcmTap);`;
+const MIC_TAP_WORKLET = `
+class PcmTap extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.stopped = false;
+    this.port.onmessage = ({ data }) => {
+      if (data?.type === "stop") this.stopped = true;
+    };
+  }
+  process(i) {
+    if (this.stopped) return false;
+    const c = i[0]?.[0];
+    if (c) this.port.postMessage(c.slice());
+    return true;
+  }
+}
+registerProcessor("pcm-tap", PcmTap);`;
 
 const REORDER_BUFFER_FRAMES = 3;
 const MAX_TS_JUMP = 240_000;
@@ -479,7 +497,6 @@ export class BrowserAudioAdapter implements AudioAdapter {
           data: payload,
         }),
       );
-      st.decErrors = 0;
     } catch {
       this.recoverDec(st);
     }
@@ -525,15 +542,15 @@ export class BrowserAudioAdapter implements AudioAdapter {
           const u = URL.createObjectURL(new Blob([MIC_TAP_WORKLET], { type: "text/javascript" }));
           try {
             await ctx.audioWorklet.addModule(u);
-            this.micTapLoaded = true;
           } finally {
             URL.revokeObjectURL(u);
           }
-          if (gen !== this.micGen) {
+          if (this.ctx !== ctx) {
+            if (gen === this.micGen) this.stopMic();
             return;
           }
-          if (this.ctx !== ctx) {
-            this.stopMic();
+          this.micTapLoaded = true;
+          if (gen !== this.micGen) {
             return;
           }
         }
@@ -558,7 +575,18 @@ export class BrowserAudioAdapter implements AudioAdapter {
     this.micGen++;
     if (this.micNode) {
       if ("port" in this.micNode) {
-        (this.micNode as AudioWorkletNode).port.onmessage = null;
+        const port = (this.micNode as AudioWorkletNode).port;
+        try {
+          port.postMessage({ type: "stop" });
+        } catch {
+          /* ignore */
+        }
+        port.onmessage = null;
+        try {
+          port.close();
+        } catch {
+          /* ignore */
+        }
       }
       if ("onaudioprocess" in this.micNode) {
         (this.micNode as ScriptProcessorNode).onaudioprocess = null;
@@ -866,10 +894,23 @@ export class BrowserAudioAdapter implements AudioAdapter {
       this.emitParticipantLevel(st.ssrc, 0);
     }
     safeClose(st.decoder);
-    try {
-      st.worklet?.disconnect();
-    } catch {
-      /* ignore */
+    if (st.worklet) {
+      try {
+        st.worklet.port.postMessage({ type: "stop" });
+      } catch {
+        /* ignore */
+      }
+      st.worklet.port.onmessage = null;
+      try {
+        st.worklet.port.close();
+      } catch {
+        /* ignore */
+      }
+      try {
+        st.worklet.disconnect();
+      } catch {
+        /* ignore */
+      }
     }
     st.decoder = st.worklet = undefined;
   }
@@ -973,6 +1014,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     }
     data.close();
     if (this.streams.get(st.ssrc) !== st) return;
+    st.decErrors = 0;
     let sum = 0;
     for (let i = 0; i < frames; i++) sum += pcm[i]! * pcm[i]!;
     const rms = Math.sqrt(sum / Math.max(1, frames));

@@ -201,6 +201,46 @@ func TestInterleaveUDPAddrsAndQUICGracefulClose(t *testing.T) {
 	_ = srvFC.Close()
 }
 
+func TestQUICStreamConnWriteFrameCanceledCtxDoesNotLatchErr(t *testing.T) {
+	srvQC, cliQC := newTestQUICPair(t)
+	srvStreamCh := make(chan *quic.Stream, 1)
+	go func() {
+		st, err := srvQC.AcceptStream(context.Background())
+		if err == nil {
+			srvStreamCh <- st
+		}
+	}()
+	cliStream, err := cliQC.OpenStreamSync(context.Background())
+	require.NoError(t, err)
+	cliFC := NewQUICStreamConn(cliQC, cliStream, nil, nil)
+	defer func() { _ = cliFC.Close() }()
+
+	// Pre-canceled context must fail with context.Canceled without latching writeErr.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, cliFC.WriteFrame(canceledCtx, []byte("skipped")), context.Canceled)
+
+	// Cancelable context writes must succeed cleanly and remain reusable.
+	wCtx1, wCancel1 := context.WithCancel(context.Background())
+	require.NoError(t, cliFC.WriteFrame(wCtx1, []byte("first")))
+	wCancel1()
+
+	wCtx2, wCancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer wCancel2()
+	require.NoError(t, cliFC.WriteFrame(wCtx2, []byte("second")))
+
+	srvStream := <-srvStreamCh
+	srvFC := NewQUICStreamConn(srvQC, srvStream, nil, nil)
+	defer func() { _ = srvFC.Close() }()
+
+	f1, err := srvFC.ReadFrame(wCtx2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("first"), f1)
+	f2, err := srvFC.ReadFrame(wCtx2, nil)
+	require.NoError(t, err)
+	require.Equal(t, []byte("second"), f2)
+}
+
 func TestGobwasWSRejectsExcessFragmentsAndEmptyContinuation(t *testing.T) {
 	t.Run("empty_non_final_continuation", func(t *testing.T) {
 		cliNet, srvNet := net.Pipe()

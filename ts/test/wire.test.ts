@@ -319,4 +319,93 @@ describe("wire framing", () => {
     await Promise.all([hold, ...bulk]);
     link.close();
   });
+
+  it("pauses dialWss socket until leftover is processed and force-destroys half-open socket on close", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "piccolo-ws-pause-"));
+    const keyPath = join(dir, "key.pem");
+    const certPath = join(dir, "cert.pem");
+    execFileSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+      "-keyout", keyPath, "-out", certPath,
+      "-days", "1", "-subj", "/CN=localhost",
+      "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    ], { stdio: "ignore" });
+    const key = readFileSync(keyPath);
+    const cert = readFileSync(certPath);
+
+    const serverFrame = (payload: Uint8Array) =>
+      Buffer.concat([Buffer.from([0x82, payload.length]), Buffer.from(payload)]);
+
+    let serverClosed = false;
+    const serverClosedP = new Promise<void>((resolve) => {
+      const server = tls.createServer({ key, cert, minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"] }, (sock) => {
+        sock.on("close", () => {
+          serverClosed = true;
+          resolve();
+        });
+        let buf = Buffer.alloc(0);
+        const onUpgrade = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          sock.removeListener("data", onUpgrade);
+          const hdr = buf.subarray(0, end).toString("latin1");
+          const m = /sec-websocket-key:\s*(.+)/i.exec(hdr);
+          const accept = createHash("sha1")
+            .update((m?.[1] ?? "").trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+            .digest("base64");
+          // Coalesce frame 1 right after the HTTP 101 headers, and immediately
+          // write frame 2 after without ending the socket (ignore client close).
+          sock.write(Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+            ),
+            serverFrame(Uint8Array.of(FRAME_SERVER_EVENT, 1)),
+          ]));
+          setImmediate(() => {
+            if (!sock.destroyed) {
+              sock.write(serverFrame(Uint8Array.of(FRAME_SERVER_EVENT, 2)));
+            }
+          });
+        };
+        sock.on("data", onUpgrade);
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const { port } = server.address() as { port: number };
+        const conn = new NodeConnector({ transportMode: TransportMode.Ws, ca: cert, serverName: "localhost" });
+        void conn.connect(`wss://127.0.0.1:${port}/signal/v2`, new AbortController().signal).then(async (link) => {
+          const got: number[] = [];
+          await new Promise<void>((done) => {
+            link.onFrame = (f) => {
+              got.push(f[1]!);
+              if (got.length === 2) done();
+            };
+          });
+          assert.deepEqual(got, [1, 2], "leftover frame must be delivered before subsequent socket data");
+          const t0 = Date.now();
+          link.close();
+          await Promise.race([
+            new Promise<void>((r) => {
+              const check = setInterval(() => {
+                if (serverClosed) {
+                  clearInterval(check);
+                  r();
+                }
+              }, 10);
+              check.unref?.();
+            }),
+            new Promise<never>((_, rej) => setTimeout(() => rej(new Error("close did not destroy half-open socket")), 2_000)),
+          ]);
+          assert.ok(Date.now() - t0 < 1_500);
+          server.close();
+        });
+      });
+    });
+
+    try {
+      await serverClosedP;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

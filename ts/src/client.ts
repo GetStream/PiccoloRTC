@@ -177,7 +177,9 @@ export class PiccoloClient {
   private localTracks: Track[] | undefined;
   private tracksSet = false;
   private tracksRev = 0;
+  private sentTracksRev = 0;
   private subsRev = 0;
+  private sentSubsRev = 0;
   private customMsgSeq = 0;
   private pendingAttach: PendingAttach | undefined;
   private handoverPromise: Promise<void> | undefined;
@@ -349,30 +351,40 @@ export class PiccoloClient {
     validatePublishTracks(list);
     this.localTracks = list.map((t) => ({ ...t }));
     this.tracksSet = true;
-    this.tracksRev++;
+    const rev = ++this.tracksRev;
     const link = this.activeLink;
     if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
       return;
     }
-    await link.sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks }));
+    await this.sendPublish(link, rev);
+  }
+
+  private async sendPublish(link: TransportLink, rev = this.tracksRev): Promise<void> {
+    await link.sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }));
+    if (this.activeLink === link && rev > this.sentTracksRev) {
+      this.sentTracksRev = rev;
+    }
   }
 
   async subscribe(subscriptions: TrackSubscription[]): Promise<void> {
     this.ensureMutableState();
     this.subs.set(subscriptions);
     this.subs.captureSessionIds(this.store);
-    this.subsRev++;
+    const rev = ++this.subsRev;
     const link = this.activeLink;
     if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
       return;
     }
-    await this.sendSubscriptions(link);
+    await this.sendSubscriptions(link, rev);
   }
 
-  private async sendSubscriptions(link: TransportLink): Promise<void> {
+  private async sendSubscriptions(link: TransportLink, rev = this.subsRev): Promise<void> {
     const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
     this.subs.markSent(resolved);
     await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
+    if (this.activeLink === link && rev > this.sentSubsRev) {
+      this.sentSubsRev = rev;
+    }
   }
 
   /** Send a reliable `CustomEvent` (single frame <= 4 KiB, uni-stream on QUIC, `0x30` fragments on TCP/WSS). */
@@ -834,14 +846,15 @@ export class PiccoloClient {
         .finally(() => oldLink.close());
     }
 
+    this.sentTracksRev = pending.sentTracksRev;
+    this.sentSubsRev = pending.sentSubs !== undefined ? pending.sentSubsRev : 0;
+
     // Reconcile any publish() / subscribe() mutations made while Attach was in flight.
-    if (this.tracksRev > pending.sentTracksRev && this.tracksSet) {
-      void pending.link
-        .sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }))
-        .catch(() => {});
+    if (this.tracksRev > this.sentTracksRev && this.tracksSet) {
+      void this.sendPublish(pending.link, this.tracksRev).catch(() => {});
     }
-    if (this.subsRev > pending.sentSubsRev) {
-      void this.sendSubscriptions(pending.link).catch(() => {});
+    if (this.subsRev > this.sentSubsRev) {
+      void this.sendSubscriptions(pending.link, this.subsRev).catch(() => {});
     }
 
     pending.resolve(info);
@@ -1109,8 +1122,6 @@ export class PiccoloClient {
   ): Promise<void> {
     if (this._state !== ClientState.Attached && this._state !== ClientState.Handover) return;
     const seq = ++this.handoverSeq;
-    const startTracksRev = this.tracksRev;
-    const startSubsRev = this.subsRev;
     if (this.handoverAbort) {
       this.handoverAbort.abort();
     }
@@ -1180,13 +1191,11 @@ export class PiccoloClient {
           const incumbent = this.activeLink;
           this.handoverIncumbentLink = undefined;
           this.transition(ClientState.Attached);
-          if (this.tracksRev > startTracksRev && this.tracksSet) {
-            void incumbent
-              .sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }))
-              .catch(() => {});
+          if (this.tracksRev > this.sentTracksRev && this.tracksSet) {
+            void this.sendPublish(incumbent, this.tracksRev).catch(() => {});
           }
-          if (this.subsRev > startSubsRev) {
-            void this.sendSubscriptions(incumbent).catch(() => {});
+          if (this.subsRev > this.sentSubsRev) {
+            void this.sendSubscriptions(incumbent, this.subsRev).catch(() => {});
           }
         } else if (terminalClose !== undefined) {
           this.finishClosed(terminalClose);

@@ -367,29 +367,12 @@ func (c *quicStreamConn) WriteFrame(ctx context.Context, frame []byte) error {
 	if c.writeErr != nil {
 		return c.writeErr
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	dl := time.Now().Add(writeTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
-	}
-	_ = c.stream.SetWriteDeadline(dl)
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = c.stream.SetWriteDeadline(time.Unix(1, 0))
-	})
-	err := WriteVarintFrame(c.stream, frame)
-	if !stopCancel() {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			if err == nil {
-				return ctxErr
-			}
+	if entered, err := withWriteDeadline(ctx, c.stream.SetWriteDeadline, func() error {
+		return WriteVarintFrame(c.stream, frame)
+	}); err != nil {
+		if entered {
 			c.writeErr = err
-			return ctxErr
 		}
-	}
-	if err != nil {
-		c.writeErr = err
 		return err
 	}
 	return nil

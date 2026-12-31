@@ -1012,3 +1012,94 @@ test("networkChanged() wakes a sleeping reconnectLoop backoff immediately", asyn
   assert.equal(cli.state, ClientState.Attached);
   await cli.leave();
 });
+
+test("flushes publish/subscribe mutations made during a superseded handover on rollback", async () => {
+  const linkA = new MockMediaLink();
+  const links: Record<string, MockMediaLink> = {
+    "wss://sfu-a.example/signal/v2": linkA,
+  };
+  let failDials = false;
+  const cli = new PiccoloClient({
+    url: "wss://sfu-a.example/signal/v2",
+    callCid: "default:rev-rollback",
+    tokens: () => "tok",
+    allowCrossHostMigrate: true,
+    connector: {
+      connect: async (url, signal) => {
+        if (url === "wss://sfu-a.example/signal/v2") return linkA;
+        if (failDials) throw new Error("candidate unavailable");
+        await new Promise<void>((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          setTimeout(resolve, 5000);
+        });
+        return new MockMediaLink();
+      },
+    },
+  });
+  const joinP = cli.join();
+  await new Promise((r) => setTimeout(r, 10));
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "attached",
+      attached: {
+        sessionId: "s-rev",
+        resumeToken: new Uint8Array([1]),
+        resumeTtlSeconds: 60,
+        selfParticipantId: 1,
+        epoch: 1,
+        startedAtUnix: 1,
+        e2eeEnabled: false,
+      },
+    }),
+  );
+  await joinP;
+  assert.equal(cli.state, ClientState.Attached);
+
+  // Start Migrate #1 (stalls in dial).
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "migrate",
+      migrate: { url: "wss://sfu-b.example/signal/v2", resumeToken: new Uint8Array([2]), deadlineMs: 3000, reason: 0 },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(cli.state, ClientState.Handover);
+
+  // Mutate publish & subscribe while Migrate #1 is in flight (deferred, NOT sent yet).
+  await cli.publish([{ trackId: 7, trackType: TrackType.Audio, encodings: [], layers: [] }]);
+  await cli.subscribe([{ participantId: 9, trackId: 3 }]);
+  const beforeRollbackPub = linkA.sentRequests.filter((r) => r.type === "publish").length;
+  const beforeRollbackSub = linkA.sentRequests.filter((r) => r.type === "subscribe").length;
+  assert.equal(beforeRollbackPub, 0);
+  assert.equal(beforeRollbackSub, 0);
+
+  // Supersede with Migrate #2 whose deadline expires against failing dials.
+  failDials = true;
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "migrate",
+      migrate: { url: "wss://sfu-c.example/signal/v2", resumeToken: new Uint8Array([3]), deadlineMs: 250, reason: 0 },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(cli.state, ClientState.Attached);
+  const pubAfter = linkA.sentRequests.filter((r) => r.type === "publish");
+  const subAfter = linkA.sentRequests.filter((r) => r.type === "subscribe");
+  assert.equal(pubAfter.length, 1, "deferred publish from Migrate #1 must flush when Migrate #2 rolls back");
+  assert.equal(subAfter.length, 1, "deferred subscribe from Migrate #1 must flush when Migrate #2 rolls back");
+  assert.equal(pubAfter[0]!.tracks[0]?.trackId, 7);
+  assert.equal(subAfter[0]!.subscriptions[0]?.participantId, 9);
+
+  // Subsequent failed Migrate with no new mutations must NOT resend publish/subscribe.
+  linkA.onFrame?.(
+    encodeEvent({
+      type: "migrate",
+      migrate: { url: "wss://sfu-d.example/signal/v2", resumeToken: new Uint8Array([4]), deadlineMs: 250, reason: 0 },
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(cli.state, ClientState.Attached);
+  assert.equal(linkA.sentRequests.filter((r) => r.type === "publish").length, 1);
+  assert.equal(linkA.sentRequests.filter((r) => r.type === "subscribe").length, 1);
+  await cli.leave();
+});

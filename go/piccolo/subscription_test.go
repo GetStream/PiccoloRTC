@@ -624,13 +624,14 @@ func TestSubscribeCrossEpochDeferralAndPartialUnresolved(t *testing.T) {
 			{SessionId: "sa", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
 			{SessionId: "sb", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
 		}))
-		// Alice is sent immediately while subsNeedRemap stays true for Bob.
+		// Alice is sent immediately while subsNeedRemap stays false so same-epoch
+		// reconnect/handover keeps sending the resolved subset.
 		req1 := readMockReq(t, s1)
 		subs1 := req1.GetSubscribe().GetSubscriptions()
 		require.Len(t, subs1, 1)
 		require.Equal(t, uint32(10), subs1[0].ParticipantId)
 		cli.mu.Lock()
-		require.True(t, cli.subsNeedRemap)
+		require.False(t, cli.subsNeedRemap)
 		cli.mu.Unlock()
 
 		// When Bob joins in a delta, both Alice and Bob are sent.
@@ -651,4 +652,121 @@ func TestSubscribeCrossEpochDeferralAndPartialUnresolved(t *testing.T) {
 		require.Equal(t, uint32(10), subs2[0].ParticipantId)
 		require.Equal(t, uint32(20), subs2[1].ParticipantId)
 	})
+}
+
+func TestResolveTrackOnParticipantAndSameEpochRemap(t *testing.T) {
+	// Missing track list with explicit desiredTrackType must not keep stale trackID.
+	tid, tt := resolveTrackOnParticipant(ParticipantView{
+		ParticipantID: 10,
+		SessionID:     "sb",
+		hasTrackList:  false,
+	}, 42, piccolopb.TrackType_TRACK_TYPE_VIDEO)
+	require.Equal(t, uint32(0), tid)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_VIDEO, tt)
+
+	// Unspecified track type keeps desiredTrackID when track list is absent.
+	tid, tt = resolveTrackOnParticipant(ParticipantView{
+		ParticipantID: 10,
+		SessionID:     "sb",
+		hasTrackList:  false,
+	}, 42, piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED)
+	require.Equal(t, uint32(42), tid)
+	require.Equal(t, piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED, tt)
+
+	c1, s1 := newPipePair()
+	cli := NewClient(ClientConfig{
+		URL:      "wss://entry.example/signal/v2",
+		Tokens:   staticToken("jwt"),
+		Listener: NopListener{},
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			return c1, nil, nil
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	go func() {
+		_ = readMockReq(t, s1)
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+		sendMockEv(t, s1, &testSfuEvent{
+			CallState: &piccolopb.CallState{
+				Epoch: 1, Version: 1, IsSnapshot: true,
+				Participants: []*piccolopb.Participant{{
+					ParticipantId: 10, UserId: "bob", SessionId: "sb",
+					Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 2, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
+				}},
+			},
+		})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+	require.Eventually(t, func() bool { return cli.Snapshot().Version == 1 }, 2*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, cli.Subscribe(context.Background(), []*piccolopb.TrackSubscription{
+		{SessionId: "sb", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
+	}))
+	sub1 := readMockReq(t, s1).GetSubscribe().GetSubscriptions()
+	require.Len(t, sub1, 1)
+	require.Equal(t, uint32(10), sub1[0].ParticipantId)
+	require.Equal(t, uint32(2), sub1[0].TrackId)
+
+	// Rejoin under a new participant_id (30) with same session_id "sb" -> must rebind to (30, 9).
+	sendMockEv(t, s1, &testSfuEvent{
+		CallState: &piccolopb.CallState{
+			Epoch: 1, Version: 2,
+			RemovedParticipantIds: []uint32{10},
+			Participants: []*piccolopb.Participant{{
+				ParticipantId: 30, UserId: "bob", SessionId: "sb",
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 9, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
+			}},
+		},
+	})
+	sub2 := readMockReq(t, s1).GetSubscribe().GetSubscriptions()
+	require.Len(t, sub2, 1)
+	require.Equal(t, uint32(30), sub2[0].ParticipantId)
+	require.Equal(t, uint32(9), sub2[0].TrackId)
+
+	// Remove participant 30 -> !ok clears participant_id and track_id.
+	sendMockEv(t, s1, &testSfuEvent{
+		CallState: &piccolopb.CallState{
+			Epoch: 1, Version: 3,
+			RemovedParticipantIds: []uint32{30},
+		},
+	})
+	require.Eventually(t, func() bool {
+		cli.mu.Lock()
+		defer cli.mu.Unlock()
+		return len(cli.subs) == 1 && cli.subs[0].sub.ParticipantId == 0 && cli.subs[0].sub.TrackId == 0
+	}, 2*time.Second, 5*time.Millisecond)
+
+	// Re-add participant 40 with tracks and rebind.
+	sendMockEv(t, s1, &testSfuEvent{
+		CallState: &piccolopb.CallState{
+			Epoch: 1, Version: 4,
+			Participants: []*piccolopb.Participant{{
+				ParticipantId: 40, UserId: "bob", SessionId: "sb",
+				Tracks: &piccolopb.TrackList{Tracks: []*piccolopb.Track{{TrackId: 12, TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO}}},
+			}},
+		},
+	})
+	sub3 := readMockReq(t, s1).GetSubscribe().GetSubscriptions()
+	require.Len(t, sub3, 1)
+	require.Equal(t, uint32(40), sub3[0].ParticipantId)
+	require.Equal(t, uint32(12), sub3[0].TrackId)
+
+	// Replace participant 40 record WITHOUT Tracks field (hasTrackList == false, len(Tracks) == 0)
+	// -> !fullRemap must park TrackId = 0.
+	sendMockEv(t, s1, &testSfuEvent{
+		CallState: &piccolopb.CallState{
+			Epoch: 1, Version: 5,
+			Participants: []*piccolopb.Participant{{
+				ParticipantId: 40, UserId: "bob", SessionId: "sb",
+			}},
+		},
+	})
+	require.Eventually(t, func() bool {
+		cli.mu.Lock()
+		defer cli.mu.Unlock()
+		return len(cli.subs) == 1 && cli.subs[0].sub.ParticipantId == 40 && cli.subs[0].sub.TrackId == 0
+	}, 2*time.Second, 5*time.Millisecond)
 }
