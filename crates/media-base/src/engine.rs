@@ -79,6 +79,7 @@ const REPAIR_MARGIN_MS: u32 = 40;
 pub const VAR_JITTER_MAX_BUFFERED_SAMPLES: usize = 20 * FRAME_SAMPLES;
 const VAR_JITTER_MAX_PACKETS: usize = 128;
 const VAR_JITTER_MAX_PLC_RUN: u32 = 8;
+const VAR_JITTER_MAX_HOLD_FRAMES: u32 = 40;
 const MAX_TS_JUMP_SAMPLES: u32 = 5 * SAMPLE_RATE;
 const LATE_REANCHOR_THRESHOLD: u8 = 8;
 
@@ -402,6 +403,14 @@ impl VarJitter {
         self.ordered = ordered;
     }
 
+    fn max_stall_advance_frames(&self) -> u32 {
+        if self.ordered {
+            VAR_JITTER_MAX_PLC_RUN.max(VAR_JITTER_MAX_HOLD_FRAMES)
+        } else {
+            VAR_JITTER_MAX_PLC_RUN
+        }
+    }
+
     fn max_buffered_samples(&self, newest_samples: usize) -> usize {
         if self.ordered {
             (self.max_delay_ms.max(260) as usize + 800) * (SAMPLE_RATE as usize / 1000)
@@ -660,7 +669,7 @@ impl VarJitter {
                 self.held = 0;
                 break;
             }
-            if self.ordered && self.held < 40 {
+            if self.ordered && self.held < VAR_JITTER_MAX_HOLD_FRAMES {
                 self.held += 1;
                 if self.held <= VAR_JITTER_MAX_PLC_RUN {
                     let buf = &mut dec_scratch[..FRAME_SAMPLES];
@@ -1058,7 +1067,7 @@ impl RxTrack {
                     let late = vj.next_ts.is_some_and(|n| ext_ts < n)
                         || vj.last_played_ts.is_some_and(|l| ext_ts <= l);
                     let far_behind = vj.last_played_ts.is_some_and(|l| {
-                        l.saturating_sub(ext_ts) > VAR_JITTER_MAX_PLC_RUN as u64 * FRAME_TS
+                        l.saturating_sub(ext_ts) > vj.max_stall_advance_frames() as u64 * FRAME_TS
                     });
                     let empty = vj.buf.is_empty() && vj.pending_pcm.is_empty();
                     let is_new = !late && !vj.has(ext_ts);
@@ -1086,7 +1095,8 @@ impl RxTrack {
                     }
                     let late = !self.jitter.accepts(ext_ts);
                     let far_behind = self.jitter.last_played_ts().is_some_and(|l| {
-                        l.saturating_sub(ext_ts) > self.jitter.max_plc_frames() as u64 * FRAME_TS
+                        l.saturating_sub(ext_ts)
+                            > self.jitter.max_stall_advance_frames() as u64 * FRAME_TS
                     });
                     let empty = self.jitter.is_empty() && self.pcm_fifo.is_empty();
                     if matches!(kind, RxFrameKind::Redundant) && (late || self.jitter.has(ext_ts)) {
@@ -5796,6 +5806,215 @@ mod tests {
 
         send(&mut engine, 18, rollback_start + 7 * FRAME_TS as u32, 460);
         assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn ordered_stall_recovery_backlog_burst_does_not_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_20ms = [0x68u8, 1, 2, 3];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-ordered-stall",
+        };
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_20ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                false,
+                Some(20),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        // Prime an ordered (catch-up) 20 ms stream and play out the initial frames.
+        // Set min/start delay 60 ms: send 4 frames so playback starts promptly.
+        for i in 0..4u16 {
+            send(
+                &mut engine,
+                1 + i,
+                100_000 + u32::from(i) * FRAME_TS as u32,
+                u64::from(i) * 20,
+            );
+        }
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for t in (60..=120).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_ordered());
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+
+        // Stall for 1000 ms (50 render ticks) so `held` hits 40 and pins `last_played_ts`
+        // 39 frames ahead of the first delayed slot.
+        for t in (140..=1120).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        let last_played = engine.rx_tracks[&7].jitter.last_played_ts().unwrap();
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+        let late_before = engine.rx_tracks[&7].jitter.stats.late;
+
+        // Deliver the 40-packet recovered burst spanning [last_played - 39*FRAME_TS, last_played].
+        let burst_start = (last_played as u32).wrapping_sub(39 * FRAME_TS as u32);
+        for i in 0..40u16 {
+            send(
+                &mut engine,
+                5 + i,
+                burst_start.wrapping_add(u32::from(i) * FRAME_TS as u32),
+                1140,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
+        assert!(
+            engine.rx_tracks[&7].jitter.stats.late >= late_before + 40,
+            "expected at least 40 late drops, got before={late_before} after={}",
+            engine.rx_tracks[&7].jitter.stats.late
+        );
+
+        // Next post-stall packet is accepted cleanly without bumping the epoch.
+        send(
+            &mut engine,
+            45,
+            (last_played as u32).wrapping_add(FRAME_TS as u32),
+            1160,
+        );
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        // Drain past hold again, then verify a genuine backward rollback well behind
+        // max_hold_ms (> 40 frames behind last_played_ts) still re-anchors.
+        for t in (1180..=2200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        let rollback_start = 4_000u32;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                46 + i,
+                rollback_start + u32::from(i) * FRAME_TS as u32,
+                2220 + u64::from(i) * 20,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 53, rollback_start + 7 * FRAME_TS as u32, 2360);
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+    }
+
+    #[test]
+    fn ordered_var_jitter_stall_recovery_does_not_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_40ms = [0x70u8, 1, 2, 3];
+        let step_ts = 2 * FRAME_TS as u32;
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-ordered-vj-stall",
+        };
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_40ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                false,
+                Some(40),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        // Prime an ordered 40 ms stream (activates VarJitter) and play out the initial frames.
+        for i in 0..3u16 {
+            send(
+                &mut engine,
+                1 + i,
+                100_000 + u32::from(i) * step_ts,
+                u64::from(i) * 40,
+            );
+        }
+        assert!(engine.rx_tracks[&7].var_jitter.is_some());
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for t in (60..=200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty());
+
+        // Stall 1000 ms (50 render ticks) so held hits VAR_JITTER_MAX_HOLD_FRAMES (40)
+        // and pins last_played_ts ahead.
+        for t in (220..=1200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        let last_played = engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .last_played_ts
+            .unwrap();
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+
+        // Deliver a delayed 40 ms recovery burst covering the held window (20 packets = 800 ms,
+        // starting 38 frames behind last_played_ts). Must NOT re-anchor.
+        let burst_start = (last_played as u32).wrapping_sub(38 * FRAME_TS as u32);
+        for i in 0..20u16 {
+            send(
+                &mut engine,
+                4 + i,
+                burst_start.wrapping_add(u32::from(i) * step_ts),
+                1220,
+            );
+        }
+        assert!(engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
+
+        // Genuine backward rollback well behind the 40-frame hold window still re-anchors.
+        let rollback_start = 4_000u32;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                24 + i,
+                rollback_start + u32::from(i) * step_ts,
+                1240 + u64::from(i) * 40,
+            );
+        }
+        assert!(engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 31, rollback_start + 7 * step_ts, 1520);
+        assert!(
+            !engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty()
+                || !engine.rx_tracks[&7]
+                    .var_jitter
+                    .as_ref()
+                    .unwrap()
+                    .pending_pcm
+                    .is_empty()
+        );
         assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
     }
 }

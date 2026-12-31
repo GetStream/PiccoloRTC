@@ -459,8 +459,14 @@ impl JitterBuffer {
         self.buf.0.is_empty()
     }
 
-    pub(crate) fn max_plc_frames(&self) -> u32 {
-        self.cfg.max_plc_frames
+    /// Maximum frames by which starvation concealment/hold can advance `last_played_ts`
+    /// ahead of the first delayed slot.
+    pub(crate) fn max_stall_advance_frames(&self) -> u32 {
+        if self.catchup() {
+            self.cfg.max_plc_frames.max(self.cfg.max_hold_ms / 20)
+        } else {
+            self.cfg.max_plc_frames
+        }
     }
 
     /// Contiguous buffered audio (no missing slots) starting at `start`, in ms.
