@@ -1,6 +1,5 @@
 import AVFoundation
 import Foundation
-import os
 import PiccoloOpusCore
 import PiccoloTransportBridge
 import QuicAudioSignalCore
@@ -164,15 +163,12 @@ public final class AudioEngine: @unchecked Sendable {
 
     private let media: OpaquePointer
 
-    private var statsLock = os_unfair_lock()
+    private let statsLock = UnfairLock()
     private var cachedStats = StatsSnapshot(tracks: [], health: .init())
     private var _playoutRingUnderflows: UInt64 = 0
 
     var playoutRingUnderflows: UInt64 {
-        os_unfair_lock_lock(&statsLock)
-        let count = _playoutRingUnderflows
-        os_unfair_lock_unlock(&statsLock)
-        return count
+        statsLock.withLock { _playoutRingUnderflows }
     }
 
     func noteUplinkDrop() {
@@ -181,20 +177,20 @@ public final class AudioEngine: @unchecked Sendable {
             qa_signal_media_note_uplink_drops(self.media, 1)
         }
     }
-    private var levelsLock = os_unfair_lock()
+    private let levelsLock = UnfairLock()
     private var _levels: AudioLevels = .zero
     private static let maxInboundRTPQueue = 256
     private static let maxInboundRTCPQueue = 64
     private static let maxInboundDrainBatch = 64
-    private var inboundRTPLock = os_unfair_lock()
+    private let inboundRTPLock = UnfairLock()
     private var inboundRTPQueue = BoundedRing<(UInt64, InboundRTPPacket)>(capacity: maxInboundRTPQueue)
     private var inboundRTPDrainScheduled = false
-    private var inboundRTCPLock = os_unfair_lock()
+    private let inboundRTCPLock = UnfairLock()
     private var inboundRTCPQueue = BoundedRing<(UInt64, Data)>(capacity: maxInboundRTCPQueue)
     private var inboundRTCPDrainScheduled = false
-    private var sessionGenLock = os_unfair_lock()
+    private let sessionGenLock = UnfairLock()
     private var _receiverGenSnapshot: UInt64 = 0
-    private var configLock = os_unfair_lock()
+    private let configLock = UnfairLock()
     private var _managesAudioSession = true
     private var _onRouteChange: (@Sendable () -> Void)?
     private var _onEngineFailure: (@Sendable (Error) -> Void)?
@@ -213,6 +209,8 @@ public final class AudioEngine: @unchecked Sendable {
     private var deferredInterruptionMinGen: UInt64?
     var interrupted = false
     var pendingConfigChange = false
+    var restarting = false
+    private var restartingMinGen: UInt64?
     private var muted = false
     private var outputMuted = false
     private var voiceProcessingEnabled = false
@@ -238,17 +236,8 @@ public final class AudioEngine: @unchecked Sendable {
     }
     #endif
     var onEngineFailure: (@Sendable (Error) -> Void)? {
-        get {
-            os_unfair_lock_lock(&configLock)
-            let cb = _onEngineFailure
-            os_unfair_lock_unlock(&configLock)
-            return cb
-        }
-        set {
-            os_unfair_lock_lock(&configLock)
-            _onEngineFailure = newValue
-            os_unfair_lock_unlock(&configLock)
-        }
+        get { configLock.withLock { _onEngineFailure } }
+        set { configLock.withLock { _onEngineFailure = newValue } }
     }
     var nowMsProvider: @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds / 1_000_000 }
     private var bitrateBps: Int32 = defaultBitrateBps
@@ -272,7 +261,7 @@ public final class AudioEngine: @unchecked Sendable {
     }
     private var audioLevelScratch = [QAMediaAudioLevel](repeating: QAMediaAudioLevel(), count: maxAudioLevelEntries)
     private var audioLevelIntervalMs: UInt32 = 0
-    private var pendingLevelLock = os_unfair_lock()
+    private let pendingLevelLock = UnfairLock()
     private var pendingLevels: [AudioLevelKey: ParticipantAudioLevel] = [:]
     private var pendingLevelHandler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
     private var pendingLevelGen: UInt64 = 0
@@ -298,31 +287,13 @@ public final class AudioEngine: @unchecked Sendable {
     private var observerTokens: [NSObjectProtocol] = []
 
     public var managesAudioSession: Bool {
-        get {
-            os_unfair_lock_lock(&configLock)
-            let v = _managesAudioSession
-            os_unfair_lock_unlock(&configLock)
-            return v
-        }
-        set {
-            os_unfair_lock_lock(&configLock)
-            _managesAudioSession = newValue
-            os_unfair_lock_unlock(&configLock)
-        }
+        get { configLock.withLock { _managesAudioSession } }
+        set { configLock.withLock { _managesAudioSession = newValue } }
     }
 
     public var onRouteChange: (@Sendable () -> Void)? {
-        get {
-            os_unfair_lock_lock(&configLock)
-            let cb = _onRouteChange
-            os_unfair_lock_unlock(&configLock)
-            return cb
-        }
-        set {
-            os_unfair_lock_lock(&configLock)
-            _onRouteChange = newValue
-            os_unfair_lock_unlock(&configLock)
-        }
+        get { configLock.withLock { _onRouteChange } }
+        set { configLock.withLock { _onRouteChange = newValue } }
     }
 
     public init() {
@@ -582,10 +553,7 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     public var levels: AudioLevels {
-        os_unfair_lock_lock(&levelsLock)
-        let v = _levels
-        os_unfair_lock_unlock(&levelsLock)
-        return v
+        levelsLock.withLock { _levels }
     }
 
     public func setBitrate(_ bitrateBps: Int32) {
@@ -623,6 +591,10 @@ public final class AudioEngine: @unchecked Sendable {
             self.echoCancellation = enabled
             #if os(iOS)
             if self.started && self.captureEnabled {
+                if self.interrupted {
+                    self.pendingConfigChange = true
+                    return
+                }
                 self.restartLocked(reconfigureSession: false)
             }
             #endif
@@ -639,21 +611,21 @@ public final class AudioEngine: @unchecked Sendable {
         _ handler: (@Sendable ([ParticipantAudioLevel]) -> Void)?
     ) {
         let clamped: UInt32 = handler == nil ? 0 : (intervalMs == 0 ? 100 : min(2_000, max(20, intervalMs)))
-        os_unfair_lock_lock(&pendingLevelLock)
-        pendingLevelGen &+= 1
-        let gen = pendingLevelGen
-        pendingLevelHandler = handler
-        pendingLevelIntervalMs = clamped
-        if handler == nil {
-            pendingLevels.removeAll(keepingCapacity: true)
+        let gen = pendingLevelLock.withLock { () -> UInt64 in
+            pendingLevelGen &+= 1
+            pendingLevelHandler = handler
+            pendingLevelIntervalMs = clamped
+            if handler == nil {
+                pendingLevels.removeAll(keepingCapacity: true)
+            }
+            return pendingLevelGen
         }
-        os_unfair_lock_unlock(&pendingLevelLock)
         workQueue.async {
-            os_unfair_lock_lock(&self.pendingLevelLock)
-            let isLatest = self.pendingLevelGen == gen
-            let targetInterval = self.pendingLevelIntervalMs
-            os_unfair_lock_unlock(&self.pendingLevelLock)
-            guard isLatest else { return }
+            let targetInterval = self.pendingLevelLock.withLock { () -> UInt32? in
+                guard self.pendingLevelGen == gen else { return nil }
+                return self.pendingLevelIntervalMs
+            }
+            guard let targetInterval else { return }
             self.audioLevelIntervalMs = targetInterval
             qa_signal_media_set_audio_level_interval_ms(self.media, targetInterval)
         }
@@ -701,6 +673,15 @@ public final class AudioEngine: @unchecked Sendable {
             let upgrading = started && captureEnabled && !self.captureEnabled
             if started {
                 if upgrading {
+                    if interrupted {
+                        self.captureEnabled = true
+                        self.sendSSRC = ssrc
+                        self.sendPT = payloadType
+                        self.onRTP = onRTP
+                        _ = syncTxConfig(preserveClock: true)
+                        self.pendingConfigChange = true
+                        return
+                    }
                     stopLocked(deactivateSession: false, preserveReceivers: true)
                 } else {
                     return
@@ -744,16 +725,15 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     public func enqueueInboundRTP(_ pkt: InboundRTPPacket) {
-        os_unfair_lock_lock(&sessionGenLock)
-        let gen = _receiverGenSnapshot
-        os_unfair_lock_unlock(&sessionGenLock)
-        os_unfair_lock_lock(&inboundRTPLock)
-        inboundRTPQueue.pushOverwriteOldest((gen, pkt))
-        let shouldSchedule = !inboundRTPDrainScheduled
-        if shouldSchedule {
-            inboundRTPDrainScheduled = true
+        let gen = sessionGenLock.withLock { _receiverGenSnapshot }
+        let shouldSchedule = inboundRTPLock.withLock { () -> Bool in
+            inboundRTPQueue.pushOverwriteOldest((gen, pkt))
+            if !inboundRTPDrainScheduled {
+                inboundRTPDrainScheduled = true
+                return true
+            }
+            return false
         }
-        os_unfair_lock_unlock(&inboundRTPLock)
         if shouldSchedule {
             scheduleInboundRTPDrain()
         }
@@ -766,12 +746,13 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     private func triggerInboundRTPDrain() {
-        os_unfair_lock_lock(&inboundRTPLock)
-        let shouldSchedule = !inboundRTPQueue.isEmpty && !inboundRTPDrainScheduled
-        if shouldSchedule {
-            inboundRTPDrainScheduled = true
+        let shouldSchedule = inboundRTPLock.withLock { () -> Bool in
+            if !inboundRTPQueue.isEmpty && !inboundRTPDrainScheduled {
+                inboundRTPDrainScheduled = true
+                return true
+            }
+            return false
         }
-        os_unfair_lock_unlock(&inboundRTPLock)
         if shouldSchedule {
             scheduleInboundRTPDrain()
         }
@@ -781,44 +762,44 @@ public final class AudioEngine: @unchecked Sendable {
         var processed = 0
         while processed < Self.maxInboundDrainBatch {
             guard started else {
-                os_unfair_lock_lock(&inboundRTPLock)
-                inboundRTPDrainScheduled = false
-                os_unfair_lock_unlock(&inboundRTPLock)
+                inboundRTPLock.withLock { inboundRTPDrainScheduled = false }
                 return
             }
-            os_unfair_lock_lock(&inboundRTPLock)
-            guard let item = inboundRTPQueue.pop() else {
-                inboundRTPDrainScheduled = false
-                os_unfair_lock_unlock(&inboundRTPLock)
+            guard let item = inboundRTPLock.withLock({ () -> (UInt64, InboundRTPPacket)? in
+                guard let popped = inboundRTPQueue.pop() else {
+                    inboundRTPDrainScheduled = false
+                    return nil
+                }
+                return popped
+            }) else {
                 return
             }
-            os_unfair_lock_unlock(&inboundRTPLock)
             processed += 1
             guard receiverGen == item.0 else { continue }
             handleInboundRTP(item.1)
         }
-        os_unfair_lock_lock(&inboundRTPLock)
-        let hasMore = !inboundRTPQueue.isEmpty
-        if !hasMore {
-            inboundRTPDrainScheduled = false
+        let hasMore = inboundRTPLock.withLock { () -> Bool in
+            let more = !inboundRTPQueue.isEmpty
+            if !more {
+                inboundRTPDrainScheduled = false
+            }
+            return more
         }
-        os_unfair_lock_unlock(&inboundRTPLock)
         if hasMore {
             scheduleInboundRTPDrain()
         }
     }
 
     public func enqueueInboundRTCP(_ data: Data) {
-        os_unfair_lock_lock(&sessionGenLock)
-        let gen = _receiverGenSnapshot
-        os_unfair_lock_unlock(&sessionGenLock)
-        os_unfair_lock_lock(&inboundRTCPLock)
-        inboundRTCPQueue.pushOverwriteOldest((gen, data))
-        let shouldSchedule = !inboundRTCPDrainScheduled
-        if shouldSchedule {
-            inboundRTCPDrainScheduled = true
+        let gen = sessionGenLock.withLock { _receiverGenSnapshot }
+        let shouldSchedule = inboundRTCPLock.withLock { () -> Bool in
+            inboundRTCPQueue.pushOverwriteOldest((gen, data))
+            if !inboundRTCPDrainScheduled {
+                inboundRTCPDrainScheduled = true
+                return true
+            }
+            return false
         }
-        os_unfair_lock_unlock(&inboundRTCPLock)
         if shouldSchedule {
             scheduleInboundRTCPDrain()
         }
@@ -833,23 +814,26 @@ public final class AudioEngine: @unchecked Sendable {
     private func drainInboundRTCPBatch() {
         var processed = 0
         while processed < Self.maxInboundDrainBatch {
-            os_unfair_lock_lock(&inboundRTCPLock)
-            guard let item = inboundRTCPQueue.pop() else {
-                inboundRTCPDrainScheduled = false
-                os_unfair_lock_unlock(&inboundRTCPLock)
+            guard let item = inboundRTCPLock.withLock({ () -> (UInt64, Data)? in
+                guard let popped = inboundRTCPQueue.pop() else {
+                    inboundRTCPDrainScheduled = false
+                    return nil
+                }
+                return popped
+            }) else {
                 return
             }
-            os_unfair_lock_unlock(&inboundRTCPLock)
             processed += 1
             guard started, receiverGen == item.0 else { continue }
             handleInboundRTCP(item.1)
         }
-        os_unfair_lock_lock(&inboundRTCPLock)
-        let hasMore = !inboundRTCPQueue.isEmpty
-        if !hasMore {
-            inboundRTCPDrainScheduled = false
+        let hasMore = inboundRTCPLock.withLock { () -> Bool in
+            let more = !inboundRTCPQueue.isEmpty
+            if !more {
+                inboundRTCPDrainScheduled = false
+            }
+            return more
         }
-        os_unfair_lock_unlock(&inboundRTCPLock)
         if hasMore {
             scheduleInboundRTCPDrain()
         }
@@ -857,22 +841,20 @@ public final class AudioEngine: @unchecked Sendable {
 
     public func dropReceiver(sessionID: String) {
         guard !sessionID.isEmpty else { return }
-        os_unfair_lock_lock(&inboundRTPLock)
-        inboundRTPQueue.removeAll { $0.1.publisherSessionID == sessionID }
-        os_unfair_lock_unlock(&inboundRTPLock)
+        inboundRTPLock.withLock {
+            inboundRTPQueue.removeAll { $0.1.publisherSessionID == sessionID }
+        }
         workQueue.async {
-            os_unfair_lock_lock(&self.inboundRTPLock)
-            self.inboundRTPQueue.removeAll { $0.1.publisherSessionID == sessionID }
-            os_unfair_lock_unlock(&self.inboundRTPLock)
+            self.inboundRTPLock.withLock {
+                self.inboundRTPQueue.removeAll { $0.1.publisherSessionID == sessionID }
+            }
             sessionID.withCString { qa_signal_media_drop_session(self.media, $0) }
             self.publishStatsSnapshot(force: true)
         }
     }
 
     public func qst1Snapshot() -> ([RxStats], AudioHealth) {
-        os_unfair_lock_lock(&statsLock)
-        let snap = cachedStats
-        os_unfair_lock_unlock(&statsLock)
+        let snap = statsLock.withLock { cachedStats }
         return (snap.tracks, snap.health)
     }
 
@@ -986,9 +968,7 @@ public final class AudioEngine: @unchecked Sendable {
         self.sessionGen &+= 1
         let activeGen = self.sessionGen
         let activeReceiverGen = self.receiverGen
-        os_unfair_lock_lock(&sessionGenLock)
-        _receiverGenSnapshot = activeReceiverGen
-        os_unfair_lock_unlock(&sessionGenLock)
+        sessionGenLock.withLock { _receiverGenSnapshot = activeReceiverGen }
         self.interrupted = false
 
         if let hwFormat, hwFormat.sampleRate != Self.sampleRate || hwFormat.channelCount != 1 {
@@ -1120,14 +1100,14 @@ public final class AudioEngine: @unchecked Sendable {
             receiverGen &+= 1
         }
         let stoppedReceiverGen = receiverGen
-        os_unfair_lock_lock(&sessionGenLock)
-        _receiverGenSnapshot = stoppedReceiverGen
-        os_unfair_lock_unlock(&sessionGenLock)
+        sessionGenLock.withLock { _receiverGenSnapshot = stoppedReceiverGen }
         let wasStarted = started
         let hadGraph = wasStarted || engine.isRunning || sinkNode != nil || sourceNode != nil
         started = false
         interrupted = false
         pendingConfigChange = false
+        restarting = false
+        restartingMinGen = nil
         deferredInterruptionMinGen = nil
 
         configChangeWorkItem?.cancel()
@@ -1170,12 +1150,8 @@ public final class AudioEngine: @unchecked Sendable {
         if !preserveReceivers {
             qa_signal_media_clear_receivers(media)
             maxSeenGeneration = 0
-            os_unfair_lock_lock(&inboundRTPLock)
-            inboundRTPQueue.clear()
-            os_unfair_lock_unlock(&inboundRTPLock)
-            os_unfair_lock_lock(&inboundRTCPLock)
-            inboundRTCPQueue.clear()
-            os_unfair_lock_unlock(&inboundRTCPLock)
+            inboundRTPLock.withLock { inboundRTPQueue.clear() }
+            inboundRTCPLock.withLock { inboundRTCPQueue.clear() }
             var offTx = QAMediaTxConfig(
                 struct_size: UInt32(MemoryLayout<QAMediaTxConfig>.size),
                 ssrc: 0,
@@ -1207,9 +1183,7 @@ public final class AudioEngine: @unchecked Sendable {
         if !preserveReceivers && !engine.isRunning {
             playoutRing.reset()
         }
-        os_unfair_lock_lock(&levelsLock)
-        _levels = .zero
-        os_unfair_lock_unlock(&levelsLock)
+        levelsLock.withLock { _levels = .zero }
 
         #if os(iOS)
         if deactivateSession && sessionActivated {
@@ -1283,11 +1257,12 @@ public final class AudioEngine: @unchecked Sendable {
 
     #if os(iOS)
     func restartLocked(reconfigureSession: Bool) {
+        let preRestartGen = sessionGen
         let ssrc = sendSSRC
         let pt = sendPT
         let cb = onRTP
         let capture = captureEnabled
-        stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true)
+        stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: true, removeObservers: false)
         guard let cb else {
             stopLocked()
             return
@@ -1298,6 +1273,7 @@ public final class AudioEngine: @unchecked Sendable {
             captureEnabled: capture,
             reconfigureSession: reconfigureSession,
             onRTP: cb,
+            minGen: preRestartGen,
             attempt: 0
         )
     }
@@ -1308,6 +1284,7 @@ public final class AudioEngine: @unchecked Sendable {
         captureEnabled: Bool,
         reconfigureSession: Bool,
         onRTP: @escaping @Sendable (Data) -> Bool,
+        minGen: UInt64,
         attempt: Int
     ) {
         do {
@@ -1320,25 +1297,31 @@ public final class AudioEngine: @unchecked Sendable {
                 captureEnabled: captureEnabled,
                 onRTP: onRTP
             )
+            restarting = false
+            restartingMinGen = nil
             restartRetryWorkItem = nil
         } catch {
             if attempt < restartRetryDelaysMs.count {
                 let delayMs = restartRetryDelaysMs[attempt]
-                stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: false)
+                stopLocked(deactivateSession: false, preserveReceivers: true, cancelRetries: false, removeObservers: false)
                 if !engine.isRunning {
                     playoutRing.reset()
                 }
                 let retryGen = sessionGen
+                restarting = true
+                restartingMinGen = minGen
+                installSessionObservers()
                 let item = DispatchWorkItem { [weak self] in
                     guard let self else { return }
                     self.restartRetryWorkItem = nil
-                    guard self.sessionGen == retryGen, !self.interrupted else { return }
+                    guard self.sessionGen == retryGen, self.restarting, !self.interrupted else { return }
                     self.attemptRestartLocked(
                         ssrc: ssrc,
                         payloadType: payloadType,
                         captureEnabled: captureEnabled,
                         reconfigureSession: reconfigureSession,
                         onRTP: onRTP,
+                        minGen: minGen,
                         attempt: attempt + 1
                     )
                 }
@@ -1361,7 +1344,10 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     func handleMediaServicesWereReset(expectedGen: UInt64) {
-        guard started, sessionGen == expectedGen else { return }
+        let wasRestarting = restarting
+        let matchesRestartGen = wasRestarting
+            && (restartingMinGen.map { expectedGen >= $0 && expectedGen <= sessionGen } ?? (expectedGen == sessionGen))
+        guard (started && sessionGen == expectedGen) || matchesRestartGen else { return }
         let preResetGen = expectedGen
         let wasInterrupted = interrupted
         let ssrc = sendSSRC
@@ -1372,7 +1358,7 @@ public final class AudioEngine: @unchecked Sendable {
             deactivateSession: false,
             preserveReceivers: true,
             cancelRetries: true,
-            removeObservers: !wasInterrupted
+            removeObservers: false
         )
         engine = AVAudioEngine()
         voiceProcessingEnabled = false
@@ -1416,6 +1402,7 @@ public final class AudioEngine: @unchecked Sendable {
             captureEnabled: capture,
             reconfigureSession: managesAudioSession,
             onRTP: cb,
+            minGen: preResetGen,
             attempt: 0
         )
     }
@@ -1472,12 +1459,14 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     func handleInterruption(began: Bool, wasSuspended: Bool = false, expectedGen: UInt64) {
+        let matchesRestart = restarting
+            && (restartingMinGen.map { expectedGen >= $0 && expectedGen <= sessionGen } ?? (expectedGen == sessionGen))
         let matchesDeferredEnd = !began && interrupted
             && deferredInterruptionMinGen.map { expectedGen >= $0 && expectedGen <= sessionGen } == true
-        guard started, sessionGen == expectedGen || matchesDeferredEnd else { return }
+        guard (started && (sessionGen == expectedGen || matchesDeferredEnd)) || (began && matchesRestart) else { return }
         if began {
             if wasSuspended {
-                if !engine.isRunning && !interrupted {
+                if !engine.isRunning && !interrupted && !restarting {
                     restartLocked(reconfigureSession: managesAudioSession)
                 }
                 return
@@ -1486,6 +1475,13 @@ public final class AudioEngine: @unchecked Sendable {
             configChangeWorkItem = nil
             restartRetryWorkItem?.cancel()
             restartRetryWorkItem = nil
+            if restarting {
+                restarting = false
+                restartingMinGen = nil
+                started = true
+                pendingConfigChange = true
+                deferredInterruptionMinGen = expectedGen
+            }
             interrupted = true
             if engine.isRunning { engine.stop() }
             if !engine.isRunning {
@@ -1495,9 +1491,7 @@ public final class AudioEngine: @unchecked Sendable {
                 frameFIFOReadOffset = 0
                 resampler?.reset()
             }
-            os_unfair_lock_lock(&levelsLock)
-            _levels = .zero
-            os_unfair_lock_unlock(&levelsLock)
+            levelsLock.withLock { _levels = .zero }
             qa_signal_media_reset_rebuffer(media)
             pollAudioLevelsLocked(force: true)
             publishStatsSnapshot(force: true)
@@ -1517,6 +1511,11 @@ public final class AudioEngine: @unchecked Sendable {
     }
 
     private func attemptResumeFromInterruption(expectedGen: UInt64, attempt: Int) {
+        if pendingConfigChange || (hasAudioHardwareChanged() && onRTP != nil) {
+            pendingConfigChange = false
+            restartLocked(reconfigureSession: managesAudioSession)
+            return
+        }
         do {
             if !engine.isRunning {
                 if managesAudioSession {
@@ -1834,15 +1833,13 @@ public final class AudioEngine: @unchecked Sendable {
     private func recordPlayoutRingUnderflows() {
         let delta = playoutRing.takeUnderflowCount()
         guard delta > 0 else { return }
-        os_unfair_lock_lock(&statsLock)
-        _playoutRingUnderflows &+= UInt64(delta)
-        os_unfair_lock_unlock(&statsLock)
+        statsLock.withLock { _playoutRingUnderflows &+= UInt64(delta) }
     }
 
     private func updateLevels(rx: Float? = nil, tx: Float? = nil) {
-        os_unfair_lock_lock(&levelsLock)
-        _levels = AudioLevels(rx: rx ?? _levels.rx, tx: tx ?? _levels.tx)
-        os_unfair_lock_unlock(&levelsLock)
+        levelsLock.withLock {
+            _levels = AudioLevels(rx: rx ?? _levels.rx, tx: tx ?? _levels.tx)
+        }
     }
 
     private func publishStatsSnapshot(force: Bool = false) {
@@ -1873,9 +1870,7 @@ public final class AudioEngine: @unchecked Sendable {
             ))
         }
         let health = AudioHealth(maxGlitchMs: healthC.max_glitch_ms, uplinkDrops: healthC.uplink_drops)
-        os_unfair_lock_lock(&statsLock)
-        cachedStats = StatsSnapshot(tracks: trackStats, health: health)
-        os_unfair_lock_unlock(&statsLock)
+        statsLock.withLock { cachedStats = StatsSnapshot(tracks: trackStats, health: health) }
     }
 
     func pollAudioLevelsLocked(nowMs: UInt64? = nil, force: Bool = false) {
@@ -1886,38 +1881,38 @@ public final class AudioEngine: @unchecked Sendable {
         }
         guard count > 0 else { return }
         let take = min(count, audioLevelScratch.count)
-        var shouldSchedule = false
-        os_unfair_lock_lock(&pendingLevelLock)
-        if pendingLevelHandler != nil {
-            for i in 0..<take {
-                let lv = audioLevelScratch[i]
-                let key = AudioLevelKey(
-                    isLocal: lv.is_local,
-                    participantID: lv.participant_id,
-                    trackID: lv.track_id
-                )
-                if pendingLevels[key] == nil && pendingLevels.count >= Self.maxAudioLevelEntries {
-                    continue
+        let shouldSchedule = pendingLevelLock.withLock { () -> Bool in
+            if pendingLevelHandler != nil {
+                for i in 0..<take {
+                    let lv = audioLevelScratch[i]
+                    let key = AudioLevelKey(
+                        isLocal: lv.is_local,
+                        participantID: lv.participant_id,
+                        trackID: lv.track_id
+                    )
+                    if pendingLevels[key] == nil && pendingLevels.count >= Self.maxAudioLevelEntries {
+                        continue
+                    }
+                    pendingLevels[key] = ParticipantAudioLevel(
+                        participantID: lv.participant_id,
+                        userID: "",
+                        sessionID: "",
+                        trackID: lv.track_id,
+                        ssrc: lv.ssrc,
+                        level: lv.level,
+                        dbov: lv.dbov,
+                        isSpeaking: lv.is_speaking,
+                        isLocal: lv.is_local,
+                        fromExtension: lv.from_extension
+                    )
                 }
-                pendingLevels[key] = ParticipantAudioLevel(
-                    participantID: lv.participant_id,
-                    userID: "",
-                    sessionID: "",
-                    trackID: lv.track_id,
-                    ssrc: lv.ssrc,
-                    level: lv.level,
-                    dbov: lv.dbov,
-                    isSpeaking: lv.is_speaking,
-                    isLocal: lv.is_local,
-                    fromExtension: lv.from_extension
-                )
+                if !pendingLevels.isEmpty && !levelDrainScheduled {
+                    levelDrainScheduled = true
+                    return true
+                }
             }
-            if !pendingLevels.isEmpty && !levelDrainScheduled {
-                levelDrainScheduled = true
-                shouldSchedule = true
-            }
+            return false
         }
-        os_unfair_lock_unlock(&pendingLevelLock)
         if shouldSchedule {
             levelCallbackQueue.async { [weak self] in
                 self?.drainPendingAudioLevels()
@@ -1927,29 +1922,31 @@ public final class AudioEngine: @unchecked Sendable {
 
     private func drainPendingAudioLevels() {
         while true {
-            os_unfair_lock_lock(&pendingLevelLock)
-            guard !pendingLevels.isEmpty, let handler = pendingLevelHandler else {
-                levelDrainScheduled = false
-                os_unfair_lock_unlock(&pendingLevelLock)
+            guard let batch = pendingLevelLock.withLock({ () -> (UInt64, (@Sendable ([ParticipantAudioLevel]) -> Void), [ParticipantAudioLevel])? in
+                guard !pendingLevels.isEmpty, let handler = pendingLevelHandler else {
+                    levelDrainScheduled = false
+                    return nil
+                }
+                let expectedGen = pendingLevelGen
+                let rawValues = Array(pendingLevels.values)
+                pendingLevels.removeAll(keepingCapacity: true)
+                return (expectedGen, handler, rawValues)
+            }) else {
                 return
             }
-            let expectedGen = pendingLevelGen
-            let rawValues = Array(pendingLevels.values)
-            pendingLevels.removeAll(keepingCapacity: true)
-            os_unfair_lock_unlock(&pendingLevelLock)
 
-            let snapshot = rawValues.sorted { a, b in
+            let snapshot = batch.2.sorted { a, b in
                 if a.level != b.level { return a.level > b.level }
                 if a.isLocal != b.isLocal { return a.isLocal }
                 if a.participantID != b.participantID { return a.participantID < b.participantID }
                 if a.trackID != b.trackID { return a.trackID < b.trackID }
                 return a.ssrc < b.ssrc
             }
-            os_unfair_lock_lock(&pendingLevelLock)
-            let stillValid = pendingLevelGen == expectedGen && pendingLevelHandler != nil
-            os_unfair_lock_unlock(&pendingLevelLock)
+            let stillValid = pendingLevelLock.withLock {
+                pendingLevelGen == batch.0 && pendingLevelHandler != nil
+            }
             if stillValid {
-                handler(snapshot)
+                batch.1(snapshot)
             }
         }
     }

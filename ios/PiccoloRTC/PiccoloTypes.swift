@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 import QuicAudioSignalCore
 
@@ -1066,5 +1067,28 @@ struct BoundedRing<Element> {
         for (i, item) in kept.enumerated() {
             buffer[i] = item
         }
+    }
+}
+
+/// Heap-allocated `os_unfair_lock` wrapper compatible with iOS 15+.
+/// Avoids taking `&self.lock` on an inline stored property (Swift exclusivity UB).
+final class UnfairLock: @unchecked Sendable {
+    private let storage: UnsafeMutablePointer<os_unfair_lock>
+
+    init() {
+        storage = .allocate(capacity: 1)
+        storage.initialize(to: os_unfair_lock())
+    }
+
+    deinit {
+        storage.deinitialize(count: 1)
+        storage.deallocate()
+    }
+
+    @inline(__always)
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        os_unfair_lock_lock(storage)
+        defer { os_unfair_lock_unlock(storage) }
+        return try body()
     }
 }

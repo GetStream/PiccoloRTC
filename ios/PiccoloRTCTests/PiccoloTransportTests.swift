@@ -473,9 +473,11 @@ final class PiccoloTransportTests: XCTestCase {
             manager.links[77] = link
         }
 
-        // Verify signalQueue enforces maxPendingSignalBytes.
+        // Verify signalQueue enforces maxPendingSignalBytes and closes the stalled link.
         let chunk = Data([0x7F, 0x2a]) + Data(repeating: 0x33, count: 126) // 128 bytes
         var rejected = false
+        var closedEvents: [(UInt32, CloseCode)] = []
+        manager.onClosed = { id, code in closedEvents.append((id, code)) }
         queue.sync {
             link.sendInFlight = true // Hold writes queued to inspect backpressure cleanly.
             let maxCount = PiccoloTransportManager.maxPendingSignalBytes / chunk.count
@@ -488,6 +490,11 @@ final class PiccoloTransportTests: XCTestCase {
             }
         }
         XCTAssertTrue(rejected, "sendStream must reject signaling bytes past maxPendingSignalBytes")
+        XCTAssertEqual(closedEvents.count, 1, "signal queue overflow must fail the stalled link")
+        XCTAssertEqual(closedEvents.first?.0, 77)
+        XCTAssertEqual(closedEvents.first?.1, .unavailable)
+        queue.sync { XCTAssertNil(manager.links[77]) }
+        manager.onClosed = nil
 
         // Verify media is not starved behind a burst of signaling frames.
         let pair2 = try makeTCPLoopback()
@@ -527,6 +534,43 @@ final class PiccoloTransportTests: XCTestCase {
         queue.sync {
             manager.closeLink(linkID: 77)
             manager.closeLink(linkID: 78)
+        }
+    }
+
+    func testReliableEventWireBytesAndCanQueueSignal() throws {
+        // Single-frame event (<= 4 KiB data): raw = 2 + name + data.
+        XCTAssertEqual(
+            PiccoloTransportManager.reliableEventWireBytes(nameBytes: 4, dataBytes: 10, transport: .ws),
+            16
+        )
+        XCTAssertEqual(
+            PiccoloTransportManager.reliableEventWireBytes(nameBytes: 4, dataBytes: 10, transport: .tcp),
+            17 // 1-byte varint len prefix + 16
+        )
+        // Fragmented event (> 4 KiB data): raw = 2 + 4 + 8192 = 8198 -> chunks [4096, 4096, 6].
+        // Each chunk gets a 7-byte FRAME_FRAGMENT header -> [4103, 4103, 13].
+        XCTAssertEqual(
+            PiccoloTransportManager.reliableEventWireBytes(nameBytes: 4, dataBytes: 8192, transport: .ws),
+            4103 + 4103 + 13
+        )
+        // TCP adds varint prefixes: 2 bytes for 4103, 2 bytes for 4103, 1 byte for 13.
+        XCTAssertEqual(
+            PiccoloTransportManager.reliableEventWireBytes(nameBytes: 4, dataBytes: 8192, transport: .tcp),
+            4105 + 4105 + 14
+        )
+
+        let queue = DispatchQueue(label: "test.transport.headroom")
+        let manager = PiccoloTransportManager(queue: queue, pinnedAnchor: nil)
+        let link = PiccoloTransportManager.LinkHandle(id: 91, transport: .tcp)
+        link.connected = true
+        let needed = PiccoloTransportManager.reliableEventWireBytes(nameBytes: 4, dataBytes: 8192, transport: .tcp)
+        queue.sync {
+            manager.links[91] = link
+            link.pendingSignalBytes = PiccoloTransportManager.maxPendingSignalBytes - needed + 1
+            XCTAssertFalse(manager.canQueueSignal(linkID: 91, bytes: needed))
+            link.pendingSignalBytes = PiccoloTransportManager.maxPendingSignalBytes - needed
+            XCTAssertTrue(manager.canQueueSignal(linkID: 91, bytes: needed))
+            manager.closeLink(linkID: 91)
         }
     }
 }

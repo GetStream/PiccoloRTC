@@ -2130,4 +2130,69 @@ final class PiccoloCallTests: XCTestCase {
         XCTAssertEqual(adapter.lastInterval, 0)
         XCTAssertNil(adapter.handler)
     }
+
+    func testSelectSubscriptionsCapsAt256AndPrioritizesAudioPublishers() {
+        let audioTrack = Track(
+            trackID: 1, trackType: .audio, muted: false, paused: false,
+            encodings: [], layers: []
+        )
+        let selfParticipant = Participant(
+            participantID: 1, backstage: false, userID: "me", sessionID: "aaa-self",
+            tracks: [audioTrack], metadata: nil
+        )
+        var participants: [Participant] = [selfParticipant]
+        // Lexicographically earlier non-audio participants must not crowd out audio publishers.
+        for i in 0..<100 {
+            participants.append(Participant(
+                participantID: UInt32(10 + i), backstage: false, userID: "u-na-\(i)",
+                sessionID: String(format: "no-audio-%03d", i), tracks: [], metadata: nil
+            ))
+        }
+        for i in 0..<200 {
+            participants.append(Participant(
+                participantID: UInt32(1000 + i), backstage: false, userID: "u-a-\(i)",
+                sessionID: String(format: "zzz-audio-%03d", i), tracks: [audioTrack], metadata: nil
+            ))
+        }
+        let selected = PiccoloCall.selectSubscriptions(
+            participants: participants,
+            selfParticipantID: 1,
+            selfSessionID: "aaa-self",
+            predicate: { _ in true }
+        )
+        XCTAssertEqual(selected.count, 256)
+        XCTAssertEqual(selected, selected.sorted())
+        XCTAssertFalse(selected.contains("aaa-self"))
+        let audioSelected = selected.filter { $0.hasPrefix("zzz-audio-") }
+        let nonAudioSelected = selected.filter { $0.hasPrefix("no-audio-") }
+        XCTAssertEqual(audioSelected.count, 200)
+        XCTAssertEqual(nonAudioSelected.count, 56)
+        XCTAssertEqual(nonAudioSelected.first, "no-audio-000")
+        XCTAssertEqual(nonAudioSelected.last, "no-audio-055")
+
+        // When more than 256 publish audio, only audio publishers are selected up to 256.
+        var manyAudio: [Participant] = []
+        for i in 0..<20 {
+            manyAudio.append(Participant(
+                participantID: UInt32(2000 + i), backstage: false, userID: "na-\(i)",
+                sessionID: String(format: "aaa-na-%02d", i), tracks: [], metadata: nil
+            ))
+        }
+        for i in 0..<280 {
+            manyAudio.append(Participant(
+                participantID: UInt32(3000 + i), backstage: false, userID: "a-\(i)",
+                sessionID: String(format: "zzz-a-%03d", i), tracks: [audioTrack], metadata: nil
+            ))
+        }
+        let selectedAudioOnly = PiccoloCall.selectSubscriptions(
+            participants: manyAudio,
+            selfParticipantID: 9999,
+            selfSessionID: "self",
+            predicate: { _ in true }
+        )
+        XCTAssertEqual(selectedAudioOnly.count, 256)
+        XCTAssertTrue(selectedAudioOnly.allSatisfy { $0.hasPrefix("zzz-a-") })
+        XCTAssertEqual(selectedAudioOnly.first, "zzz-a-000")
+        XCTAssertEqual(selectedAudioOnly.last, "zzz-a-255")
+    }
 }

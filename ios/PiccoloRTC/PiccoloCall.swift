@@ -273,9 +273,9 @@ public final class PiccoloAudioController: @unchecked Sendable {
         return true
         #endif
     }
-    private var lock = os_unfair_lock()
-    private var muteLock = os_unfair_lock()
-    private var outputMuteLock = os_unfair_lock()
+    private let lock = UnfairLock()
+    private let muteLock = UnfairLock()
+    private let outputMuteLock = UnfairLock()
     private var _canPublish = false
     /// `startEarly` declared the track and the server has not answered yet.
     private var _awaitingGrant = false
@@ -394,10 +394,10 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     private func syncAdapterMute() {
-        os_unfair_lock_lock(&muteLock)
-        defer { os_unfair_lock_unlock(&muteLock) }
-        let effectiveMuted = withLock { _isMuted || !_canPublish || !_isPublished }
-        adapter.setMuted(effectiveMuted)
+        muteLock.withLock {
+            let effectiveMuted = withLock { _isMuted || !_canPublish || !_isPublished }
+            adapter.setMuted(effectiveMuted)
+        }
     }
 
     public func setMuted(_ muted: Bool) async {
@@ -473,14 +473,15 @@ public final class PiccoloAudioController: @unchecked Sendable {
     }
 
     public func setOutputMuted(_ muted: Bool) {
-        os_unfair_lock_lock(&outputMuteLock)
-        let changed = withLock { () -> Bool in
-            let didChange = _isOutputMuted != muted
-            _isOutputMuted = muted
+        let changed = outputMuteLock.withLock { () -> Bool in
+            let didChange = withLock { () -> Bool in
+                let didChange = _isOutputMuted != muted
+                _isOutputMuted = muted
+                return didChange
+            }
+            adapter.setOutputMuted(muted)
             return didChange
         }
-        adapter.setOutputMuted(muted)
-        os_unfair_lock_unlock(&outputMuteLock)
         if changed {
             onStateChange()
         }
@@ -533,9 +534,7 @@ public final class PiccoloAudioController: @unchecked Sendable {
     // MARK: - Internal lifecycle
 
     func withLock<T>(_ body: () -> T) -> T {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return body()
+        lock.withLock(body)
     }
 
     func resetForJoin() {
@@ -920,21 +919,19 @@ public final class PiccoloAudioController: @unchecked Sendable {
 
 private final class SendableDecoder: @unchecked Sendable {
     private let decoder: JSONDecoder
-    private var lock = os_unfair_lock()
+    private let lock = UnfairLock()
 
     init(_ decoder: JSONDecoder) {
         self.decoder = decoder
     }
 
     func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return try? decoder.decode(type, from: data)
+        lock.withLock { try? decoder.decode(type, from: data) }
     }
 }
 
 final class PrioritizedEventBridge: @unchecked Sendable {
-    private var lock = os_unfair_lock()
+    private let lock = UnfairLock()
     private var queue: [CallEvent] = []
     private var finished = false
     private var waiter: CheckedContinuation<CallEvent?, Never>?
@@ -969,81 +966,67 @@ final class PrioritizedEventBridge: @unchecked Sendable {
     }
 
     func yield(_ ev: CallEvent) {
-        var resume: (CheckedContinuation<CallEvent?, Never>, CallEvent)?
-        os_unfair_lock_lock(&lock)
-        if finished {
-            os_unfair_lock_unlock(&lock)
-            return
-        }
-        if let w = waiter {
-            waiter = nil
-            resume = (w, ev)
-        } else {
+        let resume: (CheckedContinuation<CallEvent?, Never>, CallEvent)? = lock.withLock {
+            if finished { return nil }
+            if let w = waiter {
+                waiter = nil
+                return (w, ev)
+            }
             if queue.count >= maxCapacity && !evictOneLocked(for: ev) {
-                os_unfair_lock_unlock(&lock)
-                return
+                return nil
             }
             queue.append(ev)
+            return nil
         }
-        os_unfair_lock_unlock(&lock)
         if let (w, e) = resume { w.resume(returning: e) }
     }
 
     func finish() {
-        var resume: CheckedContinuation<CallEvent?, Never>?
-        os_unfair_lock_lock(&lock)
-        finished = true
-        if let w = waiter {
+        let resume: CheckedContinuation<CallEvent?, Never>? = lock.withLock {
+            finished = true
+            let w = waiter
             waiter = nil
-            resume = w
+            return w
         }
-        os_unfair_lock_unlock(&lock)
         resume?.resume(returning: nil)
     }
 
     func next() async -> CallEvent? {
         await withTaskCancellationHandler {
             await withCheckedContinuation { cont in
-                var immediate: CallEvent??
-                os_unfair_lock_lock(&lock)
-                if !queue.isEmpty {
-                    immediate = .some(queue.removeFirst())
-                } else if finished || Task.isCancelled {
-                    immediate = .some(nil)
-                } else {
-                    waiter = cont
+                let immediate: CallEvent?? = lock.withLock {
+                    if !queue.isEmpty {
+                        return .some(queue.removeFirst())
+                    } else if finished || Task.isCancelled {
+                        return .some(nil)
+                    } else {
+                        waiter = cont
+                        return nil
+                    }
                 }
-                os_unfair_lock_unlock(&lock)
                 if let val = immediate { cont.resume(returning: val) }
             }
         } onCancel: {
-            var resume: CheckedContinuation<CallEvent?, Never>?
-            os_unfair_lock_lock(&self.lock)
-            if let w = self.waiter {
-                self.waiter = nil
-                resume = w
+            let resume: CheckedContinuation<CallEvent?, Never>? = lock.withLock {
+                let w = waiter
+                waiter = nil
+                return w
             }
-            os_unfair_lock_unlock(&self.lock)
             resume?.resume(returning: nil)
         }
     }
 }
 
 private final class WeakCallBox: @unchecked Sendable {
-    private var lock = os_unfair_lock()
+    private let lock = UnfairLock()
     private weak var _call: PiccoloCall?
 
     func set(_ call: PiccoloCall) {
-        os_unfair_lock_lock(&lock)
-        _call = call
-        os_unfair_lock_unlock(&lock)
+        lock.withLock { _call = call }
     }
 
     func get() -> PiccoloCall? {
-        os_unfair_lock_lock(&lock)
-        let c = _call
-        os_unfair_lock_unlock(&lock)
-        return c
+        lock.withLock { _call }
     }
 }
 
@@ -1141,7 +1124,7 @@ public final class PiccoloCall: @unchecked Sendable {
         let fn: @Sendable (PiccoloCallState) -> Void
     }
 
-    private var lock = os_unfair_lock()
+    private let lock = UnfairLock()
     private let audioLevelConfigLock = NSLock()
     private var eventTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
@@ -1546,9 +1529,7 @@ public final class PiccoloCall: @unchecked Sendable {
     // MARK: - Internal lifecycle
 
     private func withLock<T>(_ body: () -> T) -> T {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        return body()
+        lock.withLock(body)
     }
 
     private func startEventBridge(_ bridge: PrioritizedEventBridge) {
@@ -1724,6 +1705,38 @@ public final class PiccoloCall: @unchecked Sendable {
         return .poor
     }
 
+    static let maxSubscriptions = 256
+
+    static func selectSubscriptions(
+        participants: [Participant],
+        selfParticipantID: UInt32,
+        selfSessionID: String,
+        predicate: (Participant) -> Bool,
+        limit: Int = maxSubscriptions
+    ) -> [String] {
+        let matched = participants.filter {
+            $0.participantID != selfParticipantID && $0.sessionID != selfSessionID && !$0.sessionID.isEmpty && predicate($0)
+        }
+        guard matched.count > limit else {
+            return matched.map(\.sessionID).sorted()
+        }
+        var withAudio: [String] = []
+        var withoutAudio: [String] = []
+        for p in matched {
+            if p.tracks.contains(where: { $0.trackType == .audio }) {
+                withAudio.append(p.sessionID)
+            } else {
+                withoutAudio.append(p.sessionID)
+            }
+        }
+        withAudio.sort()
+        if withAudio.count >= limit {
+            return Array(withAudio.prefix(limit))
+        }
+        withoutAudio.sort()
+        return (withAudio + withoutAudio.prefix(limit - withAudio.count)).sorted()
+    }
+
     private func reconcileSubscriptions(_ state: CallState) async {
         let (selfPID, selfSID) = withLock { (_selfParticipantID, _sessionID) }
         guard selfPID != 0 || !selfSID.isEmpty else { return }
@@ -1736,10 +1749,12 @@ public final class PiccoloCall: @unchecked Sendable {
         case let .filter(pred):
             predicate = pred
         }
-        let wanted = state.participants
-            .filter { $0.participantID != selfPID && $0.sessionID != selfSID && !$0.sessionID.isEmpty && predicate($0) }
-            .map(\.sessionID)
-            .sorted()
+        let wanted = Self.selectSubscriptions(
+            participants: state.participants,
+            selfParticipantID: selfPID,
+            selfSessionID: selfSID,
+            predicate: predicate
+        )
         let needsUpdate = withLock { _subscribedSessions != wanted }
         guard needsUpdate else { return }
         do {
