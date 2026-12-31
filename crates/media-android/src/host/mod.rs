@@ -33,7 +33,6 @@ use media_signal::{
     RemoteMute, ResolvedMediaRoute, SessionUpdate, SignalError, StateDelta, TokenProvider, Track,
     TrackRxStats, TrackSubscription, TrackType, WS_PATH,
 };
-use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 /// Ring capacity in samples (400 ms each way at 48 kHz).
@@ -167,14 +166,49 @@ impl Default for HostConfig {
 }
 
 mod json;
+mod mini_json;
 mod pipeline;
 mod queues;
 #[cfg(test)]
 mod tests;
 
 use json::*;
+use mini_json::{JsonObj, JsonVal, JsonWriter};
 use pipeline::*;
 use queues::*;
+
+/// Cryptographically strong random bytes backed by `rustls`'s already-linked `ring` CSPRNG.
+/// Falls back to `RandomState` only if OS randomness fails, avoiding panics.
+fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut buf = [0u8; N];
+    #[allow(deprecated)]
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .is_err()
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in buf.chunks_mut(8) {
+            let v = RandomState::new().build_hasher().finish().to_ne_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    buf
+}
+
+pub(super) fn random_u16() -> u16 {
+    u16::from_ne_bytes(random_bytes::<2>())
+}
+
+pub(super) fn random_u32() -> u32 {
+    u32::from_ne_bytes(random_bytes::<4>())
+}
+
+#[cfg(test)]
+pub(super) fn random_u64() -> u64 {
+    u64::from_ne_bytes(random_bytes::<8>())
+}
 
 // -----------------------------------------------------------------------------
 // Host control commands + Host
@@ -292,20 +326,18 @@ impl Drop for ShutdownGuard {
         if std::thread::panicking() && !self.thread_panic_closed.swap(true, Ordering::AcqRel) {
             self.events.push_reliable(
                 EventPriority::Critical,
-                json!({
-                    "type": "error",
-                    "code": "internal_error",
-                    "message": "host worker panicked",
-                })
-                .to_string(),
+                JsonWriter::object_string(|o| {
+                    o.field_str("type", "error");
+                    o.field_str("code", "internal_error");
+                    o.field_str("message", "host worker panicked");
+                }),
             );
             self.events.push_reliable(
                 EventPriority::Critical,
-                json!({
-                    "type": "closed",
-                    "code": "internal_error",
-                })
-                .to_string(),
+                JsonWriter::object_string(|o| {
+                    o.field_str("type", "closed");
+                    o.field_str("code", "internal_error");
+                }),
             );
         }
         self.tokens.close();
@@ -375,13 +407,19 @@ fn enqueue_ctl(
         if !overflow_once.swap(true, Ordering::AcqRel) {
             events.push_reliable(
                 EventPriority::Critical,
-                json!({"type":"error","code":"control_overflow","message":"control queue full"})
-                    .to_string(),
+                JsonWriter::object_string(|o| {
+                    o.field_str("type", "error");
+                    o.field_str("code", "control_overflow");
+                    o.field_str("message", "control queue full");
+                }),
             );
             if !closed_once.swap(true, Ordering::AcqRel) {
                 events.push_reliable(
                     EventPriority::Critical,
-                    json!({"type":"closed","code":"control_overflow"}).to_string(),
+                    JsonWriter::object_string(|o| {
+                        o.field_str("type", "closed");
+                        o.field_str("code", "control_overflow");
+                    }),
                 );
             }
             shutdown.notify_one();
@@ -424,7 +462,7 @@ impl Host {
             DEFAULT_BITRATE
         };
         let codec = OpusCodec::new(bitrate)?;
-        let local_ssrc: u32 = rand::random::<u32>().max(1);
+        let local_ssrc: u32 = random_u32().max(1);
         let local_rtx_ssrc: u32 = if cfg.rtx {
             alloc_distinct_rtx_ssrc(local_ssrc)
         } else {
@@ -572,20 +610,18 @@ impl Host {
                 if res.is_err() && !closed_once_loop.swap(true, Ordering::AcqRel) {
                     ev_q.push_reliable(
                         EventPriority::Critical,
-                        json!({
-                            "type": "error",
-                            "code": "internal_error",
-                            "message": "host worker panicked",
-                        })
-                        .to_string(),
+                        JsonWriter::object_string(|o| {
+                            o.field_str("type", "error");
+                            o.field_str("code", "internal_error");
+                            o.field_str("message", "host worker panicked");
+                        }),
                     );
                     ev_q.push_reliable(
                         EventPriority::Critical,
-                        json!({
-                            "type": "closed",
-                            "code": "internal_error",
-                        })
-                        .to_string(),
+                        JsonWriter::object_string(|o| {
+                            o.field_str("type", "closed");
+                            o.field_str("code", "internal_error");
+                        }),
                     );
                 }
             })?;
@@ -893,18 +929,17 @@ impl Host {
     /// Resolve an inbound RTP or RTX SSRC + payload type to its full media route JSON (`"null"` if unknown).
     pub fn resolve_ssrc_media_json(&self, ssrc: u32, payload_type: u8) -> String {
         match self.client.resolve_ssrc_media(ssrc, payload_type) {
-            Some(r) => json!({
-                "participant_id": r.participant_id,
-                "track_id": r.track_id,
-                "receiver_id": r.receiver_id,
-                "layer_index": r.layer_index,
-                "is_rtx": r.is_rtx,
-                "is_red": r.is_red,
-                "track_type": track_type_str(r.track_type),
-                "codec": codec_id_str(r.codec),
-                "payload_type": r.payload_type,
-            })
-            .to_string(),
+            Some(r) => JsonWriter::object_string(|o| {
+                o.field_u32("participant_id", r.participant_id);
+                o.field_u32("track_id", r.track_id);
+                o.field_u32("receiver_id", r.receiver_id);
+                o.field_u32("layer_index", r.layer_index);
+                o.field_bool("is_rtx", r.is_rtx);
+                o.field_bool("is_red", r.is_red);
+                o.field_str("track_type", track_type_str(r.track_type));
+                o.field_str("codec", codec_id_str(r.codec));
+                o.field_u8("payload_type", r.payload_type);
+            }),
             None => "null".into(),
         }
     }

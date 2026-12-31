@@ -49,9 +49,14 @@ pub(super) struct EventQueue {
 }
 
 fn is_closed_event(ev: &str) -> bool {
-    serde_json::from_str::<Value>(ev)
+    mini_json::parse_value(ev)
         .ok()
-        .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "closed"))
+        .and_then(|v| {
+            v.as_object()
+                .and_then(|o| o.get("type"))
+                .and_then(JsonVal::as_str)
+                .map(|t| t == "closed")
+        })
         .unwrap_or(false)
 }
 
@@ -150,24 +155,34 @@ impl EventQueue {
     #[cfg(test)]
     pub(super) fn poll(&self, timeout: Duration) -> Option<String> {
         self.poll_with_levels(timeout, |levels, pub_track_id| {
-            let items: Vec<Value> = levels
-                .iter()
-                .map(|lv| {
-                    json!({
-                        "participant_id": lv.participant_id,
-                        "user_id": "",
-                        "session_id": "",
-                        "track_id": if lv.is_local { pub_track_id } else { lv.track_id },
-                        "ssrc": lv.ssrc,
-                        "level": lv.level,
-                        "dbov": lv.dbov,
-                        "is_speaking": lv.is_speaking,
-                        "is_local": lv.is_local,
-                        "from_extension": lv.from_extension,
-                    })
-                })
-                .collect();
-            json!({ "type": "audio_levels", "levels": items }).to_string()
+            JsonWriter::object_string(|o| {
+                o.field_str("type", "audio_levels");
+                o.field_with("levels", |w| {
+                    w.write_array(|arr| {
+                        for lv in levels {
+                            arr.push_object(|item| {
+                                item.field_u32("participant_id", lv.participant_id);
+                                item.field_str("user_id", "");
+                                item.field_str("session_id", "");
+                                item.field_u32(
+                                    "track_id",
+                                    if lv.is_local {
+                                        pub_track_id
+                                    } else {
+                                        lv.track_id
+                                    },
+                                );
+                                item.field_u32("ssrc", lv.ssrc);
+                                item.field_f32("level", lv.level);
+                                item.field_u8("dbov", lv.dbov);
+                                item.field_bool("is_speaking", lv.is_speaking);
+                                item.field_bool("is_local", lv.is_local);
+                                item.field_bool("from_extension", lv.from_extension);
+                            });
+                        }
+                    });
+                });
+            })
         })
     }
 
@@ -196,14 +211,11 @@ impl EventQueue {
                 } else {
                     "event queue overflowed; fetch snapshot to resync state".into()
                 };
-                return Some(
-                    json!({
-                        "type": "error",
-                        "code": "event_overflow",
-                        "message": message,
-                    })
-                    .to_string(),
-                );
+                return Some(JsonWriter::object_string(|o| {
+                    o.field_str("type", "error");
+                    o.field_str("code", "event_overflow");
+                    o.field_str("message", &message);
+                }));
             }
             if g.closed {
                 return None;
@@ -351,7 +363,10 @@ impl TokenProvider for TokenProviderBroker {
             };
             broker.events.push_reliable(
                 EventPriority::Critical,
-                json!({ "type": "token_required", "request_id": req_id }).to_string(),
+                JsonWriter::object_string(|o| {
+                    o.field_str("type", "token_required");
+                    o.field_u64("request_id", req_id);
+                }),
             );
             let res = rx.await;
             guard.armed = false;
@@ -487,12 +502,14 @@ impl Listener for HostListener {
             self.media_blocked.store(true, Ordering::Release);
             self.events.push_reliable(
                 EventPriority::Critical,
-                json!({
-                    "type": "error",
-                    "code": "e2ee_unsupported",
-                    "message": "SFU requires E2EE which is not supported by this Android audio host",
-                })
-                .to_string(),
+                JsonWriter::object_string(|o| {
+                    o.field_str("type", "error");
+                    o.field_str("code", "e2ee_unsupported");
+                    o.field_str(
+                        "message",
+                        "SFU requires E2EE which is not supported by this Android audio host",
+                    );
+                }),
             );
             self.shutdown.notify_one();
             return;
@@ -530,30 +547,29 @@ impl Listener for HostListener {
         }
         self.inbound_dirty.store(true, Ordering::Release);
 
-        let ev = json!({
-            "type": "attached",
-            "session_id": info.session_id,
-            "self_participant_id": info.self_participant_id,
-            "epoch": info.epoch,
-            "started_at_unix": info.started_at_unix,
-            "e2ee_enabled": info.e2ee_enabled,
-            "generation": info.generation,
-            "url": info.url,
-            "transport": info.transport,
-            "media_capable": info.media_capable,
+        let ev = JsonWriter::object_string(|o| {
+            o.field_str("type", "attached");
+            o.field_str("session_id", &info.session_id);
+            o.field_u32("self_participant_id", info.self_participant_id);
+            o.field_u32("epoch", info.epoch);
+            o.field_u32("started_at_unix", info.started_at_unix);
+            o.field_bool("e2ee_enabled", info.e2ee_enabled);
+            o.field_u32("generation", info.generation);
+            o.field_str("url", &info.url);
+            o.field_str("transport", info.transport);
+            o.field_bool("media_capable", info.media_capable);
         });
-        self.events
-            .push_reliable(EventPriority::Critical, ev.to_string());
+        self.events.push_reliable(EventPriority::Critical, ev);
 
         if !info.media_capable {
+            let msg = format!("connected over {} without media transport", info.transport);
             self.events.push_reliable(
                 EventPriority::Replaceable,
-                json!({
-                    "type": "error",
-                    "code": "media_unavailable",
-                    "message": format!("connected over {} without media transport", info.transport),
-                })
-                .to_string(),
+                JsonWriter::object_string(|o| {
+                    o.field_str("type", "error");
+                    o.field_str("code", "media_unavailable");
+                    o.field_str("message", &msg);
+                }),
             );
         }
     }
@@ -570,25 +586,31 @@ impl Listener for HostListener {
             ids.apply_delta(&delta);
         }
         self.inbound_dirty.store(true, Ordering::Release);
-        let ev = json!({
-            "type": "state_delta",
-            "epoch": delta.epoch,
-            "version": delta.version,
-            "is_snapshot": delta.is_snapshot,
-            "truncated": delta.truncated,
-            "total": delta.total,
-            "anonymous": delta.anonymous,
-            "pins_changed": delta.pins_changed,
-            "pins": delta.pins,
-            "upserted": delta.upserted.iter().map(|p| participant_to_json(p)).collect::<Vec<_>>(),
-            "removed": delta.removed,
+        let ev = JsonWriter::object_string(|o| {
+            o.field_str("type", "state_delta");
+            o.field_u32("epoch", delta.epoch);
+            o.field_u32("version", delta.version);
+            o.field_bool("is_snapshot", delta.is_snapshot);
+            o.field_bool("truncated", delta.truncated);
+            o.field_u32("total", delta.total);
+            o.field_u32("anonymous", delta.anonymous);
+            o.field_bool("pins_changed", delta.pins_changed);
+            o.field_u32_array("pins", &delta.pins);
+            o.field_with("upserted", |w| {
+                w.write_array(|arr| {
+                    for p in &delta.upserted {
+                        arr.push_object(|po| write_participant(po, p));
+                    }
+                });
+            });
+            o.field_u32_array("removed", &delta.removed);
         });
         let prio = if delta.is_snapshot {
             EventPriority::Critical
         } else {
             EventPriority::Delta
         };
-        self.events.push_reliable(prio, ev.to_string());
+        self.events.push_reliable(prio, ev);
     }
 
     fn on_session_update(&self, dir: SessionUpdate) {
@@ -598,32 +620,30 @@ impl Listener for HostListener {
                 .store(gen as u64 + 1, Ordering::Release);
             self.inbound_dirty.store(true, Ordering::Release);
         }
-        let mut ev = session_update_to_json(&dir);
-        if let Some(obj) = ev.as_object_mut() {
-            obj.insert("type".into(), Value::String("session_update".into()));
-        }
-        self.events
-            .push_reliable(EventPriority::Critical, ev.to_string());
+        let ev = JsonWriter::object_string(|o| {
+            write_session_update_fields(o, &dir);
+            o.field_str("type", "session_update");
+        });
+        self.events.push_reliable(EventPriority::Critical, ev);
     }
 
     fn on_custom_event(&self, ev: CustomEvent) {
-        let msg = json!({
-            "type": "custom_event",
-            "name": ev.name,
-            "data_b64": base64_encode(&ev.data),
+        let data_b64 = base64_encode(&ev.data);
+        let msg = JsonWriter::object_string(|o| {
+            o.field_str("type", "custom_event");
+            o.field_str("name", &ev.name);
+            o.field_str("data_b64", &data_b64);
         });
-        self.events
-            .push_reliable(EventPriority::Delta, msg.to_string());
+        self.events.push_reliable(EventPriority::Delta, msg);
     }
 
     fn on_connection_state_changed(&self, from: ClientState, to: ClientState) {
-        let ev = json!({
-            "type": "state_changed",
-            "from": from.as_str(),
-            "to": to.as_str(),
+        let ev = JsonWriter::object_string(|o| {
+            o.field_str("type", "state_changed");
+            o.field_str("from", from.as_str());
+            o.field_str("to", to.as_str());
         });
-        self.events
-            .push_reliable(EventPriority::Replaceable, ev.to_string());
+        self.events.push_reliable(EventPriority::Replaceable, ev);
     }
 
     fn on_closed(&self, code: CloseCode) {
@@ -647,20 +667,21 @@ impl Listener for HostListener {
             if code == CloseCode::E2eeRequired && !self.media_blocked.swap(true, Ordering::AcqRel) {
                 self.events.push_reliable(
                     EventPriority::Critical,
-                    json!({
-                        "type": "error",
-                        "code": "e2ee_unsupported",
-                        "message": "SFU requires E2EE which is not supported by this Android audio host",
-                    })
-                    .to_string(),
+                    JsonWriter::object_string(|o| {
+                        o.field_str("type", "error");
+                        o.field_str("code", "e2ee_unsupported");
+                        o.field_str(
+                            "message",
+                            "SFU requires E2EE which is not supported by this Android audio host",
+                        );
+                    }),
                 );
             }
-            let ev = json!({
-                "type": "closed",
-                "code": code.as_str(),
+            let ev = JsonWriter::object_string(|o| {
+                o.field_str("type", "closed");
+                o.field_str("code", code.as_str());
             });
-            self.events
-                .push_reliable(EventPriority::Critical, ev.to_string());
+            self.events.push_reliable(EventPriority::Critical, ev);
         }
         self.shutdown.notify_one();
     }
