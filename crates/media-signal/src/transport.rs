@@ -1751,7 +1751,7 @@ async fn dial_ws_addrs(
         let tls = TlsConnector::from(Arc::new(tls_cfg))
             .connect(server_name, tcp)
             .await
-            .map_err(|e| SignalError::Tls(e.to_string()))?;
+            .map_err(|e| SignalError::Transport(e.to_string()))?;
         WsIo::Tls(Box::new(tls))
     };
     let (ws, _) = tokio_tungstenite::client_async_with_config(req, ws_io, Some(ws_cfg))
@@ -2050,6 +2050,29 @@ impl ReliableWriter for WsWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dial_ws_maps_transient_tls_handshake_failure_to_transport() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let err = dial_ws(&format!("wss://{addr}/signal/v2"), &Arc::new(roots))
+            .await
+            .err()
+            .expect("closed peer must fail TLS handshake");
+        accept.await.unwrap();
+        assert!(
+            matches!(err, SignalError::Transport(_)),
+            "expected retryable SignalError::Transport, got {err:?}"
+        );
+    }
 
     #[tokio::test]
     async fn dial_ws_rejects_non_ws_schemes_and_strips_ipv6_brackets() {
