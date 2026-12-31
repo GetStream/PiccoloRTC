@@ -63,6 +63,9 @@ opt-level = 3
 [profile.android.package.media-aec]
 opt-level = 3
 
+[profile.android.package.sonora]
+opt-level = 3
+
 [profile.android.package.sonora-aec3]
 opt-level = 3
 
