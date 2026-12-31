@@ -1,5 +1,4 @@
 import Foundation
-import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -10,7 +9,7 @@ import UIKit
 public final class NetworkWatcher: @unchecked Sendable {
     private weak var client: PiccoloClient?
     private let onNetworkChange: (@Sendable () -> Void)?
-    private var lock = os_unfair_lock()
+    private let lock = UnfairLock()
     private var observer: NSObjectProtocol?
 
     public init(client: PiccoloClient) {
@@ -30,17 +29,17 @@ public final class NetworkWatcher: @unchecked Sendable {
     /// Start observing (idempotent).
     public func start() {
         #if os(iOS) && canImport(UIKit)
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        guard observer == nil else { return }
-        let onNetworkChange = self.onNetworkChange
-        observer = NotificationCenter.default.addObserver(
-            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil
-        ) { [weak client] _ in
-            if let onNetworkChange {
-                onNetworkChange()
-            } else {
-                client?.networkChanged()
+        lock.withLock {
+            guard observer == nil else { return }
+            let onNetworkChange = self.onNetworkChange
+            observer = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil
+            ) { [weak client] _ in
+                if let onNetworkChange {
+                    onNetworkChange()
+                } else {
+                    client?.networkChanged()
+                }
             }
         }
         #endif
@@ -48,10 +47,11 @@ public final class NetworkWatcher: @unchecked Sendable {
 
     /// Stop observing (idempotent).
     public func stop() {
-        os_unfair_lock_lock(&lock)
-        let old = observer
-        observer = nil
-        os_unfair_lock_unlock(&lock)
+        let old: NSObjectProtocol? = lock.withLock {
+            let prev = observer
+            observer = nil
+            return prev
+        }
         if let old {
             NotificationCenter.default.removeObserver(old)
         }

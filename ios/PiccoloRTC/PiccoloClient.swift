@@ -1,5 +1,4 @@
 import Foundation
-import os
 import QuicAudioSignalCore
 
 /// High-level, Swift 6 strict-concurrency-clean iOS Signal v2 + QUIC media client
@@ -63,14 +62,14 @@ public final class PiccoloClient: @unchecked Sendable {
             let enqueuedNs: UInt64
         }
 
-        private var inboundMediaLock = os_unfair_lock()
+        private let inboundMediaLock = UnfairLock()
         private var inboundRTPQueue = BoundedRing<InboundRTPPacket>(capacity: maxInboundRTPQueue)
         private var inboundRTCPQueue = BoundedRing<Data>(capacity: maxInboundRTCPQueue)
         private var inboundMediaDrainScheduled = false
         private var mediaRTPCallback: ((InboundRTPPacket) -> Void)?
         private var mediaRTCPCallback: ((Data) -> Void)?
 
-        private var outboundMediaLock = os_unfair_lock()
+        private let outboundMediaLock = UnfairLock()
         private var outboundClosed = false
         private var outboundRTPQueue = BoundedRing<OutboundMediaItem>(capacity: maxOutboundRTPQueue)
         private var outboundRTCPQueue = BoundedRing<Data>(capacity: maxOutboundRTCPQueue)
@@ -83,14 +82,11 @@ public final class PiccoloClient: @unchecked Sendable {
             var maxMediaDatagramSize: Int
         }
 
-        private var transportSnapshotLock = os_unfair_lock()
+        private let transportSnapshotLock = UnfairLock()
         private var _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
 
         func cachedTransportSnapshot() -> TransportSnapshot {
-            os_unfair_lock_lock(&transportSnapshotLock)
-            let snap = _transportSnapshot
-            os_unfair_lock_unlock(&transportSnapshotLock)
-            return snap
+            transportSnapshotLock.withLock { _transportSnapshot }
         }
 
         func updateTransportSnapshot() {
@@ -112,9 +108,7 @@ public final class PiccoloClient: @unchecked Sendable {
                     maxMediaDatagramSize: maxMedia
                 )
             }
-            os_unfair_lock_lock(&transportSnapshotLock)
-            _transportSnapshot = snap
-            os_unfair_lock_unlock(&transportSnapshotLock)
+            transportSnapshotLock.withLock { _transportSnapshot = snap }
         }
 
         func resolvePublisherSession(_ participantID: UInt32, generation: UInt32) -> String {
@@ -137,65 +131,71 @@ public final class PiccoloClient: @unchecked Sendable {
         }
 
         func enqueueInboundRTP(_ pkt: InboundRTPPacket) {
-            os_unfair_lock_lock(&inboundMediaLock)
-            guard mediaRTPCallback != nil else {
-                os_unfair_lock_unlock(&inboundMediaLock)
-                return
+            let shouldSchedule = inboundMediaLock.withLock { () -> Bool in
+                guard mediaRTPCallback != nil else { return false }
+                inboundRTPQueue.pushOverwriteOldest(pkt)
+                if !inboundMediaDrainScheduled {
+                    inboundMediaDrainScheduled = true
+                    return true
+                }
+                return false
             }
-            inboundRTPQueue.pushOverwriteOldest(pkt)
-            let shouldSchedule = !inboundMediaDrainScheduled
-            if shouldSchedule {
-                inboundMediaDrainScheduled = true
-            }
-            os_unfair_lock_unlock(&inboundMediaLock)
             if shouldSchedule {
                 callbackQueue.async { [weak self] in self?.drainInboundMediaBatch() }
             }
         }
 
         func enqueueInboundRTCP(_ data: Data) {
-            os_unfair_lock_lock(&inboundMediaLock)
-            guard mediaRTCPCallback != nil else {
-                os_unfair_lock_unlock(&inboundMediaLock)
-                return
+            let shouldSchedule = inboundMediaLock.withLock { () -> Bool in
+                guard mediaRTCPCallback != nil else { return false }
+                inboundRTCPQueue.pushOverwriteOldest(data)
+                if !inboundMediaDrainScheduled {
+                    inboundMediaDrainScheduled = true
+                    return true
+                }
+                return false
             }
-            inboundRTCPQueue.pushOverwriteOldest(data)
-            let shouldSchedule = !inboundMediaDrainScheduled
-            if shouldSchedule {
-                inboundMediaDrainScheduled = true
-            }
-            os_unfair_lock_unlock(&inboundMediaLock)
             if shouldSchedule {
                 callbackQueue.async { [weak self] in self?.drainInboundMediaBatch() }
             }
         }
 
         private func drainInboundMediaBatch() {
+            enum NextInbound {
+                case rtcp(Data, ((Data) -> Void)?)
+                case rtp(InboundRTPPacket, ((InboundRTPPacket) -> Void)?)
+                case empty
+            }
             var processed = 0
             while processed < Self.maxInboundMediaBatch {
-                os_unfair_lock_lock(&inboundMediaLock)
-                if let rtcp = inboundRTCPQueue.pop() {
-                    let cb = mediaRTCPCallback
-                    os_unfair_lock_unlock(&inboundMediaLock)
+                let next: NextInbound = inboundMediaLock.withLock {
+                    if let rtcp = inboundRTCPQueue.pop() {
+                        return .rtcp(rtcp, mediaRTCPCallback)
+                    } else if let rtp = inboundRTPQueue.pop() {
+                        return .rtp(rtp, mediaRTPCallback)
+                    } else {
+                        inboundMediaDrainScheduled = false
+                        return .empty
+                    }
+                }
+                switch next {
+                case let .rtcp(rtcp, cb):
                     processed += 1
                     cb?(rtcp)
-                } else if let rtp = inboundRTPQueue.pop() {
-                    let cb = mediaRTPCallback
-                    os_unfair_lock_unlock(&inboundMediaLock)
+                case let .rtp(rtp, cb):
                     processed += 1
                     cb?(rtp)
-                } else {
-                    inboundMediaDrainScheduled = false
-                    os_unfair_lock_unlock(&inboundMediaLock)
+                case .empty:
                     return
                 }
             }
-            os_unfair_lock_lock(&inboundMediaLock)
-            let hasMore = !inboundRTCPQueue.isEmpty || !inboundRTPQueue.isEmpty
-            if !hasMore {
-                inboundMediaDrainScheduled = false
+            let hasMore = inboundMediaLock.withLock {
+                let more = !inboundRTCPQueue.isEmpty || !inboundRTPQueue.isEmpty
+                if !more {
+                    inboundMediaDrainScheduled = false
+                }
+                return more
             }
-            os_unfair_lock_unlock(&inboundMediaLock)
             if hasMore {
                 callbackQueue.async { [weak self] in self?.drainInboundMediaBatch() }
             }
@@ -226,9 +226,7 @@ public final class PiccoloClient: @unchecked Sendable {
         }
 
         func setOutboundMediaDropHandler(_ handler: (@Sendable () -> Void)?) {
-            os_unfair_lock_lock(&outboundMediaLock)
-            onOutboundMediaDrop = handler
-            os_unfair_lock_unlock(&outboundMediaLock)
+            outboundMediaLock.withLock { onOutboundMediaDrop = handler }
         }
 
         func enqueueOutboundMedia(_ data: Data, rtcp: Bool, engineQueue: DispatchQueue) -> Bool {
@@ -240,71 +238,71 @@ public final class PiccoloClient: @unchecked Sendable {
                     return false
                 }
             }
-            var evicted = false
-            var dropHandler: (@Sendable () -> Void)?
-            var shouldSchedule = false
-            os_unfair_lock_lock(&outboundMediaLock)
-            if outboundClosed {
-                os_unfair_lock_unlock(&outboundMediaLock)
-                return false
+            let result: (accepted: Bool, evicted: Bool, dropHandler: (@Sendable () -> Void)?, shouldSchedule: Bool) =
+                outboundMediaLock.withLock {
+                    if outboundClosed {
+                        return (false, false, nil, false)
+                    }
+                    var evicted = false
+                    var dropHandler: (@Sendable () -> Void)?
+                    if rtcp {
+                        outboundRTCPQueue.pushOverwriteOldest(data)
+                    } else {
+                        evicted = outboundRTPQueue.isFull
+                        dropHandler = evicted ? onOutboundMediaDrop : nil
+                        outboundRTPQueue.pushOverwriteOldest(
+                            OutboundMediaItem(data: data, enqueuedNs: DispatchTime.now().uptimeNanoseconds)
+                        )
+                    }
+                    var shouldSchedule = false
+                    if !outboundMediaDrainScheduled {
+                        outboundMediaDrainScheduled = true
+                        shouldSchedule = true
+                    }
+                    return (true, evicted, dropHandler, shouldSchedule)
+                }
+            guard result.accepted else { return false }
+            if result.evicted {
+                result.dropHandler?()
             }
-            if rtcp {
-                outboundRTCPQueue.pushOverwriteOldest(data)
-            } else {
-                evicted = outboundRTPQueue.isFull
-                dropHandler = evicted ? onOutboundMediaDrop : nil
-                outboundRTPQueue.pushOverwriteOldest(
-                    OutboundMediaItem(data: data, enqueuedNs: DispatchTime.now().uptimeNanoseconds)
-                )
-            }
-            if !outboundMediaDrainScheduled {
-                outboundMediaDrainScheduled = true
-                shouldSchedule = true
-            }
-            os_unfair_lock_unlock(&outboundMediaLock)
-            if evicted {
-                dropHandler?()
-            }
-            if shouldSchedule {
+            if result.shouldSchedule {
                 engineQueue.async { [weak self] in self?.drainOutboundMedia(engineQueue: engineQueue) }
             }
             return true
         }
 
         func drainOutboundMedia(engineQueue: DispatchQueue) {
+            enum NextOutbound {
+                case rtcp(Data)
+                case rtp(OutboundMediaItem, (@Sendable () -> Void)?)
+                case empty
+            }
             var processed = 0
             while processed < Self.maxOutboundDrainBatch {
-                let nextRTCP: Data?
-                let nextRTP: OutboundMediaItem?
-                let dropHandler: (@Sendable () -> Void)?
-                os_unfair_lock_lock(&outboundMediaLock)
-                if outboundClosed || closed {
-                    outboundRTPQueue.clear()
-                    outboundRTCPQueue.clear()
-                    outboundMediaDrainScheduled = false
-                    os_unfair_lock_unlock(&outboundMediaLock)
-                    return
+                let next: NextOutbound = outboundMediaLock.withLock {
+                    if outboundClosed || closed {
+                        outboundRTPQueue.clear()
+                        outboundRTCPQueue.clear()
+                        outboundMediaDrainScheduled = false
+                        return .empty
+                    }
+                    if let rtcp = outboundRTCPQueue.pop() {
+                        return .rtcp(rtcp)
+                    } else if let rtp = outboundRTPQueue.pop() {
+                        return .rtp(rtp, onOutboundMediaDrop)
+                    } else {
+                        outboundMediaDrainScheduled = false
+                        return .empty
+                    }
                 }
-                if let rtcp = outboundRTCPQueue.pop() {
-                    nextRTCP = rtcp
-                    nextRTP = nil
-                    dropHandler = nil
-                } else if let rtp = outboundRTPQueue.pop() {
-                    nextRTCP = nil
-                    nextRTP = rtp
-                    dropHandler = onOutboundMediaDrop
-                } else {
-                    outboundMediaDrainScheduled = false
-                    os_unfair_lock_unlock(&outboundMediaLock)
-                    return
-                }
-                os_unfair_lock_unlock(&outboundMediaLock)
-                processed += 1
-                if let rtcp = nextRTCP {
+                switch next {
+                case let .rtcp(rtcp):
+                    processed += 1
                     _ = rtcp.withUnsafeBytes {
                         sendMediaOnEngineQueue($0.bindMemory(to: UInt8.self), rtcp: true, engineQueue: engineQueue)
                     }
-                } else if let rtp = nextRTP {
+                case let .rtp(rtp, dropHandler):
+                    processed += 1
                     let nowNs = DispatchTime.now().uptimeNanoseconds
                     if nowNs >= rtp.enqueuedNs && (nowNs - rtp.enqueuedNs) > Self.maxOutboundMediaAgeNs {
                         dropHandler?()
@@ -316,15 +314,17 @@ public final class PiccoloClient: @unchecked Sendable {
                     if case .dropped = res {
                         dropHandler?()
                     }
+                case .empty:
+                    return
                 }
             }
-            var hasMore = false
-            os_unfair_lock_lock(&outboundMediaLock)
-            hasMore = !outboundClosed && !closed && (!outboundRTCPQueue.isEmpty || !outboundRTPQueue.isEmpty)
-            if !hasMore {
-                outboundMediaDrainScheduled = false
+            let hasMore = outboundMediaLock.withLock {
+                let more = !outboundClosed && !closed && (!outboundRTCPQueue.isEmpty || !outboundRTPQueue.isEmpty)
+                if !more {
+                    outboundMediaDrainScheduled = false
+                }
+                return more
             }
-            os_unfair_lock_unlock(&outboundMediaLock)
             if hasMore {
                 engineQueue.async { [weak self] in self?.drainOutboundMedia(engineQueue: engineQueue) }
             }
@@ -389,27 +389,27 @@ public final class PiccoloClient: @unchecked Sendable {
         func shutdownTerminal() {
             guard !closed else { return }
             closed = true
-            os_unfair_lock_lock(&transportSnapshotLock)
-            _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
-            os_unfair_lock_unlock(&transportSnapshotLock)
+            transportSnapshotLock.withLock {
+                _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
+            }
             tickTimer?.cancel()
             tickTimer = nil
             transport.stopAll()
             pendingUniFrames.removeAll()
-            os_unfair_lock_lock(&inboundMediaLock)
-            inboundRTPQueue.clear()
-            inboundRTCPQueue.clear()
-            mediaRTPCallback = nil
-            mediaRTCPCallback = nil
-            inboundMediaDrainScheduled = false
-            os_unfair_lock_unlock(&inboundMediaLock)
-            os_unfair_lock_lock(&outboundMediaLock)
-            outboundClosed = true
-            outboundRTPQueue.clear()
-            outboundRTCPQueue.clear()
-            outboundMediaDrainScheduled = false
-            onOutboundMediaDrop = nil
-            os_unfair_lock_unlock(&outboundMediaLock)
+            inboundMediaLock.withLock {
+                inboundRTPQueue.clear()
+                inboundRTCPQueue.clear()
+                mediaRTPCallback = nil
+                mediaRTCPCallback = nil
+                inboundMediaDrainScheduled = false
+            }
+            outboundMediaLock.withLock {
+                outboundClosed = true
+                outboundRTPQueue.clear()
+                outboundRTCPQueue.clear()
+                outboundMediaDrainScheduled = false
+                onOutboundMediaDrop = nil
+            }
             let terminal = onTerminal
             callbacks = ClientCallbacks()
             let cont = continuation
@@ -648,9 +648,9 @@ public final class PiccoloClient: @unchecked Sendable {
                             activeGeneration = 0
                             drainingGeneration = 0
                             activeEpoch = 0
-                            os_unfair_lock_lock(&transportSnapshotLock)
-                            _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
-                            os_unfair_lock_unlock(&transportSnapshotLock)
+                            transportSnapshotLock.withLock {
+                                _transportSnapshot = TransportSnapshot(transport: nil, mediaCapable: false, maxMediaDatagramSize: 0)
+                            }
                             for custom in coalescedCustom {
                                 emitEvent(custom)
                             }
@@ -1289,6 +1289,20 @@ public final class PiccoloClient: @unchecked Sendable {
                 guard !c.closed else {
                     cont.resume(throwing: PiccoloError.closed)
                     return
+                }
+                let activeLinkID = qa_signal_active_link_id(c.handle)
+                if activeLinkID != 0,
+                   let tr = c.transport.transportKind(for: activeLinkID),
+                   tr == .tcp || tr == .ws {
+                    let needed = PiccoloTransportManager.reliableEventWireBytes(
+                        nameBytes: nameLen,
+                        dataBytes: data.count,
+                        transport: tr
+                    )
+                    guard c.transport.canQueueSignal(linkID: activeLinkID, bytes: needed) else {
+                        cont.resume(throwing: PiccoloError.transportFailed("signal queue full"))
+                        return
+                    }
                 }
                 c.pendingUniCompletion = { err in
                     if let err {

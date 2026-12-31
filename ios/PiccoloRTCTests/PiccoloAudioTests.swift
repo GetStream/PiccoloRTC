@@ -2300,4 +2300,243 @@ final class AudioEngineTests: XCTestCase {
         wait(for: [gotZeros], timeout: 2.0)
         audio.setAudioLevelHandler(intervalMs: 0, nil)
     }
+
+    func testUnfairLockConcurrentContentionAndRethrows() {
+        final class Counter: @unchecked Sendable {
+            let lock = UnfairLock()
+            var value = 0
+        }
+        let counter = Counter()
+        let group = DispatchGroup()
+        let q = DispatchQueue(label: "test.unfairlock", attributes: .concurrent)
+        for _ in 0..<8 {
+            group.enter()
+            q.async {
+                for _ in 0..<2_000 {
+                    counter.lock.withLock { counter.value += 1 }
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(counter.lock.withLock { counter.value }, 16_000)
+
+        enum Boom: Error { case fail }
+        XCTAssertThrowsError(try counter.lock.withLock { throw Boom.fail })
+        // Must unlock after throw so subsequent lock acquisition succeeds without deadlock.
+        XCTAssertEqual(counter.lock.withLock { counter.value }, 16_000)
+    }
+
+    func testAttemptResumeFromInterruptionChecksPendingConfigChangeOnRetry() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = true
+        let attempts = IntBoxForTest()
+        let restarted = expectation(description: "retry honored pendingConfigChange via restartLocked")
+        audio.workQueue.sync {
+            let session = AVAudioSession.sharedInstance()
+            audio.started = true
+            audio.interrupted = true
+            audio.pendingConfigChange = false
+            audio.captureEnabled = false
+            audio.sessionGen = 5
+            audio.sendSSRC = 0x5555
+            audio.sendPT = 111
+            audio.onRTP = { _ in true }
+            // Match current hardware snapshot so attempt 0 enters attemptResumeFromInterruption
+            // instead of restarting immediately.
+            audio.lastRouteSnapshot = audio.currentRoute
+            audio.lastIOBufferDuration = session.ioBufferDuration
+            audio.lastInputPortUID = session.currentRoute.inputs.first?.uid
+            audio.lastOutputPortUID = session.currentRoute.outputs.first?.uid
+            let tempEngine = AVAudioEngine()
+            let outFmt = tempEngine.outputNode.outputFormat(forBus: 0)
+            audio.lastOutputSampleRate = outFmt.sampleRate
+            audio.lastOutputChannels = outFmt.channelCount
+            audio.restartRetryDelaysMs = [5]
+            audio.activateSession = {
+                let n = attempts.incrementAndGet()
+                if n == 1 {
+                    audio.pendingConfigChange = true
+                    throw PiccoloError.audioStartFailed("session busy")
+                }
+            }
+            audio.startEngine = { _ in
+                restarted.fulfill()
+            }
+            audio.handleInterruption(began: false, expectedGen: 5)
+            XCTAssertTrue(audio.started)
+            XCTAssertTrue(audio.interrupted)
+            XCTAssertTrue(audio.pendingConfigChange)
+            XCTAssertEqual(audio.sessionGen, 5)
+        }
+        wait(for: [restarted], timeout: 2.0)
+        audio.workQueue.sync {
+            // restartLocked cleared pendingConfigChange, bumped sessionGen past 5, and resumed cleanly.
+            XCTAssertTrue(audio.started)
+            XCTAssertFalse(audio.interrupted)
+            XCTAssertFalse(audio.pendingConfigChange)
+            XCTAssertGreaterThan(audio.sessionGen, 5)
+        }
+        // Only attempt 0 ran activateSession; retry took restartLocked directly.
+        XCTAssertEqual(attempts.get(), 1)
+        audio.stop()
+        #else
+        throw XCTSkip("AVAudioSession interruption handling is iOS-only")
+        #endif
+    }
+
+    func testInterruptionDuringRestartRetrySuspendsAndResumesCleanly() throws {
+        #if os(iOS)
+        let audio = AudioEngine()
+        audio.managesAudioSession = true
+        let shouldFail = BoolBoxForTest(true)
+        let failCount = IntBoxForTest()
+        let startSucceeded = expectation(description: "resumed after interruption ended")
+        audio.onEngineFailure = { _ in failCount.increment() }
+        audio.workQueue.sync {
+            audio.started = true
+            audio.sessionGen = 10
+            audio.sendSSRC = 0x1234
+            audio.sendPT = 111
+            audio.captureEnabled = false
+            audio.onRTP = { _ in true }
+            audio.restartRetryDelaysMs = [40, 40, 40]
+            audio.activateSession = {
+                if shouldFail.get() {
+                    throw PiccoloError.audioStartFailed("interrupted before notification")
+                }
+            }
+            audio.startEngine = { _ in
+                if shouldFail.get() {
+                    throw PiccoloError.audioStartFailed("interrupted before notification")
+                }
+                startSucceeded.fulfill()
+            }
+            audio.restartLocked(reconfigureSession: true)
+            XCTAssertTrue(audio.restarting)
+            XCTAssertFalse(audio.started)
+        }
+
+        // Real AVAudioSession interruption .began must be received by live observers during retry window.
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: nil,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]
+        )
+        let enteredInterrupted = expectation(description: "entered interrupted state during restart retry")
+        DispatchQueue.global().async {
+            let deadline = Date().addingTimeInterval(1.0)
+            while Date() < deadline {
+                let ok = audio.workQueue.sync { audio.started && audio.interrupted && !audio.restarting && audio.pendingConfigChange }
+                if ok {
+                    enteredInterrupted.fulfill()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        wait(for: [enteredInterrupted], timeout: 2.0)
+
+        // Wait past the original retry budget (3 * 40ms = 120ms) to prove retries were cancelled.
+        let stayAlive = expectation(description: "did not exhaust retries while interrupted")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            stayAlive.fulfill()
+        }
+        wait(for: [stayAlive], timeout: 1.0)
+        XCTAssertEqual(failCount.get(), 0)
+
+        // Now interruption ends and session activates cleanly.
+        shouldFail.set(false)
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: nil,
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue]
+        )
+        wait(for: [startSucceeded], timeout: 2.0)
+        audio.workQueue.sync {
+            XCTAssertTrue(audio.started)
+            XCTAssertFalse(audio.interrupted)
+            XCTAssertFalse(audio.restarting)
+            XCTAssertFalse(audio.pendingConfigChange)
+        }
+        XCTAssertEqual(failCount.get(), 0)
+        audio.stop()
+        #else
+        throw XCTSkip("AVAudioSession interruption handling is iOS-only")
+        #endif
+    }
+
+    func testSetEchoCancellationAndUpgradeWhileInterruptedDeferToEnded() throws {
+        #if os(iOS)
+        // setEchoCancellation during interruption must defer instead of calling restartLocked.
+        let audioA = AudioEngine()
+        let failA = IntBoxForTest()
+        audioA.onEngineFailure = { _ in failA.increment() }
+        audioA.workQueue.sync {
+            audioA.started = true
+            audioA.captureEnabled = true
+            audioA.interrupted = true
+            audioA.pendingConfigChange = false
+            audioA.sessionGen = 21
+            audioA.onRTP = { _ in true }
+        }
+        audioA.setEchoCancellation(false)
+        audioA.workQueue.sync {
+            XCTAssertTrue(audioA.started)
+            XCTAssertTrue(audioA.interrupted)
+            XCTAssertTrue(audioA.pendingConfigChange)
+            XCTAssertEqual(audioA.sessionGen, 21)
+        }
+        XCTAssertEqual(failA.get(), 0)
+
+        // Playout-to-capture start() upgrade during interruption must preserve interrupted state.
+        let audioB = AudioEngine()
+        audioB.workQueue.sync {
+            audioB.started = true
+            audioB.captureEnabled = false
+            audioB.interrupted = true
+            audioB.pendingConfigChange = false
+            audioB.sendSSRC = 1
+            audioB.sendPT = 111
+            audioB.sessionGen = 31
+        }
+        try audioB.start(ssrc: 0xBEEF, payloadType: 111, captureEnabled: true, onRTP: { _ in true })
+        audioB.workQueue.sync {
+            XCTAssertTrue(audioB.started)
+            XCTAssertTrue(audioB.interrupted)
+            XCTAssertTrue(audioB.captureEnabled)
+            XCTAssertEqual(audioB.sendSSRC, 0xBEEF)
+            XCTAssertEqual(audioB.sendPT, 111)
+            XCTAssertTrue(audioB.pendingConfigChange)
+            XCTAssertEqual(audioB.sessionGen, 31)
+            XCTAssertNotNil(audioB.onRTP)
+        }
+        audioA.stop()
+        audioB.stop()
+        #else
+        throw XCTSkip("AVAudioSession interruption handling is iOS-only")
+        #endif
+    }
+}
+
+private final class IntBoxForTest: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private var value = 0
+    func increment() { lock.withLock { value += 1 } }
+    func incrementAndGet() -> Int {
+        lock.withLock {
+            value += 1
+            return value
+        }
+    }
+    func get() -> Int { lock.withLock { value } }
+}
+
+private final class BoolBoxForTest: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private var value: Bool
+    init(_ value: Bool) { self.value = value }
+    func get() -> Bool { lock.withLock { value } }
+    func set(_ newValue: Bool) { lock.withLock { value = newValue } }
 }

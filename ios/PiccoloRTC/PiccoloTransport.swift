@@ -222,6 +222,45 @@ final class PiccoloTransportManager: @unchecked Sendable {
         }
     }
 
+    static func reliableEventWireBytes(nameBytes: Int, dataBytes: Int, transport: TransportKind) -> Int {
+        let rawLen = 2 + nameBytes + dataBytes
+        if dataBytes <= 4096 {
+            return transport == .tcp ? (varintByteCount(rawLen) + rawLen) : rawLen
+        }
+        let chunkSize = 4096
+        let fullChunks = rawLen / chunkSize
+        let remainder = rawLen % chunkSize
+        let fragHeader = 7 // [0x30][u32 msg_id][u8 chunk_idx][u8 flags]
+        var total = 0
+        if fullChunks > 0 {
+            let chunkFrameLen = chunkSize + fragHeader
+            let perChunk = transport == .tcp ? (varintByteCount(chunkFrameLen) + chunkFrameLen) : chunkFrameLen
+            total += fullChunks * perChunk
+        }
+        if remainder > 0 {
+            let chunkFrameLen = remainder + fragHeader
+            total += transport == .tcp ? (varintByteCount(chunkFrameLen) + chunkFrameLen) : chunkFrameLen
+        }
+        return total
+    }
+
+    private static func varintByteCount(_ value: Int) -> Int {
+        var n = UInt64(max(0, value))
+        var count = 1
+        while n >= 0x80 {
+            n >>= 7
+            count += 1
+        }
+        return count
+    }
+
+    func canQueueSignal(linkID: UInt32, bytes: Int) -> Bool {
+        guard let link = links[linkID], !link.closed else { return true }
+        guard link.transport == .tcp || link.transport == .ws else { return true }
+        return bytes <= Self.maxPendingSignalBytes
+            && link.pendingSignalBytes <= Self.maxPendingSignalBytes - bytes
+    }
+
     @discardableResult
     func sendStream(linkID: UInt32, data: Data) -> SendResult {
         guard let link = links[linkID], let conn = link.connection, !link.closed else {
@@ -244,6 +283,7 @@ final class PiccoloTransportManager: @unchecked Sendable {
         }
         guard data.count <= Self.maxPendingSignalBytes,
               link.pendingSignalBytes <= Self.maxPendingSignalBytes - data.count else {
+            notifyClosed(link.id, code: .unavailable)
             return .dropped(.transportFailed("signal queue full"))
         }
         link.pendingSignalBytes += data.count
