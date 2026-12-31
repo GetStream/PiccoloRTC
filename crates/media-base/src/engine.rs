@@ -79,6 +79,9 @@ const REPAIR_MARGIN_MS: u32 = 40;
 pub const VAR_JITTER_MAX_BUFFERED_SAMPLES: usize = 20 * FRAME_SAMPLES;
 const VAR_JITTER_MAX_PACKETS: usize = 128;
 const VAR_JITTER_MAX_PLC_RUN: u32 = 8;
+const VAR_JITTER_MAX_HOLD_FRAMES: u32 = 40;
+const MAX_TS_JUMP_SAMPLES: u32 = 5 * SAMPLE_RATE;
+const LATE_REANCHOR_THRESHOLD: u8 = 8;
 
 /// Minimal codec contract implemented by `media-android`'s `OpusCodec` and the iOS
 /// C function-pointer vtable over `PiccoloOpusCore`.
@@ -319,7 +322,8 @@ pub enum VarPlayout {
 
 /// Variable-duration Opus jitter/playout queue (10 / 40 / 60 ms / <= 120 ms).
 pub struct VarJitter {
-    pub buf: BTreeMap<u64, VarPacket>,
+    pub buf: Vec<VarPacket>,
+    spare_payloads: Vec<Vec<u8>>,
     pub next_ts: Option<u64>,
     pub last_seq: Option<u64>,
     pub last_played_ts: Option<u64>,
@@ -343,7 +347,8 @@ pub struct VarJitter {
 impl VarJitter {
     pub fn new(initial_duration_samples: usize) -> Self {
         Self {
-            buf: BTreeMap::new(),
+            buf: Vec::with_capacity(VAR_JITTER_MAX_PACKETS + 1),
+            spare_payloads: Vec::new(),
             next_ts: None,
             last_seq: None,
             last_played_ts: None,
@@ -365,8 +370,45 @@ impl VarJitter {
         }
     }
 
+    fn buf_index(&self, ts: u64) -> Result<usize, usize> {
+        self.buf.binary_search_by_key(&ts, |p| p.timestamp)
+    }
+
+    pub fn has(&self, ts: u64) -> bool {
+        self.buf_index(ts).is_ok()
+    }
+
+    fn recycle(&mut self, bytes: Vec<u8>) {
+        if self.spare_payloads.len() <= VAR_JITTER_MAX_PACKETS {
+            self.spare_payloads.push(bytes);
+        }
+    }
+
+    fn take_spare(&mut self) -> Vec<u8> {
+        self.spare_payloads
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(MAX_OPUS_FRAME_BYTES))
+    }
+
+    fn discard_front(&mut self) -> bool {
+        if self.buf.is_empty() {
+            return false;
+        }
+        let p = self.buf.remove(0);
+        self.recycle(p.payload);
+        true
+    }
+
     pub fn set_ordered(&mut self, ordered: bool) {
         self.ordered = ordered;
+    }
+
+    fn max_stall_advance_frames(&self) -> u32 {
+        if self.ordered {
+            VAR_JITTER_MAX_PLC_RUN.max(VAR_JITTER_MAX_HOLD_FRAMES)
+        } else {
+            VAR_JITTER_MAX_PLC_RUN
+        }
     }
 
     fn max_buffered_samples(&self, newest_samples: usize) -> usize {
@@ -392,7 +434,7 @@ impl VarJitter {
     }
 
     pub fn buffered_samples(&self) -> usize {
-        self.pending_pcm.len() + self.buf.values().map(|p| p.samples).sum::<usize>()
+        self.pending_pcm.len() + self.buf.iter().map(|p| p.samples).sum::<usize>()
     }
 
     pub fn level_ms(&self) -> u32 {
@@ -401,22 +443,24 @@ impl VarJitter {
 
     pub fn push(&mut self, pkt: VarPacket, arrival_ms: u64) {
         if self.last_played_ts.is_some_and(|l| pkt.timestamp <= l) {
+            self.recycle(pkt.payload);
             return;
         }
         if let Some(next_ts) = self.next_ts {
             if pkt.timestamp < next_ts {
+                self.recycle(pkt.payload);
                 return;
             }
         } else if self.started_at_ms.is_none() {
             self.started_at_ms = Some(arrival_ms);
         }
-        if self.buf.contains_key(&pkt.timestamp) {
+        let Err(insert_idx) = self.buf_index(pkt.timestamp) else {
+            self.recycle(pkt.payload);
             return;
-        }
+        };
         let mut evicted = false;
         while self.buf.len() >= VAR_JITTER_MAX_PACKETS {
-            if let Some((&oldest, _)) = self.buf.first_key_value() {
-                self.buf.remove(&oldest);
+            if self.discard_front() {
                 evicted = true;
             } else {
                 break;
@@ -424,11 +468,16 @@ impl VarJitter {
         }
         let newest_samples = pkt.samples;
         self.last_duration_samples = newest_samples;
-        self.buf.insert(pkt.timestamp, pkt);
+        let idx = if evicted {
+            self.buf_index(pkt.timestamp).unwrap_or_else(|i| i)
+        } else {
+            insert_idx
+        };
+        self.buf.insert(idx, pkt);
         if evicted {
-            if let (Some(nt), Some((&front_ts, _))) = (self.next_ts, self.buf.first_key_value()) {
-                if front_ts > nt {
-                    self.next_ts = Some(front_ts);
+            if let (Some(nt), Some(front)) = (self.next_ts, self.buf.first()) {
+                if front.timestamp > nt {
+                    self.next_ts = Some(front.timestamp);
                     self.in_silence = false;
                     self.plc_run = 0;
                 }
@@ -444,15 +493,14 @@ impl VarJitter {
         let target = self.target_samples() + newest_samples;
         let mut trimmed = false;
         while self.buffered_samples() > target && self.buf.len() > 1 {
-            if let Some((&oldest, _)) = self.buf.first_key_value() {
-                self.buf.remove(&oldest);
+            if self.discard_front() {
                 trimmed = true;
             } else {
                 break;
             }
         }
         if trimmed && self.next_ts.is_some() {
-            self.next_ts = self.buf.first_key_value().map(|(&ts, _)| ts);
+            self.next_ts = self.buf.first().map(|p| p.timestamp);
             self.in_silence = false;
             self.plc_run = 0;
         }
@@ -490,21 +538,18 @@ impl VarJitter {
 
         while self.pending_pcm.len() < FRAME_SAMPLES {
             if let Some(next_ts) = self.next_ts {
-                while let Some((&ts, _)) = self.buf.first_key_value() {
-                    if ts < next_ts {
-                        self.buf.remove(&ts);
-                    } else {
-                        break;
-                    }
+                while self.buf.first().is_some_and(|p| p.timestamp < next_ts) {
+                    self.discard_front();
                 }
             } else {
-                let Some((&first_ts, _)) = self.buf.first_key_value() else {
+                let Some(first_pkt) = self.buf.first() else {
                     break;
                 };
+                let first_ts = first_pkt.timestamp;
                 let mut contig = 0usize;
                 let mut expected = first_ts;
-                for (&ts, p) in &self.buf {
-                    if ts != expected {
+                for p in &self.buf {
+                    if p.timestamp != expected {
                         break;
                     }
                     contig += p.samples;
@@ -521,7 +566,8 @@ impl VarJitter {
             }
 
             let mut next_ts = self.next_ts.unwrap();
-            if let Some(p) = self.buf.remove(&next_ts) {
+            if let Ok(idx) = self.buf_index(next_ts) {
+                let p = self.buf.remove(idx);
                 self.held = 0;
                 let n = p.samples.min(dec_scratch.len());
                 let buf = &mut dec_scratch[..n];
@@ -572,10 +618,12 @@ impl VarJitter {
                 self.last_seq = Some(p.ext_seq);
                 self.last_duration_samples = p.samples;
                 self.in_silence = p.dtx;
+                self.recycle(p.payload);
                 continue;
             }
 
-            if let Some((&first_ts, first_pkt)) = self.buf.first_key_value() {
+            if let Some(first_pkt) = self.buf.first() {
+                let first_ts = first_pkt.timestamp;
                 let contiguous = self
                     .last_seq
                     .is_some_and(|s| first_pkt.ext_seq == s.saturating_add(1));
@@ -621,7 +669,7 @@ impl VarJitter {
                 self.held = 0;
                 break;
             }
-            if self.ordered && self.held < 40 {
+            if self.ordered && self.held < VAR_JITTER_MAX_HOLD_FRAMES {
                 self.held += 1;
                 if self.held <= VAR_JITTER_MAX_PLC_RUN {
                     let buf = &mut dec_scratch[..FRAME_SAMPLES];
@@ -706,6 +754,9 @@ pub struct RxTrack {
     pub last_20ms_seq: Option<u64>,
     pub seq_unwrap: SeqUnwrapper,
     pub ts_unwrap: TsUnwrapper,
+    ts_probation: Option<(u16, u32)>,
+    late_reanchor_run: u8,
+    late_reanchor_last: Option<(u16, u32)>,
     pub receiver_id: u32,
     pub participant_id: u32,
     pub track_id: u32,
@@ -764,6 +815,9 @@ impl RxTrack {
             last_20ms_seq: None,
             seq_unwrap: SeqUnwrapper::default(),
             ts_unwrap: TsUnwrapper::default(),
+            ts_probation: None,
+            late_reanchor_run: 0,
+            late_reanchor_last: None,
             receiver_id,
             participant_id,
             track_id,
@@ -934,6 +988,176 @@ impl RxTrack {
         self.last_tsm_ms = 0;
         self.active_floor_ms = 0;
         self.glitch_run_ms = 0;
+        self.late_reanchor_run = 0;
+        self.late_reanchor_last = None;
+    }
+
+    /// Two-packet probation for implausible primary RTP timestamp jumps.
+    /// Returns `Ok(true)` when a jump was confirmed and state was re-anchored,
+    /// `Ok(false)` for normal packets, and `Err(())` to drop a single suspect jump.
+    fn check_primary_ts_jump(&mut self, seq: u16, ts: u32) -> Result<bool, ()> {
+        let Some(last_ts) = self.ts_unwrap.last else {
+            self.ts_probation = None;
+            return Ok(false);
+        };
+        let diff = ts.wrapping_sub(last_ts as u32) as i32;
+        if diff.unsigned_abs() <= MAX_TS_JUMP_SAMPLES {
+            self.ts_probation = None;
+            return Ok(false);
+        }
+        if let Some((p_seq, p_ts)) = self.ts_probation {
+            let dseq = seq.wrapping_sub(p_seq);
+            let dts = ts.wrapping_sub(p_ts) as i32;
+            if dseq == 1 && dts > 0 && dts <= SAMPLE_RATE as i32 {
+                self.ts_probation = None;
+                self.ts_unwrap.last = None;
+                self.reset_rebuffer();
+                return Ok(true);
+            }
+        }
+        self.ts_probation = Some((seq, ts));
+        Err(())
+    }
+
+    fn push_frame_inner(
+        &mut self,
+        seq: u16,
+        ts: u32,
+        payload: &[u8],
+        packet_samples: usize,
+        arrival_ms: u64,
+        kind: RxFrameKind,
+    ) -> (bool, u64, bool) {
+        let mut ext_seq = self.seq_unwrap.unwrap(seq);
+        let mut ext_ts = self.ts_unwrap.unwrap(ts);
+        let dtx = opus_silence(payload);
+        let mut reanchored = false;
+        for attempt in 0..2 {
+            if packet_samples == FRAME_SAMPLES
+                && matches!(kind, RxFrameKind::Primary)
+                && self.var_jitter.as_ref().is_some_and(|vj| {
+                    vj.next_ts.is_none()
+                        && vj.buf.is_empty()
+                        && vj.pending_pcm.is_empty()
+                        && vj.last_played_ts.is_none_or(|l| ext_ts > l)
+                })
+            {
+                if let Some(vj) = self.var_jitter.take() {
+                    self.jitter.reset();
+                    self.jitter.set_ordered(vj.ordered);
+                    self.jitter.set_floor_ms(self.active_floor_ms);
+                    self.jitter.set_last_played_ts(vj.last_played_ts);
+                    let needed = JitterConfig::default().max_packets + 1;
+                    while self.jitter.spare_payloads.len() < needed {
+                        self.jitter
+                            .spare_payloads
+                            .push(Vec::with_capacity(MAX_OPUS_FRAME_BYTES));
+                    }
+                }
+            }
+            if packet_samples != FRAME_SAMPLES
+                && self.var_jitter.is_none()
+                && self.jitter.accepts(ext_ts)
+                && !self.jitter.has(ext_ts)
+            {
+                self.promote_to_var_jitter(packet_samples);
+            }
+            let (kept, rejected_as_late, far_behind_concealment, buf_empty) =
+                if let Some(vj) = self.var_jitter.as_mut() {
+                    let late = vj.next_ts.is_some_and(|n| ext_ts < n)
+                        || vj.last_played_ts.is_some_and(|l| ext_ts <= l);
+                    let far_behind = vj.last_played_ts.is_some_and(|l| {
+                        l.saturating_sub(ext_ts) > vj.max_stall_advance_frames() as u64 * FRAME_TS
+                    });
+                    let empty = vj.buf.is_empty() && vj.pending_pcm.is_empty();
+                    let is_new = !late && !vj.has(ext_ts);
+                    if !is_new {
+                        (false, late, far_behind, empty)
+                    } else {
+                        let mut bytes = vj.take_spare();
+                        bytes.clear();
+                        bytes.extend_from_slice(payload);
+                        vj.push(
+                            VarPacket {
+                                ext_seq,
+                                timestamp: ext_ts,
+                                samples: packet_samples,
+                                payload: bytes,
+                                dtx,
+                            },
+                            arrival_ms,
+                        );
+                        (true, false, false, empty)
+                    }
+                } else {
+                    if self.first_20ms_arrival_ms.is_none() {
+                        self.first_20ms_arrival_ms = Some(arrival_ms);
+                    }
+                    let late = !self.jitter.accepts(ext_ts);
+                    let far_behind = self.jitter.last_played_ts().is_some_and(|l| {
+                        l.saturating_sub(ext_ts)
+                            > self.jitter.max_stall_advance_frames() as u64 * FRAME_TS
+                    });
+                    let empty = self.jitter.is_empty() && self.pcm_fifo.is_empty();
+                    if matches!(kind, RxFrameKind::Redundant) && (late || self.jitter.has(ext_ts)) {
+                        return (false, ext_ts, reanchored);
+                    }
+                    let Some(mut bytes) = self.jitter.spare_payloads.pop() else {
+                        return (false, ext_ts, reanchored);
+                    };
+                    bytes.clear();
+                    bytes.extend_from_slice(payload);
+                    let pkt = Packet {
+                        ext_seq,
+                        timestamp: ext_ts,
+                        payload: bytes,
+                        dtx,
+                    };
+                    let kept = match kind {
+                        RxFrameKind::Redundant => self.jitter.push_redundant(pkt),
+                        RxFrameKind::Retransmit => {
+                            let is_new = !late && !self.jitter.has(ext_ts);
+                            self.jitter.push_retransmit(pkt, arrival_ms);
+                            is_new
+                        }
+                        RxFrameKind::Primary => self.jitter.push_checked(pkt, arrival_ms),
+                    };
+                    (kept, late, far_behind, empty)
+                };
+            if matches!(kind, RxFrameKind::Primary) {
+                if kept {
+                    self.late_reanchor_run = 0;
+                    self.late_reanchor_last = None;
+                } else if attempt == 0 && rejected_as_late && far_behind_concealment && buf_empty {
+                    if let Some((last_seq, last_ts)) = self.late_reanchor_last {
+                        let dseq = seq.wrapping_sub(last_seq) as i16;
+                        let dts = ts.wrapping_sub(last_ts) as i32;
+                        if dseq > 0 && dseq <= 10 && dts > 0 && dts <= SAMPLE_RATE as i32 {
+                            self.late_reanchor_run = self.late_reanchor_run.saturating_add(1);
+                        } else {
+                            self.late_reanchor_run = 1;
+                        }
+                    } else {
+                        self.late_reanchor_run = 1;
+                    }
+                    self.late_reanchor_last = Some((seq, ts));
+                    if self.late_reanchor_run >= LATE_REANCHOR_THRESHOLD {
+                        self.ts_probation = None;
+                        self.ts_unwrap.last = None;
+                        self.reset_rebuffer();
+                        ext_seq = self.seq_unwrap.unwrap(seq);
+                        ext_ts = self.ts_unwrap.unwrap(ts);
+                        reanchored = true;
+                        continue;
+                    }
+                } else {
+                    self.late_reanchor_run = 0;
+                    self.late_reanchor_last = None;
+                }
+            }
+            return (kept, ext_ts, reanchored);
+        }
+        (false, ext_ts, reanchored)
     }
 
     pub fn push_frame(
@@ -945,79 +1169,8 @@ impl RxTrack {
         arrival_ms: u64,
         kind: RxFrameKind,
     ) -> (bool, u64) {
-        let ext_seq = self.seq_unwrap.unwrap(seq);
-        let ext_ts = self.ts_unwrap.unwrap(ts);
-        let dtx = opus_silence(payload);
-        if packet_samples == FRAME_SAMPLES
-            && matches!(kind, RxFrameKind::Primary)
-            && self.var_jitter.as_ref().is_some_and(|vj| {
-                vj.next_ts.is_none()
-                    && vj.buf.is_empty()
-                    && vj.pending_pcm.is_empty()
-                    && vj.last_played_ts.is_none_or(|l| ext_ts > l)
-            })
-        {
-            if let Some(vj) = self.var_jitter.take() {
-                self.jitter.reset();
-                self.jitter.set_ordered(vj.ordered);
-                self.jitter.set_floor_ms(self.active_floor_ms);
-                self.jitter.set_last_played_ts(vj.last_played_ts);
-                let needed = JitterConfig::default().max_packets + 1;
-                while self.jitter.spare_payloads.len() < needed {
-                    self.jitter
-                        .spare_payloads
-                        .push(Vec::with_capacity(MAX_OPUS_FRAME_BYTES));
-                }
-            }
-        }
-        if packet_samples != FRAME_SAMPLES && self.var_jitter.is_none() {
-            self.promote_to_var_jitter(packet_samples);
-        }
-        let kept = if let Some(vj) = self.var_jitter.as_mut() {
-            let is_new = vj.next_ts.is_none_or(|n| ext_ts >= n)
-                && vj.last_played_ts.is_none_or(|l| ext_ts > l)
-                && !vj.buf.contains_key(&ext_ts);
-            vj.push(
-                VarPacket {
-                    ext_seq,
-                    timestamp: ext_ts,
-                    samples: packet_samples,
-                    payload: payload.to_vec(),
-                    dtx,
-                },
-                arrival_ms,
-            );
-            is_new
-        } else {
-            if self.first_20ms_arrival_ms.is_none() {
-                self.first_20ms_arrival_ms = Some(arrival_ms);
-            }
-            if matches!(kind, RxFrameKind::Redundant)
-                && (!self.jitter.accepts(ext_ts) || self.jitter.has(ext_ts))
-            {
-                return (false, ext_ts);
-            }
-            let Some(mut bytes) = self.jitter.spare_payloads.pop() else {
-                return (false, ext_ts);
-            };
-            bytes.clear();
-            bytes.extend_from_slice(payload);
-            let pkt = Packet {
-                ext_seq,
-                timestamp: ext_ts,
-                payload: bytes,
-                dtx,
-            };
-            match kind {
-                RxFrameKind::Redundant => self.jitter.push_redundant(pkt),
-                RxFrameKind::Retransmit => {
-                    let is_new = self.jitter.accepts(ext_ts) && !self.jitter.has(ext_ts);
-                    self.jitter.push_retransmit(pkt, arrival_ms);
-                    is_new
-                }
-                RxFrameKind::Primary => self.jitter.push_checked(pkt, arrival_ms),
-            }
-        };
+        let (kept, ext_ts, _) =
+            self.push_frame_inner(seq, ts, payload, packet_samples, arrival_ms, kind);
         (kept, ext_ts)
     }
 }
@@ -1340,6 +1493,14 @@ impl<C: AudioCodec> MediaEngine<C> {
             tr.level.force_silence();
             self.codec.reset_decoder(id);
         }
+    }
+
+    fn alloc_free_rx_key(&self, preferred: u32) -> u32 {
+        let mut k = if preferred == 0 { 1 } else { preferred };
+        while k == 0 || self.rx_tracks.contains_key(&k) {
+            k = k.wrapping_add(1);
+        }
+        k
     }
 
     pub fn bind_alias(&mut self, ssrc: u32, key: u32) {
@@ -1956,11 +2117,19 @@ impl<C: AudioCodec> MediaEngine<C> {
             let primary_key = if let Some(k) = self.resolve_rtx_key(meta) {
                 k
             } else if let Some(k) = fallback_rtx_primary_ssrc {
+                let mut decoder_key = k;
+                if let Some(existing) = self.rx_tracks.get(&k) {
+                    if existing.primary_ssrc != k {
+                        // Slot `k` holds another live logical track moved to an aliased SSRC.
+                        decoder_key = self.alloc_free_rx_key(k.wrapping_add(1));
+                        self.bind_alias(k, decoder_key);
+                    }
+                }
                 if self.rx_tracks.len() >= MAX_RX_TRACKS {
                     self.evict_lru_decoder();
                 }
                 let src_epoch = self.alloc_source_epoch();
-                self.codec.open_decoder(k);
+                self.codec.open_decoder(decoder_key);
                 let mut st = RxTrack::new(
                     meta.receiver_id,
                     meta.participant_id,
@@ -1975,8 +2144,8 @@ impl<C: AudioCodec> MediaEngine<C> {
                     st.session_key_pid = meta.participant_id;
                     st.session_key_gen = meta.generation;
                 }
-                self.rx_tracks.insert(k, st);
-                k
+                self.rx_tracks.insert(decoder_key, st);
+                decoder_key
             } else {
                 return;
             };
@@ -2057,9 +2226,10 @@ impl<C: AudioCodec> MediaEngine<C> {
             return;
         };
 
-        let mut decoder_key = self.ssrc_alias.get(&pkt_ssrc).copied().unwrap_or(pkt_ssrc);
-        let aliased = decoder_key != pkt_ssrc;
-        if !self.rx_tracks.contains_key(&decoder_key) && !meta.session_key.is_empty() {
+        let mut decoder_key = pkt_ssrc;
+        let mut aliased = false;
+        let mut matched_session = false;
+        if !meta.session_key.is_empty() {
             if let Some((&existing_key, existing_tr)) = self
                 .rx_tracks
                 .iter()
@@ -2072,9 +2242,20 @@ impl<C: AudioCodec> MediaEngine<C> {
                 {
                     return;
                 }
-                self.bind_alias(pkt_ssrc, existing_key);
+                if existing_key == pkt_ssrc {
+                    self.ssrc_alias.remove(&pkt_ssrc);
+                    self.ssrc_alias.retain(|_, v| *v != existing_key);
+                } else {
+                    self.bind_alias(pkt_ssrc, existing_key);
+                    aliased = true;
+                }
                 decoder_key = existing_key;
+                matched_session = true;
             }
+        }
+        if !matched_session {
+            decoder_key = self.ssrc_alias.get(&pkt_ssrc).copied().unwrap_or(pkt_ssrc);
+            aliased = decoder_key != pkt_ssrc;
         }
         let mut ssrc_reset = false;
         let mut drop_stale_ssrc = false;
@@ -2153,14 +2334,26 @@ impl<C: AudioCodec> MediaEngine<C> {
         if needs_new {
             if aliased {
                 self.ssrc_alias.remove(&pkt_ssrc);
-                decoder_key = pkt_ssrc;
             }
-            if self.rx_tracks.contains_key(&decoder_key) {
-                self.evict_key(decoder_key);
+            let mut insert_key = pkt_ssrc;
+            let mut needs_alias = false;
+            if let Some(existing) = self.rx_tracks.get(&pkt_ssrc) {
+                if existing.primary_ssrc == pkt_ssrc {
+                    self.evict_key(pkt_ssrc);
+                } else {
+                    insert_key = self.alloc_free_rx_key(pkt_ssrc.wrapping_add(1));
+                    needs_alias = true;
+                    if self.rx_tracks.len() >= MAX_RX_TRACKS {
+                        self.evict_lru_decoder();
+                    }
+                }
             } else if self.rx_tracks.len() >= MAX_RX_TRACKS {
                 self.evict_lru_decoder();
             }
-            decoder_key = pkt_ssrc;
+            decoder_key = insert_key;
+            if needs_alias {
+                self.bind_alias(pkt_ssrc, decoder_key);
+            }
             let src_epoch = self.alloc_source_epoch();
             self.codec.open_decoder(decoder_key);
             let mut st = RxTrack::new(
@@ -2171,7 +2364,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                 now_ms,
             );
             st.set_playout_delay(self.playout_delay);
-            st.primary_ssrc = decoder_key;
+            st.primary_ssrc = pkt_ssrc;
             if !meta.session_key.is_empty() {
                 st.session_key = meta.session_key.to_owned();
                 st.session_key_pid = meta.participant_id;
@@ -2218,15 +2411,20 @@ impl<C: AudioCodec> MediaEngine<C> {
             if restart {
                 tr.seq_unwrap.last = None;
                 tr.ts_unwrap.last = None;
+                tr.ts_probation = None;
                 tr.reset_rebuffer();
             }
+            let ts_reanchor = match tr.check_primary_ts_jump(pkt_seq, pkt_ts) {
+                Ok(reanchored) => reanchored,
+                Err(()) => return,
+            };
             let skip_jitter = matches!(seq_update, SeqUpdate::Reordered(ext) if ext == ext_max);
             if !skip_jitter {
                 if let Some(ss) = tr.source_stats.as_mut() {
                     ss.update_jitter(pkt_ts, arrival_rtp_ts);
                 }
             }
-            (restart, skip_jitter)
+            (restart || ts_reanchor, skip_jitter)
         };
         let (is_restart, duplicate_highest) = is_restart;
         if is_restart {
@@ -2287,7 +2485,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                 }
             }
         }
-        let (kept, ref_ext_ts) = tr.push_frame(
+        let (kept, ref_ext_ts, late_reanchored) = tr.push_frame_inner(
             pkt_seq,
             pkt_ts,
             primary_payload,
@@ -2299,6 +2497,26 @@ impl<C: AudioCodec> MediaEngine<C> {
             if kept && !duplicate_highest {
                 tr.level.record_ext(ext.dbov, ext.voice, now_ms);
             }
+        }
+        if late_reanchored {
+            let epoch = self.alloc_source_epoch();
+            if let Some(tr) = self.rx_tracks.get_mut(&decoder_key) {
+                tr.source_epoch = epoch;
+                self.codec.reset_decoder(decoder_key);
+                if is_quic {
+                    Self::emit_nack_for(
+                        &mut self.rtcp_buf,
+                        local_ssrc,
+                        tr,
+                        pkt_ssrc,
+                        (pkt_seq, ref_ext_ts),
+                        rtt_ms,
+                        now_ms,
+                        &mut emit_rtcp,
+                    );
+                }
+            }
+            return;
         }
         if is_quic {
             Self::emit_nack_for(
@@ -5302,5 +5520,521 @@ mod tests {
         let n = engine.poll_audio_levels_with_force(210, true, &mut levels);
         assert_eq!(n, 2);
         assert!(levels[..n].iter().all(|l| l.level == 0.0 && !l.is_speaking));
+    }
+
+    #[test]
+    fn primary_ts_jump_probation_and_late_run_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_20ms = [0x68u8, 1, 2, 3];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-ts",
+        };
+        let mut buf = [0u8; 64];
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_20ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                true,
+                Some(20),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        send(&mut engine, 1, 100_000, 0);
+        send(&mut engine, 2, 100_960, 20);
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        engine.render_frame(40, &mut out, |_| false);
+        let last_before = engine.rx_tracks[&7].ts_unwrap.last;
+
+        // Single crafted +10 hour timestamp jump must not poison ts_unwrap or last_played_ts.
+        send(
+            &mut engine,
+            3,
+            100_960u32.wrapping_add(10 * 3600 * SAMPLE_RATE),
+            60,
+        );
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, last_before);
+        send(&mut engine, 4, 101_920, 80);
+        assert_eq!(
+            engine.rx_tracks[&7].ts_unwrap.last,
+            Some((1u64 << 32) + 101_920)
+        );
+
+        // Drain buffer so jitter is empty/starved with last_played_ts >= 100_960.
+        for t in (60..=400).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+
+        // Benign clock rollback within MAX_TS_JUMP_SAMPLES: first 7 late packets rejected, 8th re-anchors.
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                5 + i,
+                4_000 + u32::from(i) * 960,
+                500 + u64::from(i) * 20,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 12, 4_000 + 7 * 960, 640);
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(
+            engine.rx_tracks[&7].ts_unwrap.last,
+            Some((1u64 << 32) + 4_000 + 7 * 960)
+        );
+
+        // Confirmed two-packet huge jump (> MAX_TS_JUMP_SAMPLES) re-anchors on the second packet.
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+        let jump_ts = 4_000u32.wrapping_add(10 * 3600 * SAMPLE_RATE);
+        let n = encode_rtp_into(111, false, 13, jump_ts, 7, &opus_20ms, &mut buf).unwrap();
+        engine.ingest_rtp(&buf[..n], meta, 1, true, Some(20), 660, 660, None, |_| {
+            false
+        });
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        send(&mut engine, 14, jump_ts.wrapping_add(960), 680);
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(
+            engine.rx_tracks[&7].ts_unwrap.last,
+            Some((1u64 << 32) + u64::from(jump_ts.wrapping_add(960)))
+        );
+    }
+
+    #[test]
+    fn ssrc_aliasing_rebind_and_collision_never_clobber_live_track() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus = [0x68u8, 1, 2, 3];
+        let mut buf = [0u8; 64];
+
+        let meta_a = RxMeta {
+            receiver_id: 1,
+            participant_id: 10,
+            track_id: 1,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-a",
+        };
+        let n = encode_rtp_into(111, false, 1, 960, 0x1000, &opus, &mut buf).unwrap();
+        engine.ingest_rtp(&buf[..n], meta_a, 1, true, Some(20), 0, 0, None, |_| false);
+
+        // Track A moves to SSRC 0x2000; stays stored at key 0x1000 with alias 0x2000 -> 0x1000.
+        let meta_a2 = RxMeta {
+            generation: 2,
+            ..meta_a
+        };
+        let n = encode_rtp_into(111, false, 2, 1920, 0x2000, &opus, &mut buf).unwrap();
+        engine.ingest_rtp(&buf[..n], meta_a2, 2, true, Some(20), 20, 20, None, |_| {
+            false
+        });
+        assert_eq!(engine.rx_tracks[&0x1000].primary_ssrc, 0x2000);
+        assert_eq!(engine.ssrc_alias.get(&0x2000), Some(&0x1000));
+
+        // Track B arrives on SSRC 0x1000; must allocate a free key and NOT clobber Track A.
+        let meta_b = RxMeta {
+            receiver_id: 2,
+            participant_id: 20,
+            track_id: 2,
+            generation: 2,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-b",
+        };
+        let n = encode_rtp_into(111, false, 1, 960, 0x1000, &opus, &mut buf).unwrap();
+        engine.ingest_rtp(&buf[..n], meta_b, 2, true, Some(20), 40, 40, None, |_| {
+            false
+        });
+        assert_eq!(engine.rx_tracks.len(), 2);
+        assert_eq!(engine.rx_tracks[&0x1000].session_key, "sess-a");
+        let key_b = *engine.ssrc_alias.get(&0x1000).expect("B aliased");
+        assert_ne!(key_b, 0x1000);
+        assert_eq!(engine.rx_tracks[&key_b].session_key, "sess-b");
+        assert_eq!(engine.rx_tracks[&key_b].primary_ssrc, 0x1000);
+
+        // RTX fallback colliding with 0x1000 also allocates a free key instead of clobbering A.
+        let mut rtx = [0u8; 64];
+        let n = pack_rtx_into(112, false, 1, 960, 0x1001, 1, &opus, &mut rtx).unwrap();
+        let meta_c_rtx = RxMeta {
+            receiver_id: 3,
+            participant_id: 30,
+            track_id: 3,
+            generation: 2,
+            is_rtx: true,
+            is_red: false,
+            session_key: "sess-c",
+        };
+        engine.ingest_rtp(
+            &rtx[..n],
+            meta_c_rtx,
+            2,
+            true,
+            Some(20),
+            60,
+            60,
+            Some(0x1000),
+            |_| false,
+        );
+        assert_eq!(engine.rx_tracks.len(), 3);
+        assert_eq!(engine.rx_tracks[&0x1000].session_key, "sess-a");
+
+        // Track A returning to SSRC 0x1000 matches by session_key and prunes stale alias 0x2000 -> 0x1000.
+        let meta_a3 = RxMeta {
+            generation: 3,
+            ..meta_a
+        };
+        let n = encode_rtp_into(111, false, 3, 2880, 0x1000, &opus, &mut buf).unwrap();
+        engine.ingest_rtp(&buf[..n], meta_a3, 3, true, Some(20), 80, 80, None, |_| {
+            false
+        });
+        assert_eq!(engine.rx_tracks[&0x1000].primary_ssrc, 0x1000);
+        assert_eq!(engine.ssrc_alias.get(&0x2000), None);
+        assert_eq!(engine.ssrc_alias.get(&0x1000), None);
+    }
+
+    #[test]
+    fn late_or_duplicate_non20ms_packet_does_not_promote_var_jitter() {
+        let mut tr = RxTrack::new(1, 2, 3, 1, 0);
+        let opus_20ms = [0x68u8, 1, 2, 3];
+        let opus_40ms = [0x70u8, 1, 2, 3];
+        assert!(
+            tr.push_frame(1, 960, &opus_20ms, FRAME_SAMPLES, 0, RxFrameKind::Primary)
+                .0
+        );
+        assert!(
+            tr.push_frame(2, 1920, &opus_20ms, FRAME_SAMPLES, 20, RxFrameKind::Primary)
+                .0
+        );
+        assert!(matches!(tr.jitter.pop(40), Playout::Frame(_)));
+
+        // Late 40ms packet (already played timestamp) must not promote.
+        let (kept, _) = tr.push_frame(0, 0, &opus_40ms, 1920, 40, RxFrameKind::Primary);
+        assert!(!kept);
+        assert!(tr.var_jitter.is_none());
+
+        // Duplicate 40ms packet (timestamp already buffered) must not promote.
+        let (kept, _) = tr.push_frame(2, 1920, &opus_40ms, 1920, 40, RxFrameKind::Primary);
+        assert!(!kept);
+        assert!(tr.var_jitter.is_none());
+    }
+
+    #[test]
+    fn stall_recovery_backlog_burst_does_not_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_20ms = [0x68u8, 1, 2, 3];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-stall",
+        };
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_20ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                true,
+                Some(20),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        // Prime and play two frames.
+        send(&mut engine, 1, 100_000, 0);
+        send(&mut engine, 2, 100_960, 20);
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for t in (40..=60).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+
+        // Stall past max_plc_frames (8) so concealment pins last_played_ts ahead and buffer empties.
+        for t in (80..=280).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        let last_played = engine.rx_tracks[&7].jitter.last_played_ts().unwrap();
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+
+        // Arriving 8-packet stall recovery burst right behind last_played_ts must NOT re-anchor.
+        let burst_start = (last_played as u32).wrapping_sub(7 * FRAME_TS as u32);
+        for i in 0..8u16 {
+            send(
+                &mut engine,
+                3 + i,
+                burst_start.wrapping_add(u32::from(i) * FRAME_TS as u32),
+                300,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
+
+        // Genuine backward clock rollback strictly behind the concealment window still re-anchors.
+        let rollback_start = 4_000u32;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                11 + i,
+                rollback_start + u32::from(i) * FRAME_TS as u32,
+                320 + u64::from(i) * 20,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 18, rollback_start + 7 * FRAME_TS as u32, 460);
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+    }
+
+    #[test]
+    #[cfg(feature = "tsm")]
+    fn ordered_stall_recovery_backlog_burst_does_not_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_20ms = [0x68u8, 1, 2, 3];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-ordered-stall",
+        };
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_20ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                false,
+                Some(20),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        // Prime an ordered (catch-up) 20 ms stream and play out the initial frames.
+        // Set min/start delay 60 ms: send 4 frames so playback starts promptly.
+        for i in 0..4u16 {
+            send(
+                &mut engine,
+                1 + i,
+                100_000 + u32::from(i) * FRAME_TS as u32,
+                u64::from(i) * 20,
+            );
+        }
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for t in (60..=120).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_ordered());
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+
+        // Stall for 1000 ms (50 render ticks) so `held` hits 40 and pins `last_played_ts`
+        // 39 frames ahead of the first delayed slot.
+        for t in (140..=1120).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        let last_played = engine.rx_tracks[&7].jitter.last_played_ts().unwrap();
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+        let late_before = engine.rx_tracks[&7].jitter.stats.late;
+
+        // Deliver the 40-packet recovered burst spanning [last_played - 39*FRAME_TS, last_played].
+        let burst_start = (last_played as u32).wrapping_sub(39 * FRAME_TS as u32);
+        for i in 0..40u16 {
+            send(
+                &mut engine,
+                5 + i,
+                burst_start.wrapping_add(u32::from(i) * FRAME_TS as u32),
+                1140,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
+        assert!(
+            engine.rx_tracks[&7].jitter.stats.late >= late_before + 40,
+            "expected at least 40 late drops, got before={late_before} after={}",
+            engine.rx_tracks[&7].jitter.stats.late
+        );
+
+        // Next post-stall packet is accepted cleanly without bumping the epoch.
+        send(
+            &mut engine,
+            45,
+            (last_played as u32).wrapping_add(FRAME_TS as u32),
+            1160,
+        );
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        // Drain past hold again, then verify a genuine backward rollback well behind
+        // max_hold_ms (> 40 frames behind last_played_ts) still re-anchors.
+        for t in (1180..=2200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        let rollback_start = 4_000u32;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                46 + i,
+                rollback_start + u32::from(i) * FRAME_TS as u32,
+                2220 + u64::from(i) * 20,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 53, rollback_start + 7 * FRAME_TS as u32, 2360);
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+    }
+
+    #[test]
+    fn ordered_var_jitter_stall_recovery_does_not_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_40ms = [0x70u8, 1, 2, 3];
+        let step_ts = 2 * FRAME_TS as u32;
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-ordered-vj-stall",
+        };
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_40ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                false,
+                Some(40),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        // Prime an ordered 40 ms stream (activates VarJitter) and play out the initial frames.
+        for i in 0..3u16 {
+            send(
+                &mut engine,
+                1 + i,
+                100_000 + u32::from(i) * step_ts,
+                u64::from(i) * 40,
+            );
+        }
+        assert!(engine.rx_tracks[&7].var_jitter.is_some());
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for t in (60..=200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .buf
+            .is_empty());
+
+        // Stall 1000 ms (50 render ticks) so held hits VAR_JITTER_MAX_HOLD_FRAMES (40)
+        // and pins last_played_ts ahead.
+        for t in (220..=1200).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        let last_played = engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .last_played_ts
+            .unwrap();
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+
+        // Deliver a delayed 40 ms recovery burst covering the held window (20 packets = 800 ms,
+        // starting 38 frames behind last_played_ts). Must NOT re-anchor.
+        let burst_start = (last_played as u32).wrapping_sub(38 * FRAME_TS as u32);
+        for i in 0..20u16 {
+            send(
+                &mut engine,
+                4 + i,
+                burst_start.wrapping_add(u32::from(i) * step_ts),
+                1220,
+            );
+        }
+        assert!(engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .buf
+            .is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
+
+        // Genuine backward rollback well behind the 40-frame hold window still re-anchors.
+        let rollback_start = 4_000u32;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                24 + i,
+                rollback_start + u32::from(i) * step_ts,
+                1240 + u64::from(i) * 40,
+            );
+        }
+        assert!(engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .buf
+            .is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 31, rollback_start + 7 * step_ts, 1520);
+        assert!(
+            !engine.rx_tracks[&7]
+                .var_jitter
+                .as_ref()
+                .unwrap()
+                .buf
+                .is_empty()
+                || !engine.rx_tracks[&7]
+                    .var_jitter
+                    .as_ref()
+                    .unwrap()
+                    .pending_pcm
+                    .is_empty()
+        );
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
     }
 }

@@ -935,9 +935,15 @@ impl ClientInner {
     }
 
     fn on_network_changed(self: &Arc<Self>) {
+        self.on_network_changed_inner(true);
+    }
+
+    fn on_network_changed_inner(self: &Arc<Self>, bump_changes: bool) {
         lock_mu(&self.mu).flaps.on_network_changed();
-        // Wakes backoffs and restarts in-flight dials; an attached link migrates below.
-        self.net_tx.send_modify(|s| s.changes += 1);
+        if bump_changes {
+            // Wakes backoffs and restarts in-flight dials; an attached link migrates below.
+            self.net_tx.send_modify(|s| s.changes += 1);
+        }
         self.start_migrate(
             None,
             Migrate {
@@ -2681,9 +2687,13 @@ impl Client {
             let mut net = lock_mu(&self.inner.net);
             let change = net.update(online, network, addresses);
             let offline = net.is_offline();
+            let bump = change == PathChange::Changed;
             self.inner.net_tx.send_if_modified(|s| {
-                let modified = s.offline != offline;
+                let modified = s.offline != offline || bump;
                 s.offline = offline;
+                if bump {
+                    s.changes += 1;
+                }
                 modified
             });
             change
@@ -2691,7 +2701,7 @@ impl Client {
         match change {
             PathChange::Unchanged => {}
             PathChange::Offline => self.inner.watch_offline_link(),
-            PathChange::Changed => self.inner.on_network_changed(),
+            PathChange::Changed => self.inner.on_network_changed_inner(false),
         }
     }
 
@@ -3389,5 +3399,23 @@ mod tests {
             .transition_queue
             .iter()
             .any(|e| matches!(e, TransitionEvent::Closed(CloseCode::Leave))));
+    }
+
+    #[tokio::test]
+    async fn network_path_updates_offline_and_changes_atomically() {
+        let client = test_nop_client(Arc::new(NopListener));
+        let mut rx = client.inner.net_tx.subscribe();
+        client.network_path(false, "none", None);
+        assert!(rx.has_changed().unwrap());
+        let off = *rx.borrow_and_update();
+        assert!(off.offline);
+        assert_eq!(off.changes, 0);
+
+        client.network_path(true, "wifi", Some("10.0.0.2"));
+        assert!(rx.has_changed().unwrap());
+        let on = *rx.borrow_and_update();
+        assert!(!on.offline);
+        assert_eq!(on.changes, 1);
+        assert!(!rx.has_changed().unwrap());
     }
 }

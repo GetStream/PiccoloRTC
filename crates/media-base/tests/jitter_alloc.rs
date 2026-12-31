@@ -308,3 +308,50 @@ fn steady_state_audio_levels_do_not_allocate() {
         "steady-state audio levels allocated {allocs} times"
     );
 }
+
+#[test]
+fn steady_state_var_jitter_push_and_render_do_not_allocate() {
+    let mut engine = MediaEngine::new(NoopCodec, TxConfig::default());
+    let meta = RxMeta {
+        receiver_id: 1,
+        participant_id: 1,
+        track_id: 1,
+        generation: 1,
+        is_rtx: false,
+        is_red: false,
+        session_key: "",
+    };
+    let opus_40ms = [0x70u8; 40];
+    let mut out_pcm = [0.0f32; 960];
+
+    // Warm up at steady state (two 20 ms renders per 40 ms packet) so the lazy pool holds
+    // the working-set payload buffers.
+    for seq in 0..4u16 {
+        let pkt = build_rtp_with_csrc_ext(111, seq, u32::from(seq) * 1920, 9, &opus_40ms);
+        engine.ingest_rtp(
+            &pkt,
+            meta,
+            1,
+            false,
+            None,
+            u64::from(seq) * 40,
+            u64::from(seq) * 40,
+            None,
+            |_| false,
+        );
+        let _ = engine.render_frame(u64::from(seq) * 40, &mut out_pcm, |_| false);
+        let _ = engine.render_frame(u64::from(seq) * 40 + 20, &mut out_pcm, |_| false);
+    }
+    assert!(engine.rx_tracks[&9].var_jitter.is_some());
+
+    let pkt = build_rtp_with_csrc_ext(111, 4, 4 * 1920, 9, &opus_40ms);
+    let allocs = measure_allocs(|| {
+        engine.ingest_rtp(&pkt, meta, 1, false, None, 160, 160, None, |_| false);
+        let _ = engine.render_frame(160, &mut out_pcm, |_| false);
+        let _ = engine.render_frame(180, &mut out_pcm, |_| false);
+    });
+    assert_eq!(
+        allocs, 0,
+        "steady-state VarJitter push/render allocated {allocs} times"
+    );
+}

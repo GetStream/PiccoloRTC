@@ -536,23 +536,38 @@ impl ClientInner {
         }
         // Only tear down and retry if new_lnk is STILL the active link (never
         // remove a newer link installed concurrently by handover/migration).
-        let prev = {
+        let (prev, draining, handover_task, exit_loop) = {
             let mut st = lock_mu(&self.mu);
             if st.state == ClientState::Closed || st.lnk.as_ref().is_none_or(|l| l.id != new_lnk.id)
             {
                 return true;
             }
-            let prev = st.lnk.take();
-            Self::transition_locked(&mut st, ClientState::Reconnecting);
-            prev
+            if st.state == ClientState::Handover && st.handover_cancel.is_some() {
+                st.handover_source_lost = true;
+                st.handover_source_lost_code = CloseCode::Unavailable;
+                let prev = st.lnk.take();
+                (prev, None, None, true)
+            } else {
+                let ht = Self::cancel_handover_locked(&mut st);
+                let draining = Self::take_draining_locked(&mut st);
+                let prev = st.lnk.take();
+                Self::transition_locked(&mut st, ClientState::Reconnecting);
+                (prev, draining, ht, false)
+            }
         };
+        if let Some(t) = handover_task {
+            t.abort();
+        }
+        if let Some(d) = draining {
+            d.retire_sync();
+        }
         if let Some(l) = prev {
             l.retire_sync();
             l.close_all_bounded(tokio::time::Instant::now() + GRACEFUL_DRAIN, shutdown)
                 .await;
         }
         self.drain_transitions();
-        false
+        exit_loop
     }
 
     async fn reconnect_loop(
@@ -887,5 +902,121 @@ fn advance_reconnect_target(
         if *primary_failures >= 2 {
             *try_entrypoint = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{Client, ClientConfig, NopListener};
+    use crate::proto::CloseCode;
+    use crate::transport::{BoxFuture, Connector, QuicMediaConn, ReliableLink, ReliableWriter};
+    use crate::SignalError;
+    use alloc::vec;
+
+    struct NoopConnector;
+    impl Connector for NoopConnector {
+        fn connect<'a>(
+            &'a self,
+            _target: &'a str,
+        ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+        {
+            Box::pin(async { Err(SignalError::Closed(CloseCode::Unavailable)) })
+        }
+    }
+
+    struct HandoverOnWriteFailWriter {
+        inner: Arc<ClientInner>,
+        cancel_tx: Option<watch::Sender<bool>>,
+    }
+    impl ReliableWriter for HandoverOnWriteFailWriter {
+        fn write_frame<'a>(
+            &'a mut self,
+            _frame: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            let inner = Arc::clone(&self.inner);
+            let cancel = self.cancel_tx.take();
+            Box::pin(async move {
+                if let Some(tx) = cancel {
+                    let mut st = lock_mu(&inner.mu);
+                    st.handover_cancel = Some(tx);
+                    st.state = ClientState::Handover;
+                }
+                Err(SignalError::Closed(CloseCode::Unavailable))
+            })
+        }
+        fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct EofReader;
+    impl ReliableReader for EofReader {
+        fn read_frame<'a>(
+            &'a mut self,
+            _buf: &'a mut Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), SignalError>> {
+            Box::pin(async { Err(SignalError::Closed(CloseCode::Unavailable)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn finish_reconnect_install_preserves_active_handover_on_reconcile_failure() {
+        let mut cfg = ClientConfig::new(
+            "wss://sfu.example/signal/v2",
+            "default:ho",
+            Arc::new(NoopConnector),
+        );
+        cfg.listener = Some(Arc::new(NopListener));
+        let client = Client::new(cfg);
+        // Set desired subs so reconcile_desired writes Subscribe and triggers handover + error.
+        let _ = client
+            .subscribe(vec![crate::proto::TrackSubscription {
+                participant_id: 2,
+                track_id: 3,
+                ..Default::default()
+            }])
+            .await;
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let lnk = ClientLink::new(
+            1,
+            "ws",
+            Box::new(HandoverOnWriteFailWriter {
+                inner: Arc::clone(&client.inner),
+                cancel_tx: Some(cancel_tx),
+            }),
+            None,
+        );
+        {
+            let mut st = lock_mu(&client.inner.mu);
+            st.state = ClientState::Reconnecting;
+        }
+        let att = Attached {
+            self_participant_id: 1,
+            ..Default::default()
+        };
+        let meta = AttachMeta {
+            tracks_rev: 0,
+            subs_rev: 0,
+            attach_sent_subs: false,
+        };
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        let exit = client
+            .inner
+            .finish_reconnect_install(
+                (lnk, Box::new(EofReader), att, vec![], false, meta, 0),
+                "wss://sfu.example/signal/v2",
+                &mut sd_rx,
+            )
+            .await;
+        assert!(
+            exit,
+            "must exit reconnect loop so active handover owns recovery"
+        );
+        let st = lock_mu(&client.inner.mu);
+        assert_eq!(st.state, ClientState::Handover);
+        assert!(st.handover_source_lost);
+        assert_eq!(st.handover_source_lost_code, CloseCode::Unavailable);
+        assert!(st.lnk.is_none());
     }
 }
