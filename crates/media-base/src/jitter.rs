@@ -459,6 +459,10 @@ impl JitterBuffer {
         self.buf.0.is_empty()
     }
 
+    pub(crate) fn max_plc_frames(&self) -> u32 {
+        self.cfg.max_plc_frames
+    }
+
     /// Contiguous buffered audio (no missing slots) starting at `start`, in ms.
     fn contiguous_ms(&self, start: u64) -> u32 {
         let mut expected_ts = start;

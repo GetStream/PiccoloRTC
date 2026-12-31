@@ -347,9 +347,7 @@ impl VarJitter {
     pub fn new(initial_duration_samples: usize) -> Self {
         Self {
             buf: Vec::with_capacity(VAR_JITTER_MAX_PACKETS + 1),
-            spare_payloads: (0..=VAR_JITTER_MAX_PACKETS)
-                .map(|_| Vec::with_capacity(MAX_OPUS_FRAME_BYTES))
-                .collect(),
+            spare_payloads: Vec::new(),
             next_ts: None,
             last_seq: None,
             last_played_ts: None,
@@ -380,7 +378,7 @@ impl VarJitter {
     }
 
     fn recycle(&mut self, bytes: Vec<u8>) {
-        if self.spare_payloads.len() < self.spare_payloads.capacity() {
+        if self.spare_payloads.len() <= VAR_JITTER_MAX_PACKETS {
             self.spare_payloads.push(bytes);
         }
     }
@@ -1055,65 +1053,72 @@ impl RxTrack {
             {
                 self.promote_to_var_jitter(packet_samples);
             }
-            let (kept, rejected_as_late, buf_empty) = if let Some(vj) = self.var_jitter.as_mut() {
-                let late = vj.next_ts.is_some_and(|n| ext_ts < n)
-                    || vj.last_played_ts.is_some_and(|l| ext_ts <= l);
-                let empty = vj.buf.is_empty() && vj.pending_pcm.is_empty();
-                let is_new = !late && !vj.has(ext_ts);
-                if !is_new {
-                    (false, late, empty)
+            let (kept, rejected_as_late, far_behind_concealment, buf_empty) =
+                if let Some(vj) = self.var_jitter.as_mut() {
+                    let late = vj.next_ts.is_some_and(|n| ext_ts < n)
+                        || vj.last_played_ts.is_some_and(|l| ext_ts <= l);
+                    let far_behind = vj.last_played_ts.is_some_and(|l| {
+                        l.saturating_sub(ext_ts) > VAR_JITTER_MAX_PLC_RUN as u64 * FRAME_TS
+                    });
+                    let empty = vj.buf.is_empty() && vj.pending_pcm.is_empty();
+                    let is_new = !late && !vj.has(ext_ts);
+                    if !is_new {
+                        (false, late, far_behind, empty)
+                    } else {
+                        let mut bytes = vj.take_spare();
+                        bytes.clear();
+                        bytes.extend_from_slice(payload);
+                        vj.push(
+                            VarPacket {
+                                ext_seq,
+                                timestamp: ext_ts,
+                                samples: packet_samples,
+                                payload: bytes,
+                                dtx,
+                            },
+                            arrival_ms,
+                        );
+                        (true, false, false, empty)
+                    }
                 } else {
-                    let mut bytes = vj.take_spare();
+                    if self.first_20ms_arrival_ms.is_none() {
+                        self.first_20ms_arrival_ms = Some(arrival_ms);
+                    }
+                    let late = !self.jitter.accepts(ext_ts);
+                    let far_behind = self.jitter.last_played_ts().is_some_and(|l| {
+                        l.saturating_sub(ext_ts) > self.jitter.max_plc_frames() as u64 * FRAME_TS
+                    });
+                    let empty = self.jitter.is_empty() && self.pcm_fifo.is_empty();
+                    if matches!(kind, RxFrameKind::Redundant) && (late || self.jitter.has(ext_ts)) {
+                        return (false, ext_ts, reanchored);
+                    }
+                    let Some(mut bytes) = self.jitter.spare_payloads.pop() else {
+                        return (false, ext_ts, reanchored);
+                    };
                     bytes.clear();
                     bytes.extend_from_slice(payload);
-                    vj.push(
-                        VarPacket {
-                            ext_seq,
-                            timestamp: ext_ts,
-                            samples: packet_samples,
-                            payload: bytes,
-                            dtx,
-                        },
-                        arrival_ms,
-                    );
-                    (true, false, empty)
-                }
-            } else {
-                if self.first_20ms_arrival_ms.is_none() {
-                    self.first_20ms_arrival_ms = Some(arrival_ms);
-                }
-                let late = !self.jitter.accepts(ext_ts);
-                let empty = self.jitter.is_empty() && self.pcm_fifo.is_empty();
-                if matches!(kind, RxFrameKind::Redundant) && (late || self.jitter.has(ext_ts)) {
-                    return (false, ext_ts, reanchored);
-                }
-                let Some(mut bytes) = self.jitter.spare_payloads.pop() else {
-                    return (false, ext_ts, reanchored);
+                    let pkt = Packet {
+                        ext_seq,
+                        timestamp: ext_ts,
+                        payload: bytes,
+                        dtx,
+                    };
+                    let kept = match kind {
+                        RxFrameKind::Redundant => self.jitter.push_redundant(pkt),
+                        RxFrameKind::Retransmit => {
+                            let is_new = !late && !self.jitter.has(ext_ts);
+                            self.jitter.push_retransmit(pkt, arrival_ms);
+                            is_new
+                        }
+                        RxFrameKind::Primary => self.jitter.push_checked(pkt, arrival_ms),
+                    };
+                    (kept, late, far_behind, empty)
                 };
-                bytes.clear();
-                bytes.extend_from_slice(payload);
-                let pkt = Packet {
-                    ext_seq,
-                    timestamp: ext_ts,
-                    payload: bytes,
-                    dtx,
-                };
-                let kept = match kind {
-                    RxFrameKind::Redundant => self.jitter.push_redundant(pkt),
-                    RxFrameKind::Retransmit => {
-                        let is_new = !late && !self.jitter.has(ext_ts);
-                        self.jitter.push_retransmit(pkt, arrival_ms);
-                        is_new
-                    }
-                    RxFrameKind::Primary => self.jitter.push_checked(pkt, arrival_ms),
-                };
-                (kept, late, empty)
-            };
             if matches!(kind, RxFrameKind::Primary) {
                 if kept {
                     self.late_reanchor_run = 0;
                     self.late_reanchor_last = None;
-                } else if attempt == 0 && rejected_as_late && buf_empty {
+                } else if attempt == 0 && rejected_as_late && far_behind_concealment && buf_empty {
                     if let Some((last_seq, last_ts)) = self.late_reanchor_last {
                         let dseq = seq.wrapping_sub(last_seq) as i16;
                         let dts = ts.wrapping_sub(last_ts) as i32;
@@ -5715,5 +5720,82 @@ mod tests {
         let (kept, _) = tr.push_frame(2, 1920, &opus_40ms, 1920, 40, RxFrameKind::Primary);
         assert!(!kept);
         assert!(tr.var_jitter.is_none());
+    }
+
+    #[test]
+    fn stall_recovery_backlog_burst_does_not_reanchor() {
+        let mut engine = MediaEngine::new(MockCodec::new(), TxConfig::default());
+        let opus_20ms = [0x68u8, 1, 2, 3];
+        let meta = RxMeta {
+            receiver_id: 1,
+            participant_id: 2,
+            track_id: 7,
+            generation: 1,
+            is_rtx: false,
+            is_red: false,
+            session_key: "sess-stall",
+        };
+        let send = |eng: &mut MediaEngine<MockCodec>, seq: u16, ts: u32, now_ms: u64| {
+            let mut b = [0u8; 64];
+            let n = encode_rtp_into(111, false, seq, ts, 7, &opus_20ms, &mut b).unwrap();
+            eng.ingest_rtp(
+                &b[..n],
+                meta,
+                1,
+                true,
+                Some(20),
+                now_ms,
+                now_ms,
+                None,
+                |_| false,
+            );
+        };
+
+        // Prime and play two frames.
+        send(&mut engine, 1, 100_000, 0);
+        send(&mut engine, 2, 100_960, 20);
+        let mut out = [0.0f32; FRAME_SAMPLES];
+        for t in (40..=60).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+
+        // Stall past max_plc_frames (8) so concealment pins last_played_ts ahead and buffer empties.
+        for t in (80..=280).step_by(20) {
+            engine.render_frame(t, &mut out, |_| false);
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        let last_played = engine.rx_tracks[&7].jitter.last_played_ts().unwrap();
+        let epoch_before = engine.rx_tracks[&7].source_epoch;
+
+        // Arriving 8-packet stall recovery burst right behind last_played_ts must NOT re-anchor.
+        let burst_start = (last_played as u32).wrapping_sub(7 * FRAME_TS as u32);
+        for i in 0..8u16 {
+            send(
+                &mut engine,
+                3 + i,
+                burst_start.wrapping_add(u32::from(i) * FRAME_TS as u32),
+                300,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+        assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
+
+        // Genuine backward clock rollback strictly behind the concealment window still re-anchors.
+        let rollback_start = 4_000u32;
+        for i in 0..7u16 {
+            send(
+                &mut engine,
+                11 + i,
+                rollback_start + u32::from(i) * FRAME_TS as u32,
+                320 + u64::from(i) * 20,
+            );
+        }
+        assert!(engine.rx_tracks[&7].jitter.is_empty());
+        assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
+
+        send(&mut engine, 18, rollback_start + 7 * FRAME_TS as u32, 460);
+        assert!(!engine.rx_tracks[&7].jitter.is_empty());
+        assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
     }
 }
