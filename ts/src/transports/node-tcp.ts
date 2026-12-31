@@ -453,6 +453,7 @@ export class NodeConnector implements Connector {
         }
         settled = true;
         cleanup();
+        socket.pause();
         socket.on("error", onPostErr);
         socket.once("close", onPostClose);
         resolve(rest);
@@ -506,9 +507,16 @@ export class NodeConnector implements Connector {
       close(): void {
         if (closed) return;
         closed = true;
-        if (!socket.destroyed && socket.writable) {
-          socket.write(encodeClientWsFrame(0x8, new Uint8Array([0x03, 0xe8])), () => {});
-          socket.end();
+        if (!socket.destroyed) {
+          if (socket.writable) {
+            socket.write(encodeClientWsFrame(0x8, new Uint8Array([0x03, 0xe8])), () => {});
+            socket.end();
+            const timer = setTimeout(() => socket.destroy(), 250);
+            timer.unref?.();
+            socket.once("close", () => clearTimeout(timer));
+          } else {
+            socket.destroy();
+          }
         }
       },
     };
@@ -574,11 +582,14 @@ export class NodeConnector implements Connector {
         emitClose(e);
       }
     };
-    socket.on("data", handleChunk);
     socket.on("error", (err) => emitClose(new PiccoloError("transport", err.message, { cause: err })));
     socket.on("close", () => emitClose());
     detachPost();
     if (leftover.length > 0) handleChunk(leftover);
+    if (!closed && !socket.destroyed) {
+      socket.on("data", handleChunk);
+      socket.resume();
+    }
     return link;
   }
 }

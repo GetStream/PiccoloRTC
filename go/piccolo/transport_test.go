@@ -201,6 +201,81 @@ func TestInterleaveUDPAddrsAndQUICGracefulClose(t *testing.T) {
 	_ = srvFC.Close()
 }
 
+func TestQUICStreamConnWriteFrameCancelBehavior(t *testing.T) {
+	t.Run("mid_write_cancel_latches_err", func(t *testing.T) {
+		srvQC, cliQC := newTestQUICPair(t)
+		srvStreamCh := make(chan *quic.Stream, 1)
+		go func() {
+			st, err := srvQC.AcceptStream(context.Background())
+			if err == nil {
+				srvStreamCh <- st
+			}
+		}()
+		cliStream, err := cliQC.OpenStreamSync(context.Background())
+		require.NoError(t, err)
+
+		// Saturate stream send flow control directly on cliStream so cliFC starts
+		// clean (no latched writeErr) and blocks immediately on WriteFrame.
+		filler := bytes.Repeat([]byte{0x5a}, 64*1024)
+		for {
+			_ = cliStream.SetWriteDeadline(time.Now().Add(30 * time.Millisecond))
+			_, wErr := cliStream.Write(filler)
+			if wErr != nil {
+				var nErr net.Error
+				require.ErrorAs(t, wErr, &nErr)
+				require.True(t, nErr.Timeout(), "expected flow-control timeout, got %v", wErr)
+				break
+			}
+		}
+		_ = cliStream.SetWriteDeadline(time.Time{})
+		srvStream := <-srvStreamCh
+		defer func() { _ = srvStream.Close() }()
+
+		cliFC := NewQUICStreamConn(cliQC, cliStream, nil, nil)
+		defer func() { _ = cliFC.Close() }()
+
+		wCtx, cancel := context.WithCancel(context.Background())
+		cancelTimer := time.AfterFunc(25*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- cliFC.WriteFrame(wCtx, filler)
+		}()
+		require.ErrorIs(t, <-errCh, context.Canceled)
+
+		// Because WriteFrame entered the stream before canceling, writeErr is latched
+		// so subsequent writes cannot corrupt the stream with a partial frame.
+		require.ErrorIs(t, cliFC.WriteFrame(context.Background(), []byte("after")), context.Canceled)
+	})
+
+	t.Run("write_returning_nil_on_cancel_clears_deadline", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var mu sync.Mutex
+		var deadlines []time.Time
+		expired := make(chan struct{})
+		entered, err := withWriteDeadline(ctx, func(dl time.Time) error {
+			mu.Lock()
+			deadlines = append(deadlines, dl)
+			mu.Unlock()
+			if dl.Equal(time.Unix(1, 0)) {
+				close(expired)
+			}
+			return nil
+		}, func() error {
+			cancel()
+			<-expired
+			return nil
+		})
+		require.True(t, entered)
+		require.NoError(t, err)
+		mu.Lock()
+		require.NotEmpty(t, deadlines)
+		require.True(t, deadlines[len(deadlines)-1].IsZero(), "deadline must be cleared after err==nil && !stopped")
+		mu.Unlock()
+	})
+}
+
 func TestGobwasWSRejectsExcessFragmentsAndEmptyContinuation(t *testing.T) {
 	t.Run("empty_non_final_continuation", func(t *testing.T) {
 		cliNet, srvNet := net.Pipe()

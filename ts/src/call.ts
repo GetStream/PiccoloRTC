@@ -219,6 +219,7 @@ export class PiccoloAudioController {
   private _inputDeviceId: string | null = null;
   private _outputDeviceId: string | null = null;
   private _published = false;
+  private pendingCaptures = 0;
   private micGen = 0;
   private sourceGen = 0;
   private _rxPackets = 0;
@@ -627,49 +628,61 @@ export class PiccoloAudioController {
         this.emitChange();
       }
     }
-    await this.ensurePublished();
-    if (!isCurrent()) {
-      await this.maybeUnpublish().catch(() => {});
-      return;
-    }
-    const onOpus = (frame: Uint8Array) => {
-      if (isCurrent()) this.peer.sendAudioFrame(frame, frameSamples);
-    };
-    const isMuted = () => this.peer.isMuted;
-    const onError = (msg: string) => {
-      const err = new Error(msg);
-      this.cfg.onError?.(err);
-      this.onLocalError?.(err);
-    };
+    this.pendingCaptures++;
+    let needUnpublish = false;
     try {
-      if (kind === "mic") {
-        await this.adapter.startMic(onOpus, isMuted, onError);
-        if (!isCurrent()) {
-          await this.maybeUnpublish().catch(() => {});
-          return;
-        }
-        this._micEnabled = true;
-      } else {
-        await this.adapter.startSource(source!, onOpus, isMuted, onError);
-        if (!isCurrent()) {
-          await this.maybeUnpublish().catch(() => {});
-          return;
-        }
-        this._sourceEnabled = true;
+      await this.ensurePublished();
+      if (!isCurrent()) {
+        needUnpublish = true;
+        return;
       }
-      this.emitChange();
-    } catch (err) {
-      if (!isCurrent()) throw err;
-      if (kind === "mic") {
-        this.adapter.stopMic();
-        this._micEnabled = false;
-      } else {
-        this.adapter.stopSource();
-        this._sourceEnabled = false;
+      const onOpus = (frame: Uint8Array) => {
+        if (isCurrent()) this.peer.sendAudioFrame(frame, frameSamples);
+      };
+      const isMuted = () => this.peer.isMuted;
+      const onError = (msg: string) => {
+        const err = new Error(msg);
+        this.cfg.onError?.(err);
+        this.onLocalError?.(err);
+      };
+      try {
+        if (kind === "mic") {
+          await this.adapter.startMic(onOpus, isMuted, onError);
+          if (!isCurrent()) {
+            needUnpublish = true;
+            return;
+          }
+          this._micEnabled = true;
+        } else {
+          await this.adapter.startSource(source!, onOpus, isMuted, onError);
+          if (!isCurrent()) {
+            needUnpublish = true;
+            return;
+          }
+          this._sourceEnabled = true;
+        }
+        this.emitChange();
+      } catch (err) {
+        if (!isCurrent()) {
+          needUnpublish = true;
+          throw err;
+        }
+        if (kind === "mic") {
+          this.adapter.stopMic();
+          this._micEnabled = false;
+        } else {
+          this.adapter.stopSource();
+          this._sourceEnabled = false;
+        }
+        this.emitChange();
+        needUnpublish = true;
+        throw err;
       }
-      this.emitChange();
-      await this.maybeUnpublish().catch(() => {});
-      throw err;
+    } finally {
+      this.pendingCaptures--;
+      if (needUnpublish) {
+        await this.maybeUnpublish().catch(() => {});
+      }
     }
   }
 
@@ -1057,7 +1070,7 @@ export class PiccoloAudioController {
   }
 
   private async maybeUnpublish(): Promise<void> {
-    if (!this._published || this._micEnabled || this._sourceEnabled) return;
+    if (!this._published || this._micEnabled || this._sourceEnabled || this.pendingCaptures > 0) return;
     this._published = false;
     await this.peer.unpublishAudio();
   }

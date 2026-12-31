@@ -1145,3 +1145,50 @@ func TestLevelTrackerClickRejectionNoisyRoomAndDepartedIdentity(t *testing.T) {
 	call.levelMu.Unlock()
 	require.False(t, stillCached, "departed participant identity should be evicted after trailing zeros")
 }
+
+func TestHandleStateChangedPopulatesActiveIDsOnLevelActiveTOCTOU(t *testing.T) {
+	call := NewCall(CallConfig{
+		URL:           "sfu.example:443",
+		CallCID:       "default:level-toctou",
+		Tokens:        staticToken("jwt"),
+		StatsInterval: -1,
+	})
+	defer call.Leave(context.Background())
+
+	snap := CallSnapshot{
+		Epoch:   1,
+		Version: 1,
+		Participants: []ParticipantView{{
+			ParticipantID: 7,
+			UserID:        "alice",
+			SessionID:     "sess-alice",
+		}},
+	}
+	// Gate handleStateChanged right after c.mu.Unlock() (where levelActive was
+	// false and activeIDs is still nil) and before c.levelMu.Lock().
+	afterUnlock := make(chan struct{})
+	proceed := make(chan struct{})
+	call.afterStateUnlockHook = func() {
+		close(afterUnlock)
+		<-proceed
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call.handleStateChanged(snap)
+	}()
+	<-afterUnlock
+	call.levelMu.Lock()
+	call.levelActive.Store(true)
+	call.levelHandler = func([]AudioLevel) {}
+	call.levelMeter.recordExt(7, 1, 0x7777, "sess-alice", 5, true, call.nowMs())
+	require.True(t, call.levelMeter.hasSSRC(0x7777))
+	call.levelMu.Unlock()
+	close(proceed)
+	<-done
+
+	call.levelMu.Lock()
+	stillTracked := call.levelMeter.hasSSRC(0x7777)
+	call.levelMu.Unlock()
+	require.True(t, stillTracked, "handleStateChanged TOCTOU must not pass nil activeIDs and wipe live audio levels")
+}

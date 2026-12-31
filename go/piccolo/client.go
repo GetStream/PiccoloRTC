@@ -73,7 +73,7 @@ func validClientTransition(from, to ClientState) bool {
 	case StateIdle:
 		return to == StateConnecting
 	case StateConnecting:
-		return to == StateAttached
+		return to == StateAttached || to == StateReconnecting
 	case StateAttached:
 		return to == StateHandover || to == StateReconnecting
 	case StateHandover:
@@ -257,6 +257,9 @@ func resolveTrackOnParticipant(p ParticipantView, desiredTrackID uint32, desired
 				}
 			}
 		}
+		return 0, desiredTrackType
+	}
+	if desiredTrackType != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 		return 0, desiredTrackType
 	}
 	return desiredTrackID, desiredTrackType
@@ -860,6 +863,23 @@ func (c *Client) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (ResolvedMedia
 	return rs.resolveMedia(ssrc, payloadType)
 }
 
+func (c *Client) resolveMediaContext(ssrc uint32, payloadType uint8) (resolvedMediaContext, bool) {
+	if ctx, ok := c.store.resolveMediaContext(ssrc, payloadType); ok {
+		return ctx, true
+	}
+	if !c.drainingActive.Load() {
+		return resolvedMediaContext{}, false
+	}
+	c.mu.Lock()
+	rs := c.drainingRoutes
+	has := c.drainingLnk != nil
+	c.mu.Unlock()
+	if !has {
+		return resolvedMediaContext{}, false
+	}
+	return rs.resolveMediaContext(ssrc, payloadType)
+}
+
 // InboundTrack looks up a downlink receiver slot binding by receiver_id.
 func (c *Client) InboundTrack(receiverID uint32) (InboundTrackView, bool) {
 	return c.store.InboundTrack(receiverID)
@@ -1455,8 +1475,9 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 				}
 			}
 			if canResolve && sid != "" {
+				p, ok := c.store.ParticipantBySession(sid)
 				if sub.ParticipantId == 0 || sub.TrackId == 0 {
-					if p, ok := c.store.ParticipantBySession(sid); ok {
+					if ok {
 						rtid, rtt := resolveTrackOnParticipant(p, sub.TrackId, tt)
 						if rtid != 0 {
 							sub.ParticipantId = p.ParticipantID
@@ -1469,30 +1490,65 @@ func (c *Client) remapSubsOnCommit(lnk *clientLink, epochChanged bool, newEpoch 
 							resolvedChanged = true
 						}
 					}
+				} else if !ok {
+					sub.ParticipantId = 0
+					if tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
+						sub.TrackId = 0
+					}
+					changed = true
+					resolvedChanged = true
+				} else if p.ParticipantID != sub.ParticipantId {
+					rtid, rtt := resolveTrackOnParticipant(p, sub.TrackId, tt)
+					if rtid != 0 {
+						sub.ParticipantId = p.ParticipantID
+						sub.TrackId = rtid
+						sub.SessionId = ""
+						sub.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
+						tt = rtt
+						origEp = 0
+					} else {
+						sub.ParticipantId = 0
+						if tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
+							sub.TrackId = 0
+						}
+					}
+					changed = true
+					resolvedChanged = true
 				} else if tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
 					// Same-epoch track replacement: if the bound track_id disappeared from
-					// the publisher's TrackList, rebind to the replacement of the same
+					// the publisher's tracks, rebind to the replacement of the same
 					// track_type (or park track_id = 0 until republished).
-					if p, ok := c.store.ParticipantBySession(sid); ok && (p.hasTrackList || len(p.Tracks) > 0) {
-						found := false
-						for _, tr := range p.Tracks {
-							if tr != nil && tr.TrackId == sub.TrackId {
-								found = true
-								break
-							}
+					found := false
+					for _, tr := range p.Tracks {
+						if tr != nil && tr.TrackId == sub.TrackId {
+							found = true
+							break
 						}
-						if !found {
-							newTID, newTT := resolveTrackOnParticipant(p, 0, tt)
-							if newTID != 0 {
-								sub.ParticipantId = p.ParticipantID
-								sub.TrackId = newTID
-								tt = newTT
-							} else {
-								sub.TrackId = 0
-							}
-							changed = true
-							resolvedChanged = true
+					}
+					if !found {
+						newTID, newTT := resolveTrackOnParticipant(p, 0, tt)
+						if newTID != 0 {
+							sub.ParticipantId = p.ParticipantID
+							sub.TrackId = newTID
+							tt = newTT
+						} else {
+							sub.TrackId = 0
 						}
+						changed = true
+						resolvedChanged = true
+					}
+				}
+			} else if canResolve && sid == "" && origEp == newEpoch &&
+				sub.ParticipantId != 0 && sub.TrackId == 0 &&
+				tt != piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED {
+				if p, ok := c.store.Participant(sub.ParticipantId); ok {
+					if rtid, rtt := resolveTrackOnParticipant(p, 0, tt); rtid != 0 {
+						sub.TrackId = rtid
+						sub.SessionId = ""
+						sub.TrackType = piccolopb.TrackType_TRACK_TYPE_UNSPECIFIED
+						tt = rtt
+						changed = true
+						resolvedChanged = true
 					}
 				}
 			}
@@ -2124,7 +2180,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 	c.subsSet = true
 	c.lastSentValid = false
 	c.lastSentWireSubs = nil
-	if hasUnresolved || deferSend {
+	if deferSend {
 		c.subsNeedRemap = true
 	} else {
 		c.subsEpoch = curEpoch
@@ -2139,7 +2195,7 @@ func (c *Client) Subscribe(ctx context.Context, subs []*piccolopb.TrackSubscript
 	defer lnk.pubSubMu.Unlock()
 	c.mu.Lock()
 	latest := append([]desiredSub(nil), c.subs...)
-	isCurrent := c.lnk == lnk && c.state != StateClosed && (!c.subsNeedRemap || hasUnresolved) && c.subsRev == sendRev
+	isCurrent := c.lnk == lnk && c.state != StateClosed && !c.subsNeedRemap && c.subsRev == sendRev
 	c.mu.Unlock()
 	if !isCurrent {
 		return nil

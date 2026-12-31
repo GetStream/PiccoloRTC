@@ -2,7 +2,9 @@ package piccolo
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -478,4 +480,107 @@ func TestWithWriteDeadlineCancelsBlockedWrite(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("withWriteDeadline did not unblock on context cancel")
 	}
+}
+
+type recordingConnListener struct {
+	NopListener
+	mu          sync.Mutex
+	transitions []stateTransition
+}
+
+func (l *recordingConnListener) OnConnectionStateChanged(from, to ClientState) {
+	l.mu.Lock()
+	l.transitions = append(l.transitions, stateTransition{from: from, to: to})
+	l.mu.Unlock()
+}
+
+func (l *recordingConnListener) hasTransition(from, to ClientState) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, tr := range l.transitions {
+		if tr.from == from && tr.to == to {
+			return true
+		}
+	}
+	return false
+}
+
+func TestReconnectTransitionsBackToReconnectingAndNetworkChangedWakesConnecting(t *testing.T) {
+	lis := &recordingConnListener{}
+	c1, s1 := newPipePair()
+	c2, s2 := newPipePair()
+	c3, s3 := newPipePair()
+	var dials atomic.Int32
+	attempt4At := make(chan struct{}, 1)
+	cli := NewClient(ClientConfig{
+		URL:              "wss://entry.example/signal/v2",
+		Tokens:           staticToken("jwt"),
+		Listener:         lis,
+		ReconnectBackoff: 2 * time.Second,
+		MaxBackoff:       5 * time.Second,
+		Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
+			switch dials.Add(1) {
+			case 1:
+				return c1, nil, nil
+			case 2:
+				return c2, nil, nil
+			case 3:
+				return nil, nil, errors.New("transient dial failure")
+			default:
+				select {
+				case attempt4At <- struct{}{}:
+				default:
+				}
+				return c3, nil, nil
+			}
+		}),
+	})
+	defer func() { _ = cli.Leave(context.Background(), nil) }()
+
+	go func() {
+		_ = readMockReq(t, s1)
+		sendMockEv(t, s1, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "s-1", ResumeToken: []byte("r1"), Epoch: 1},
+		})
+	}()
+	require.NoError(t, cli.Join(context.Background()))
+	// Mark connection stable so reconnect fires dial 2 immediately, then sleeps
+	// on ReconnectBackoff (2s) only after dial 3 fails.
+	cli.mu.Lock()
+	cli.attachedAt = time.Now().Add(-time.Minute)
+	cli.mu.Unlock()
+
+	// Serve RESUME_EXPIRED on dial 2 so attachWithRetry enters StateConnecting for fresh join.
+	go func() {
+		_ = readMockReq(t, s2)
+		sendMockEv(t, s2, &testSfuEvent{
+			Close: &piccolopb.Close{Code: piccolopb.CloseCode_CLOSE_CODE_RESUME_EXPIRED},
+		})
+	}()
+	go func() {
+		_ = readMockReq(t, s3)
+		sendMockEv(t, s3, &testSfuEvent{
+			Attached: &piccolopb.Attached{SessionId: "s-2", ResumeToken: []byte("r2"), Epoch: 2},
+		})
+	}()
+
+	// Trigger reconnect from a dropped link.
+	_ = c1.Close()
+
+	// Wait until the client has transitioned back Connecting -> Reconnecting on backoff.
+	require.Eventually(t, func() bool {
+		return lis.hasTransition(StateConnecting, StateReconnecting) && cli.State() == StateReconnecting
+	}, 2*time.Second, 5*time.Millisecond, "non-initial reconnect failure must transition StateConnecting -> StateReconnecting")
+
+	// Verify NetworkChanged wakes reconnectWake even when state == StateConnecting.
+	cli.mu.Lock()
+	cli.transitionLocked(StateConnecting)
+	cli.mu.Unlock()
+	require.NoError(t, cli.NetworkChanged(context.Background()))
+	select {
+	case <-attempt4At:
+	case <-time.After(1 * time.Second):
+		t.Fatal("NetworkChanged in StateConnecting did not wake reconnect backoff")
+	}
+	require.Eventually(t, func() bool { return cli.State() == StateAttached }, 2*time.Second, 5*time.Millisecond)
 }

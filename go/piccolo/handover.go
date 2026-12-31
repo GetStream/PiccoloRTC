@@ -550,7 +550,7 @@ func (c *Client) NetworkChanged(ctx context.Context) error {
 	if state == StateClosed {
 		return ErrClosed
 	}
-	if state == StateReconnecting {
+	if state == StateReconnecting || state == StateConnecting {
 		c.wakeReconnect()
 		return nil
 	}
@@ -1019,8 +1019,17 @@ func (c *Client) attachWithRetry(
 	}
 
 	var lastErr error
+	reconnecting := false
 	for attempt := 0; c.cfg.MaxRetries == 0 || attempt < c.cfg.MaxRetries; attempt++ {
 		if !skipBackoff && (attempt > 0 || !immediateFirst) {
+			if reconnecting {
+				c.mu.Lock()
+				if c.attempt == ownerAttempt && c.state == StateConnecting {
+					c.transitionLocked(StateReconnecting)
+				}
+				c.mu.Unlock()
+				c.flushTransitions()
+			}
 			timer := time.NewTimer(jitterBackoff(backoff))
 			select {
 			case <-ctx.Done():
@@ -1109,6 +1118,7 @@ func (c *Client) attachWithRetry(
 		c.mu.Lock()
 		if c.state == StateReconnecting {
 			c.transitionLocked(StateConnecting)
+			reconnecting = true
 		}
 		initialJoin := len(resumeTok) == 0 && needFresh && c.sessionID == ""
 		c.mu.Unlock()
