@@ -147,7 +147,7 @@ pub(super) fn track_type_str(tt: TrackType) -> &'static str {
     }
 }
 
-pub(super) fn parse_track_type(v: Option<&Value>) -> anyhow::Result<TrackType> {
+pub(super) fn parse_track_type(v: Option<&JsonVal>) -> anyhow::Result<TrackType> {
     let Some(v) = v else {
         return Ok(TrackType::Unspecified);
     };
@@ -182,7 +182,7 @@ pub(super) fn codec_id_str(c: CodecId) -> &'static str {
     }
 }
 
-pub(super) fn parse_codec_id(v: Option<&Value>) -> anyhow::Result<CodecId> {
+pub(super) fn parse_codec_id(v: Option<&JsonVal>) -> anyhow::Result<CodecId> {
     let Some(v) = v else {
         return Ok(CodecId::Unspecified);
     };
@@ -206,143 +206,181 @@ pub(super) fn parse_codec_id(v: Option<&Value>) -> anyhow::Result<CodecId> {
     }
 }
 
-pub(super) fn grants_to_json(g: &CallGrants) -> Value {
-    json!({
-        "can_publish_audio": g.can_publish_audio,
-        "can_publish_video": g.can_publish_video,
-        "can_screenshare": g.can_screenshare,
-    })
+fn write_grants(o: &mut mini_json::JsonObject<'_>, g: &CallGrants) {
+    o.field_bool("can_publish_audio", g.can_publish_audio);
+    o.field_bool("can_publish_video", g.can_publish_video);
+    o.field_bool("can_screenshare", g.can_screenshare);
 }
 
-pub(super) fn publish_option_to_json(o: &PublishOption) -> Value {
-    json!({
-        "track_type": track_type_str(o.track_type),
-        "codec": codec_id_str(o.codec),
-        "max_bitrate_bps": o.max_bitrate_bps,
-        "max_width": o.max_width,
-        "max_height": o.max_height,
-        "max_fps": o.max_fps,
-        "paused": o.paused,
-        "layers": o.layers.iter().map(|l| json!({
-            "rid": l.rid,
-            "active": l.active,
-            "max_bitrate_bps": l.max_bitrate_bps,
-        })).collect::<Vec<_>>(),
-        "degradation_preference": o.degradation_preference,
-        "track_id": o.track_id,
-    })
+fn write_publish_option(o: &mut mini_json::JsonObject<'_>, opt: &PublishOption) {
+    o.field_str("track_type", track_type_str(opt.track_type));
+    o.field_str("codec", codec_id_str(opt.codec));
+    o.field_u32("max_bitrate_bps", opt.max_bitrate_bps);
+    o.field_u32("max_width", opt.max_width);
+    o.field_u32("max_height", opt.max_height);
+    o.field_u32("max_fps", opt.max_fps);
+    o.field_bool("paused", opt.paused);
+    o.field_with("layers", |w| {
+        w.write_array(|arr| {
+            for l in &opt.layers {
+                arr.push_object(|lo| {
+                    lo.field_str("rid", &l.rid);
+                    lo.field_bool("active", l.active);
+                    lo.field_u32("max_bitrate_bps", l.max_bitrate_bps);
+                });
+            }
+        });
+    });
+    o.field_u32("degradation_preference", opt.degradation_preference);
+    o.field_u32("track_id", opt.track_id);
 }
 
-pub(super) fn remote_mute_to_json(m: &RemoteMute) -> Value {
-    json!({
-        "track_id": m.track_id,
-        "reason": m.reason.to_u32(),
-    })
+fn write_remote_mute(o: &mut mini_json::JsonObject<'_>, m: &RemoteMute) {
+    o.field_u32("track_id", m.track_id);
+    o.field_u32("reason", m.reason.to_u32());
 }
 
-pub(super) fn inbound_tracks_to_json(it: &InboundTracks) -> Value {
-    json!({
-        "is_snapshot": it.is_snapshot,
-        "tracks": it.tracks.iter().map(|t| json!({
-            "receiver_id": t.receiver_id,
-            "participant_id": t.participant_id,
-            "track_id": t.track_id,
-            "paused": t.paused,
-            "ssrc": t.ssrc,
-            "rtx_ssrc": t.rtx_ssrc,
-        })).collect::<Vec<_>>(),
-        "removed_receiver_ids": it.removed_receiver_ids,
-    })
+fn write_inbound_tracks(o: &mut mini_json::JsonObject<'_>, it: &InboundTracks) {
+    o.field_bool("is_snapshot", it.is_snapshot);
+    o.field_with("tracks", |w| {
+        w.write_array(|arr| {
+            for t in &it.tracks {
+                arr.push_object(|to| {
+                    to.field_u32("receiver_id", t.receiver_id);
+                    to.field_u32("participant_id", t.participant_id);
+                    to.field_u32("track_id", t.track_id);
+                    to.field_bool("paused", t.paused);
+                    to.field_u32("ssrc", t.ssrc);
+                    to.field_u32("rtx_ssrc", t.rtx_ssrc);
+                });
+            }
+        });
+    });
+    o.field_u32_array("removed_receiver_ids", &it.removed_receiver_ids);
 }
 
-pub(super) fn session_update_to_json(d: &SessionUpdate) -> Value {
-    json!({
-        "grants": d.grants.as_ref().map(grants_to_json),
-        "publish_options": d.publish_options.as_ref().map(|l| {
-            l.publish_options.iter().map(publish_option_to_json).collect::<Vec<_>>()
-        }),
-        "remote_mutes": d.remote_mutes.iter().map(remote_mute_to_json).collect::<Vec<_>>(),
-        "inbound_tracks": d.inbound_tracks.as_ref().map(inbound_tracks_to_json),
-        // Never expose raw resume_token bytes in event JSON.
-        "has_resume_token": !d.resume_token.is_empty(),
-        "resume_ttl_seconds": d.resume_ttl_seconds,
-    })
+pub(super) fn write_session_update_fields(o: &mut mini_json::JsonObject<'_>, d: &SessionUpdate) {
+    o.field_opt("grants", d.grants.as_ref(), |w, g| {
+        w.write_object(|go| write_grants(go, g));
+    });
+    o.field_opt("publish_options", d.publish_options.as_ref(), |w, l| {
+        w.write_array(|arr| {
+            for opt in &l.publish_options {
+                arr.push_object(|oo| write_publish_option(oo, opt));
+            }
+        });
+    });
+    o.field_with("remote_mutes", |w| {
+        w.write_array(|arr| {
+            for m in &d.remote_mutes {
+                arr.push_object(|mo| write_remote_mute(mo, m));
+            }
+        });
+    });
+    o.field_opt("inbound_tracks", d.inbound_tracks.as_ref(), |w, it| {
+        w.write_object(|io| write_inbound_tracks(io, it));
+    });
+    // Never expose raw resume_token bytes in event JSON.
+    o.field_bool("has_resume_token", !d.resume_token.is_empty());
+    o.field_u32("resume_ttl_seconds", d.resume_ttl_seconds);
 }
 
-pub(super) fn track_to_json(t: &Track) -> Value {
-    json!({
-        "track_id": t.track_id,
-        "track_type": track_type_str(t.track_type),
-        "muted": t.muted,
-        "paused": t.paused,
-        "encodings": t.encodings.iter().map(|e| json!({
-            "codec": codec_id_str(e.codec),
-            "payload_type": e.payload_type,
-            "rtx_payload_type": e.rtx_payload_type,
-            "red_payload_type": e.red_payload_type,
-            "clock_rate": e.clock_rate,
-            "channels": e.channels,
-            "dtx": e.dtx,
-            "fmtp": e.fmtp,
-        })).collect::<Vec<_>>(),
-        "layers": t.layers.iter().map(|l| json!({
-            "ssrc": l.ssrc,
-            "rtx_ssrc": l.rtx_ssrc,
-            "rid": l.rid,
-            "width": l.width,
-            "height": l.height,
-            "fps": l.fps,
-            "max_bitrate_bps": l.max_bitrate_bps,
-            "inactive": l.inactive,
-        })).collect::<Vec<_>>(),
-    })
+fn write_track(o: &mut mini_json::JsonObject<'_>, t: &Track) {
+    o.field_u32("track_id", t.track_id);
+    o.field_str("track_type", track_type_str(t.track_type));
+    o.field_bool("muted", t.muted);
+    o.field_bool("paused", t.paused);
+    o.field_with("encodings", |w| {
+        w.write_array(|arr| {
+            for e in &t.encodings {
+                arr.push_object(|eo| {
+                    eo.field_str("codec", codec_id_str(e.codec));
+                    eo.field_u32("payload_type", e.payload_type);
+                    eo.field_u32("rtx_payload_type", e.rtx_payload_type);
+                    eo.field_u32("red_payload_type", e.red_payload_type);
+                    eo.field_u32("clock_rate", e.clock_rate);
+                    eo.field_u32("channels", e.channels);
+                    eo.field_bool("dtx", e.dtx);
+                    eo.field_str("fmtp", &e.fmtp);
+                });
+            }
+        });
+    });
+    o.field_with("layers", |w| {
+        w.write_array(|arr| {
+            for l in &t.layers {
+                arr.push_object(|lo| {
+                    lo.field_u32("ssrc", l.ssrc);
+                    lo.field_u32("rtx_ssrc", l.rtx_ssrc);
+                    lo.field_str("rid", &l.rid);
+                    lo.field_u32("width", l.width);
+                    lo.field_u32("height", l.height);
+                    lo.field_u32("fps", l.fps);
+                    lo.field_u32("max_bitrate_bps", l.max_bitrate_bps);
+                    lo.field_bool("inactive", l.inactive);
+                });
+            }
+        });
+    });
 }
 
-pub(super) fn participant_to_json(p: &ParticipantView) -> Value {
-    json!({
-        "participant_id": p.participant_id,
-        "backstage": p.backstage,
-        "user_id": p.user_id,
-        "session_id": p.session_id,
-        "tracks": p.tracks.as_ref().map(|tl| tl.iter().map(track_to_json).collect::<Vec<_>>()),
-        "metadata": p.metadata.as_ref().map(|m| json!({
-            "name": m.name,
-            "image": m.image,
-            "roles": m.roles,
-            "custom_b64": base64_encode(&m.custom),
-            "joined_at_offset_seconds": m.joined_at_offset_seconds,
-        })),
-    })
+pub(super) fn write_participant(o: &mut mini_json::JsonObject<'_>, p: &ParticipantView) {
+    o.field_u32("participant_id", p.participant_id);
+    o.field_bool("backstage", p.backstage);
+    o.field_str("user_id", &p.user_id);
+    o.field_str("session_id", &p.session_id);
+    o.field_opt("tracks", p.tracks.as_ref(), |w, tl| {
+        w.write_array(|arr| {
+            for t in tl {
+                arr.push_object(|to| write_track(to, t));
+            }
+        });
+    });
+    o.field_opt("metadata", p.metadata.as_ref(), |w, m| {
+        let custom_b64 = base64_encode(&m.custom);
+        w.write_object(|mo| {
+            mo.field_str("name", &m.name);
+            mo.field_str("image", &m.image);
+            mo.field_str_array("roles", &m.roles);
+            mo.field_str("custom_b64", &custom_b64);
+            mo.field_u32("joined_at_offset_seconds", m.joined_at_offset_seconds);
+        });
+    });
 }
 
 pub(super) fn snapshot_to_json(s: &CallSnapshot, media_capable: bool) -> String {
-    json!({
-        "epoch": s.epoch,
-        "version": s.version,
-        "truncated": s.truncated,
-        "total": s.total,
-        "anonymous": s.anonymous,
-        "pins": s.pins,
-        "media_capable": media_capable,
-        "participants": s.participants.iter().map(|p| participant_to_json(p)).collect::<Vec<_>>(),
+    JsonWriter::object_string(|o| {
+        o.field_u32("epoch", s.epoch);
+        o.field_u32("version", s.version);
+        o.field_bool("truncated", s.truncated);
+        o.field_u32("total", s.total);
+        o.field_u32("anonymous", s.anonymous);
+        o.field_u32_array("pins", &s.pins);
+        o.field_bool("media_capable", media_capable);
+        o.field_with("participants", |w| {
+            w.write_array(|arr| {
+                for p in &s.participants {
+                    arr.push_object(|po| write_participant(po, p));
+                }
+            });
+        });
     })
-    .to_string()
 }
 
 pub(super) fn reject_unknown_keys(
-    obj: &Map<String, Value>,
+    obj: &JsonObj,
     allowed: &[&str],
     ctx: &str,
 ) -> anyhow::Result<()> {
     for key in obj.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !allowed.contains(&key) {
             anyhow::bail!("unknown field '{key}' in {ctx}");
         }
     }
     Ok(())
 }
 
-pub(super) fn strict_u32(obj: &Map<String, Value>, key: &str) -> anyhow::Result<u32> {
+pub(super) fn strict_u32(obj: &JsonObj, key: &str) -> anyhow::Result<u32> {
     let Some(v) = obj.get(key) else {
         return Ok(0);
     };
@@ -352,7 +390,7 @@ pub(super) fn strict_u32(obj: &Map<String, Value>, key: &str) -> anyhow::Result<
     u32::try_from(n).map_err(|_| anyhow::anyhow!("field '{key}' overflows u32: {n}"))
 }
 
-pub(super) fn strict_bool(obj: &Map<String, Value>, key: &str) -> anyhow::Result<bool> {
+pub(super) fn strict_bool(obj: &JsonObj, key: &str) -> anyhow::Result<bool> {
     let Some(v) = obj.get(key) else {
         return Ok(false);
     };
@@ -360,7 +398,7 @@ pub(super) fn strict_bool(obj: &Map<String, Value>, key: &str) -> anyhow::Result
         .ok_or_else(|| anyhow::anyhow!("field '{key}' must be a boolean"))
 }
 
-pub(super) fn strict_str(obj: &Map<String, Value>, key: &str) -> anyhow::Result<String> {
+pub(super) fn strict_str(obj: &JsonObj, key: &str) -> anyhow::Result<String> {
     let Some(v) = obj.get(key) else {
         return Ok(String::new());
     };
@@ -370,9 +408,9 @@ pub(super) fn strict_str(obj: &Map<String, Value>, key: &str) -> anyhow::Result<
 }
 
 pub(super) fn strict_array<'a>(
-    obj: &'a Map<String, Value>,
+    obj: &'a JsonObj,
     key: &str,
-) -> anyhow::Result<Option<&'a Vec<Value>>> {
+) -> anyhow::Result<Option<&'a [JsonVal]>> {
     let Some(v) = obj.get(key) else {
         return Ok(None);
     };
@@ -411,7 +449,7 @@ pub(super) fn parse_tracks_json(tracks_json: &str) -> anyhow::Result<Vec<Track>>
         "inactive",
     ];
 
-    let val: Value = serde_json::from_str(tracks_json)?;
+    let val = mini_json::parse_value(tracks_json)?;
     let arr = val
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("tracks JSON must be an array"))?;
@@ -482,7 +520,7 @@ pub(super) fn parse_subscriptions_json(subs_json: &str) -> anyhow::Result<Vec<Tr
         "session_id",
         "track_type",
     ];
-    let val: Value = serde_json::from_str(subs_json)?;
+    let val = mini_json::parse_value(subs_json)?;
     let arr = val
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("subscriptions JSON must be an array"))?;

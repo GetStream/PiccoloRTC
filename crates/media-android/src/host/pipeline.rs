@@ -51,52 +51,55 @@ pub(super) fn format_audio_levels_json(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut evict: Vec<u32> = Vec::new();
-    let items: Vec<Value> = sorted
-        .iter()
-        .map(|lv| {
-            let pid = if lv.is_local {
-                self_pid
-            } else {
-                lv.participant_id
-            };
-            let live = identities.get(&pid).copied();
-            let (user_id, snap_sid) = match live {
-                Some((u, s)) => (u, s),
-                None => last_known.lookup(pid).unwrap_or(("", "")),
-            };
-            let session_id = if lv.is_local {
-                self_sid.as_str()
-            } else {
-                snap_sid
-            };
-            let track_id = if lv.is_local {
-                pub_track_id
-            } else {
-                lv.track_id
-            };
-            let item = json!({
-                "participant_id": pid,
-                "user_id": user_id,
-                "session_id": session_id,
-                "track_id": track_id,
-                "ssrc": lv.ssrc,
-                "level": lv.level,
-                "dbov": lv.dbov,
-                "is_speaking": lv.is_speaking,
-                "is_local": lv.is_local,
-                "from_extension": lv.from_extension,
+    let out = JsonWriter::object_string(|o| {
+        o.field_str("type", "audio_levels");
+        o.field_with("levels", |w| {
+            w.write_array(|arr| {
+                for lv in &sorted {
+                    let pid = if lv.is_local {
+                        self_pid
+                    } else {
+                        lv.participant_id
+                    };
+                    let live = identities.get(&pid).copied();
+                    let (user_id, snap_sid) = match live {
+                        Some((u, s)) => (u, s),
+                        None => last_known.lookup(pid).unwrap_or(("", "")),
+                    };
+                    let session_id = if lv.is_local {
+                        self_sid.as_str()
+                    } else {
+                        snap_sid
+                    };
+                    let track_id = if lv.is_local {
+                        pub_track_id
+                    } else {
+                        lv.track_id
+                    };
+                    arr.push_object(|item| {
+                        item.field_u32("participant_id", pid);
+                        item.field_str("user_id", user_id);
+                        item.field_str("session_id", session_id);
+                        item.field_u32("track_id", track_id);
+                        item.field_u32("ssrc", lv.ssrc);
+                        item.field_f32("level", lv.level);
+                        item.field_u8("dbov", lv.dbov);
+                        item.field_bool("is_speaking", lv.is_speaking);
+                        item.field_bool("is_local", lv.is_local);
+                        item.field_bool("from_extension", lv.from_extension);
+                    });
+                    if !lv.is_local && live.is_none() && lv.level == 0.0 && !lv.is_speaking {
+                        evict.push(pid);
+                    }
+                }
             });
-            if !lv.is_local && live.is_none() && lv.level == 0.0 && !lv.is_speaking {
-                evict.push(pid);
-            }
-            item
-        })
-        .collect();
+        });
+    });
     for pid in evict {
         last_known.evict_departed(pid);
     }
     drop(last_known);
-    json!({ "type": "audio_levels", "levels": items }).to_string()
+    out
 }
 
 #[cfg(test)]
@@ -145,7 +148,7 @@ pub(super) struct AudioPubSpec {
 
 pub(super) fn alloc_distinct_rtx_ssrc(primary_ssrc: u32) -> u32 {
     loop {
-        let cand = rand::random::<u32>().max(1);
+        let cand = random_u32().max(1);
         if cand != primary_ssrc {
             return cand;
         }
@@ -305,9 +308,9 @@ impl AudioPipeline {
             publish: publish_audio,
             dtx: true,
             bitrate_bps: DEFAULT_BITRATE as u32,
-            initial_seq: rand::random(),
-            initial_ts: rand::random(),
-            initial_rtx_seq: rand::random(),
+            initial_seq: random_u16(),
+            initial_ts: random_u32(),
+            initial_rtx_seq: random_u16(),
             preserve_clock: false,
         };
         Self {
@@ -443,9 +446,9 @@ impl AudioPipeline {
                     publish: true,
                     dtx: spec.dtx,
                     bitrate_bps: 0,
-                    initial_seq: rand::random(),
-                    initial_ts: rand::random(),
-                    initial_rtx_seq: rand::random(),
+                    initial_seq: random_u16(),
+                    initial_ts: random_u32(),
+                    initial_rtx_seq: random_u16(),
                     preserve_clock: !ssrc_changed,
                 };
                 self.engine.track_muted = spec.muted;

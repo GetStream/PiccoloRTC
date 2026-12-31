@@ -12,6 +12,7 @@ use media_signal::proto::{
     ParticipantCount, SfuEvent, SfuRequest, TrackList,
 };
 use media_signal::transport::{ReliableLink, ReliableReader, ReliableWriter};
+use serde_json::{json, Value};
 struct MockReader {
     rx: mpsc::UnboundedReceiver<Result<Vec<u8>, SignalError>>,
 }
@@ -467,7 +468,7 @@ fn rejects_invalid_config_e2ee_and_bad_ca() {
 
 #[test]
 fn android_ca_dir_loads_valid_pems_and_fails_closed_when_empty() {
-    let tmp = std::env::temp_dir().join(format!("qa-ca-dir-test-{}", rand::random::<u64>()));
+    let tmp = std::env::temp_dir().join(format!("qa-ca-dir-test-{}", random_u64()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut empty_out = Vec::new();
     assert_eq!(load_pem_from_dir(&tmp, &mut empty_out), 0);

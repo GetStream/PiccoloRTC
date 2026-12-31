@@ -1651,6 +1651,63 @@ pub async fn dial_ws(
     dial_ws_addrs(url, None, roots).await
 }
 
+enum WsIo {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for WsIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WsIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        buf: &[u8],
+    ) -> core::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 async fn dial_ws_addrs(
     url: &str,
     sock_addrs: Option<&[SocketAddr]>,
@@ -1659,22 +1716,21 @@ async fn dial_ws_addrs(
     let req = url
         .into_client_request()
         .map_err(|e| SignalError::Transport(e.to_string()))?;
-    let is_ws = url
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"ws://"));
+    let is_ws = match req.uri().scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("ws") => true,
+        Some(s) if s.eq_ignore_ascii_case("wss") => false,
+        _ => {
+            return Err(SignalError::Transport(format!(
+                "unsupported WebSocket URL scheme: {url}"
+            )));
+        }
+    };
     let host = req
         .uri()
         .host()
         .ok_or_else(|| SignalError::Transport(format!("WebSocket URL missing host: {url}")))?;
     let port = req.uri().port_u16().unwrap_or(if is_ws { 80 } else { 443 });
     let dial_addr = format!("{host}:{port}");
-    let connector = if is_ws {
-        Some(tokio_tungstenite::Connector::Plain)
-    } else {
-        let tls_cfg = tls_client_config(roots, &[b"http/1.1"])?;
-        Some(tokio_tungstenite::Connector::Rustls(Arc::new(tls_cfg)))
-    };
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -1685,10 +1741,22 @@ async fn dial_ws_addrs(
             dial_tcp_happy_eyeballs_addrs(&addrs).await?
         }
     };
-    let (ws, _) =
-        tokio_tungstenite::client_async_tls_with_config(req, tcp, Some(ws_cfg), connector)
+    let ws_io = if is_ws {
+        WsIo::Plain(tcp)
+    } else {
+        let tls_cfg = tls_client_config(roots, &[b"http/1.1"])?;
+        let server_name =
+            rustls::pki_types::ServerName::try_from(strip_ipv6_brackets(host).to_string())
+                .map_err(|e| SignalError::Tls(e.to_string()))?;
+        let tls = TlsConnector::from(Arc::new(tls_cfg))
+            .connect(server_name, tcp)
             .await
             .map_err(|e| SignalError::Transport(e.to_string()))?;
+        WsIo::Tls(Box::new(tls))
+    };
+    let (ws, _) = tokio_tungstenite::client_async_with_config(req, ws_io, Some(ws_cfg))
+        .await
+        .map_err(|e| SignalError::Transport(e.to_string()))?;
     let (wr, rd) = ws.split();
     let wr = Arc::new(tokio::sync::Mutex::new(WsSinkState {
         sink: wr,
@@ -1838,7 +1906,7 @@ impl<W: AsyncWrite + Unpin + Send> ReliableWriter for VarintAsyncWriter<W> {
     }
 }
 
-type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+type WsStream = tokio_tungstenite::WebSocketStream<WsIo>;
 type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 type WsSource = futures_util::stream::SplitStream<WsStream>;
 
@@ -1982,6 +2050,44 @@ impl ReliableWriter for WsWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dial_ws_maps_transient_tls_handshake_failure_to_transport() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let err = dial_ws(&format!("wss://{addr}/signal/v2"), &Arc::new(roots))
+            .await
+            .err()
+            .expect("closed peer must fail TLS handshake");
+        accept.await.unwrap();
+        assert!(
+            matches!(err, SignalError::Transport(_)),
+            "expected retryable SignalError::Transport, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dial_ws_rejects_non_ws_schemes_and_strips_ipv6_brackets() {
+        let roots = Arc::new(rustls::RootCertStore::empty());
+        let err = dial_ws("https://example.com/signal/v2", &roots)
+            .await
+            .err()
+            .expect("https scheme must be rejected");
+        assert!(
+            matches!(err, SignalError::Transport(ref m) if m.contains("unsupported WebSocket URL scheme"))
+        );
+        assert_eq!(strip_ipv6_brackets("[::1]"), "::1");
+        assert_eq!(strip_ipv6_brackets("example.com"), "example.com");
+        assert_eq!(strip_ipv6_brackets("[::1"), "[::1");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stats_refill_preserves_partial_intervals() {

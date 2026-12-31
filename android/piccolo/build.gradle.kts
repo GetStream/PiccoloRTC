@@ -53,7 +53,12 @@ abstract class CargoNdk : DefaultTask() {
         val args = mutableListOf(cargoBin, "ndk", "--platform", minSdk.get().toString(), "-o", out.path)
         abis.get().forEach { args += listOf("-t", it) }
         args += listOf("build", "--profile", "android", "-p", "media-android")
-        val page = "-C link-arg=-Wl,-z,max-page-size=16384"
+        val rustFlags = listOf(
+            "-C link-arg=-Wl,-z,max-page-size=16384",
+            "-C link-arg=-Wl,--gc-sections",
+            "-C link-arg=-Wl,--icf=safe",
+            "-C link-arg=-Wl,--as-needed",
+        ).joinToString(" ")
         exec.exec {
             workingDir = root
             commandLine(args)
@@ -61,10 +66,10 @@ abstract class CargoNdk : DefaultTask() {
             environment("RUSTUP_HOME", rustupHome)
             environment("ANDROID_NDK_HOME", ndk)
             environment("PATH", "$cargoHome/bin:" + pathEnv)
-            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", page)
-            environment("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS", page)
-            environment("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS", page)
-            environment("CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS", page)
+            environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", rustFlags)
+            environment("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS", rustFlags)
+            environment("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS", rustFlags)
+            environment("CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS", rustFlags)
         }
     }
 }

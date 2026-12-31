@@ -23,13 +23,13 @@ media-codec-opus = { path = "../media-codec-opus", default-features = false }
 rustls = { workspace = true }
 tokio = { version = "1.48", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 rtrb = "0.3"
-serde_json = { workspace = true }
 anyhow = { workspace = true }
-rand = { workspace = true }
+tracing = { version = "0.1", default-features = false, features = ["release_max_level_off"] }
 jni = { version = "0.21.1", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
