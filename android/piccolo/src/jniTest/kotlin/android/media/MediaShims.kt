@@ -6,15 +6,22 @@ object AudioFaults {
     var throwOnTrackPlay = false
     var throwOnRecordStart = false
     var throwOnSetCommDevice = false
+    var setCommDeviceReturnFalse = false
+    var throwIllegalArgOnSetCommDevice = false
+    var throwOnStartBluetoothSco = false
+    var throwOnStopBluetoothSco = false
     var readReturnOverride: (() -> Int)? = null
     var writeReturnOverride: (() -> Int)? = null
     var onTrackBuild: (() -> Unit)? = null
+    var lastTrack: AudioTrack? = null
     var trackCreated = 0
     var trackReleased = 0
     var recordCreated = 0
     var recordReleased = 0
     var callbacksRegistered = 0
     var callbacksUnregistered = 0
+    var routingListenersRegistered = 0
+    var routingListenersUnregistered = 0
     var activeCommDevices = 0
     var clearCommDeviceCalls = 0
     var focusRequests = 0
@@ -30,15 +37,22 @@ object AudioFaults {
         throwOnTrackPlay = false
         throwOnRecordStart = false
         throwOnSetCommDevice = false
+        setCommDeviceReturnFalse = false
+        throwIllegalArgOnSetCommDevice = false
+        throwOnStartBluetoothSco = false
+        throwOnStopBluetoothSco = false
         readReturnOverride = null
         writeReturnOverride = null
         onTrackBuild = null
+        lastTrack = null
         trackCreated = 0
         trackReleased = 0
         recordCreated = 0
         recordReleased = 0
         callbacksRegistered = 0
         callbacksUnregistered = 0
+        routingListenersRegistered = 0
+        routingListenersUnregistered = 0
         activeCommDevices = 0
         clearCommDeviceCalls = 0
         focusRequests = 0
@@ -56,6 +70,7 @@ class AudioDeviceInfo(
     val type: Int,
     val id: Int = nextId++,
     val productName: CharSequence = "Device-$type",
+    val isSink: Boolean = type != TYPE_BUILTIN_MIC,
 ) {
     companion object {
         private var nextId = 1
@@ -152,8 +167,14 @@ class AudioManager {
     }
 
     fun setCommunicationDevice(dev: AudioDeviceInfo): Boolean {
+        if (AudioFaults.throwIllegalArgOnSetCommDevice) {
+            throw IllegalArgumentException("simulated disconnected communication device")
+        }
         if (AudioFaults.throwOnSetCommDevice) {
             throw IllegalStateException("simulated setCommunicationDevice failure")
+        }
+        if (AudioFaults.setCommDeviceReturnFalse) {
+            return false
         }
         communicationDevice = dev
         AudioFaults.activeCommDevices++
@@ -168,11 +189,17 @@ class AudioManager {
     @Deprecated("legacy")
     fun startBluetoothSco() {
         AudioFaults.startBluetoothScoCalls++
+        if (AudioFaults.throwOnStartBluetoothSco) {
+            throw IllegalStateException("simulated startBluetoothSco failure")
+        }
     }
 
     @Deprecated("legacy")
     fun stopBluetoothSco() {
         AudioFaults.stopBluetoothScoCalls++
+        if (AudioFaults.throwOnStopBluetoothSco) {
+            throw IllegalStateException("simulated stopBluetoothSco failure")
+        }
     }
 
     fun getDevices(flags: Int): Array<AudioDeviceInfo> = when (flags) {
@@ -230,11 +257,21 @@ object MediaRecorder {
     }
 }
 
-class AudioTrack {
+interface AudioRouting {
+    fun interface OnRoutingChangedListener {
+        fun onRoutingChanged(router: AudioRouting)
+    }
+
+    fun addOnRoutingChangedListener(listener: OnRoutingChangedListener?, handler: Handler?)
+    fun removeOnRoutingChangedListener(listener: OnRoutingChangedListener?)
+}
+
+class AudioTrack : AudioRouting {
     var state: Int = STATE_INITIALIZED
     var routedDevice: AudioDeviceInfo? = AudioDeviceInfo(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
     @Volatile var stopped = false
     @Volatile var released = false
+    val routingListeners = mutableListOf<AudioRouting.OnRoutingChangedListener>()
 
     class Builder {
         fun setAudioAttributes(a: AudioAttributes): Builder = this
@@ -245,8 +282,29 @@ class AudioTrack {
         fun build(): AudioTrack {
             AudioFaults.trackCreated++
             AudioFaults.onTrackBuild?.invoke()
-            return AudioTrack()
+            return AudioTrack().also { AudioFaults.lastTrack = it }
         }
+    }
+
+    override fun addOnRoutingChangedListener(listener: AudioRouting.OnRoutingChangedListener?, handler: Handler?) {
+        if (listener == null) return
+        synchronized(routingListeners) {
+            routingListeners += listener
+        }
+        AudioFaults.routingListenersRegistered++
+    }
+
+    override fun removeOnRoutingChangedListener(listener: AudioRouting.OnRoutingChangedListener?) {
+        if (listener == null) return
+        val removed = synchronized(routingListeners) {
+            routingListeners.remove(listener)
+        }
+        if (removed) AudioFaults.routingListenersUnregistered++
+    }
+
+    fun notifyRoutingChangedForTest() {
+        val snapshot = synchronized(routingListeners) { routingListeners.toList() }
+        snapshot.forEach { it.onRoutingChanged(this) }
     }
 
     fun play() {

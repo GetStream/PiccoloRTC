@@ -631,6 +631,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                     }
                 }
                 if (terminal) {
+                    tokenExecutor.shutdownNow()
                     synchronized(audioLevelLock) {
                         audioLevelListener = null
                         synchronized(pendingEvents) {
@@ -676,6 +677,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                             }
                         }
                     } else if (isDroppable(event) || isReplaceable(event)) {
+                        if (event is CallEvent.StateUpdated) stateResyncNeeded = true
                         return
                     } else {
                         pendingEvents.removeFirst()
@@ -1197,7 +1199,7 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
                 val cur = handle
                 handle = 0L
                 val hasPending = !isMain && synchronized(pendingEvents) {
-                    pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded || pendingAudioLevels.isNotEmpty()
+                    drainScheduled.get() || pendingEvents.isNotEmpty() || criticalOverflowNoticeNeeded || stateResyncNeeded || pendingAudioLevels.isNotEmpty()
                 }
                 if (hasPending) {
                     // Fence further native/poll enqueues via handle == 0L while preserving

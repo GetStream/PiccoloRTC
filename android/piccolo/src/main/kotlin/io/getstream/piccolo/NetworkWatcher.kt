@@ -49,6 +49,9 @@ class NetworkWatcher internal constructor(
             started = true
             try {
                 cm.registerDefaultNetworkCallback(callback)
+                if (cm.activeNetwork == null) {
+                    onPath(false, "", null)
+                }
             } catch (t: Throwable) {
                 started = false
                 throw t
