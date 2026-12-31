@@ -211,7 +211,11 @@ pub fn resolve_track_on_participant(
 ) -> (u32, TrackType) {
     if let Some(tl) = p.tracks.as_ref() {
         if desired_track_id != 0 {
-            if let Some(t) = tl.iter().find(|t| t.track_id == desired_track_id) {
+            if let Some(t) = tl.iter().find(|t| {
+                t.track_id == desired_track_id
+                    && (desired_track_type == TrackType::Unspecified
+                        || t.track_type == desired_track_type)
+            }) {
                 let tt = if desired_track_type != TrackType::Unspecified {
                     desired_track_type
                 } else {
@@ -255,6 +259,9 @@ impl DesiredSub {
     fn unresolved(&self) -> Self {
         let mut sub = self.sub.clone();
         sub.participant_id = 0;
+        if self.track_type != TrackType::Unspecified {
+            sub.track_id = 0;
+        }
         sub.session_id = String::new();
         sub.track_type = TrackType::Unspecified;
         Self {
@@ -606,7 +613,10 @@ impl SubscriptionTracker {
                             // cleared to empty/None), rebind to the replacement track of the same
                             // track_type (or park track_id = 0 until republished).
                             let tracks = p.tracks.as_deref().unwrap_or(&[]);
-                            if !tracks.iter().any(|t| t.track_id == sub.track_id) {
+                            if !tracks
+                                .iter()
+                                .any(|t| t.track_id == sub.track_id && t.track_type == track_type)
+                            {
                                 let (new_tid, new_tt) =
                                     resolve_track_on_participant(&p, 0, track_type);
                                 if new_tid != 0 {
@@ -657,11 +667,15 @@ impl SubscriptionTracker {
             }
             if changed {
                 if resolved_changed {
-                    self.subs = next_intents
+                    let next_subs: Vec<TrackSubscription> = next_intents
                         .iter()
                         .filter(|i| i.sub.participant_id != 0 && i.sub.track_id != 0)
                         .map(|i| i.sub.clone())
                         .collect();
+                    if next_subs != self.subs {
+                        self.last_sent_wire_subs = None;
+                    }
+                    self.subs = next_subs;
                     self.subs_epoch = new_epoch;
                 }
                 self.intents = next_intents;
@@ -736,7 +750,7 @@ impl SubscriptionTracker {
             });
             next_subs.push(s);
         }
-        if epoch_changed {
+        if epoch_changed || next_subs != self.subs {
             self.last_sent_wire_subs = None;
         }
         self.subs = next_subs;
@@ -795,7 +809,9 @@ impl SubscriptionTracker {
         if already_bound {
             return false;
         }
-        if self.subs.is_empty() && store.inbound_tracks_empty() {
+        let attach_subs_stale =
+            self.last_attach_sent_subs && self.user_subs_rev != self.last_attached_subs_rev;
+        if self.subs.is_empty() && store.inbound_tracks_empty() && !attach_subs_stale {
             return false;
         }
         if self.last_sent_wire_subs.as_deref() == Some(self.subs.as_slice()) {
@@ -820,7 +836,8 @@ impl SubscriptionTracker {
         if already_bound {
             return false;
         }
-        if self.subs.is_empty() && store.inbound_tracks_empty() {
+        let attach_subs_stale = attach_sent_subs && self.user_subs_rev != attach_subs_rev;
+        if self.subs.is_empty() && store.inbound_tracks_empty() && !attach_subs_stale {
             return false;
         }
         if self.last_sent_wire_subs.as_deref() == Some(self.subs.as_slice()) {
@@ -1414,5 +1431,189 @@ mod tests {
         );
         assert!(tr.remap_on_commit(&store, false, 1));
         assert!(tr.wire_subs().is_empty());
+    }
+
+    #[test]
+    fn remap_clears_last_sent_wire_subs_on_unpublish_and_republish() {
+        let mut store = CallStateStore::new();
+        let mut tr = SubscriptionTracker::new();
+        let track_v = Track {
+            track_id: 2,
+            track_type: TrackType::Video,
+            ..Default::default()
+        };
+        assert!(
+            store
+                .apply(snap(
+                    1,
+                    1,
+                    alloc::vec![participant(10, "s-a", Some(alloc::vec![track_v.clone()]))]
+                ))
+                .committed
+        );
+        assert!(!tr.set_desired(
+            vec![TrackSubscription {
+                participant_id: 10,
+                track_id: 2,
+                ..Default::default()
+            }],
+            &store
+        ));
+        let sent = tr.wire_subs().to_vec();
+        tr.note_subscribe_sent(&sent);
+
+        // Unpublish track 2 -> clears last_sent_wire_subs so Subscribe([]) is sent.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 2,
+                    participants: alloc::vec![participant(10, "s-a", Some(alloc::vec![]))],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert!(tr.wire_subs().is_empty());
+        assert!(tr.last_sent_wire_subs.is_none());
+        let sent = tr.wire_subs().to_vec();
+        tr.note_subscribe_sent(&sent);
+
+        // Republish track 2 -> clears last_sent_wire_subs so Subscribe([(10, 2)]) is sent.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 3,
+                    participants: alloc::vec![participant(10, "s-a", Some(alloc::vec![track_v]))],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert_eq!(tr.wire_subs().len(), 1);
+        assert!(tr.should_send_followup_subscribe(&store));
+    }
+
+    #[test]
+    fn track_id_collision_checks_track_type() {
+        let p_audio_view = ParticipantView {
+            participant_id: 10,
+            session_id: "s-a".into(),
+            tracks: Some(alloc::vec![Track {
+                track_id: 5,
+                track_type: TrackType::Audio,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_track_on_participant(&p_audio_view, 5, TrackType::Video),
+            (0, TrackType::Video)
+        );
+        assert_eq!(
+            resolve_track_on_participant(&p_audio_view, 5, TrackType::Unspecified),
+            (5, TrackType::Audio)
+        );
+        let p_audio = participant(
+            10,
+            "s-a",
+            Some(alloc::vec![Track {
+                track_id: 5,
+                track_type: TrackType::Audio,
+                ..Default::default()
+            }]),
+        );
+
+        let d = DesiredSub {
+            session_id: "s-a".into(),
+            track_type: TrackType::Video,
+            origin_epoch: 0,
+            sub: TrackSubscription {
+                participant_id: 10,
+                track_id: 5,
+                ..Default::default()
+            },
+        };
+        assert_eq!(d.unresolved().sub.track_id, 0);
+
+        let mut store = CallStateStore::new();
+        let mut tr = SubscriptionTracker::new();
+        let p_video = participant(
+            10,
+            "s-a",
+            Some(alloc::vec![Track {
+                track_id: 5,
+                track_type: TrackType::Video,
+                ..Default::default()
+            }]),
+        );
+        assert!(store.apply(snap(1, 1, alloc::vec![p_video])).committed);
+        assert!(!tr.set_desired(
+            vec![TrackSubscription {
+                participant_id: 10,
+                track_id: 5,
+                ..Default::default()
+            }],
+            &store
+        ));
+        // Track 5 is replaced by an Audio track with the same track_id.
+        assert!(
+            store
+                .apply(CallState {
+                    epoch: 1,
+                    version: 2,
+                    participants: alloc::vec![p_audio],
+                    ..Default::default()
+                })
+                .committed
+        );
+        assert!(tr.remap_on_commit(&store, false, 1));
+        assert!(tr.wire_subs().is_empty());
+    }
+
+    #[test]
+    fn empty_subscribe_during_inflight_attach_is_not_suppressed() {
+        let mut store = CallStateStore::new();
+        let mut tr = SubscriptionTracker::new();
+        assert!(
+            store
+                .apply(snap(
+                    1,
+                    1,
+                    alloc::vec![participant(
+                        10,
+                        "s-a",
+                        Some(alloc::vec![Track {
+                            track_id: 2,
+                            track_type: TrackType::Video,
+                            ..Default::default()
+                        }])
+                    )]
+                ))
+                .committed
+        );
+        assert!(!tr.set_desired(
+            vec![TrackSubscription {
+                participant_id: 10,
+                track_id: 2,
+                ..Default::default()
+            }],
+            &store
+        ));
+        let (att, att_rev) = tr.build_attach_subscribe(0);
+        assert!(att.is_some());
+        tr.note_attached(false, false, true, att_rev);
+
+        // User clears subscriptions while Attach.subscribe is still in flight (inbound_tracks empty).
+        assert!(!tr.set_desired(vec![], &store));
+        assert!(tr.wire_subs().is_empty());
+        assert!(store.inbound_tracks_empty());
+        assert!(tr.should_send_followup_subscribe(&store));
+        assert!(tr.should_send_after_attach(&store, true, att_rev));
+
+        tr.note_subscribe_sent(&[]);
+        assert!(!tr.should_send_followup_subscribe(&store));
+        assert!(!tr.should_send_after_attach(&store, true, att_rev));
     }
 }

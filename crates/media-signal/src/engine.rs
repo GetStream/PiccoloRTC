@@ -191,6 +191,17 @@ pub enum EngineCommand {
 }
 
 impl EngineCommand {
+    fn link_id(&self) -> u32 {
+        match *self {
+            Self::Dial { link_id, .. }
+            | Self::SendStream { link_id, .. }
+            | Self::SendUniStream { link_id, .. }
+            | Self::SendDatagram { link_id, .. }
+            | Self::CloseLink { link_id }
+            | Self::RequestToken { link_id, .. } => link_id,
+        }
+    }
+
     /// Returns `true` when this command carries droppable media traffic that
     /// may be shed under queue pressure without breaking lifecycle state.
     pub fn is_droppable(&self) -> bool {
@@ -2726,6 +2737,16 @@ impl SignalEngine {
     }
 
     fn push_cmd(&mut self, cmd: EngineCommand) {
+        if let EngineCommand::CloseLink { link_id } = cmd {
+            if self
+                .commands
+                .iter()
+                .any(|c| matches!(c, EngineCommand::Dial { link_id: id, .. } if *id == link_id))
+            {
+                self.commands.retain(|c| c.link_id() != link_id);
+                return;
+            }
+        }
         if self.commands.len() >= MAX_QUEUED_COMMANDS {
             if cmd.is_droppable() {
                 return;
@@ -5278,5 +5299,38 @@ mod tests {
         assert!(!q.iter().any(|(_, f)| f[0] == FLOW_RTP as u8 && f[1] == 3));
         assert!(q.iter().any(|(_, f)| f[0] == FLOW_STATS as u8 && f[1] == 2));
         assert!(q.iter().any(|(_, f)| f[0] == FLOW_RTCP as u8 && f[1] == 1));
+    }
+
+    #[test]
+    fn push_cmd_close_link_cancels_queued_dial_for_same_link() {
+        let mut eng = SignalEngine::new(test_cfg()).unwrap();
+        eng.push_cmd(EngineCommand::Dial {
+            link_id: 7,
+            transport: TransportKind::Ws,
+            url: "wss://a".into(),
+        });
+        eng.push_cmd(EngineCommand::SendStream {
+            link_id: 7,
+            transport: TransportKind::Ws,
+            bytes: vec![1, 2, 3],
+        });
+        eng.push_cmd(EngineCommand::Dial {
+            link_id: 8,
+            transport: TransportKind::Ws,
+            url: "wss://b".into(),
+        });
+        eng.push_cmd(EngineCommand::CloseLink { link_id: 7 });
+        assert!(eng.commands.iter().all(|c| c.link_id() != 7));
+        assert!(eng
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Dial { link_id: 8, .. })));
+
+        // CloseLink without an undrained Dial is still queued normally.
+        eng.push_cmd(EngineCommand::CloseLink { link_id: 9 });
+        assert!(eng
+            .commands
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id: 9 })));
     }
 }

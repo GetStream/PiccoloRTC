@@ -276,7 +276,8 @@ impl JitterBuffer {
 
     fn resync_if_excess<'a>(&mut self, start: u64, slack: u32) -> Option<Playout<'a>> {
         let newest = self.talkspurt_end_ts(start)?;
-        let level_ms = ((newest + FRAME_TS).saturating_sub(start) / 48) as u32;
+        let level_ms = (newest.saturating_add(FRAME_TS).saturating_sub(start) / 48)
+            .min(u32::MAX as u64) as u32;
         if level_ms <= self.cfg.max_delay_ms.max(self.floor_ms) + slack {
             return None;
         }
@@ -426,7 +427,7 @@ impl JitterBuffer {
                 continue;
             }
             if let (Some(ps), Some(pts)) = (prev_seq, prev_ts) {
-                if p.ext_seq == ps + 1 && p.timestamp > pts + FRAME_TS {
+                if p.ext_seq == ps + 1 && p.timestamp >= pts.saturating_add(2 * FRAME_TS) {
                     break;
                 }
             }
@@ -448,8 +449,14 @@ impl JitterBuffer {
             (None, Some(first)) => first,
             _ => return 0,
         };
-        let end = self.talkspurt_end_ts(start).map_or(start, |t| t + FRAME_TS);
-        (end.saturating_sub(start) / 48) as u32
+        let end = self
+            .talkspurt_end_ts(start)
+            .map_or(start, |t| t.saturating_add(FRAME_TS));
+        (end.saturating_sub(start) / 48).min(u32::MAX as u64) as u32
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.0.is_empty()
     }
 
     /// Contiguous buffered audio (no missing slots) starting at `start`, in ms.
@@ -505,12 +512,14 @@ impl JitterBuffer {
 
     pub(crate) fn push_checked(&mut self, p: Packet, arrival_ms: u64) -> bool {
         if let Some(nt) = self.next_ts {
-            // Negative sub-frame timestamp slip on the immediate next frame (clock rounding).
-            if p.timestamp < nt
-                && nt - p.timestamp < FRAME_TS / 2
-                && self.last_seq.is_some_and(|s| p.ext_seq == s + 1)
-                && self.last_played_ts.is_none_or(|l| p.timestamp > l)
-                && !self.buf.contains_key(&nt)
+            // Sub-frame timestamp slip on the immediate next frame (clock rounding).
+            let contiguous_next =
+                self.last_seq.is_some_and(|s| p.ext_seq == s + 1) && !self.buf.contains_key(&nt);
+            if contiguous_next
+                && ((p.timestamp < nt
+                    && nt - p.timestamp < FRAME_TS / 2
+                    && self.last_played_ts.is_none_or(|l| p.timestamp > l))
+                    || (p.timestamp > nt && p.timestamp - nt < FRAME_TS / 2))
             {
                 self.next_ts = Some(p.timestamp);
             }
@@ -2595,5 +2604,49 @@ mod tests {
         assert!(!jb.push_checked(pkt(1, 1), 120));
         assert!(!jb.has(1_000_000 + FRAME_TS));
         assert!(jb.has(1_000_000 + 2 * FRAME_TS));
+    }
+
+    #[test]
+    fn level_ms_and_resync_clamp_huge_timestamp_span() {
+        let mut jb = JitterBuffer::new(JitterConfig::default());
+        jb.next_ts = Some(0);
+        let huge_ts = (u32::MAX as u64 + 1_000) * 48;
+        jb.buf.insert(
+            huge_ts,
+            Packet {
+                ext_seq: 1,
+                timestamp: huge_ts,
+                payload: vec![1, 2, 3, 4],
+                dtx: false,
+            },
+        );
+        assert_eq!(jb.level_ms(), u32::MAX);
+        assert!(matches!(
+            jb.resync_if_excess(0, 100),
+            Some(Playout::Frame(_))
+        ));
+    }
+
+    #[test]
+    fn positive_subframe_slip_aligns_next_ts_and_preserves_talkspurt_level() {
+        let mut jb = JitterBuffer::new(JitterConfig {
+            min_delay_ms: 20,
+            start_delay_ms: 20,
+            ..JitterConfig::default()
+        });
+        jb.push(pkt(1, 0), 0);
+        assert!(matches!(jb.pop(20), Playout::Frame(_)));
+        assert_eq!(jb.next_ts, Some(1_000_000 + FRAME_TS));
+
+        let mut p2 = pkt(2, 1);
+        p2.timestamp += 200;
+        let mut p3 = pkt(3, 2);
+        p3.timestamp += 200;
+        assert!(jb.push_checked(p2, 40));
+        assert!(jb.push_checked(p3, 60));
+        assert_eq!(jb.next_ts, Some(1_000_000 + FRAME_TS + 200));
+        assert_eq!(jb.level_ms(), 40);
+        assert!(matches!(jb.pop(60), Playout::Frame(p) if p.ext_seq == 2));
+        assert!(matches!(jb.pop(80), Playout::Frame(p) if p.ext_seq == 3));
     }
 }
