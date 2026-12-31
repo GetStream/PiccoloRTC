@@ -5962,7 +5962,12 @@ mod tests {
         for t in (60..=200).step_by(20) {
             engine.render_frame(t, &mut out, |_| false);
         }
-        assert!(engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty());
+        assert!(engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .buf
+            .is_empty());
 
         // Stall 1000 ms (50 render ticks) so held hits VAR_JITTER_MAX_HOLD_FRAMES (40)
         // and pins last_played_ts ahead.
@@ -5988,7 +5993,12 @@ mod tests {
                 1220,
             );
         }
-        assert!(engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty());
+        assert!(engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .buf
+            .is_empty());
         assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
         assert_eq!(engine.rx_tracks[&7].ts_unwrap.last, Some(last_played));
 
@@ -6002,12 +6012,22 @@ mod tests {
                 1240 + u64::from(i) * 40,
             );
         }
-        assert!(engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty());
+        assert!(engine.rx_tracks[&7]
+            .var_jitter
+            .as_ref()
+            .unwrap()
+            .buf
+            .is_empty());
         assert_eq!(engine.rx_tracks[&7].source_epoch, epoch_before);
 
         send(&mut engine, 31, rollback_start + 7 * step_ts, 1520);
         assert!(
-            !engine.rx_tracks[&7].var_jitter.as_ref().unwrap().buf.is_empty()
+            !engine.rx_tracks[&7]
+                .var_jitter
+                .as_ref()
+                .unwrap()
+                .buf
+                .is_empty()
                 || !engine.rx_tracks[&7]
                     .var_jitter
                     .as_ref()
