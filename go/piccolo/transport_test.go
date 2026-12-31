@@ -201,44 +201,79 @@ func TestInterleaveUDPAddrsAndQUICGracefulClose(t *testing.T) {
 	_ = srvFC.Close()
 }
 
-func TestQUICStreamConnWriteFrameCanceledCtxDoesNotLatchErr(t *testing.T) {
-	srvQC, cliQC := newTestQUICPair(t)
-	srvStreamCh := make(chan *quic.Stream, 1)
-	go func() {
-		st, err := srvQC.AcceptStream(context.Background())
-		if err == nil {
-			srvStreamCh <- st
+func TestQUICStreamConnWriteFrameCancelBehavior(t *testing.T) {
+	t.Run("mid_write_cancel_latches_err", func(t *testing.T) {
+		srvQC, cliQC := newTestQUICPair(t)
+		srvStreamCh := make(chan *quic.Stream, 1)
+		go func() {
+			st, err := srvQC.AcceptStream(context.Background())
+			if err == nil {
+				srvStreamCh <- st
+			}
+		}()
+		cliStream, err := cliQC.OpenStreamSync(context.Background())
+		require.NoError(t, err)
+
+		// Saturate stream send flow control directly on cliStream so cliFC starts
+		// clean (no latched writeErr) and blocks immediately on WriteFrame.
+		filler := bytes.Repeat([]byte{0x5a}, 64*1024)
+		for {
+			_ = cliStream.SetWriteDeadline(time.Now().Add(30 * time.Millisecond))
+			_, wErr := cliStream.Write(filler)
+			if wErr != nil {
+				var nErr net.Error
+				require.ErrorAs(t, wErr, &nErr)
+				require.True(t, nErr.Timeout(), "expected flow-control timeout, got %v", wErr)
+				break
+			}
 		}
-	}()
-	cliStream, err := cliQC.OpenStreamSync(context.Background())
-	require.NoError(t, err)
-	cliFC := NewQUICStreamConn(cliQC, cliStream, nil, nil)
-	defer func() { _ = cliFC.Close() }()
+		_ = cliStream.SetWriteDeadline(time.Time{})
+		srvStream := <-srvStreamCh
+		defer func() { _ = srvStream.Close() }()
 
-	// Pre-canceled context must fail with context.Canceled without latching writeErr.
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, cliFC.WriteFrame(canceledCtx, []byte("skipped")), context.Canceled)
+		cliFC := NewQUICStreamConn(cliQC, cliStream, nil, nil)
+		defer func() { _ = cliFC.Close() }()
 
-	// Cancelable context writes must succeed cleanly and remain reusable.
-	wCtx1, wCancel1 := context.WithCancel(context.Background())
-	require.NoError(t, cliFC.WriteFrame(wCtx1, []byte("first")))
-	wCancel1()
+		wCtx, cancel := context.WithCancel(context.Background())
+		cancelTimer := time.AfterFunc(25*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
 
-	wCtx2, wCancel2 := context.WithTimeout(context.Background(), 2*time.Second)
-	defer wCancel2()
-	require.NoError(t, cliFC.WriteFrame(wCtx2, []byte("second")))
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- cliFC.WriteFrame(wCtx, filler)
+		}()
+		require.ErrorIs(t, <-errCh, context.Canceled)
 
-	srvStream := <-srvStreamCh
-	srvFC := NewQUICStreamConn(srvQC, srvStream, nil, nil)
-	defer func() { _ = srvFC.Close() }()
+		// Because WriteFrame entered the stream before canceling, writeErr is latched
+		// so subsequent writes cannot corrupt the stream with a partial frame.
+		require.ErrorIs(t, cliFC.WriteFrame(context.Background(), []byte("after")), context.Canceled)
+	})
 
-	f1, err := srvFC.ReadFrame(wCtx2, nil)
-	require.NoError(t, err)
-	require.Equal(t, []byte("first"), f1)
-	f2, err := srvFC.ReadFrame(wCtx2, nil)
-	require.NoError(t, err)
-	require.Equal(t, []byte("second"), f2)
+	t.Run("write_returning_nil_on_cancel_clears_deadline", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var mu sync.Mutex
+		var deadlines []time.Time
+		expired := make(chan struct{})
+		entered, err := withWriteDeadline(ctx, func(dl time.Time) error {
+			mu.Lock()
+			deadlines = append(deadlines, dl)
+			mu.Unlock()
+			if dl.Equal(time.Unix(1, 0)) {
+				close(expired)
+			}
+			return nil
+		}, func() error {
+			cancel()
+			<-expired
+			return nil
+		})
+		require.True(t, entered)
+		require.NoError(t, err)
+		mu.Lock()
+		require.NotEmpty(t, deadlines)
+		require.True(t, deadlines[len(deadlines)-1].IsZero(), "deadline must be cleared after err==nil && !stopped")
+		mu.Unlock()
+	})
 }
 
 func TestGobwasWSRejectsExcessFragmentsAndEmptyContinuation(t *testing.T) {

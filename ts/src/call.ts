@@ -663,7 +663,10 @@ export class PiccoloAudioController {
         }
         this.emitChange();
       } catch (err) {
-        if (!isCurrent()) throw err;
+        if (!isCurrent()) {
+          needUnpublish = true;
+          throw err;
+        }
         if (kind === "mic") {
           this.adapter.stopMic();
           this._micEnabled = false;

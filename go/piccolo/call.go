@@ -656,13 +656,14 @@ type Call struct {
 		sessionID string
 		seq       uint64
 	}
-	levelDepartedSeq uint64
-	levelStop        chan struct{}
-	levelDone        chan struct{}
-	levelResetCh     chan time.Duration
-	levelClosed      bool
-	levelDecMu       sync.Mutex
-	levelDecScratch  []float32
+	levelDepartedSeq     uint64
+	levelStop            chan struct{}
+	levelDone            chan struct{}
+	levelResetCh         chan time.Duration
+	levelClosed          bool
+	levelDecMu           sync.Mutex
+	levelDecScratch      []float32
+	afterStateUnlockHook func()
 }
 
 // NewCall constructs a Call in StateIdle. Call Join to connect.
@@ -1672,6 +1673,9 @@ func (c *Call) handleStateChanged(snap CallSnapshot) {
 	}
 	subs := slices.Clone(c.partSubs)
 	c.mu.Unlock()
+	if hook := c.afterStateUnlockHook; hook != nil {
+		hook()
+	}
 
 	var removedSSRCs []uint32
 	c.levelMu.Lock()
@@ -1903,10 +1907,7 @@ func (c *Call) handleRTP(raw []byte) {
 	ts := binary.BigEndian.Uint32(raw[4:8])
 	ssrc := binary.BigEndian.Uint32(raw[8:12])
 
-	c.mu.Lock()
-	wantPart := !c.outputMuted && len(c.audioSubs) > 0
-	c.mu.Unlock()
-	mctx, ok := c.client.resolveMediaContext(ssrc, pt, wantPart)
+	mctx, ok := c.client.resolveMediaContext(ssrc, pt)
 	if !ok {
 		return
 	}
@@ -1931,7 +1932,8 @@ func (c *Call) handleRTP(raw []byte) {
 		outRoute.IsRTX = false
 		outRoute.IsRED = false
 		outRoute.PayloadType = primaryPT
-		c.deliverAudioRTPWithContext(outRoute, mctx.sessionID, mctx.participant, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false, quicmedia.AudioLevelExt{}, false, false)
+		mctx.route = outRoute
+		c.deliverAudioRTPWithContext(mctx, unpacked, primarySSRC, origSeq, ts, primaryPT, marker, true, false, quicmedia.AudioLevelExt{}, false, false)
 		return
 	}
 	if route.IsRED {
@@ -1984,7 +1986,9 @@ func (c *Call) handleRTP(raw []byte) {
 				blockExt, hasBlockExt = outerExt, hasOuterExt
 			}
 			suppressDecode := hasOuterExt && isRec
-			if c.deliverAudioRTPWithContext(outRoute, mctx.sessionID, mctx.participant, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true, blockExt, hasBlockExt, suppressDecode) && redCount < len(redSeqs) {
+			spCtx := mctx
+			spCtx.route = outRoute
+			if c.deliverAudioRTPWithContext(spCtx, sp, primarySSRC, spSeq, spTS, spPT, spMarker, isRec, true, blockExt, hasBlockExt, suppressDecode) && redCount < len(redSeqs) {
 				redSeqs[redCount] = spSeq
 				if !isRec {
 					primaryIdx = redCount
@@ -2028,7 +2032,7 @@ func (c *Call) handleRTP(raw []byte) {
 		return
 	}
 	ext, hasExt := c.parseAudioLevelExt(raw)
-	c.deliverAudioRTPWithContext(route, mctx.sessionID, mctx.participant, raw, ssrc, seq, ts, pt, marker, false, false, ext, hasExt, false)
+	c.deliverAudioRTPWithContext(mctx, raw, ssrc, seq, ts, pt, marker, false, false, ext, hasExt, false)
 }
 
 func (c *Call) deliverAudioRTPWithNack(
@@ -2045,18 +2049,15 @@ func (c *Call) deliverAudioRTPWithNack(
 	hasExt bool,
 	suppressDecode bool,
 ) bool {
-	sessionID := c.client.store.ParticipantSessionID(route.ParticipantID)
-	var part *ParticipantView
-	if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
-		part = &p
+	mctx := resolvedMediaContext{
+		route:     route,
+		sessionID: c.client.store.ParticipantSessionID(route.ParticipantID),
 	}
-	return c.deliverAudioRTPWithContext(route, sessionID, part, raw, primarySSRC, seq, ts, pt, marker, isRecovered, skipNack, ext, hasExt, suppressDecode)
+	return c.deliverAudioRTPWithContext(mctx, raw, primarySSRC, seq, ts, pt, marker, isRecovered, skipNack, ext, hasExt, suppressDecode)
 }
 
 func (c *Call) deliverAudioRTPWithContext(
-	route ResolvedMediaRoute,
-	sessionID string,
-	part *ParticipantView,
+	mctx resolvedMediaContext,
 	raw []byte,
 	primarySSRC uint32,
 	seq uint16,
@@ -2069,6 +2070,8 @@ func (c *Call) deliverAudioRTPWithContext(
 	hasExt bool,
 	suppressDecode bool,
 ) bool {
+	route := mctx.route
+	sessionID := mctx.sessionID
 	var key dedupKey
 	if sessionID != "" {
 		key = dedupKey{sessionID: sessionID, trackID: route.TrackID}
@@ -2309,6 +2312,14 @@ func (c *Call) deliverAudioRTPWithContext(
 	}
 	if len(subs) == 0 {
 		return true
+	}
+	var part *ParticipantView
+	if mctx.fromDraining {
+		if p, hasP := mctx.draining.participant(route.ParticipantID); hasP {
+			part = &p
+		}
+	} else if p, hasP := c.client.store.Participant(route.ParticipantID); hasP {
+		part = &p
 	}
 	rawCopy := bytes.Clone(raw)
 	payloadCopy, _ := quicmedia.RTPPayload(rawCopy)

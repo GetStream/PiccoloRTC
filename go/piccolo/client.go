@@ -863,8 +863,8 @@ func (c *Client) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (ResolvedMedia
 	return rs.resolveMedia(ssrc, payloadType)
 }
 
-func (c *Client) resolveMediaContext(ssrc uint32, payloadType uint8, includeParticipant bool) (resolvedMediaContext, bool) {
-	if ctx, ok := c.store.resolveMediaContext(ssrc, payloadType, includeParticipant); ok {
+func (c *Client) resolveMediaContext(ssrc uint32, payloadType uint8) (resolvedMediaContext, bool) {
+	if ctx, ok := c.store.resolveMediaContext(ssrc, payloadType); ok {
 		return ctx, true
 	}
 	if !c.drainingActive.Load() {
@@ -877,7 +877,7 @@ func (c *Client) resolveMediaContext(ssrc uint32, payloadType uint8, includePart
 	if !has {
 		return resolvedMediaContext{}, false
 	}
-	return rs.resolveMediaContext(ssrc, payloadType, includeParticipant)
+	return rs.resolveMediaContext(ssrc, payloadType)
 }
 
 // InboundTrack looks up a downlink receiver slot binding by receiver_id.

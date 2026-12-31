@@ -2463,11 +2463,30 @@ it("stops PcmPlayout and PcmTap worklets and closes ports before disconnect", as
 it("keeps published across overlapping startCapture and defers unpublish until last capture finishes", async () => {
   const link = new FakeLink();
   const audio = new MockAudioAdapter();
+  let micStarted!: () => void;
   let releaseMic!: () => void;
-  let unpublishCount = 0;
+  let rejectMic!: (err: Error) => void;
+  let micMode: "resolve" | "reject" = "resolve";
+  let unpublishFrames = 0;
+  let publishFrames = 0;
+  const origSend = link.sendFrame.bind(link);
+  link.sendFrame = async (frame) => {
+    if (frame[0] === 0x11) {
+      const req = decodeRequest(frame);
+      if (req.type === "publish") {
+        if (req.tracks.length === 0) unpublishFrames++;
+        else publishFrames++;
+      }
+    }
+    return origSend(frame);
+  };
   audio.startMic = async () => {
-    await new Promise<void>((r) => { releaseMic = r; });
-    audio.micRunning = true;
+    micStarted();
+    await new Promise<void>((res, rej) => {
+      releaseMic = res;
+      rejectMic = rej;
+    });
+    if (micMode === "resolve") audio.micRunning = true;
   };
   audio.stopMic = () => { audio.micRunning = false; };
   audio.startSource = async () => { audio.sourceRunning = true; };
@@ -2481,16 +2500,11 @@ it("keeps published across overlapping startCapture and defers unpublish until l
     audio: { adapter: audio },
   });
   await call.join();
-  const peer = (call as unknown as { peer: { unpublishAudio: () => Promise<void> } }).peer;
-  const origUnpub = peer.unpublishAudio.bind(peer);
-  peer.unpublishAudio = async () => {
-    unpublishCount++;
-    return origUnpub();
-  };
 
-  // Start mic (blocked), then switch to source; finishing the stale mic must NOT unpublish.
+  // Start mic (gated on deferred promise), then switch to source; finishing stale mic must NOT unpublish.
+  let micInFlight = new Promise<void>((r) => { micStarted = r; });
   const pMic = call.audio.setMic(true);
-  await new Promise((r) => setTimeout(r, 5));
+  await micInFlight;
   await call.audio.setSource({
     sampleRate: 48_000,
     frameSamples: 480,
@@ -2498,59 +2512,105 @@ it("keeps published across overlapping startCapture and defers unpublish until l
   });
   releaseMic();
   await pMic;
-  assert.equal(unpublishCount, 0);
-  assert.equal((call.audio as unknown as { _published: boolean })._published, true);
+  assert.equal(publishFrames, 1);
+  assert.equal(unpublishFrames, 0);
   assert.equal(call.audio.sourceEnabled, true);
 
   // Stop source -> now unpublishes once.
   await call.audio.setSource(null);
-  assert.equal(unpublishCount, 1);
+  assert.equal(unpublishFrames, 1);
 
-  // Start mic (blocked), then call setMic(false): must defer unpublish until startMic exits.
+  // Start mic (gated), then call setMic(false): must defer unpublish until startMic exits.
+  micInFlight = new Promise<void>((r) => { micStarted = r; });
   const pMic2 = call.audio.setMic(true);
-  await new Promise((r) => setTimeout(r, 5));
+  await micInFlight;
   await call.audio.setMic(false);
-  assert.equal(unpublishCount, 1, "must not unpublish while startCapture is still pending");
+  assert.equal(unpublishFrames, 1, "must not unpublish while startCapture is still pending");
   releaseMic();
   await pMic2;
-  assert.equal(unpublishCount, 2, "must unpublish once last pending capture completes");
+  assert.equal(unpublishFrames, 2, "must unpublish once last pending capture completes");
+
+  // Stale capture rejection after setMic(false) must still unpublish in finally.
+  micMode = "reject";
+  micInFlight = new Promise<void>((r) => { micStarted = r; });
+  const pMic3 = call.audio.setMic(true);
+  await micInFlight;
+  await call.audio.setMic(false);
+  assert.equal(unpublishFrames, 2, "must not unpublish while rejecting startCapture is still pending");
+  rejectMic(new Error("mic permission denied"));
+  await assert.rejects(pMic3, /mic permission denied/);
+  assert.equal(unpublishFrames, 3, "stale capture rejection must still unpublish on exit");
   call.close();
 });
 
-it("does not mark micTapLoaded when ctx changes during addModule, and resets decErrors only in onPCM", async () => {
+it("reloads mic tap when ctx changes during addModule, and resets decErrors only when AudioDecoder outputs PCM", async () => {
   const adapter = new BrowserAudioAdapter();
   const priv = adapter as unknown as {
     ctx: AudioContext | undefined;
+    gain: GainNode | undefined;
     supported: boolean;
-    micTapLoaded: boolean;
-    decodeOrdered(st: unknown, ts: number, payload: Uint8Array): void;
-    onPCM(st: unknown, data: AudioData): void;
-    streams: Map<number, { ssrc: number; decErrors: number; smoothedRms: number; level: number; playedMs: number; nextPlayTime: number; decoder?: { state: string; decode(): void; close(): void } }>;
   };
   priv.supported = true;
+  priv.gain = {} as GainNode;
 
-  let resolveAddModule!: () => void;
+  let ctxAAddModuleStarted!: () => void;
+  const ctxAInFlight = new Promise<void>((r) => { ctxAAddModuleStarted = r; });
+  let resolveCtxAAddModule!: () => void;
+  let ctxBAddModuleCalls = 0;
   const ctxA = {
     sampleRate: 48_000,
     createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
     audioWorklet: {
-      addModule: () => new Promise<void>((r) => { resolveAddModule = r; }),
+      addModule: () => {
+        ctxAAddModuleStarted();
+        return new Promise<void>((r) => { resolveCtxAAddModule = r; });
+      },
     },
   } as unknown as AudioContext;
-  const ctxB = { sampleRate: 48_000 } as unknown as AudioContext;
+  const ctxB = {
+    sampleRate: 48_000,
+    currentTime: 0,
+    createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
+    createBuffer: () => ({ duration: 0.02, copyToChannel() {} }),
+    createBufferSource: () => ({ buffer: undefined, connect() {}, start() {} }),
+    audioWorklet: {
+      addModule: async () => {
+        ctxBAddModuleCalls++;
+      },
+    },
+  } as unknown as AudioContext;
   priv.ctx = ctxA;
 
   const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   const prevEnc = (globalThis as { AudioEncoder?: unknown }).AudioEncoder;
+  const prevDec = (globalThis as { AudioDecoder?: unknown }).AudioDecoder;
   const prevChunk = (globalThis as { EncodedAudioChunk?: unknown }).EncodedAudioChunk;
+  const prevAwn = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode;
   const origCreate = URL.createObjectURL;
   const origRevoke = URL.revokeObjectURL;
   URL.createObjectURL = () => "blob:ctx-swap";
   URL.revokeObjectURL = () => {};
+  let decoderCount = 0;
+  let lastDecInit!: { output: (d: AudioData) => void; error: (e: Error) => void };
   (globalThis as { AudioEncoder?: unknown }).AudioEncoder = class {
     state = "configured";
     configure() {}
     close() {}
+  };
+  (globalThis as { AudioDecoder?: unknown }).AudioDecoder = class {
+    state = "configured";
+    constructor(init: { output: (d: AudioData) => void; error: (e: Error) => void }) {
+      decoderCount++;
+      lastDecInit = init;
+    }
+    configure() {}
+    decode() {}
+    close() { this.state = "closed"; }
+  };
+  (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = class {
+    port = { onmessage: null, postMessage() {}, close() {} };
+    connect() {}
+    disconnect() {}
   };
   (globalThis as { EncodedAudioChunk?: unknown }).EncodedAudioChunk = class {
     constructor(_init: unknown) {}
@@ -2566,45 +2626,91 @@ it("does not mark micTapLoaded when ctx changes during addModule, and resets dec
     },
   });
   try {
+    // Swap AudioContext while addModule is in flight; next startMic on ctxB must still call addModule.
     const pStart = adapter.startMic(() => {}, () => false, () => {});
-    await new Promise((r) => setTimeout(r, 5));
-    // Swap AudioContext while addModule is in flight.
+    await ctxAInFlight;
     priv.ctx = ctxB;
-    resolveAddModule();
+    resolveCtxAAddModule();
     await pStart;
-    assert.equal(priv.micTapLoaded, false, "micTapLoaded must stay false when ctx changed");
 
-    // Verify decodeOrdered does not reset decErrors, while onPCM does.
-    const st = {
-      ssrc: 0x1234,
-      decErrors: 5,
-      smoothedRms: 0,
-      level: 0,
-      playedMs: 0,
-      nextPlayTime: 0,
-      hasAnchor: false,
-      lastRtpTs: 0,
-      unwrappedSamples: 0,
-      hasDecoded: false,
-      lastDecodedTs: 0,
-      decoder: { state: "configured", decode() {}, close() {} },
-    };
-    priv.streams.set(st.ssrc, st);
-    priv.decodeOrdered(st, 960, new Uint8Array([0x48, 1, 2]));
-    assert.equal(st.decErrors, 5, "decodeOrdered must not clear decErrors on enqueue");
+    await adapter.startMic(() => {}, () => false, () => {});
+    assert.equal(ctxBAddModuleCalls, 1, "ctxB must load pcm-tap module after ctx changed during ctxA addModule");
 
-    priv.onPCM(st, {
+    // Verify via public adapter.decode() that decErrors is NOT reset on enqueue:
+    // 12 async errors must hit the recovery cap (12 decoders created total).
+    const mkFrame = (ssrc: number, seq: number): InboundAudioFrame => ({
+      route: {
+        participantId: 1,
+        trackId: 1,
+        receiverId: 1,
+        layerIndex: 0,
+        isRtx: false,
+        isRed: false,
+        trackType: TrackType.Audio,
+        codec: CodecId.Opus,
+        payloadType: 111,
+      },
+      participant: undefined,
+      packet: {
+        version: 2,
+        padding: false,
+        extension: false,
+        marker: false,
+        payloadType: 111,
+        sequenceNumber: seq,
+        timestamp: seq * 960,
+        ssrc,
+        csrcs: [],
+        extensionProfile: undefined,
+        extensionData: undefined,
+        payload: new Uint8Array([0x48, seq & 0xff, 0x02, 0x03]),
+      },
+      raw: new Uint8Array(0),
+    });
+    // Verify via public adapter.decode() that decErrors is NOT reset on enqueue:
+    // prime the 3-frame reorder buffer first, then send 15 frames triggering async errors;
+    // recovery must cap at 12 decoders created total (1 initial + 11 retries).
+    decoderCount = 0;
+    let seq = 0;
+    for (let i = 0; i < 3; i++) {
+      adapter.decode(mkFrame(0x1111, seq++));
+    }
+    for (let i = 0; i < 15; i++) {
+      adapter.decode(mkFrame(0x1111, seq++));
+      lastDecInit.error(new Error("async decode failure"));
+    }
+    assert.equal(decoderCount, 12, "decode enqueue must not reset decErrors; recovery must cap at 12");
+
+    // Second stream: 11 errors, then 1 successful output resets decErrors so 11 more errors recover.
+    decoderCount = 0;
+    seq = 0;
+    for (let i = 0; i < 3; i++) {
+      adapter.decode(mkFrame(0x2222, seq++));
+    }
+    for (let i = 0; i < 11; i++) {
+      adapter.decode(mkFrame(0x2222, seq++));
+      lastDecInit.error(new Error("async decode failure"));
+    }
+    assert.equal(decoderCount, 12, "11 errors should still recreate decoder (1 initial + 11 retries)");
+    lastDecInit.output({
       numberOfFrames: 4,
       sampleRate: 48_000,
       copyTo(dst: Float32Array) { dst.fill(0); },
       close() {},
     } as unknown as AudioData);
-    assert.equal(st.decErrors, 0, "onPCM must reset decErrors once a frame is decoded");
+    for (let i = 0; i < 11; i++) {
+      adapter.decode(mkFrame(0x2222, seq++));
+      lastDecInit.error(new Error("async decode failure"));
+    }
+    assert.equal(decoderCount, 23, "successful PCM output must reset decErrors so subsequent errors can recover");
   } finally {
+    adapter.stopMic();
     URL.createObjectURL = origCreate;
     URL.revokeObjectURL = origRevoke;
     (globalThis as { AudioEncoder?: unknown }).AudioEncoder = prevEnc;
+    (globalThis as { AudioDecoder?: unknown }).AudioDecoder = prevDec;
     (globalThis as { EncodedAudioChunk?: unknown }).EncodedAudioChunk = prevChunk;
+    (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevAwn;
     if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
   }
 });

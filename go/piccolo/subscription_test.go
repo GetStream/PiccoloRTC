@@ -590,12 +590,17 @@ func TestSubscribeCrossEpochDeferralAndPartialUnresolved(t *testing.T) {
 
 	t.Run("partial_unresolved_sends_resolved_subset_immediately", func(t *testing.T) {
 		c1, s1 := newPipePair()
+		c2, s2 := newPipePair()
+		var dials atomic.Int32
 		cli := NewClient(ClientConfig{
 			URL:      "wss://entry.example/signal/v2",
 			Tokens:   staticToken("jwt"),
 			Listener: NopListener{},
 			Connector: funcConnector(func(context.Context, string) (ReliableConn, *quicmedia.Conn, error) {
-				return c1, nil, nil
+				if dials.Add(1) == 1 {
+					return c1, nil, nil
+				}
+				return c2, nil, nil
 			}),
 		})
 		defer func() { _ = cli.Leave(context.Background(), nil) }()
@@ -624,18 +629,38 @@ func TestSubscribeCrossEpochDeferralAndPartialUnresolved(t *testing.T) {
 			{SessionId: "sa", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
 			{SessionId: "sb", TrackType: piccolopb.TrackType_TRACK_TYPE_VIDEO},
 		}))
-		// Alice is sent immediately while subsNeedRemap stays false so same-epoch
-		// reconnect/handover keeps sending the resolved subset.
+		// Alice is sent immediately.
 		req1 := readMockReq(t, s1)
 		subs1 := req1.GetSubscribe().GetSubscriptions()
 		require.Len(t, subs1, 1)
 		require.Equal(t, uint32(10), subs1[0].ParticipantId)
-		cli.mu.Lock()
-		require.False(t, cli.subsNeedRemap)
-		cli.mu.Unlock()
 
-		// When Bob joins in a delta, both Alice and Bob are sent.
-		sendMockEv(t, s1, &testSfuEvent{
+		// Same-epoch reconnect with no new snapshot must still send Alice's resolved sub.
+		cli.mu.Lock()
+		cli.attachedAt = time.Now().Add(-time.Minute)
+		cli.mu.Unlock()
+		reconnSubCh := make(chan []*piccolopb.TrackSubscription, 1)
+		go func() {
+			_ = readMockReq(t, s2)
+			// Server accepts resume on same epoch without InboundTracks so client reconciles via Subscribe.
+			sendMockEv(t, s2, &testSfuEvent{
+				Attached: &piccolopb.Attached{SessionId: "self", ResumeToken: []byte("r2"), Epoch: 1},
+			})
+			reconnSubCh <- readMockReq(t, s2).GetSubscribe().GetSubscriptions()
+		}()
+		_ = c1.Close()
+		var subsReconn []*piccolopb.TrackSubscription
+		select {
+		case subsReconn = <-reconnSubCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Subscribe on resumed link")
+		}
+		require.Len(t, subsReconn, 1, "same-epoch reconnect must re-send resolved subset even with unresolved entry")
+		require.Equal(t, uint32(10), subsReconn[0].ParticipantId)
+		require.Equal(t, uint32(1), subsReconn[0].TrackId)
+
+		// When Bob joins in a delta on the resumed link, both Alice and Bob are sent.
+		sendMockEv(t, s2, &testSfuEvent{
 			CallState: &piccolopb.CallState{
 				Epoch: 1, Version: 2,
 				Participants: []*piccolopb.Participant{
@@ -646,7 +671,7 @@ func TestSubscribeCrossEpochDeferralAndPartialUnresolved(t *testing.T) {
 				},
 			},
 		})
-		req2 := readMockReq(t, s1)
+		req2 := readMockReq(t, s2)
 		subs2 := req2.GetSubscribe().GetSubscriptions()
 		require.Len(t, subs2, 2)
 		require.Equal(t, uint32(10), subs2[0].ParticipantId)

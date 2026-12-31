@@ -360,9 +360,17 @@ export class PiccoloClient {
   }
 
   private async sendPublish(link: TransportLink, rev = this.tracksRev): Promise<void> {
-    await link.sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }));
+    const prev = this.sentTracksRev;
     if (this.activeLink === link && rev > this.sentTracksRev) {
       this.sentTracksRev = rev;
+    }
+    try {
+      await link.sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }));
+    } catch (err) {
+      if (this.activeLink === link && this.sentTracksRev === rev && prev < rev) {
+        this.sentTracksRev = prev;
+      }
+      throw err;
     }
   }
 
@@ -381,9 +389,17 @@ export class PiccoloClient {
   private async sendSubscriptions(link: TransportLink, rev = this.subsRev): Promise<void> {
     const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
     this.subs.markSent(resolved);
-    await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
+    const prev = this.sentSubsRev;
     if (this.activeLink === link && rev > this.sentSubsRev) {
       this.sentSubsRev = rev;
+    }
+    try {
+      await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
+    } catch (err) {
+      if (this.activeLink === link && this.sentSubsRev === rev && prev < rev) {
+        this.sentSubsRev = prev;
+      }
+      throw err;
     }
   }
 

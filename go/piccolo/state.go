@@ -246,20 +246,21 @@ func (s *CallStateStore) ResolveSSRCMedia(ssrc uint32, payloadType uint8) (Resol
 }
 
 type resolvedMediaContext struct {
-	route       ResolvedMediaRoute
-	sessionID   string
-	participant *ParticipantView
-	primarySSRC uint32
-	primaryPT   uint8
-	hasPT       bool
+	route        ResolvedMediaRoute
+	sessionID    string
+	primarySSRC  uint32
+	primaryPT    uint8
+	hasPT        bool
+	fromDraining bool
+	draining     routeSnapshot
 }
 
-func (s *CallStateStore) resolveMediaContext(ssrc uint32, payloadType uint8, includeParticipant bool) (resolvedMediaContext, bool) {
+func (s *CallStateStore) resolveMediaContext(ssrc uint32, payloadType uint8) (resolvedMediaContext, bool) {
 	if ssrc == 0 {
 		return resolvedMediaContext{}, false
 	}
 	s.mu.RLock()
-	ctx, ok := resolveMediaContextFromMaps(s.bySSRC, s.byID, s.inbound, ssrc, payloadType, includeParticipant)
+	ctx, ok := resolveMediaContextFromMaps(s.bySSRC, s.byID, s.inbound, ssrc, payloadType)
 	s.mu.RUnlock()
 	return ctx, ok
 }
@@ -309,11 +310,25 @@ func (rs routeSnapshot) resolveMedia(ssrc uint32, payloadType uint8) (ResolvedMe
 	return resolveMediaFromMaps(rs.bySSRC, rs.byID, ssrc, payloadType)
 }
 
-func (rs routeSnapshot) resolveMediaContext(ssrc uint32, payloadType uint8, includeParticipant bool) (resolvedMediaContext, bool) {
+func (rs routeSnapshot) participant(id uint32) (ParticipantView, bool) {
+	p, ok := rs.byID[id]
+	if !ok {
+		return ParticipantView{}, false
+	}
+	return cloneParticipantView(p), true
+}
+
+func (rs routeSnapshot) resolveMediaContext(ssrc uint32, payloadType uint8) (resolvedMediaContext, bool) {
 	if ssrc == 0 || len(rs.bySSRC) == 0 {
 		return resolvedMediaContext{}, false
 	}
-	return resolveMediaContextFromMaps(rs.bySSRC, rs.byID, rs.inbound, ssrc, payloadType, includeParticipant)
+	ctx, ok := resolveMediaContextFromMaps(rs.bySSRC, rs.byID, rs.inbound, ssrc, payloadType)
+	if !ok {
+		return resolvedMediaContext{}, false
+	}
+	ctx.fromDraining = true
+	ctx.draining = rs
+	return ctx, true
 }
 
 func resolveTrackPrimaryFromMaps(byID map[uint32]ParticipantView, inbound map[uint32]InboundTrackView, route ResolvedMediaRoute) (primarySSRC uint32, primaryPT uint8, hasPT bool) {
@@ -362,7 +377,6 @@ func resolveMediaContextFromMaps(
 	inbound map[uint32]InboundTrackView,
 	ssrc uint32,
 	payloadType uint8,
-	includeParticipant bool,
 ) (resolvedMediaContext, bool) {
 	route, ok := resolveMediaFromMaps(bySSRC, byID, ssrc, payloadType)
 	if !ok {
@@ -371,10 +385,6 @@ func resolveMediaContextFromMaps(
 	ctx := resolvedMediaContext{route: route}
 	if p, hasP := byID[route.ParticipantID]; hasP {
 		ctx.sessionID = p.SessionID
-		if includeParticipant {
-			cp := cloneParticipantView(p)
-			ctx.participant = &cp
-		}
 	}
 	if route.IsRTX || route.IsRED {
 		ctx.primarySSRC, ctx.primaryPT, ctx.hasPT = resolveTrackPrimaryFromMaps(byID, inbound, route)

@@ -336,12 +336,33 @@ describe("wire framing", () => {
     const serverFrame = (payload: Uint8Array) =>
       Buffer.concat([Buffer.from([0x82, payload.length]), Buffer.from(payload)]);
 
-    let serverClosed = false;
-    const serverClosedP = new Promise<void>((resolve) => {
-      const server = tls.createServer({ key, cert, minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"] }, (sock) => {
-        sock.on("close", () => {
-          serverClosed = true;
-          resolve();
+    let resolveServerClosed!: () => void;
+    const serverClosedP = new Promise<void>((r) => { resolveServerClosed = r; });
+    const serverSockets: tls.TLSSocket[] = [];
+    const probeTimers: Array<ReturnType<typeof setInterval>> = [];
+    // allowHalfOpen keeps the server socket open when the client only calls socket.end();
+    // periodic writes after EOF detect the TCP RST/EPIPE when the 250 ms destroy timer fires.
+    const server = tls.createServer(
+      { key, cert, minVersion: "TLSv1.3", ALPNProtocols: ["http/1.1"], allowHalfOpen: true },
+      (sock) => {
+        serverSockets.push(sock);
+        sock.on("error", () => {});
+        sock.on("close", () => resolveServerClosed());
+        sock.on("end", () => {
+          const iv = setInterval(() => {
+            if (sock.destroyed) {
+              clearInterval(iv);
+              return;
+            }
+            sock.write(serverFrame(Uint8Array.of(FRAME_SERVER_EVENT, 99)), (err) => {
+              if (err) {
+                clearInterval(iv);
+                sock.destroy();
+              }
+            });
+          }, 50);
+          iv.unref?.();
+          probeTimers.push(iv);
         });
         let buf = Buffer.alloc(0);
         const onUpgrade = (chunk: Buffer) => {
@@ -354,8 +375,7 @@ describe("wire framing", () => {
           const accept = createHash("sha1")
             .update((m?.[1] ?? "").trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
             .digest("base64");
-          // Coalesce frame 1 right after the HTTP 101 headers, and immediately
-          // write frame 2 after without ending the socket (ignore client close).
+          // Coalesce frame 1 right after HTTP 101 headers, then write frame 2 immediately.
           sock.write(Buffer.concat([
             Buffer.from(
               `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
@@ -369,42 +389,49 @@ describe("wire framing", () => {
           });
         };
         sock.on("data", onUpgrade);
-      });
-      server.listen(0, "127.0.0.1", () => {
-        const { port } = server.address() as { port: number };
-        const conn = new NodeConnector({ transportMode: TransportMode.Ws, ca: cert, serverName: "localhost" });
-        void conn.connect(`wss://127.0.0.1:${port}/signal/v2`, new AbortController().signal).then(async (link) => {
-          const got: number[] = [];
-          await new Promise<void>((done) => {
+      },
+    );
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as { port: number };
+      const conn = new NodeConnector({ transportMode: TransportMode.Ws, ca: cert, serverName: "localhost" });
+      const link = await conn.connect(`wss://127.0.0.1:${port}/signal/v2`, new AbortController().signal);
+      const got: number[] = [];
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          new Promise<void>((done) => {
             link.onFrame = (f) => {
               got.push(f[1]!);
               if (got.length === 2) done();
             };
-          });
-          assert.deepEqual(got, [1, 2], "leftover frame must be delivered before subsequent socket data");
-          const t0 = Date.now();
-          link.close();
-          await Promise.race([
-            new Promise<void>((r) => {
-              const check = setInterval(() => {
-                if (serverClosed) {
-                  clearInterval(check);
-                  r();
-                }
-              }, 10);
-              check.unref?.();
-            }),
-            new Promise<never>((_, rej) => setTimeout(() => rej(new Error("close did not destroy half-open socket")), 2_000)),
-          ]);
-          assert.ok(Date.now() - t0 < 1_500);
-          server.close();
-        });
-      });
-    });
+          }),
+          new Promise<never>((_, rej) => {
+            timer = setTimeout(() => rej(new Error("timed out waiting for coalesced ws frames")), 2_000);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      assert.deepEqual(got, [1, 2], "leftover frame must be delivered before subsequent socket data");
 
-    try {
-      await serverClosedP;
+      link.close();
+      let closeTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          serverClosedP,
+          new Promise<never>((_, rej) => {
+            closeTimer = setTimeout(() => rej(new Error("close did not destroy half-open socket")), 2_000);
+          }),
+        ]);
+      } finally {
+        if (closeTimer !== undefined) clearTimeout(closeTimer);
+      }
     } finally {
+      for (const iv of probeTimers) clearInterval(iv);
+      for (const s of serverSockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
       rmSync(dir, { recursive: true, force: true });
     }
   });
