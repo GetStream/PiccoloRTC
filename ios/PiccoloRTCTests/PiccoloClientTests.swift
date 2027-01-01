@@ -718,18 +718,143 @@ final class PiccoloClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(dropCount.value, 1)
     }
 
-    func testPreconnectAndJoinDoesNotFailValidation() async throws {
-        let client = PiccoloClient(
-            options: PiccoloClientOptions(transportMode: .ws),
-            tokenProvider: { _ in Data("tok".utf8) }
-        )
-        defer { client.close() }
-        try await client.preconnect(url: "wss://127.0.0.1:1/signal/v2")
-        XCTAssertEqual(client.state, .idle)
-        try await client.join(
-            url: "wss://127.0.0.1:1/signal/v2",
-            callCID: "default:preconn",
-            token: Data("tok".utf8)
-        )
+    func testPreconnectReusesLinkAndLeaveCancelsUnusedPreconnect() async throws {
+        // NUL URL rejected cleanly.
+        let client = try PiccoloClient(options: ClientOptions(transportMode: .tcp))
+        do {
+            try await client.preconnect(url: "127.0.0.1:443\0bad")
+            XCTFail("url with NUL must throw")
+        } catch PiccoloError.invalidArgument {
+            // expected
+        }
+
+        // Preconnect dials while remaining .idle, then join() reuses that link with no redial.
+        let loopback = try makeLoopback(queue: client.engineQueue)
+        defer { loopback.close() }
+
+        let dialID = ClientTestBox<UInt32>(0)
+        let extraDials = ClientTestBox<Int>(0)
+        client.engineQueue.sync {
+            let h = client.core.handle
+            let rc = "127.0.0.1:443".withCString { urlPtr in
+                qa_signal_preconnect(h, urlPtr, client.core.nowMs())
+            }
+            XCTAssertEqual(rc, 0)
+            XCTAssertEqual(client.state, .idle)
+
+            var cmd = QASignalCommand()
+            while true {
+                let kind = qa_signal_poll_command(h, &cmd)
+                if kind == Int32(QA_SIGNAL_CMD_NONE.rawValue) { break }
+                if kind == Int32(QA_SIGNAL_CMD_DIAL.rawValue) {
+                    dialID.value = cmd.link_id
+                }
+            }
+            XCTAssertNotEqual(dialID.value, 0)
+
+            let link = PiccoloTransportManager.LinkHandle(id: dialID.value, transport: .tcp)
+            link.connection = loopback.client
+            link.connected = true
+            link.usableDatagramSize = 1400
+            client.core.transport.links[dialID.value] = link
+
+            qa_signal_on_link_connected(h, dialID.value, client.core.nowMs())
+            client.core.drain(engineQueue: client.engineQueue)
+            XCTAssertEqual(client.state, .idle)
+        }
+
+        client.engineQueue.sync {
+            let h = client.core.handle
+            let rc = "127.0.0.1:443".withCString { urlPtr in
+                "default:preconn".withCString { cidPtr in
+                    "tok".data(using: .utf8)!.withUnsafeBytes { raw in
+                        qa_signal_join(
+                            h, urlPtr, cidPtr,
+                            raw.bindMemory(to: UInt8.self).baseAddress, raw.count,
+                            nil, client.core.nowMs()
+                        )
+                    }
+                }
+            }
+            XCTAssertEqual(rc, 0)
+
+            var cmd = QASignalCommand()
+            while true {
+                let kind = qa_signal_poll_command(h, &cmd)
+                if kind == Int32(QA_SIGNAL_CMD_NONE.rawValue) { break }
+                if kind == Int32(QA_SIGNAL_CMD_DIAL.rawValue) {
+                    extraDials.withValue { $0 += 1 }
+                } else if kind == Int32(QA_SIGNAL_CMD_SEND_STREAM.rawValue), cmd.link_id == dialID.value {
+                    let payload = (cmd.data != nil && cmd.len > 0)
+                        ? Data(bytes: cmd.data!, count: cmd.len)
+                        : Data()
+                    _ = client.core.transport.sendStream(linkID: cmd.link_id, data: payload)
+                }
+            }
+        }
+        XCTAssertEqual(extraDials.value, 0, "join() must reuse warm preconnect link without redialing")
+        // Verify Attach frame was actually sent over the preconnected loopback socket.
+        let sent = readAllFrames(from: loopback.server, queue: client.engineQueue, stopWhenContains: Data("default:preconn".utf8))
+        XCTAssertNotNil(sent.range(of: Data("default:preconn".utf8)), "Attach must ride the preconnected socket")
+        await client.leave()
+        XCTAssertEqual(client.state, .closed)
+
+        // leave() cancels an unused preconnect link, and preconnect() after leave() throws .closed.
+        let client2 = try PiccoloClient(options: ClientOptions(transportMode: .tcp))
+        let loopback2 = try makeLoopback(queue: client2.engineQueue)
+        defer { loopback2.close() }
+
+        let cancelled = expectation(description: "unused preconnect link cancelled on leave")
+        let cancelledOnce = ClientTestBox<Bool>(false)
+        var unusedLinkID: UInt32 = 0
+        client2.engineQueue.sync {
+            let h = client2.core.handle
+            let rc = "127.0.0.1:443".withCString { urlPtr in
+                qa_signal_preconnect(h, urlPtr, client2.core.nowMs())
+            }
+            XCTAssertEqual(rc, 0)
+            XCTAssertEqual(client2.state, .idle)
+
+            var cmd = QASignalCommand()
+            while true {
+                let kind = qa_signal_poll_command(h, &cmd)
+                if kind == Int32(QA_SIGNAL_CMD_NONE.rawValue) { break }
+                if kind == Int32(QA_SIGNAL_CMD_DIAL.rawValue) { unusedLinkID = cmd.link_id }
+            }
+            XCTAssertNotEqual(unusedLinkID, 0)
+
+            let link = PiccoloTransportManager.LinkHandle(id: unusedLinkID, transport: .tcp)
+            link.connection = loopback2.client
+            link.connected = true
+            client2.core.transport.links[unusedLinkID] = link
+            qa_signal_on_link_connected(h, unusedLinkID, client2.core.nowMs())
+            client2.core.drain(engineQueue: client2.engineQueue)
+            XCTAssertEqual(client2.state, .idle)
+        }
+
+        loopback2.server.receive(minimumIncompleteLength: 1, maximumLength: 64) { _, _, isComplete, error in
+            if isComplete || error != nil {
+                let first = cancelledOnce.withValue { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                if first { cancelled.fulfill() }
+            }
+        }
+
+        await client2.leave()
+        await fulfillment(of: [cancelled], timeout: 2.0)
+        client2.engineQueue.sync {
+            XCTAssertNil(client2.core.transport.links[unusedLinkID], "leave() must remove unused preconnect link")
+        }
+        XCTAssertEqual(client2.state, .closed)
+
+        do {
+            try await client2.preconnect(url: "127.0.0.1:443")
+            XCTFail("preconnect() after leave() must throw PiccoloError.closed")
+        } catch PiccoloError.closed {
+            // expected
+        }
     }
 }

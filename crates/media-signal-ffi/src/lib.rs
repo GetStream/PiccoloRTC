@@ -540,13 +540,15 @@ pub unsafe extern "C" fn qa_signal_preconnect(
             Ok(e) => e,
             Err(_) => return -1,
         };
-        if let Some(subs) = h.pending_subs.take() {
-            let _ = eng.subscribe(subs);
+        if eng.preconnect(Some(String::from(url)), now_ms).is_err() {
+            return -1;
         }
         if let Some((online, network, addresses)) = h.pending_path.take() {
             eng.network_path(online, &network, addresses.as_deref(), now_ms);
         }
         h.eng = Some(eng);
+        h.sync_queues();
+        return 0;
     }
     let Some(eng) = h.eng.as_mut() else {
         return -1;

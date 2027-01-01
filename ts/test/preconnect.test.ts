@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PiccoloClient } from "../src/client.ts";
+import { PiccoloError } from "../src/errors.ts";
 import { decodeRequest, encodeEvent } from "../src/proto.ts";
 import {
   ClientState,
@@ -70,12 +71,7 @@ test("PiccoloClient.preconnect adopts warm link and coalesces in-flight dial", a
       dials++;
       if (releaseDial) {
         await new Promise<void>((res) => {
-          const fn = releaseDial!;
-          releaseDial = undefined;
-          (globalThis as { __rel?: () => void }).__rel = () => {
-            fn();
-            res();
-          };
+          releaseDial = res;
         });
       }
       const l = new FakePreconnectLink();
@@ -96,7 +92,14 @@ test("PiccoloClient.preconnect adopts warm link and coalesces in-flight dial", a
   assert.equal(dials, 1);
   await c1.join();
   assert.equal(dials, 1, "join must reuse warm preconnected link");
+  // Preconnect while non-idle is a no-op.
+  await c1.preconnect();
+  assert.equal(dials, 1);
   c1.close();
+  await assert.rejects(
+    () => c1.preconnect(),
+    (err: unknown) => err instanceof PiccoloError && err.code === "closed",
+  );
 
   // In-flight coalescing.
   dials = 0;
@@ -111,14 +114,15 @@ test("PiccoloClient.preconnect adopts warm link and coalesces in-flight dial", a
   await Promise.resolve();
   const joinP = c2.join();
   await Promise.resolve();
-  (globalThis as { __rel?: () => void }).__rel?.();
+  releaseDial();
+  releaseDial = undefined;
   await preP;
   await joinP;
   assert.equal(dials, 1, "join must coalesce onto in-flight preconnect dial");
   c2.close();
 });
 
-test("PiccoloClient.preconnect falls back on failure and cleans up on close", async () => {
+test("PiccoloClient.preconnect falls back on failure and cleans up on network change and close", async () => {
   let dials = 0;
   const links: FakePreconnectLink[] = [];
   const connector: Connector = {
@@ -142,7 +146,7 @@ test("PiccoloClient.preconnect falls back on failure and cleans up on close", as
   assert.equal(dials, 2);
   c.close();
 
-  // Close while warm disposes the preconnected link immediately.
+  // networkChanged while idle closes the warm link; close while warm disposes the next one.
   const c2 = new PiccoloClient({
     url: "https://sfu.example.com/signal/v2",
     callCid: "default:close",
@@ -155,6 +159,11 @@ test("PiccoloClient.preconnect falls back on failure and cleans up on close", as
     },
     tokens: () => new Uint8Array([9]),
   });
+  await c2.preconnect();
+  const firstWarm = links[links.length - 1]!;
+  await c2.networkChanged();
+  assert.ok(firstWarm.closedCount >= 1, "networkChanged() while idle must close warm link");
+
   await c2.preconnect();
   const warm = links[links.length - 1]!;
   assert.equal(warm.closedCount, 0);

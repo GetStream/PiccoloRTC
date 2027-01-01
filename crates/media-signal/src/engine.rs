@@ -778,6 +778,12 @@ impl SignalEngine {
         min_dl
     }
 
+    fn close_preconnect(&mut self) {
+        if let Some(p) = self.preconnect.take() {
+            self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
+        }
+    }
+
     /// Warm a transport connection while [`ClientState::Idle`] so a subsequent
     /// [`Self::join`] sends `Attach` immediately without waiting for handshake RTT.
     pub fn preconnect(&mut self, url: Option<String>, now_ms: u64) -> Result<(), SignalError> {
@@ -794,9 +800,7 @@ impl SignalEngine {
                 return Ok(());
             }
         }
-        if let Some(old) = self.preconnect.take() {
-            self.push_cmd(EngineCommand::CloseLink { link_id: old.id });
-        }
+        self.close_preconnect();
         let (first, rest) = self.transport_chain(&target);
         let id = self.alloc_link_id();
         self.preconnect = Some(PreconnectLink {
@@ -828,6 +832,9 @@ impl SignalEngine {
             return Err(SignalError::Invalid("client not idle"));
         }
         parse_connector_target(&url, WS_PATH)?;
+        if self.preconnect.as_ref().is_some_and(|p| p.url != url) {
+            self.close_preconnect();
+        }
         self.active_url = url.clone();
         self.cfg.url = url;
         self.cfg.call_cid = call_cid;
@@ -993,11 +1000,7 @@ impl SignalEngine {
     pub fn network_changed(&mut self, now_ms: u64) {
         self.flaps.on_network_changed();
         match self.state {
-            ClientState::Idle => {
-                if let Some(p) = self.preconnect.take() {
-                    self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
-                }
-            }
+            ClientState::Idle => self.close_preconnect(),
             ClientState::Closed => {}
             ClientState::Attached => {
                 let target = self.active_url.clone();
@@ -1019,6 +1022,9 @@ impl SignalEngine {
                 self.redial(LinkRole::Candidate, now_ms);
             }
             ClientState::Connecting | ClientState::Reconnecting => {
+                if self.state == ClientState::Connecting {
+                    self.close_preconnect();
+                }
                 if let Some(r) = self.reconnect.as_mut() {
                     r.backoff_ms = self.cfg.reconnect_backoff_ms;
                     r.next_attempt_ms = now_ms;
@@ -1047,6 +1053,7 @@ impl SignalEngine {
         match self.net.update(online, network, addresses) {
             PathChange::Unchanged => {}
             PathChange::Offline => {
+                self.close_preconnect();
                 if let Some(p) = self.primary.as_mut().filter(|p| p.attached) {
                     p.set_viable(false, now_ms);
                 }
@@ -1207,7 +1214,9 @@ impl SignalEngine {
             return;
         }
         if let Some(p) = self.preconnect.as_mut().filter(|p| p.id == link_id) {
-            if !p.connected {
+            if now_ms >= p.expires_at_ms {
+                self.close_preconnect();
+            } else if !p.connected {
                 p.connected = true;
                 p.expires_at_ms = now_ms.saturating_add(crate::policy::PRECONNECT_TTL_MS);
             }
@@ -1638,9 +1647,7 @@ impl SignalEngine {
             .as_ref()
             .is_some_and(|p| now_ms >= p.expires_at_ms)
         {
-            if let Some(p) = self.preconnect.take() {
-                self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
-            }
+            self.close_preconnect();
         }
     }
 
@@ -2839,9 +2846,7 @@ impl SignalEngine {
     }
 
     fn finish_close(&mut self, code: CloseCode) {
-        if let Some(p) = self.preconnect.take() {
-            self.push_cmd(EngineCommand::CloseLink { link_id: p.id });
-        }
+        self.close_preconnect();
         if let Some(c) = self.candidate.take() {
             self.push_cmd(EngineCommand::CloseLink { link_id: c.id });
         }
@@ -5535,5 +5540,85 @@ mod tests {
             .expect("expected Dial for new URL");
         eng3.on_link_failed(id4, CloseCode::Unavailable, 30);
         assert_eq!(eng3.state(), ClientState::Idle);
+
+        // Late on_link_connected past dial deadline closes instead of resurrecting.
+        eng3.preconnect(Some("wss://b.example.com/signal/v2".into()), 100)
+            .unwrap();
+        let id5 = match eng3.drain_commands().as_slice() {
+            [EngineCommand::Dial { link_id, .. }] => *link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        let late = 100 + test_cfg().attach_timeout_ms;
+        eng3.on_link_connected(id5, late);
+        assert!(eng3
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == id5)));
+
+        // Offline path closes an idle preconnect link.
+        eng3.preconnect(Some("wss://b.example.com/signal/v2".into()), 200)
+            .unwrap();
+        let id6 = match eng3.drain_commands().as_slice() {
+            [EngineCommand::Dial { link_id, .. }] => *link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng3.network_path(true, "wifi", None, 205);
+        eng3.network_path(false, "", None, 210);
+        assert!(eng3
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == id6)));
+
+        // network_changed while Connecting (waiting on token) closes preconnect link.
+        let mut cfg4 = test_cfg();
+        cfg4.has_token_provider = true;
+        let mut eng4 = SignalEngine::new(cfg4).unwrap();
+        eng4.preconnect(Some("wss://sfu-a.example/signal/v2".into()), 0)
+            .unwrap();
+        let id7 = match eng4.drain_commands().as_slice() {
+            [EngineCommand::Dial { link_id, .. }] => *link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng4.on_link_connected(id7, 10);
+        eng4.join(None, 20).unwrap();
+        assert_eq!(eng4.state(), ClientState::Connecting);
+        let req_id = eng4
+            .drain_commands()
+            .into_iter()
+            .find_map(|c| match c {
+                EngineCommand::RequestToken { req_id, .. } => Some(req_id),
+                _ => None,
+            })
+            .expect("expected RequestToken");
+        eng4.network_changed(30);
+        assert!(eng4
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == id7)));
+        eng4.supply_token(req_id, vec![1, 2, 3], 40);
+        assert!(eng4
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Dial { link_id, .. } if *link_id != id7)));
+
+        // set_join_target URL mismatch closes old preconnect link immediately.
+        let mut eng5 = SignalEngine::new(test_cfg()).unwrap();
+        eng5.preconnect(Some("wss://a.example.com/signal/v2".into()), 0)
+            .unwrap();
+        let id8 = match eng5.drain_commands().as_slice() {
+            [EngineCommand::Dial { link_id, .. }] => *link_id,
+            other => panic!("expected Dial, got {other:?}"),
+        };
+        eng5.set_join_target(
+            "wss://b.example.com/signal/v2".into(),
+            "default:new".into(),
+            String::new(),
+            42,
+        )
+        .unwrap();
+        assert!(eng5
+            .drain_commands()
+            .iter()
+            .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == id8)));
     }
 }

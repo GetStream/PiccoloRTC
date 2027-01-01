@@ -1045,7 +1045,7 @@ public final class PiccoloClient: @unchecked Sendable {
                 qa_signal_preconnect(core.handle, urlPtr, core.nowMs())
             }
             guard rc == 0 else {
-                throw rc == -2 ? PiccoloError.invalidState : PiccoloError.invalidArgument("preconnect failed (\(rc))")
+                throw rc == -2 ? PiccoloError.closed : PiccoloError.invalidArgument("preconnect failed (\(rc))")
             }
             core.drain(engineQueue: eq)
         }

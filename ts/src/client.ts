@@ -345,6 +345,7 @@ export class PiccoloClient {
       done: false,
     };
     this.preconnectSlot = slot;
+    this.armPreconnectTimer(slot, this.cfg.attachTimeoutMs);
     let firstErr: unknown;
     const p = this.cfg.connector.connect(targetUrl, abort.signal).then(
       (link) => {
@@ -362,10 +363,7 @@ export class PiccoloClient {
         link.onClose = () => {
           if (this.preconnectSlot === slot) this.clearPreconnectSlot(slot);
         };
-        slot.timer = setTimeout(() => {
-          if (this.preconnectSlot === slot) this.clearPreconnectSlot(slot);
-        }, PRECONNECT_TTL_MS);
-        (slot.timer as unknown as { unref?(): void })?.unref?.();
+        this.armPreconnectTimer(slot, PRECONNECT_TTL_MS);
         return link;
       },
       (err) => {
@@ -378,11 +376,21 @@ export class PiccoloClient {
     slot.promise = p;
     const link = await p;
     if (!link) {
-      if (firstErr !== undefined) throw firstErr;
       if (this.isClosed()) {
         throw new PiccoloError("closed", "client closed");
       }
+      if (firstErr !== undefined) throw firstErr;
     }
+  }
+
+  private armPreconnectTimer(slot: PreconnectSlot, ms: number): void {
+    if (slot.timer !== undefined) {
+      clearTimeout(slot.timer);
+    }
+    slot.timer = setTimeout(() => {
+      if (this.preconnectSlot === slot) this.clearPreconnectSlot(slot);
+    }, ms);
+    (slot.timer as unknown as { unref?(): void })?.unref?.();
   }
 
   private clearPreconnectSlot(slot: PreconnectSlot): void {
@@ -632,7 +640,11 @@ export class PiccoloClient {
 
   /** Trigger a coalesced make-before-break handover (e.g. Wi-Fi <-> cellular switch). */
   async networkChanged(): Promise<void> {
-    if (this._state === ClientState.Closed || this._state === ClientState.Idle) return;
+    if (this._state === ClientState.Closed) return;
+    if (this.preconnectSlot) {
+      this.clearPreconnectSlot(this.preconnectSlot);
+    }
+    if (this._state === ClientState.Idle) return;
     const now = Date.now();
     if (now - this.lastNetworkChangedAt < 200) return;
     this.lastNetworkChangedAt = now;

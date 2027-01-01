@@ -546,7 +546,17 @@ func (c *Client) NetworkChanged(ctx context.Context) error {
 	state := c.state
 	lnk := c.lnk
 	activeURL := c.activeURL
+	var (
+		preconn      *preconnectSlot
+		preconnTimer *time.Timer
+		preconnFC    ReliableConn
+		preconnMC    *quicmedia.Conn
+	)
+	if state == StateIdle || state == StateConnecting {
+		preconn, preconnTimer, preconnFC, preconnMC = c.detachPreconnectLocked()
+	}
 	c.mu.Unlock()
+	closePreconnectResources(preconn, preconnTimer, preconnFC, preconnMC)
 	if state == StateClosed {
 		return ErrClosed
 	}

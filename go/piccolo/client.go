@@ -440,8 +440,6 @@ func (c *Client) isCallbackGoroutineLocked(gid uint64) bool {
 	return gid != 0 && ((c.inDispatch && c.dispatchGID == gid) || (c.connFlushing && c.flushGID == gid))
 }
 
-// Client manages the full Piccolo client lifecycle behind one handle:
-// connect/fallback, materialized CallState, declarative Publish/Subscribe,
 const preconnectTTL = 3500 * time.Millisecond
 
 type preconnectSlot struct {
@@ -455,6 +453,8 @@ type preconnectSlot struct {
 	timer     *time.Timer
 }
 
+// Client manages the full Piccolo client lifecycle behind one handle:
+// connect/fallback, materialized CallState, declarative Publish/Subscribe,
 // QUIC Flow 0..3 media forwarding, automatic reconnect/token refresh, and
 // make-before-break Migrate handover with rollback on target failure.
 type Client struct {
@@ -1153,48 +1153,36 @@ func (c *Client) Preconnect(ctx context.Context) error {
 	target := c.cfg.URL
 	for c.preconn != nil {
 		slot := c.preconn
+		done := false
 		select {
 		case <-slot.done:
-			if slot.url == target && slot.err == nil && slot.fc != nil && time.Now().Before(slot.expiresAt) {
-				c.mu.Unlock()
-				return nil
-			}
-			c.preconn = nil
-			timer, fc, mc := slot.takeLocked()
-			c.mu.Unlock()
-			closePreconnectResources(slot, timer, fc, mc)
-			c.mu.Lock()
-			if c.state == StateClosed {
-				c.mu.Unlock()
-				return ErrClosed
-			}
-			if c.state != StateIdle {
-				c.mu.Unlock()
-				return nil
-			}
+			done = true
 		default:
-			if slot.url == target {
-				c.mu.Unlock()
-				select {
-				case <-slot.done:
-					return slot.err
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-			c.preconn = nil
-			timer, fc, mc := slot.takeLocked()
+		}
+		if done && slot.url == target && slot.err == nil && slot.fc != nil && time.Now().Before(slot.expiresAt) {
 			c.mu.Unlock()
-			closePreconnectResources(slot, timer, fc, mc)
-			c.mu.Lock()
-			if c.state == StateClosed {
-				c.mu.Unlock()
-				return ErrClosed
+			return nil
+		}
+		if !done && slot.url == target {
+			c.mu.Unlock()
+			select {
+			case <-slot.done:
+				return slot.err
+			case <-ctx.Done():
+				return ctx.Err()
 			}
-			if c.state != StateIdle {
-				c.mu.Unlock()
-				return nil
-			}
+		}
+		detached, timer, fc, mc := c.detachPreconnectLocked()
+		c.mu.Unlock()
+		closePreconnectResources(detached, timer, fc, mc)
+		c.mu.Lock()
+		if c.state == StateClosed {
+			c.mu.Unlock()
+			return ErrClosed
+		}
+		if c.state != StateIdle {
+			c.mu.Unlock()
+			return nil
 		}
 	}
 	dCtx, dCancel := context.WithCancel(c.ctx)
@@ -1223,10 +1211,9 @@ func (c *Client) Preconnect(ctx context.Context) error {
 					c.mu.Unlock()
 					return
 				}
-				c.preconn = nil
-				timer, fc, mc := s.takeLocked()
+				detached, timer, fc, mc := c.detachPreconnectLocked()
 				c.mu.Unlock()
-				closePreconnectResources(s, timer, fc, mc)
+				closePreconnectResources(detached, timer, fc, mc)
 			})
 			close(slot.done)
 			c.mu.Unlock()
@@ -1241,13 +1228,7 @@ func (c *Client) Preconnect(ctx context.Context) error {
 		slot.err = err
 		close(slot.done)
 		c.mu.Unlock()
-		if mc != nil {
-			mc.Stop()
-		}
-		if fc != nil {
-			_ = fc.Close()
-		}
-		dCancel()
+		closePreconnectResources(slot, nil, fc, mc)
 	}()
 
 	select {
@@ -1274,6 +1255,16 @@ func (s *preconnectSlot) takeLocked() (*time.Timer, ReliableConn, *quicmedia.Con
 	return timer, fc, mc
 }
 
+func (c *Client) detachPreconnectLocked() (*preconnectSlot, *time.Timer, ReliableConn, *quicmedia.Conn) {
+	slot := c.preconn
+	if slot == nil {
+		return nil, nil, nil, nil
+	}
+	c.preconn = nil
+	timer, fc, mc := slot.takeLocked()
+	return slot, timer, fc, mc
+}
+
 func closePreconnectResources(slot *preconnectSlot, timer *time.Timer, fc ReliableConn, mc *quicmedia.Conn) {
 	if slot == nil {
 		return
@@ -1290,35 +1281,20 @@ func closePreconnectResources(slot *preconnectSlot, timer *time.Timer, fc Reliab
 	}
 }
 
-func (c *Client) closePreconnectSlot(slot *preconnectSlot) {
-	if slot == nil {
-		return
-	}
-	c.mu.Lock()
-	timer, fc, mc := slot.takeLocked()
-	c.mu.Unlock()
-	closePreconnectResources(slot, timer, fc, mc)
-}
-
 func (c *Client) takePreconnect(ctx context.Context, target string) (ReliableConn, *quicmedia.Conn) {
 	c.mu.Lock()
 	slot := c.preconn
-	c.mu.Unlock()
 	if slot == nil {
-		return nil, nil
-	}
-	if slot.url != target {
-		c.mu.Lock()
-		if c.preconn == slot {
-			c.preconn = nil
-			timer, fc, mc := slot.takeLocked()
-			c.mu.Unlock()
-			closePreconnectResources(slot, timer, fc, mc)
-			return nil, nil
-		}
 		c.mu.Unlock()
 		return nil, nil
 	}
+	if slot.url != target {
+		detached, timer, fc, mc := c.detachPreconnectLocked()
+		c.mu.Unlock()
+		closePreconnectResources(detached, timer, fc, mc)
+		return nil, nil
+	}
+	c.mu.Unlock()
 	select {
 	case <-slot.done:
 	case <-ctx.Done():
@@ -1329,23 +1305,17 @@ func (c *Client) takePreconnect(ctx context.Context, target string) (ReliableCon
 		c.mu.Unlock()
 		return nil, nil
 	}
-	c.preconn = nil
-	timer, fc, mc := slot.takeLocked()
+	detached, timer, fc, mc := c.detachPreconnectLocked()
 	err, exp := slot.err, slot.expiresAt
 	c.mu.Unlock()
+	if err != nil || fc == nil || !time.Now().Before(exp) {
+		closePreconnectResources(detached, timer, fc, mc)
+		return nil, nil
+	}
 	if timer != nil {
 		timer.Stop()
 	}
 	slot.cancel()
-	if err != nil || fc == nil || !time.Now().Before(exp) {
-		if mc != nil {
-			mc.Stop()
-		}
-		if fc != nil {
-			_ = fc.Close()
-		}
-		return nil, nil
-	}
 	return fc, mc
 }
 
@@ -2659,8 +2629,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	c.closeStateLocked(piccolopb.CloseCode_CLOSE_CODE_LEAVE)
 	lnk := c.lnk
 	c.lnk = nil
-	preconn := c.preconn
-	c.preconn = nil
+	preconn, preconnTimer, preconnFC, preconnMC := c.detachPreconnectLocked()
 	draining, drainingTimer := c.detachDrainingLocked()
 	c.mediaSink = nil
 	migCancel := c.migCancel
@@ -2676,9 +2645,7 @@ func (c *Client) Leave(ctx context.Context, finalStats *quicmedia.StatsReport) e
 	if migCancel != nil {
 		migCancel()
 	}
-	if preconn != nil {
-		c.closePreconnectSlot(preconn)
-	}
+	closePreconnectResources(preconn, preconnTimer, preconnFC, preconnMC)
 
 	var finalErr error
 	var shutdownDeadline time.Time
@@ -2777,8 +2744,7 @@ func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code piccolopb.Cl
 	}
 	lnk := c.lnk
 	c.lnk = nil
-	preconn := c.preconn
-	c.preconn = nil
+	preconn, preconnTimer, preconnFC, preconnMC := c.detachPreconnectLocked()
 	draining, drainingTimer := c.detachDrainingLocked()
 	c.mediaSink = nil
 	migCancel := c.migCancel
@@ -2795,9 +2761,7 @@ func (c *Client) finishCloseIfCurrent(expectedLnk *clientLink, code piccolopb.Cl
 		migCancel()
 	}
 	c.cancel()
-	if preconn != nil {
-		c.closePreconnectSlot(preconn)
-	}
+	closePreconnectResources(preconn, preconnTimer, preconnFC, preconnMC)
 	if lnk != nil {
 		lnk.closeNonBlocking()
 	}

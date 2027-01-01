@@ -123,8 +123,10 @@ func TestPreconnectInFlightCoalescesWithJoin(t *testing.T) {
 
 	joinErr := make(chan error, 1)
 	go func() { joinErr <- c.Join(context.Background()) }()
-	// Let Join observe the in-flight preconnect slot.
-	time.Sleep(25 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for c.State() != StateConnecting && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	close(gate)
 
 	if err := <-preErr; err != nil {
@@ -138,7 +140,7 @@ func TestPreconnectInFlightCoalescesWithJoin(t *testing.T) {
 	}
 }
 
-func TestPreconnectFailureAndCloseCleanup(t *testing.T) {
+func TestPreconnectFailureNetworkChangeAndCloseCleanup(t *testing.T) {
 	var dials atomic.Int32
 	var warmConn atomic.Pointer[preconnectTestConn]
 	failFirst := true
@@ -168,15 +170,22 @@ func TestPreconnectFailureAndCloseCleanup(t *testing.T) {
 	if err := c.Join(context.Background()); err != nil {
 		t.Fatalf("Join should fall back cleanly after failed preconnect: %v", err)
 	}
+	// Preconnect while non-idle is a no-op.
+	if err := c.Preconnect(context.Background()); err != nil {
+		t.Fatalf("expected no-op preconnect while attached, got %v", err)
+	}
 	_ = c.Leave(context.Background(), nil)
+	if err := c.Preconnect(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed after Leave, got %v", err)
+	}
 
-	// Closing an idle client with a warm preconnect closes that link.
+	// NetworkChanged while idle invalidates and closes the warm link.
 	failFirst = false
 	dials.Store(0)
 	warmConn.Store(nil)
 	c2 := NewClient(ClientConfig{
 		URL:       "wss://sfu.example.com/signal/v2",
-		CallCID:   "default:close",
+		CallCID:   "default:netchange",
 		Connector: conn,
 		Tokens:    staticToken("tok"),
 	})
@@ -187,8 +196,24 @@ func TestPreconnectFailureAndCloseCleanup(t *testing.T) {
 	if tc == nil {
 		t.Fatal("expected warm connection")
 	}
-	_ = c2.Leave(context.Background(), nil)
+	if err := c2.NetworkChanged(context.Background()); err != nil {
+		t.Fatalf("NetworkChanged failed: %v", err)
+	}
 	if tc.closed.Load() == 0 {
-		t.Fatal("expected Close() to close warm preconnect connection")
+		t.Fatal("expected NetworkChanged while idle to close warm preconnect connection")
+	}
+
+	// Closing an idle client with a warm preconnect closes that link.
+	warmConn.Store(nil)
+	if err := c2.Preconnect(context.Background()); err != nil {
+		t.Fatalf("second Preconnect failed: %v", err)
+	}
+	tc2 := warmConn.Load()
+	if tc2 == nil {
+		t.Fatal("expected second warm connection")
+	}
+	_ = c2.Leave(context.Background(), nil)
+	if tc2.closed.Load() == 0 {
+		t.Fatal("expected Leave() to close warm preconnect connection")
 	}
 }

@@ -1507,3 +1507,92 @@ fn network_path_and_viability_reach_the_engine() {
     // SAFETY: The test releases its handle once after the last use.
     unsafe { qa_signal_free(h) };
 }
+
+#[test]
+fn preconnect_reuses_idle_engine_preserves_pending_state_and_closes() {
+    let cfg = default_cfg(3); // WS
+                              // SAFETY: Config storage lives through this call.
+    let h = unsafe { qa_signal_new(&cfg) };
+    let url = CString::new("wss://sfu.example.com/signal/v2").unwrap();
+    let bad_url = CString::new("http://invalid.example.com/signal/v2").unwrap();
+    let cid = CString::new("default:preconn").unwrap();
+    let wifi = CString::new("wifi").unwrap();
+    let empty = CString::new("").unwrap();
+    let null = core::ptr::null();
+
+    // Null, empty, and invalid URLs fail without leaving a half-initialized engine.
+    // SAFETY: All pointers are null or live NUL-terminated C strings.
+    unsafe {
+        assert_eq!(
+            qa_signal_preconnect(core::ptr::null_mut(), url.as_ptr(), 0),
+            -1
+        );
+        assert_eq!(qa_signal_preconnect(h, null, 0), -1);
+        assert_eq!(qa_signal_preconnect(h, empty.as_ptr(), 0), -1);
+        qa_signal_network_path(h, true, wifi.as_ptr(), null, 0);
+        assert_eq!(qa_signal_preconnect(h, bad_url.as_ptr(), 1), -1);
+        assert_eq!(qa_signal_preconnect(h, url.as_ptr(), 2), 0);
+        assert_eq!(qa_signal_state(h), 0); // Idle
+    }
+    let dials = dialed(h);
+    assert_eq!(dials.len(), 1);
+    let dial_id = dials[0];
+
+    // Joining reuses the preconnected link without a second Dial.
+    // SAFETY: All pointers are live for this call.
+    unsafe {
+        qa_signal_on_link_connected(h, dial_id, 10);
+        assert_eq!(qa_signal_state(h), 0); // Idle
+        assert_eq!(
+            qa_signal_join(h, url.as_ptr(), cid.as_ptr(), b"jwt".as_ptr(), 3, null, 20),
+            0
+        );
+    }
+    assert!(dialed(h).is_empty(), "join must reuse warm preconnect link");
+    // SAFETY: Handle is live and owned by this test.
+    unsafe { qa_signal_free(h) };
+
+    // network_changed and leave while idle close the preconnect link; closed returns -2.
+    // SAFETY: Config storage lives through this call.
+    let h2 = unsafe { qa_signal_new(&cfg) };
+    // SAFETY: All pointers are live for this call.
+    unsafe {
+        assert_eq!(qa_signal_preconnect(h2, url.as_ptr(), 0), 0);
+        let id1 = dialed(h2)[0];
+        qa_signal_network_changed(h2, 1);
+        let mut saw_close1 = false;
+        loop {
+            let mut cmd = empty_cmd();
+            let kind = qa_signal_poll_command(h2, &mut cmd);
+            if kind == QA_SIGNAL_CMD_NONE {
+                break;
+            }
+            if kind == QA_SIGNAL_CMD_CLOSE_LINK && cmd.link_id == id1 {
+                saw_close1 = true;
+            }
+        }
+        assert!(
+            saw_close1,
+            "network_changed must close idle preconnect link"
+        );
+
+        assert_eq!(qa_signal_preconnect(h2, url.as_ptr(), 2), 0);
+        let id2 = dialed(h2)[0];
+        qa_signal_leave(h2, 5);
+        assert_eq!(qa_signal_state(h2), 5); // Closed
+        let mut saw_close2 = false;
+        loop {
+            let mut cmd = empty_cmd();
+            let kind = qa_signal_poll_command(h2, &mut cmd);
+            if kind == QA_SIGNAL_CMD_NONE {
+                break;
+            }
+            if kind == QA_SIGNAL_CMD_CLOSE_LINK && cmd.link_id == id2 {
+                saw_close2 = true;
+            }
+        }
+        assert!(saw_close2, "leave must close unused preconnect link");
+        assert_eq!(qa_signal_preconnect(h2, url.as_ptr(), 6), -2);
+        qa_signal_free(h2);
+    }
+}
