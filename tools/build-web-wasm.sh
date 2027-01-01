@@ -6,7 +6,7 @@
 #   tools/build-web-wasm.sh
 set -euo pipefail
 unset CDPATH
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 

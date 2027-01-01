@@ -139,10 +139,10 @@ Checked-in `ios-arm64` static libraries (enforced by CI via `./.agents/skills/ru
 
 | Artifact | `.a` on disk | gzipped | `__TEXT,__text` | Exported symbols | CI ceiling |
 |---|---:|---:|---:|---|---:|
-| `QuicAudioSignalCore.xcframework` | 349,904 B (341.7 KiB) | 160,764 B (157.0 KiB) | 190,376 B (185.9 KiB) | 58, all `_qa_signal_*` | 352,256 B |
+| `QuicAudioSignalCore.xcframework` | 349,920 B (341.7 KiB) | 160,758 B (157.0 KiB) | 190,372 B (185.9 KiB) | 58, all `_qa_signal_*` | 352,256 B |
 | `PiccoloOpusCore.xcframework` | 354,016 B (345.7 KiB) | 193,155 B (188.6 KiB) | 198,392 B (193.7 KiB) | 10, all `_qa_opus_*` | 460,800 B |
 
-TypeScript (`ts/src/**/*.ts`) is a thin zero-runtime-dependency shell backed by the unified `#![no_std]` SIMD128 Rust `media_web.wasm` core (`265,076 B` raw, `102,312 B` gzipped, `86,483 B` brotli). No artifact contains test code.
+TypeScript (`ts/src/**/*.ts`) is a thin zero-runtime-dependency shell backed by the unified `#![no_std]` SIMD128 Rust `media_web.wasm` core (`265,033 B` raw, `102,311 B` gzipped, `86,561 B` brotli). No artifact contains test code.
 
 Shared helpers are outlined (`#[inline(never)]`) to reduce code size while keeping stack traces readable; ship stripped binaries with archived dSYMs.
 

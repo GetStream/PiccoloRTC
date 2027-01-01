@@ -98,34 +98,63 @@ pub const FLOW_STATS: u64 = media_protocol::FLOW_STATS;
 pub const FLOW_EPHEMERAL: u64 = 3;
 
 /// Errors returned by Signal v2 framing, codec, and transport operations.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum SignalError {
-    #[error("invalid request: {0}")]
     Invalid(&'static str),
-    #[error("proto decode error: {0}")]
-    Proto(#[from] ProtoError),
-    #[error("wire error: {0}")]
-    Wire(#[from] media_protocol::WireError),
-    #[error("invalid frame length {0}")]
+    Proto(ProtoError),
+    Wire(media_protocol::WireError),
     InvalidFrameLength(usize),
-    #[error("invalid varint")]
     InvalidVarint,
-    #[error("unexpected eof")]
     Eof,
-    #[error("unauthorized")]
     Unauthorized,
-    #[error("unavailable: {0}")]
     Unavailable(String),
-    #[error("closed")]
     Closed(CloseCode),
-    #[error("client closed")]
     ClientClosed,
-    #[error("transport error: {0}")]
     Transport(String),
-    #[error("tls error: {0}")]
     Tls(String),
-    #[error("timeout")]
     Timeout,
+}
+
+impl core::fmt::Display for SignalError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Invalid(msg) => write!(f, "invalid request: {msg}"),
+            Self::Proto(e) => write!(f, "proto decode error: {e}"),
+            Self::Wire(e) => write!(f, "wire error: {e}"),
+            Self::InvalidFrameLength(n) => write!(f, "invalid frame length {n}"),
+            Self::InvalidVarint => f.write_str("invalid varint"),
+            Self::Eof => f.write_str("unexpected eof"),
+            Self::Unauthorized => f.write_str("unauthorized"),
+            Self::Unavailable(msg) => write!(f, "unavailable: {msg}"),
+            Self::Closed(_) => f.write_str("closed"),
+            Self::ClientClosed => f.write_str("client closed"),
+            Self::Transport(msg) => write!(f, "transport error: {msg}"),
+            Self::Tls(msg) => write!(f, "tls error: {msg}"),
+            Self::Timeout => f.write_str("timeout"),
+        }
+    }
+}
+
+impl core::error::Error for SignalError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Proto(e) => Some(e),
+            Self::Wire(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<ProtoError> for SignalError {
+    fn from(e: ProtoError) -> Self {
+        Self::Proto(e)
+    }
+}
+
+impl From<media_protocol::WireError> for SignalError {
+    fn from(e: media_protocol::WireError) -> Self {
+        Self::Wire(e)
+    }
 }
 
 /// Reconnect policy derived solely from `CloseCode`.

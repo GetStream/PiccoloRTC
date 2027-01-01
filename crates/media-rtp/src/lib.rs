@@ -15,16 +15,25 @@ pub mod source;
 pub use rtp::{parse_audio_level_ext, AudioLevelExt, RawRtp, RtpHeader, RtpPacket};
 pub use rtx::RtpFixedHeader;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum RtpError {
-    #[error("truncated packet")]
     Truncated,
-    #[error("unsupported RTP/RTCP version")]
     Version,
-    #[error("invalid padding")]
     Padding,
-    #[error("invalid header extension")]
     Extension,
-    #[error("invalid RTCP packet: {0}")]
     Rtcp(&'static str),
 }
+
+impl core::fmt::Display for RtpError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated packet"),
+            Self::Version => f.write_str("unsupported RTP/RTCP version"),
+            Self::Padding => f.write_str("invalid padding"),
+            Self::Extension => f.write_str("invalid header extension"),
+            Self::Rtcp(msg) => write!(f, "invalid RTCP packet: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for RtpError {}

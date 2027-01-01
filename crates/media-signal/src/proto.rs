@@ -181,25 +181,34 @@ pub fn encode_fragment_into(
 }
 
 /// Errors returned while decoding a proto3 Signal v2 frame.
-#[derive(Debug, thiserror::Error, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtoError {
-    #[error("truncated proto buffer")]
     Truncated,
-    #[error("invalid proto varint")]
     InvalidVarint,
-    #[error("invalid proto tag")]
     InvalidTag,
-    #[error("invalid proto wire type {0}")]
     InvalidWireType(u8),
-    #[error("invalid utf-8 string")]
     InvalidUtf8,
-    #[error("message nesting depth exceeded")]
     DepthExceeded,
-    #[error("length-delimited field exceeds bounds")]
     LengthOverflow,
-    #[error("decoded element or memory limit exceeded")]
     LimitExceeded,
 }
+
+impl core::fmt::Display for ProtoError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated proto buffer"),
+            Self::InvalidVarint => f.write_str("invalid proto varint"),
+            Self::InvalidTag => f.write_str("invalid proto tag"),
+            Self::InvalidWireType(wt) => write!(f, "invalid proto wire type {wt}"),
+            Self::InvalidUtf8 => f.write_str("invalid utf-8 string"),
+            Self::DepthExceeded => f.write_str("message nesting depth exceeded"),
+            Self::LengthOverflow => f.write_str("length-delimited field exceeds bounds"),
+            Self::LimitExceeded => f.write_str("decoded element or memory limit exceeded"),
+        }
+    }
+}
+
+impl core::error::Error for ProtoError {}
 
 // -----------------------------------------------------------------------------
 // Low-level proto3 primitives

@@ -686,7 +686,6 @@ export class PiccoloClient {
       this.eng.pollTimers(nowMs());
       this.drainAll();
     }, delay);
-    (this.timer as unknown as { unref?(): void })?.unref?.();
   }
 
   private drainAll(): void {
