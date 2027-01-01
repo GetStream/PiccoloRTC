@@ -244,20 +244,52 @@ pub fn encode_rtp_into(
     Some(total)
 }
 
-/// Compute clamped RMS `[0.0, 1.0]` over mono float PCM.
-pub fn compute_rms(pcm: &[f32]) -> f32 {
+#[inline]
+fn compute_rms_impl<const FINITE_ONLY: bool>(pcm: &[f32]) -> f32 {
     if pcm.is_empty() {
         return 0.0;
     }
-    let mut sum = 0.0f32;
-    for &s in pcm {
-        sum += s * s;
+    #[inline]
+    fn sample(x: f32, finite_only: bool) -> f32 {
+        if finite_only && !x.is_finite() {
+            0.0
+        } else {
+            x
+        }
+    }
+    let mut acc = [0.0f32; 4];
+    let chunks = pcm.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let v0 = sample(c[0], FINITE_ONLY);
+        let v1 = sample(c[1], FINITE_ONLY);
+        let v2 = sample(c[2], FINITE_ONLY);
+        let v3 = sample(c[3], FINITE_ONLY);
+        acc[0] += v0 * v0;
+        acc[1] += v1 * v1;
+        acc[2] += v2 * v2;
+        acc[3] += v3 * v3;
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for &s in rem {
+        let v = sample(s, FINITE_ONLY);
+        sum += v * v;
     }
     let mean = sum / pcm.len() as f32;
     if mean.is_infinite() {
         return 1.0;
     }
     sqrt_f32(mean).min(1.0)
+}
+
+/// Compute clamped RMS `[0.0, 1.0]` over mono float PCM.
+pub fn compute_rms(pcm: &[f32]) -> f32 {
+    compute_rms_impl::<false>(pcm)
+}
+
+/// Compute clamped RMS `[0.0, 1.0]` over mono float PCM, ignoring NaN and Inf samples.
+pub fn compute_rms_finite(pcm: &[f32]) -> f32 {
+    compute_rms_impl::<true>(pcm)
 }
 
 /// Extends 16-bit RTP sequence numbers to 64 bits with wraparound headroom.

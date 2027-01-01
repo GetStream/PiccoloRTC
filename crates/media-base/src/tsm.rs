@@ -26,28 +26,59 @@ const EXPAND_SQ: f32 = 0.6 * 0.6;
 const QUIET: f32 = 1e-5;
 
 fn mean_sq(x: &[f32]) -> f32 {
-    x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32
+    let mut acc = [0.0f32; 4];
+    let chunks = x.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        acc[0] += c[0] * c[0];
+        acc[1] += c[1] * c[1];
+        acc[2] += c[2] * c[2];
+        acc[3] += c[3] * c[3];
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for &v in rem {
+        sum += v * v;
+    }
+    sum / x.len().max(1) as f32
 }
 
 /// Signed squared normalized correlation of `a` and `b` (same length).
 fn corr_sq(a: &[f32], b: &[f32]) -> f32 {
-    let (mut num, mut ea, mut eb) = (0f64, 0f64, 0f64);
-    for (&x, &y) in a.iter().zip(b) {
-        let (x, y) = (x as f64, y as f64);
-        num += x * y;
-        ea += x * x;
-        eb += y * y;
+    let n = a.len().min(b.len());
+    let (mut num, mut ea, mut eb) = ([0.0f64; 2], [0.0f64; 2], [0.0f64; 2]);
+    let a_chunks = a[..n].chunks_exact(2);
+    let b_chunks = b[..n].chunks_exact(2);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ca, cb) in a_chunks.zip(b_chunks) {
+        let (x0, y0) = (ca[0] as f64, cb[0] as f64);
+        let (x1, y1) = (ca[1] as f64, cb[1] as f64);
+        num[0] += x0 * y0;
+        num[1] += x1 * y1;
+        ea[0] += x0 * x0;
+        ea[1] += x1 * x1;
+        eb[0] += y0 * y0;
+        eb[1] += y1 * y1;
     }
-    let denom = ea * eb;
+    let mut num_s = num[0] + num[1];
+    let mut ea_s = ea[0] + ea[1];
+    let mut eb_s = eb[0] + eb[1];
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        let (x, y) = (x as f64, y as f64);
+        num_s += x * y;
+        ea_s += x * x;
+        eb_s += y * y;
+    }
+    let denom = ea_s * eb_s;
     if denom <= 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    (num * num.abs() / denom) as f32
+    (num_s * num_s.abs() / denom) as f32
 }
 
 fn decimate(x: &[f32], out: &mut [f32]) {
     for (v, chunk) in out.iter_mut().zip(x.chunks_exact(DECIM)) {
-        *v = chunk.iter().sum();
+        *v = (chunk[0] + chunk[1]) + (chunk[2] + chunk[3]);
     }
 }
 
@@ -62,9 +93,40 @@ fn first_peak(scores: &[f32], best: f32) -> usize {
 }
 
 fn crossfade(a: &[f32], b: &[f32], out: &mut Vec<f32>) {
-    for (i, (x, y)) in a.iter().zip(b).enumerate() {
-        let w = (i as f32 + 0.5) / a.len() as f32;
-        out.push(x * (1.0 - w) + y * w);
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return;
+    }
+    let start = out.len();
+    out.resize(start + n, 0.0);
+    let dst = &mut out[start..start + n];
+    let inv = 1.0 / n as f32;
+    let a_chunks = a[..n].chunks_exact(4);
+    let b_chunks = b[..n].chunks_exact(4);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    let dst_chunks = dst.chunks_exact_mut(4);
+    let dst_split = n - (n % 4);
+    let mut i = 0usize;
+    for (o, (ca, cb)) in dst_chunks.zip(a_chunks.zip(b_chunks)) {
+        let base = i as f32 + 0.5;
+        let w0 = base * inv;
+        let w1 = (base + 1.0) * inv;
+        let w2 = (base + 2.0) * inv;
+        let w3 = (base + 3.0) * inv;
+        o[0] = ca[0] * (1.0 - w0) + cb[0] * w0;
+        o[1] = ca[1] * (1.0 - w1) + cb[1] * w1;
+        o[2] = ca[2] * (1.0 - w2) + cb[2] * w2;
+        o[3] = ca[3] * (1.0 - w3) + cb[3] * w3;
+        i += 4;
+    }
+    for (j, (o, (&x, &y))) in dst[dst_split..]
+        .iter_mut()
+        .zip(a_rem.iter().zip(b_rem))
+        .enumerate()
+    {
+        let w = ((dst_split + j) as f32 + 0.5) * inv;
+        *o = x * (1.0 - w) + y * w;
     }
 }
 

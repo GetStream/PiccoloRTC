@@ -28,8 +28,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri, rust-src
-      - run: cargo +nightly miri test -p media-rtp -p media-base -p media-signal-ffi
+      - run: cargo +nightly miri test -p media-rtp -p media-base -p media-web -p media-signal-ffi
       - run: MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p media-protocol
+
+  web-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: ./tools/build-web-wasm.sh
+      - run: git diff --exit-code ts/src/wasm-media-bytes.ts && test -z "$(git status --porcelain ts/src/wasm-media-bytes.ts)"
 
   android-jni:
     runs-on: ubuntu-latest

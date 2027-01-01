@@ -69,6 +69,12 @@ export interface AudioDevice {
 export type AudioProcessorFn = (pcm: Float32Array, sampleRate: number) => void;
 export type AudioProcessor = AudioProcessorFn | AudioNode;
 
+export interface DecodeFrameMeta {
+  recovered?: boolean;
+  retransmit?: boolean;
+  ordered?: boolean;
+}
+
 export interface AudioAdapter {
   readonly supported: boolean;
   unlock(outputMuted?: boolean): void;
@@ -80,7 +86,7 @@ export interface AudioAdapter {
   setOutputDevice?(deviceId: string | null): Promise<void>;
   setEchoCancellation?(enabled: boolean): Promise<void>;
   setProcessor?(processor: AudioProcessor | null): void;
-  decode(frame: InboundAudioFrame): void;
+  decode(frame: InboundAudioFrame, meta?: DecodeFrameMeta): void;
   startMic(
     onOpus: (bytes: Uint8Array) => void,
     isMuted: () => boolean,
@@ -155,6 +161,8 @@ export interface PiccoloCallAudioConfig {
   rtx?: boolean;
   /** Optional audio publish options forwarded to `peer.publishAudio`. */
   publishOptions?: PublishAudioOptions;
+  /** Stage the default audio track in the initial `Attach` frame (1-RTT Join + Publish). */
+  publishOnJoin?: boolean;
   /** Fallback synthetic source for `call.audio.setTone(true)`. */
   toneSource?: () => AudioSource;
   /** Optional callback for asynchronous capture/encoder errors. */
@@ -335,7 +343,7 @@ export class PiccoloAudioController {
           packet,
           raw: unwrapped.rtp,
         };
-        this.deliverAudioFrame(recovered, primarySsrc, true);
+        this.deliverAudioFrame(recovered, primarySsrc, true, true);
         return;
       }
 
@@ -365,6 +373,14 @@ export class PiccoloAudioController {
             timestamp: block.ts,
             ssrc,
             marker,
+            ...(!block.isRecovered &&
+            frame.packet.extensionProfile !== undefined &&
+            frame.packet.extensionData !== undefined
+              ? {
+                  extensionProfile: frame.packet.extensionProfile,
+                  extensionData: frame.packet.extensionData,
+                }
+              : {}),
             payload: block.payload,
           });
           let packet;
@@ -379,7 +395,7 @@ export class PiccoloAudioController {
             packet,
             raw: rtp,
           };
-          this.deliverAudioFrame(outFrame, ssrc, block.isRecovered);
+          this.deliverAudioFrame(outFrame, ssrc, block.isRecovered, false);
         }
         return;
       }
@@ -392,7 +408,7 @@ export class PiccoloAudioController {
       if (this.peer.client.usesDatagrams) {
         this.trackInboundGap(ssrc, frame.packet.sequenceNumber);
       }
-      this.deliverAudioFrame(frame, ssrc, false);
+      this.deliverAudioFrame(frame, ssrc, false, false);
     });
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
@@ -755,6 +771,9 @@ export class PiccoloAudioController {
     this.rxSeqDedup.clear();
     this.rxTrackStats.clear();
     this.nackTrackers.clear();
+    if (!this._micEnabled && !this._sourceEnabled) {
+      this._published = false;
+    }
     const changed = this._participantLevels.size > 0 || this._levels.rx !== 0 || this._levels.tx !== 0;
     this._participantLevels.clear();
     this._levels = { rx: 0, tx: 0 };
@@ -875,6 +894,7 @@ export class PiccoloAudioController {
     frame: InboundAudioFrame,
     primarySsrc: number,
     isRecovered: boolean,
+    isRetransmit: boolean,
   ): void {
     const sid = frame.participant?.sessionId;
     this._rxPackets++;
@@ -996,7 +1016,11 @@ export class PiccoloAudioController {
       packetsLost,
       packetsRecovered: st.packetsRecovered,
     });
-    this.adapter?.decode(frame);
+    this.adapter?.decode(frame, {
+      recovered: isRecovered,
+      retransmit: isRetransmit,
+      ordered: !this.peer.client.usesDatagrams,
+    });
     this.scheduleStatsNotify();
     const outFrame: InboundAudioFrame = isRecovered ? { ...frame, isRecovered: true } : frame;
     for (const fn of this.frameListeners) fn(outFrame);
@@ -1056,6 +1080,12 @@ export class PiccoloAudioController {
       return true;
     }
     return recordSeq(st, seq) !== undefined;
+  }
+
+  /** @internal */
+  async preparePublishOnJoin(): Promise<void> {
+    if (!this.cfg.publishOnJoin) return;
+    await this.ensurePublished();
   }
 
   private async ensurePublished(): Promise<void> {
@@ -1364,6 +1394,7 @@ export class PiccoloCall {
     this.qualityBaselineUnderruns = 0;
     this.lastSessionId = "";
     this.audio.prepareJoin();
+    await this.audio.preparePublishOnJoin();
     if (this.watcherFactory && !this.watcher) {
       this.watcher = this.watcherFactory(this.peer.client);
       this.watcher.start();

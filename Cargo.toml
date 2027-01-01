@@ -4,6 +4,7 @@ members = [
   "crates/media-protocol",
   "crates/media-rtp",
   "crates/media-base",
+  "crates/media-web",
   "crates/media-aec",
   "crates/media-codec-opus",
   "crates/media-signal",
@@ -87,3 +88,14 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 debug = 0
+
+# WASM build for crates/media-web (tools/build-web-wasm.sh):
+# size-optimized overall with opt-level 3 on DSP crates for simd128 vectorization.
+[profile.wasm]
+inherits = "size"
+
+[profile.wasm.package.media-base]
+opt-level = 3
+
+[profile.wasm.package.media-web]
+opt-level = 3

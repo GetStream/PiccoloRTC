@@ -14,16 +14,17 @@ export interface ParsedTarget {
   hostPort: string;
   host: string;
   wsUrl: string;
+  httpsUrl: string | undefined;
   wsOnly: boolean;
 }
 
-/** Parse `host:port`, `[::1]:443`, `wss://...`, or `ws://...`, rejecting userinfo and unknown schemes. */
+/** Parse `host:port`, `[::1]:443`, `https://...`, `wss://...`, or `ws://...`, rejecting userinfo and unknown schemes. */
 export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): ParsedTarget {
   if (!target) throw new PiccoloError("invalid_argument", "empty target");
   const schemeIdx = target.indexOf("://");
   if (schemeIdx >= 0) {
     const scheme = target.slice(0, schemeIdx).toLowerCase();
-    if (scheme !== "ws" && scheme !== "wss") {
+    if (scheme !== "ws" && scheme !== "wss" && scheme !== "https") {
       throw new PiccoloError("invalid_argument", `unsupported target scheme "${scheme}"`);
     }
     let u: URL;
@@ -37,11 +38,19 @@ export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): P
     }
     const defaultPort = scheme === "ws" ? "80" : "443";
     const port = u.port || defaultPort;
+    const isWsOnly = scheme === "ws";
+    let httpsUrl: string | undefined;
+    if (!isWsOnly) {
+      u.protocol = "https:";
+      httpsUrl = u.toString();
+      u.protocol = "wss:";
+    }
     return {
       hostPort: `${u.hostname}:${port}`,
       host: u.hostname.replace(/^\[|\]$/g, ""),
       wsUrl: u.toString(),
-      wsOnly: scheme === "ws",
+      httpsUrl,
+      wsOnly: isWsOnly,
     };
   }
 
@@ -69,6 +78,7 @@ export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): P
     throw new PiccoloError("invalid_argument", `invalid host in "${target}"`);
   }
   const wsUrl = `wss://${target}${defaultWsPath}`;
+  const httpsUrl = `https://${target}${defaultWsPath}`;
   try {
     new URL(wsUrl);
   } catch {
@@ -78,6 +88,7 @@ export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): P
     hostPort: target,
     host,
     wsUrl,
+    httpsUrl,
     wsOnly: false,
   };
 }

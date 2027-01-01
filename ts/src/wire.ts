@@ -76,6 +76,7 @@ export function encodeVarintFrame(payload: Uint8Array, maxBytes = MAX_MESSAGE_BY
 export class VarintFrameReader {
   private buf = new Uint8Array(0);
   private pos = 0;
+  private end = 0;
   private readonly max: number;
   private readonly maxBuf: number;
 
@@ -84,27 +85,50 @@ export class VarintFrameReader {
     this.maxBuf = 2 * (max + MAX_UVARINT_LEN);
   }
 
+  get bufferedBytes(): number {
+    return this.end - this.pos;
+  }
+
   push(chunk: Uint8Array): void {
     if (chunk.length === 0) return;
-    if (this.pos > 0 && this.pos === this.buf.length) {
-      this.buf = new Uint8Array(0);
+    if (this.pos === this.end) {
       this.pos = 0;
+      this.end = 0;
     }
-    const avail = this.buf.length - this.pos;
+    const avail = this.end - this.pos;
     if (avail + chunk.length > this.maxBuf) {
       throw new PiccoloError("protocol", `stream buffer exceeded ${this.maxBuf} bytes`);
     }
-    const next = new Uint8Array(avail + chunk.length);
-    if (avail > 0) next.set(this.buf.subarray(this.pos), 0);
-    next.set(chunk, avail);
-    this.buf = next;
-    this.pos = 0;
+    if (this.end + chunk.length > this.buf.length) {
+      if (
+        this.pos > 0 &&
+        avail + chunk.length <= this.buf.length &&
+        (this.pos >= avail || this.buf.length >= this.maxBuf)
+      ) {
+        this.buf.copyWithin(0, this.pos, this.end);
+        this.pos = 0;
+        this.end = avail;
+      } else {
+        let cap = Math.min(this.maxBuf, Math.max(4096, this.buf.length));
+        const need = avail + chunk.length;
+        while (cap < need) {
+          cap = Math.min(this.maxBuf, cap * 2);
+        }
+        const next = new Uint8Array(cap);
+        if (avail > 0) next.set(this.buf.subarray(this.pos, this.end), 0);
+        this.buf = next;
+        this.pos = 0;
+        this.end = avail;
+      }
+    }
+    this.buf.set(chunk, this.end);
+    this.end += chunk.length;
   }
 
   nextFrame(): Uint8Array | undefined {
-    const avail = this.buf.length - this.pos;
+    const avail = this.end - this.pos;
     if (avail === 0) return undefined;
-    const lenRead = decodeUvarint(this.buf, this.pos);
+    const lenRead = decodeUvarint(this.buf.subarray(this.pos, this.end), 0);
     if (lenRead.kind === "incomplete") return undefined;
     if (lenRead.kind === "overflow") {
       throw new PiccoloError("protocol", "frame length varint overflow");
@@ -118,12 +142,15 @@ export class VarintFrameReader {
     const start = this.pos + lenRead.consumed;
     const frame = this.buf.slice(start, start + frameLen);
     this.pos += total;
-    if (this.pos === this.buf.length) {
-      this.buf = new Uint8Array(0);
+    if (this.pos === this.end) {
       this.pos = 0;
+      this.end = 0;
+      if (this.buf.length > 65_536) this.buf = new Uint8Array(0);
     } else if (this.pos >= 65_536 && this.pos * 2 >= this.buf.length) {
-      this.buf = this.buf.slice(this.pos);
+      const rem = this.end - this.pos;
+      this.buf.copyWithin(0, this.pos, this.end);
       this.pos = 0;
+      this.end = rem;
     }
     return frame;
   }
@@ -131,6 +158,7 @@ export class VarintFrameReader {
   reset(): void {
     this.buf = new Uint8Array(0);
     this.pos = 0;
+    this.end = 0;
   }
 }
 

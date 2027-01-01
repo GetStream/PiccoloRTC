@@ -334,7 +334,7 @@ export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null
   return out;
 }
 
-function opusPacketDuration48k(payload: Uint8Array): number | undefined {
+export function opusPacketDuration48k(payload: Uint8Array): number | undefined {
   if (payload.length === 0) return undefined;
   const toc = payload[0]!;
   const cfg = toc >>> 3;

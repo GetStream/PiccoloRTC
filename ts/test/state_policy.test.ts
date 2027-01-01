@@ -357,6 +357,7 @@ describe("CallStateStore & policy", () => {
       hostPort: "sfu.example.com:443",
       host: "sfu.example.com",
       wsUrl: "wss://sfu.example.com:443/signal/v2",
+      httpsUrl: "https://sfu.example.com:443/signal/v2",
       wsOnly: false,
     });
     assert.equal(parseConnectorTarget("[::1]:14543").host, "::1");

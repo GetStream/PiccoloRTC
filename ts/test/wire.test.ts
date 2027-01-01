@@ -87,6 +87,52 @@ describe("wire framing", () => {
     assert.deepEqual(got[2], f3);
   });
 
+  it("handles 1-byte chunks for a large frame without quadratic copying", () => {
+    const big = new Uint8Array(60_000);
+    for (let i = 0; i < big.length; i++) big[i] = (i * 17 + 3) & 0xff;
+    big[0] = 0x24;
+    const wire = encodeVarintFrame(big);
+    const reader = new VarintFrameReader();
+    const got: Uint8Array[] = [];
+    let copiedBytes = 0;
+    const origSet = Uint8Array.prototype.set;
+    const origCopyWithin = Uint8Array.prototype.copyWithin;
+    Uint8Array.prototype.set = function (array: ArrayLike<number>, offset?: number) {
+      copiedBytes += array.length;
+      return origSet.call(this, array, offset);
+    };
+    Uint8Array.prototype.copyWithin = function (target: number, start: number, end?: number) {
+      const len = this.length;
+      const from = Math.min(Math.max(start, 0), len);
+      const to = Math.min(Math.max(end ?? len, 0), len);
+      if (to > from) copiedBytes += to - from;
+      return origCopyWithin.call(this, target, start, end);
+    };
+    try {
+      for (let i = 0; i < wire.length; i++) {
+        reader.push(wire.subarray(i, i + 1));
+        const frame = reader.nextFrame();
+        if (frame) got.push(frame);
+      }
+    } finally {
+      Uint8Array.prototype.set = origSet;
+      Uint8Array.prototype.copyWithin = origCopyWithin;
+    }
+    assert.equal(got.length, 1);
+    assert.deepEqual(got[0], big);
+    assert.equal(reader.bufferedBytes, 0);
+    assert.ok(
+      copiedBytes <= 4 * wire.length,
+      `expected linear copy volume <= ${4 * wire.length} B, got ${copiedBytes} B`,
+    );
+
+    // Also verify reset clears buffered state cleanly.
+    reader.push(wire.subarray(0, 128));
+    assert.equal(reader.bufferedBytes, 128);
+    reader.reset();
+    assert.equal(reader.bufferedBytes, 0);
+  });
+
   it("enforces strict canonical 1-byte flow IDs 0x00..0x03", () => {
     for (const id of [FLOW_RTP, FLOW_RTCP, FLOW_STATS, FLOW_EPHEMERAL]) {
       const enc = encodeFlow(id, new Uint8Array([1, 2, 3]));

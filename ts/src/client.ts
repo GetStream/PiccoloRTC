@@ -346,7 +346,9 @@ export class PiccoloClient {
   }
 
   async publish(tracks: Track[] | undefined): Promise<void> {
-    this.ensureMutableState();
+    if (this._state === ClientState.Closed) {
+      throw new PiccoloError("closed", "client is closed");
+    }
     const list = tracks ?? [];
     validatePublishTracks(list);
     this.localTracks = list.map((t) => ({ ...t }));
@@ -448,7 +450,16 @@ export class PiccoloClient {
   }
 
   sendRTP(packet: Uint8Array): boolean {
-    let ok = this.activeLink?.sendRTP(packet) ?? false;
+    const link =
+      this.activeLink ??
+      (this.pendingAttach &&
+      this.pendingAttach.sentTracksRev > 0 &&
+      this.pendingAttach.link.usesDatagrams &&
+      this.localTracks !== undefined &&
+      this.localTracks.length > 0
+        ? this.pendingAttach.link
+        : undefined);
+    let ok = link?.sendRTP(packet) ?? false;
     if (this.drainingLink && this.drainingBicastLeft > 0) {
       this.drainingBicastLeft--;
       if (this.drainingLink.sendRTP(packet)) ok = true;
