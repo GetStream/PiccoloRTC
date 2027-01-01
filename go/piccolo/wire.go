@@ -365,35 +365,21 @@ func (c *quicConnDatagramStream) SendDatagram(frame []byte) error {
 }
 
 type quicStreamDatagramConn struct {
-	ReliableConn
+	*quicStreamConn
 	dgram EphemeralSender
 }
 
-func (c *quicStreamDatagramConn) Unwrap() ReliableConn { return c.ReliableConn }
-func (c *quicStreamDatagramConn) Transport() string    { return connTransport(c.ReliableConn) }
-func (c *quicStreamDatagramConn) RemoteAddr() net.Addr {
-	if rp, ok := c.ReliableConn.(interface{ RemoteAddr() net.Addr }); ok {
-		return rp.RemoteAddr()
-	}
-	return nil
-}
+func (c *quicStreamDatagramConn) Unwrap() ReliableConn { return c.quicStreamConn }
 
 func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
 	return c.dgram.SendDatagram(frame)
 }
 
-func connTransport(c ReliableConn) string {
-	if tp, ok := c.(interface{ Transport() string }); ok {
-		return tp.Transport()
-	}
-	return "quic"
-}
-
-func wrapStreamDatagram(base ReliableConn, dgram EphemeralSender) ReliableConn {
+func wrapStreamDatagram(base *quicStreamConn, dgram EphemeralSender) ReliableConn {
 	if dgram == nil {
 		return base
 	}
-	return &quicStreamDatagramConn{ReliableConn: base, dgram: dgram}
+	return &quicStreamDatagramConn{quicStreamConn: base, dgram: dgram}
 }
 
 func newBaseStreamConn(stream BidiStream, transport string, remoteAddr net.Addr, dgram EphemeralSender, onClose func() error) *quicStreamConn {

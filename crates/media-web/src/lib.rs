@@ -213,6 +213,13 @@ pub unsafe extern "C" fn mw_jitter_free(h: *mut MwJitter) {
     drop(unsafe { Box::from_raw(h) });
 }
 
+fn reset_jitter_state(state: &mut MwJitter) {
+    state.jb.reset();
+    state.seq = SeqUnwrapper::default();
+    state.ts = TsUnwrapper::default();
+    state.out_payload.clear();
+}
+
 /// Resets jitter, sequence/timestamp unwrappers, and cached output payload.
 ///
 /// # Safety
@@ -223,11 +230,7 @@ pub unsafe extern "C" fn mw_jitter_reset(h: *mut MwJitter) {
         return;
     }
     // SAFETY: h is non-null, aligned, and uniquely accessed on one serial context.
-    let state = unsafe { &mut *h };
-    state.jb.reset();
-    state.seq = SeqUnwrapper::default();
-    state.ts = TsUnwrapper::default();
-    state.out_payload.clear();
+    reset_jitter_state(unsafe { &mut *h });
 }
 
 /// Sets the minimum playout delay floor, clamped to `0..=2000` ms.
@@ -298,10 +301,7 @@ pub unsafe extern "C" fn mw_jitter_push(
         if let Some(prev_ts) = state.ts.last {
             let diff = ts32.wrapping_sub(prev_ts as u32) as i32 as i64;
             if diff.unsigned_abs() > MAX_TS_JUMP_SAMPLES {
-                state.jb.reset();
-                state.seq = SeqUnwrapper::default();
-                state.ts = TsUnwrapper::default();
-                state.out_payload.clear();
+                reset_jitter_state(state);
             }
         }
     }
@@ -320,16 +320,12 @@ pub unsafe extern "C" fn mw_jitter_push(
     let prev_late = state.jb.stats.late;
     let prev_dup = state.jb.stats.duplicate;
     match kind {
-        MW_PUSH_PRIMARY => {
-            state.jb.push(pkt, arrival_ms);
-            i32::from(
-                state.jb.stats.late == prev_late
-                    && state.jb.stats.duplicate == prev_dup
-                    && state.jb.has(timestamp),
-            )
-        }
-        MW_PUSH_RETRANSMIT => {
-            state.jb.push_retransmit(pkt, arrival_ms);
+        MW_PUSH_PRIMARY | MW_PUSH_RETRANSMIT => {
+            if kind == MW_PUSH_PRIMARY {
+                state.jb.push(pkt, arrival_ms);
+            } else {
+                state.jb.push_retransmit(pkt, arrival_ms);
+            }
             i32::from(
                 state.jb.stats.late == prev_late
                     && state.jb.stats.duplicate == prev_dup

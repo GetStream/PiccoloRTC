@@ -50,18 +50,31 @@ func (s *fakeUniSession) OpenUniStreamSync(context.Context) (UniSendStream, erro
 	return s.sent, nil
 }
 
+type fakeEphemeralSender struct {
+	sent [][]byte
+}
+
+func (f *fakeEphemeralSender) SendDatagram(frame []byte) error {
+	f.sent = append(f.sent, append([]byte(nil), frame...))
+	return nil
+}
+
 func TestStreamConnAndUniStreamSession(t *testing.T) {
 	ar, bw := io.Pipe()
 	br, aw := io.Pipe()
 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
-	a := NewStreamConn(&fakeBidiStream{r: ar, w: aw}, "quic", addr, nil, nil)
+	dgram := &fakeEphemeralSender{}
+	a := NewStreamConn(&fakeBidiStream{r: ar, w: aw}, "webtransport", addr, dgram, nil)
 	b := NewStreamConn(&fakeBidiStream{r: br, w: bw}, "quic", addr, nil, nil)
 	t.Cleanup(func() {
 		_ = a.Close()
 		_ = b.Close()
 	})
-	require.Equal(t, "quic", a.(interface{ Transport() string }).Transport())
+	require.Equal(t, "webtransport", a.(interface{ Transport() string }).Transport())
 	require.Equal(t, addr, a.(interface{ RemoteAddr() net.Addr }).RemoteAddr())
+	require.NoError(t, a.(EphemeralSender).SendDatagram([]byte{0x42}))
+	require.Equal(t, [][]byte{{0x42}}, dgram.sent)
+	require.NotNil(t, a.(interface{ Unwrap() ReliableConn }).Unwrap())
 	require.Nil(t, NewQUICUniSession(nil))
 	_, hasUni := a.(interface{ UnwrapUniSession() UniStreamSession })
 	require.False(t, hasUni)

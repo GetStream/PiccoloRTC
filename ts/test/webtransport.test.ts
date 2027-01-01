@@ -295,3 +295,28 @@ test("BrowserConnector falls back from failed/timed-out WebTransport to WebSocke
     else (globalThis as { WebTransport?: unknown }).WebTransport = prevWT;
   }
 });
+
+test("WebTransportLink stops dispatching coalesced signaling frames after onFrame closes link", async () => {
+  let wt!: MockWebTransport;
+  const conn = new WebTransportConnector({
+    WebTransport: function (url: string) {
+      wt = new MockWebTransport(url);
+      return wt;
+    } as unknown as new (url: string) => WebTransportLike,
+  });
+  const link = await conn.connect("sfu.example.com:443", new AbortController().signal);
+  const received: number[] = [];
+  link.onFrame = (f) => {
+    received.push(f[0]!);
+    link.close();
+  };
+  const f1 = encodeVarintFrame(new Uint8Array([0x21, 1]));
+  const f2 = encodeVarintFrame(new Uint8Array([0x22, 2]));
+  const combined = new Uint8Array(f1.length + f2.length);
+  combined.set(f1, 0);
+  combined.set(f2, f1.length);
+  (wt as unknown as { sigIn: ReadableStreamDefaultController<Uint8Array> }).sigIn.enqueue(combined);
+  await waitFor(() => received.length === 1);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(received, [0x21]);
+});

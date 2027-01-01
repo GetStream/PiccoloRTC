@@ -196,6 +196,7 @@ class WebTransportLink implements TransportLink {
           for (let frame = this.frameReader.nextFrame(); frame; frame = this.frameReader.nextFrame()) {
             if (this._onFrame) {
               this._onFrame(frame);
+              if (this.closed) return;
             } else if (this.pendingFrames.length < MAX_PENDING_SIGNAL_FRAMES) {
               this.pendingFrames.push(frame);
             } else {
@@ -325,7 +326,11 @@ class WebTransportLink implements TransportLink {
     } catch {
       // ignore timed-out or truncated uni-stream
     } finally {
-      reader.releaseLock();
+      try {
+        reader.releaseLock();
+      } catch {
+        // releaseLock throws if a read timed out and is still settling.
+      }
     }
   }
 
@@ -400,7 +405,11 @@ class WebTransportLink implements TransportLink {
           () => void writer.abort().catch(() => {}),
         );
       } finally {
-        writer.releaseLock();
+        try {
+          writer.releaseLock();
+        } catch {
+          // releaseLock throws if a write timed out and is still settling.
+        }
       }
     } finally {
       this.activeUniWrites--;
@@ -484,6 +493,8 @@ class WebTransportLink implements TransportLink {
     this.sigQueueBytes = 0;
     this.ctrlDgQueue.length = 0;
     this.rtpDgQueue.length = 0;
+    this.pendingFrames.length = 0;
+    this.pendingUniFrames.length = 0;
     void this.sigReader.cancel().catch(() => {});
     void this.dgReader.cancel().catch(() => {});
     void this.uniStreamReader.cancel().catch(() => {});

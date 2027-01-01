@@ -174,7 +174,7 @@ func NewFlowDatagramSender(conn *quic.Conn, flow uint64) *FlowDatagramSender {
 
 // NewFlowSessionDatagramSender creates a FlowDatagramSender bound to dc and flow.
 func NewFlowSessionDatagramSender(dc DatagramConn, flow uint64) *FlowDatagramSender {
-	if dc == nil {
+	if dc == nil || dc.Context() == nil {
 		return nil
 	}
 	return &FlowDatagramSender{conn: dc, flow: flow, ctx: dc.Context()}

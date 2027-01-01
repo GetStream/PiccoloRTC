@@ -55,6 +55,12 @@ func (f *fakeDatagramConn) ReceiveDatagram(ctx context.Context) ([]byte, error) 
 }
 
 func TestSessionConn_DatagramInterface(t *testing.T) {
+	nilCtx := newFakeDatagramConn()
+	nilCtx.cancel()
+	nilCtx.ctx = nil
+	require.Nil(t, NewFlowSessionDatagramSender(nilCtx, FlowEphemeral))
+	require.Nil(t, NewSessionConn(nilCtx))
+
 	dc := newFakeDatagramConn()
 	t.Cleanup(dc.cancel)
 

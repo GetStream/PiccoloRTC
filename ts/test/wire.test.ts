@@ -94,14 +94,37 @@ describe("wire framing", () => {
     const wire = encodeVarintFrame(big);
     const reader = new VarintFrameReader();
     const got: Uint8Array[] = [];
-    for (let i = 0; i < wire.length; i++) {
-      reader.push(wire.subarray(i, i + 1));
-      const frame = reader.nextFrame();
-      if (frame) got.push(frame);
+    let copiedBytes = 0;
+    const origSet = Uint8Array.prototype.set;
+    const origCopyWithin = Uint8Array.prototype.copyWithin;
+    Uint8Array.prototype.set = function (array: ArrayLike<number>, offset?: number) {
+      copiedBytes += array.length;
+      return origSet.call(this, array, offset);
+    };
+    Uint8Array.prototype.copyWithin = function (target: number, start: number, end?: number) {
+      const len = this.length;
+      const from = Math.min(Math.max(start, 0), len);
+      const to = Math.min(Math.max(end ?? len, 0), len);
+      if (to > from) copiedBytes += to - from;
+      return origCopyWithin.call(this, target, start, end);
+    };
+    try {
+      for (let i = 0; i < wire.length; i++) {
+        reader.push(wire.subarray(i, i + 1));
+        const frame = reader.nextFrame();
+        if (frame) got.push(frame);
+      }
+    } finally {
+      Uint8Array.prototype.set = origSet;
+      Uint8Array.prototype.copyWithin = origCopyWithin;
     }
     assert.equal(got.length, 1);
     assert.deepEqual(got[0], big);
     assert.equal(reader.bufferedBytes, 0);
+    assert.ok(
+      copiedBytes <= 4 * wire.length,
+      `expected linear copy volume <= ${4 * wire.length} B, got ${copiedBytes} B`,
+    );
 
     // Also verify reset clears buffered state cleanly.
     reader.push(wire.subarray(0, 128));

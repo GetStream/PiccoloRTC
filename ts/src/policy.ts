@@ -39,19 +39,16 @@ export function parseConnectorTarget(target: string, defaultWsPath = WS_PATH): P
     const defaultPort = scheme === "ws" ? "80" : "443";
     const port = u.port || defaultPort;
     const isWsOnly = scheme === "ws";
-    const wsObj = new URL(u.toString());
-    if (scheme === "https") wsObj.protocol = "wss:";
-    const httpsUrl = isWsOnly
-      ? undefined
-      : (() => {
-          const hObj = new URL(u.toString());
-          hObj.protocol = "https:";
-          return hObj.toString();
-        })();
+    let httpsUrl: string | undefined;
+    if (!isWsOnly) {
+      u.protocol = "https:";
+      httpsUrl = u.toString();
+      u.protocol = "wss:";
+    }
     return {
       hostPort: `${u.hostname}:${port}`,
       host: u.hostname.replace(/^\[|\]$/g, ""),
-      wsUrl: wsObj.toString(),
+      wsUrl: u.toString(),
       httpsUrl,
       wsOnly: isWsOnly,
     };

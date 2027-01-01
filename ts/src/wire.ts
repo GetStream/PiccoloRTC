@@ -100,12 +100,16 @@ export class VarintFrameReader {
       throw new PiccoloError("protocol", `stream buffer exceeded ${this.maxBuf} bytes`);
     }
     if (this.end + chunk.length > this.buf.length) {
-      if (this.pos > 0 && avail + chunk.length <= this.buf.length) {
+      if (
+        this.pos > 0 &&
+        avail + chunk.length <= this.buf.length &&
+        (this.pos >= avail || this.buf.length >= this.maxBuf)
+      ) {
         this.buf.copyWithin(0, this.pos, this.end);
         this.pos = 0;
         this.end = avail;
       } else {
-        let cap = Math.max(4096, this.buf.length);
+        let cap = Math.min(this.maxBuf, Math.max(4096, this.buf.length));
         const need = avail + chunk.length;
         while (cap < need) {
           cap = Math.min(this.maxBuf, cap * 2);

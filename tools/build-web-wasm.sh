@@ -12,11 +12,12 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 TD="target/web-wasm"
 CARGO_CMD=(cargo)
-if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^1\.92\.0'; then
+if command -v rustup >/dev/null 2>&1 && rustup toolchain list | awk '$1 ~ /^1\.92\.0($|-)/ && $1 !~ /^1\.92\.0-(nightly|beta|alpha|rc)/ { found = 1 } END { exit !found }'; then
   CARGO_CMD=(rustup run 1.92.0 cargo)
 fi
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
-RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--strip-all --remap-path-prefix=${ROOT}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+ENCODED_RUSTFLAGS="-C"$'\x1f'"target-feature=+simd128"$'\x1f'"-C"$'\x1f'"link-arg=--strip-all"$'\x1f'"--remap-path-prefix=${ROOT}=/src"$'\x1f'"--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+CARGO_ENCODED_RUSTFLAGS="$ENCODED_RUSTFLAGS" \
   "${CARGO_CMD[@]}" build -q -p media-web \
   --target wasm32-unknown-unknown \
   --no-default-features \
@@ -24,10 +25,7 @@ RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--strip-all --remap-path-prefi
   --profile wasm \
   --target-dir "$TD"
 
-RAW="$TD/wasm32-unknown-unknown/wasm/media_web.wasm"
-OUT="$TD/media_web.opt.wasm"
-# Copy rustc + wasm-ld output directly so local and CI builds are byte-identical.
-cp "$RAW" "$OUT"
+OUT="$TD/wasm32-unknown-unknown/wasm/media_web.wasm"
 
 BYTES="$(wc -c < "$OUT" | tr -d ' ')"
 GZ_BYTES="$(gzip -9 -c "$OUT" | wc -c | tr -d ' ')"
