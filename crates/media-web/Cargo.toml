@@ -1,0 +1,25 @@
+[package]
+name = "media-web"
+description = "Tiny no_std WebAssembly DSP bridge over media-base (adaptive jitter buffer, WSOLA TSM, audio level tracker)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "media_web"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+bare = ["dep:dlmalloc"]
+
+[dependencies]
+media-base = { path = "../media-base", default-features = false, features = ["tsm"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dlmalloc = { version = "0.2", features = ["global"], optional = true }
+
+[lints]
+workspace = true

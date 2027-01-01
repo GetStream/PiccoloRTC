@@ -101,12 +101,35 @@ type EphemeralSink interface {
 	OnEphemeral(frame []byte)
 }
 
+// DatagramConn is the minimal datagram-capable QUIC or WebTransport session
+// interface required by Conn and FlowDatagramSender.
+//
+// Implementations must copy outbound bytes synchronously inside SendDatagram
+// (callers reuse the slice immediately on return) and must return promptly
+// when Context() is canceled so Conn.Stop/Wait cannot deadlock.
+type DatagramConn interface {
+	Context() context.Context
+	RemoteAddr() net.Addr
+	SendDatagram([]byte) error
+	ReceiveDatagram(context.Context) ([]byte, error)
+	SupportsDatagrams() bool
+	ConnectionStats() quic.ConnectionStats
+}
+
+type quicDatagramConn struct {
+	*quic.Conn
+}
+
+func (q quicDatagramConn) SupportsDatagrams() bool {
+	return q.Conn != nil && q.ConnectionState().SupportsDatagrams.Remote
+}
+
 // FlowDatagramSender sends raw payloads prefixed with a fixed flow ID on a QUIC
-// connection using a bounded, non-blocking, drop-oldest ring buffer so callers
-// never stall when quic-go's send queue fills while bursts of distinct events
+// or WebTransport session using a bounded, non-blocking, drop-oldest ring buffer
+// so callers never stall when the send queue fills while bursts of distinct events
 // are preserved in FIFO order.
 type FlowDatagramSender struct {
-	conn *quic.Conn
+	conn DatagramConn
 	flow uint64
 	ctx  context.Context
 
@@ -128,7 +151,7 @@ func (s *FlowDatagramSender) recordDatagramErr(err error) {
 }
 
 func (s *FlowDatagramSender) maxPayloadSize() int {
-	if s == nil || s.conn == nil || !s.conn.ConnectionState().SupportsDatagrams.Remote {
+	if s == nil || s.conn == nil || !s.conn.SupportsDatagrams() {
 		return 0
 	}
 	maxDgram := defaultMinDatagramSize
@@ -143,11 +166,27 @@ func (s *FlowDatagramSender) maxPayloadSize() int {
 
 // NewFlowDatagramSender creates a FlowDatagramSender bound to conn and flow.
 func NewFlowDatagramSender(conn *quic.Conn, flow uint64) *FlowDatagramSender {
-	return &FlowDatagramSender{conn: conn, flow: flow, ctx: conn.Context()}
+	if conn == nil {
+		return nil
+	}
+	return NewFlowSessionDatagramSender(quicDatagramConn{conn}, flow)
+}
+
+// NewFlowSessionDatagramSender creates a FlowDatagramSender bound to dc and flow.
+func NewFlowSessionDatagramSender(dc DatagramConn, flow uint64) *FlowDatagramSender {
+	if dc == nil {
+		return nil
+	}
+	return &FlowDatagramSender{conn: dc, flow: flow, ctx: dc.Context()}
 }
 
 // RemoteAddr returns the peer address of the underlying QUIC connection.
-func (s *FlowDatagramSender) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
+func (s *FlowDatagramSender) RemoteAddr() net.Addr {
+	if s == nil || s.conn == nil {
+		return nil
+	}
+	return s.conn.RemoteAddr()
+}
 
 func (s *FlowDatagramSender) start() {
 	s.once.Do(func() {
@@ -191,6 +230,9 @@ func (s *FlowDatagramSender) pump() {
 // dropping the oldest queued frame when the bounded ring is full. Frames must be
 // 1..=MaxRTPDatagram bytes so ring slots stay bounded and reusable.
 func (s *FlowDatagramSender) SendDatagram(frame []byte) error {
+	if s == nil || s.conn == nil || s.ctx == nil {
+		return context.Canceled
+	}
 	if s.flow > maxFlowID {
 		return ErrInvalidFlow
 	}
@@ -291,7 +333,7 @@ func (g *rtcpGate) allow(now time.Time) bool {
 // FlowEphemeral (3) over one shared *quic.Conn without touching signaling stream 0,
 // or over a single reliable TCP/WSS tunnel via NewTunnelConn.
 type Conn struct {
-	qc          *quic.Conn
+	qc          DatagramConn
 	tunnelSend  func(frame []byte) bool
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -347,10 +389,22 @@ func NewTunnelConn(ctx context.Context, send func(frame []byte) bool) *Conn {
 // NewConn starts inbound and outbound datagram loops on qc. Close stops the
 // loops without closing qc.
 func NewConn(qc *quic.Conn) *Conn {
-	ctx, cancel := context.WithCancel(qc.Context())
+	if qc == nil {
+		return nil
+	}
+	return NewSessionConn(quicDatagramConn{qc})
+}
+
+// NewSessionConn starts inbound and outbound datagram loops on dc. Close stops
+// the loops without closing dc.
+func NewSessionConn(dc DatagramConn) *Conn {
+	if dc == nil || dc.Context() == nil {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(dc.Context())
 	now := time.Now()
 	c := &Conn{
-		qc:          qc,
+		qc:          dc,
 		ctx:         ctx,
 		cancel:      cancel,
 		outNotify:   make(chan struct{}, 1),
@@ -359,7 +413,7 @@ func NewConn(qc *quic.Conn) *Conn {
 		stats:       newStatsGate(now),
 		rtcp:        newRTCPGate(now),
 		ephemNotify: make(chan struct{}, 1),
-		ephemTx:     &FlowDatagramSender{conn: qc, flow: FlowEphemeral, ctx: ctx},
+		ephemTx:     &FlowDatagramSender{conn: dc, flow: FlowEphemeral, ctx: ctx},
 	}
 	c.wg.Add(3)
 	go c.readLoop()
@@ -400,7 +454,7 @@ func (c *Conn) MaxDatagramSize() int {
 	if c.tunnelSend != nil {
 		return MaxRTPDatagram
 	}
-	if c.qc == nil || !c.qc.ConnectionState().SupportsDatagrams.Remote {
+	if c.qc == nil || !c.qc.SupportsDatagrams() {
 		return 0
 	}
 	if v := c.maxDatagram.Load(); v > 0 {

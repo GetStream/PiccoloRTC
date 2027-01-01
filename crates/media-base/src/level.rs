@@ -42,7 +42,7 @@ const DBOV_RMS: [f32; 128] = [
 ];
 
 /// `#![no_std]` square root (Newton-Raphson) for RMS metering.
-pub(crate) fn sqrt_f32(x: f32) -> f32 {
+pub fn sqrt_f32(x: f32) -> f32 {
     if !x.is_finite() || x <= 0.0 {
         return 0.0;
     }

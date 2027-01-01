@@ -69,6 +69,12 @@ export interface AudioDevice {
 export type AudioProcessorFn = (pcm: Float32Array, sampleRate: number) => void;
 export type AudioProcessor = AudioProcessorFn | AudioNode;
 
+export interface DecodeFrameMeta {
+  recovered?: boolean;
+  retransmit?: boolean;
+  ordered?: boolean;
+}
+
 export interface AudioAdapter {
   readonly supported: boolean;
   unlock(outputMuted?: boolean): void;
@@ -80,7 +86,7 @@ export interface AudioAdapter {
   setOutputDevice?(deviceId: string | null): Promise<void>;
   setEchoCancellation?(enabled: boolean): Promise<void>;
   setProcessor?(processor: AudioProcessor | null): void;
-  decode(frame: InboundAudioFrame): void;
+  decode(frame: InboundAudioFrame, meta?: DecodeFrameMeta): void;
   startMic(
     onOpus: (bytes: Uint8Array) => void,
     isMuted: () => boolean,
@@ -335,7 +341,7 @@ export class PiccoloAudioController {
           packet,
           raw: unwrapped.rtp,
         };
-        this.deliverAudioFrame(recovered, primarySsrc, true);
+        this.deliverAudioFrame(recovered, primarySsrc, true, true);
         return;
       }
 
@@ -365,6 +371,14 @@ export class PiccoloAudioController {
             timestamp: block.ts,
             ssrc,
             marker,
+            ...(!block.isRecovered &&
+            frame.packet.extensionProfile !== undefined &&
+            frame.packet.extensionData !== undefined
+              ? {
+                  extensionProfile: frame.packet.extensionProfile,
+                  extensionData: frame.packet.extensionData,
+                }
+              : {}),
             payload: block.payload,
           });
           let packet;
@@ -379,7 +393,7 @@ export class PiccoloAudioController {
             packet,
             raw: rtp,
           };
-          this.deliverAudioFrame(outFrame, ssrc, block.isRecovered);
+          this.deliverAudioFrame(outFrame, ssrc, block.isRecovered, false);
         }
         return;
       }
@@ -392,7 +406,7 @@ export class PiccoloAudioController {
       if (this.peer.client.usesDatagrams) {
         this.trackInboundGap(ssrc, frame.packet.sequenceNumber);
       }
-      this.deliverAudioFrame(frame, ssrc, false);
+      this.deliverAudioFrame(frame, ssrc, false, false);
     });
 
     this.unsubGrants = this.peer.onGrantsChanged((g) => {
@@ -875,6 +889,7 @@ export class PiccoloAudioController {
     frame: InboundAudioFrame,
     primarySsrc: number,
     isRecovered: boolean,
+    isRetransmit: boolean,
   ): void {
     const sid = frame.participant?.sessionId;
     this._rxPackets++;
@@ -996,7 +1011,11 @@ export class PiccoloAudioController {
       packetsLost,
       packetsRecovered: st.packetsRecovered,
     });
-    this.adapter?.decode(frame);
+    this.adapter?.decode(frame, {
+      recovered: isRecovered,
+      retransmit: isRetransmit,
+      ordered: !this.peer.client.usesDatagrams,
+    });
     this.scheduleStatsNotify();
     const outFrame: InboundAudioFrame = isRecovered ? { ...frame, isRecovered: true } : frame;
     for (const fn of this.frameListeners) fn(outFrame);

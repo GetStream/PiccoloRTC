@@ -8,6 +8,7 @@ export * from "./state.ts";
 export * from "./policy.ts";
 export * from "./transport.ts";
 export * from "./transports/websocket.ts";
+export * from "./transports/webtransport.ts";
 export * from "./client.ts";
 export * from "./peer.ts";
 export * from "./call.ts";

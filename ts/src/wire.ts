@@ -84,6 +84,10 @@ export class VarintFrameReader {
     this.maxBuf = 2 * (max + MAX_UVARINT_LEN);
   }
 
+  get bufferedBytes(): number {
+    return this.buf.length - this.pos;
+  }
+
   push(chunk: Uint8Array): void {
     if (chunk.length === 0) return;
     if (this.pos > 0 && this.pos === this.buf.length) {

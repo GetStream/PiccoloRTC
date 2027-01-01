@@ -262,8 +262,8 @@ export class NodeConnector implements Connector {
     const colon = parsed.hostPort.lastIndexOf(":");
     const port = Number(parsed.hostPort.slice(colon + 1));
 
-    if (parsed.wsOnly) {
-      throw new PiccoloError("invalid_argument", "plaintext ws:// is refused by NodeConnector");
+    if (parsed.wsOnly || target.toLowerCase().startsWith("https://")) {
+      throw new PiccoloError("invalid_argument", `unsupported target scheme in NodeConnector: "${target}"`);
     }
     if (target.toLowerCase().startsWith("wss://") || this.mode === TransportMode.Ws) {
       return this.dialWss(parsed.host, port, parsed.wsUrl, serverName, signal);

@@ -292,9 +292,41 @@ func WithReadDeadline(
 	return b, err
 }
 
+// BidiStream is the minimal bidirectional QUIC or WebTransport stream interface
+// wrapped by NewStreamConn.
+type BidiStream interface {
+	io.ReadWriteCloser
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+	CancelRead(quic.StreamErrorCode)
+	CancelWrite(quic.StreamErrorCode)
+}
+
+// UniReceiveStream is the minimal unidirectional receive stream interface.
+type UniReceiveStream interface {
+	io.Reader
+	SetReadDeadline(time.Time) error
+	CancelRead(quic.StreamErrorCode)
+}
+
+// UniSendStream is the minimal unidirectional send stream interface.
+type UniSendStream interface {
+	io.WriteCloser
+	SetWriteDeadline(time.Time) error
+	CancelWrite(quic.StreamErrorCode)
+}
+
+// UniStreamSession abstracts unidirectional stream accept/open over a QUIC or
+// WebTransport session.
+type UniStreamSession interface {
+	Context() context.Context
+	AcceptUniStream(context.Context) (UniReceiveStream, error)
+	OpenUniStreamSync(context.Context) (UniSendStream, error)
+}
+
 type quicStreamConn struct {
-	qc         *quic.Conn
-	stream     *quic.Stream
+	stream     BidiStream
+	transport  string
 	r          *bufio.Reader
 	writeMu    sync.Mutex
 	closed     bool
@@ -306,42 +338,102 @@ type quicStreamConn struct {
 	closeErr   error
 }
 
-func (c *quicStreamConn) UnwrapQUIC() *quic.Conn { return c.qc }
-
-type quicStreamDatagramConn struct {
+type quicConnStream struct {
 	*quicStreamConn
+	qc *quic.Conn
+}
+
+func (c *quicConnStream) UnwrapQUIC() *quic.Conn { return c.qc }
+func (c *quicConnStream) UnwrapUniSession() UniStreamSession {
+	return NewQUICUniSession(c.qc)
+}
+func (c *quicConnStream) RemoteAddr() net.Addr {
+	if c.qc != nil {
+		return c.qc.RemoteAddr()
+	}
+	return c.quicStreamConn.RemoteAddr()
+}
+
+type quicConnDatagramStream struct {
+	*quicConnStream
 	dgram EphemeralSender
 }
 
+func (c *quicConnDatagramStream) SendDatagram(frame []byte) error {
+	return c.dgram.SendDatagram(frame)
+}
+
+type quicStreamDatagramConn struct {
+	ReliableConn
+	dgram EphemeralSender
+}
+
+func (c *quicStreamDatagramConn) Unwrap() ReliableConn { return c.ReliableConn }
+func (c *quicStreamDatagramConn) Transport() string    { return connTransport(c.ReliableConn) }
+func (c *quicStreamDatagramConn) RemoteAddr() net.Addr {
+	if rp, ok := c.ReliableConn.(interface{ RemoteAddr() net.Addr }); ok {
+		return rp.RemoteAddr()
+	}
+	return nil
+}
 func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
 	return c.dgram.SendDatagram(frame)
+}
+
+func connTransport(c ReliableConn) string {
+	if tp, ok := c.(interface{ Transport() string }); ok {
+		return tp.Transport()
+	}
+	return "quic"
+}
+
+func wrapStreamDatagram(base ReliableConn, dgram EphemeralSender) ReliableConn {
+	if dgram == nil {
+		return base
+	}
+	return &quicStreamDatagramConn{ReliableConn: base, dgram: dgram}
+}
+
+func newBaseStreamConn(stream BidiStream, transport string, remoteAddr net.Addr, dgram EphemeralSender, onClose func() error) *quicStreamConn {
+	if transport == "" {
+		transport = "quic"
+	}
+	if remoteAddr == nil && dgram != nil {
+		if addrProv, ok := dgram.(interface{ RemoteAddr() net.Addr }); ok {
+			remoteAddr = addrProv.RemoteAddr()
+		}
+	}
+	return &quicStreamConn{
+		stream:     stream,
+		transport:  transport,
+		r:          bufio.NewReaderSize(stream, 8192),
+		remoteAddr: remoteAddr,
+		onClose:    onClose,
+	}
 }
 
 // NewQUICStreamConn wraps one bidirectional QUIC stream as a ReliableConn.
 // When dgram is non-nil, the returned value also implements EphemeralSender.
 func NewQUICStreamConn(qc *quic.Conn, stream *quic.Stream, dgram EphemeralSender, onClose func() error) ReliableConn {
-	base := &quicStreamConn{
-		qc:      qc,
-		stream:  stream,
-		r:       bufio.NewReaderSize(stream, 8192),
-		onClose: onClose,
-	}
-	if dgram != nil {
-		if addrProv, ok := dgram.(interface{ RemoteAddr() net.Addr }); ok {
-			base.remoteAddr = addrProv.RemoteAddr()
+	base := newBaseStreamConn(stream, "quic", nil, dgram, onClose)
+	if qc != nil {
+		qs := &quicConnStream{quicStreamConn: base, qc: qc}
+		if dgram != nil {
+			return &quicConnDatagramStream{quicConnStream: qs, dgram: dgram}
 		}
-		return &quicStreamDatagramConn{quicStreamConn: base, dgram: dgram}
+		return qs
 	}
-	return base
+	return wrapStreamDatagram(base, dgram)
 }
 
-func (c *quicStreamConn) Transport() string { return "quic" }
-func (c *quicStreamConn) RemoteAddr() net.Addr {
-	if c.qc != nil {
-		return c.qc.RemoteAddr()
-	}
-	return c.remoteAddr
+// NewStreamConn wraps any bidirectional stream (such as a WebTransport stream)
+// as a ReliableConn with the given transport label and optional datagram sender.
+func NewStreamConn(stream BidiStream, transport string, remoteAddr net.Addr, dgram EphemeralSender, onClose func() error) ReliableConn {
+	return wrapStreamDatagram(newBaseStreamConn(stream, transport, remoteAddr, dgram, onClose), dgram)
 }
+
+func (c *quicStreamConn) Transport() string    { return c.transport }
+func (c *quicStreamConn) RemoteAddr() net.Addr { return c.remoteAddr }
 
 func (c *quicStreamConn) ReadFrame(ctx context.Context, dst []byte) ([]byte, error) {
 	if ctx.Done() == nil {
@@ -792,10 +884,41 @@ func (c *ClientConn) ReadRawFrame(ctx context.Context) ([]byte, error) {
 // Close closes the underlying ReliableConn.
 func (c *ClientConn) Close() error { return c.fc.Close() }
 
+type quicUniSession struct {
+	qc *quic.Conn
+}
+
+func (q quicUniSession) Context() context.Context { return q.qc.Context() }
+func (q quicUniSession) AcceptUniStream(ctx context.Context) (UniReceiveStream, error) {
+	return q.qc.AcceptUniStream(ctx)
+}
+
+func (q quicUniSession) OpenUniStreamSync(ctx context.Context) (UniSendStream, error) {
+	return q.qc.OpenUniStreamSync(ctx)
+}
+
+// NewQUICUniSession adapts qc to UniStreamSession, returning nil if qc is nil.
+func NewQUICUniSession(qc *quic.Conn) UniStreamSession {
+	if qc == nil {
+		return nil
+	}
+	return quicUniSession{qc: qc}
+}
+
 // WriteUniFrame writes one raw [type][payload] frame on a fresh QUIC unidirectional
 // stream and closes it with FIN (FIN terminates the frame, so no length prefix is needed).
 func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
-	if qc == nil {
+	sess := NewQUICUniSession(qc)
+	if sess == nil {
+		return ErrUnavailable
+	}
+	return WriteUniStreamFrame(ctx, sess, frame)
+}
+
+// WriteUniStreamFrame writes one raw [type][payload] frame on a fresh
+// unidirectional stream opened from sess and closes it with FIN.
+func WriteUniStreamFrame(ctx context.Context, sess UniStreamSession, frame []byte) error {
+	if sess == nil {
 		return ErrUnavailable
 	}
 	if len(frame) == 0 || len(frame) > MaxUniStreamMessageBytes {
@@ -807,11 +930,16 @@ func WriteUniFrame(ctx context.Context, qc *quic.Conn, frame []byte) error {
 	}
 	openCtx, cancel := context.WithDeadline(ctx, dl)
 	defer cancel()
-	st, err := qc.OpenUniStreamSync(openCtx)
+	st, err := sess.OpenUniStreamSync(openCtx)
 	if err != nil {
 		return err
 	}
-	_ = st.SetWriteDeadline(dl)
+	stop := context.AfterFunc(openCtx, func() { st.CancelWrite(0) })
+	defer stop()
+	if err := st.SetWriteDeadline(dl); err != nil {
+		st.CancelWrite(0)
+		return err
+	}
 	if _, err := st.Write(frame); err != nil {
 		st.CancelWrite(0)
 		return err

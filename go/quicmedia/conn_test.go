@@ -615,7 +615,7 @@ func TestConnNonRTPEvictsOldestRTPWhenFull(t *testing.T) {
 		ctx:       context.Background(),
 		doneCh:    make(chan struct{}),
 		outNotify: make(chan struct{}, 1),
-		qc:        cliQC,
+		qc:        quicDatagramConn{cliQC},
 	}
 	rtpPkt := make([]byte, MinRTP)
 	for range outQueueCap {
