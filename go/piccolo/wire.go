@@ -347,6 +347,7 @@ func (c *quicConnStream) UnwrapQUIC() *quic.Conn { return c.qc }
 func (c *quicConnStream) UnwrapUniSession() UniStreamSession {
 	return NewQUICUniSession(c.qc)
 }
+
 func (c *quicConnStream) RemoteAddr() net.Addr {
 	if c.qc != nil {
 		return c.qc.RemoteAddr()
@@ -376,6 +377,7 @@ func (c *quicStreamDatagramConn) RemoteAddr() net.Addr {
 	}
 	return nil
 }
+
 func (c *quicStreamDatagramConn) SendDatagram(frame []byte) error {
 	return c.dgram.SendDatagram(frame)
 }

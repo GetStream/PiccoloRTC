@@ -161,6 +161,8 @@ export interface PiccoloCallAudioConfig {
   rtx?: boolean;
   /** Optional audio publish options forwarded to `peer.publishAudio`. */
   publishOptions?: PublishAudioOptions;
+  /** Stage the default audio track in the initial `Attach` frame (1-RTT Join + Publish). */
+  publishOnJoin?: boolean;
   /** Fallback synthetic source for `call.audio.setTone(true)`. */
   toneSource?: () => AudioSource;
   /** Optional callback for asynchronous capture/encoder errors. */
@@ -769,6 +771,9 @@ export class PiccoloAudioController {
     this.rxSeqDedup.clear();
     this.rxTrackStats.clear();
     this.nackTrackers.clear();
+    if (!this._micEnabled && !this._sourceEnabled) {
+      this._published = false;
+    }
     const changed = this._participantLevels.size > 0 || this._levels.rx !== 0 || this._levels.tx !== 0;
     this._participantLevels.clear();
     this._levels = { rx: 0, tx: 0 };
@@ -1077,6 +1082,12 @@ export class PiccoloAudioController {
     return recordSeq(st, seq) !== undefined;
   }
 
+  /** @internal */
+  async preparePublishOnJoin(): Promise<void> {
+    if (!this.cfg.publishOnJoin) return;
+    await this.ensurePublished();
+  }
+
   private async ensurePublished(): Promise<void> {
     if (this._published) return;
     await this.peer.publishAudio({
@@ -1383,6 +1394,7 @@ export class PiccoloCall {
     this.qualityBaselineUnderruns = 0;
     this.lastSessionId = "";
     this.audio.prepareJoin();
+    await this.audio.preparePublishOnJoin();
     if (this.watcherFactory && !this.watcher) {
       this.watcher = this.watcherFactory(this.peer.client);
       this.watcher.start();

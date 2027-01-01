@@ -11,7 +11,13 @@ cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
 
 TD="target/web-wasm"
-RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--strip-all" cargo build -q -p media-web \
+CARGO_CMD=(cargo)
+if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^1\.92\.0'; then
+  CARGO_CMD=(rustup run 1.92.0 cargo)
+fi
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--strip-all --remap-path-prefix=${ROOT}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+  "${CARGO_CMD[@]}" build -q -p media-web \
   --target wasm32-unknown-unknown \
   --no-default-features \
   --features bare \

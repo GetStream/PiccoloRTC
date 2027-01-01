@@ -2714,3 +2714,119 @@ it("reloads mic tap when ctx changes during addModule, and resets decErrors only
     if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
   }
 });
+
+it("publishOnJoin embeds activeTracks in initial Attach (1-RTT) and allows early datagram RTP", async () => {
+  const sentRequests: Array<{ type: string; activeTracks?: unknown[]; tracks?: unknown[] }> = [];
+  const earlyRtp: Uint8Array[] = [];
+  let releaseAttached: (() => void) | undefined;
+
+  const link: TransportLink = {
+    transport: TransportKind.Quic,
+    mediaCapable: true,
+    usesDatagrams: true,
+    maxDatagramSize: 1200,
+    onFrame: undefined,
+    onRTP: undefined,
+    onRTCP: undefined,
+    onStats: undefined,
+    onEphemeral: undefined,
+    onClose: undefined,
+    sendFrame: async (frame: Uint8Array) => {
+      const req = decodeRequest(frame);
+      if (req.type === "attach") {
+        sentRequests.push({
+          type: "attach",
+          ...(req.attach.activeTracks ? { activeTracks: req.attach.activeTracks } : {}),
+        });
+        await new Promise<void>((resolve) => {
+          releaseAttached = resolve;
+        });
+        link.onFrame?.(
+          encodeEvent({
+            type: "attached",
+            attached: {
+              sessionId: "sess-1rtt",
+              resumeToken: new Uint8Array([1, 2, 3]),
+              resumeTtlSeconds: 60,
+              selfParticipantId: 1,
+              epoch: 1,
+              startedAtUnix: 1,
+              e2eeEnabled: false,
+              sessionUpdate: {
+                grants: { canPublishAudio: true, canPublishVideo: false, canScreenshare: false },
+                remoteMutes: [],
+              },
+            },
+          }),
+        );
+      } else if (req.type === "publish") {
+        sentRequests.push({ type: "publish", tracks: req.tracks });
+      }
+    },
+    sendRTP: (pkt: Uint8Array) => {
+      earlyRtp.push(pkt.slice());
+      return true;
+    },
+    sendRTCP: () => true,
+    sendStats: () => true,
+    sendEphemeral: () => true,
+    close: () => {},
+  };
+
+  let stopSourceCalled = 0;
+  const adapter: AudioAdapter = {
+    supported: true,
+    unlock() {},
+    setOutputMuted() {},
+    decode() {},
+    async startMic() {},
+    stopMic() {},
+    async startSource(_src, onOpus) {
+      onOpus(new Uint8Array([0x48, 0x01, 0x02, 0x03]));
+    },
+    stopSource() {
+      stopSourceCalled++;
+    },
+    stats: () => ({ playedMs: 0, underruns: 0, bufferMs: 0 }),
+    reset() {},
+    close() {},
+  };
+
+  const call = new PiccoloCall({
+    url: "wss://sfu.example.com:443/signal/v2",
+    callCid: "default:1rtt",
+    auth: "tok",
+    connector: { connect: async () => link },
+    audio: { adapter, publishOnJoin: true },
+  });
+
+  const joinPromise = call.join();
+  const waitDeadline = Date.now() + 1_000;
+  while (sentRequests.length === 0) {
+    if (Date.now() > waitDeadline) throw new Error("timed out waiting for Attach");
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(sentRequests.length, 1);
+  assert.equal(sentRequests[0]!.type, "attach");
+  assert.equal(sentRequests[0]!.activeTracks?.length, 1);
+
+  // Audio sent while Attach is in flight reaches the datagram-capable pending link.
+  assert.equal(call.client.sendRTP(new Uint8Array([0x80, 111, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])), true);
+  assert.equal(earlyRtp.length, 1);
+
+  releaseAttached?.();
+  await joinPromise;
+
+  await call.audio.setSource({
+    sampleRate: 48_000,
+    frameSamples: 960,
+    nextFrame() {},
+  });
+  assert.equal(
+    sentRequests.filter((r) => r.type === "publish").length,
+    0,
+    "publishOnJoin must avoid a second Publish RTT when starting capture",
+  );
+  assert.equal(stopSourceCalled >= 0, true);
+  call.close();
+});
