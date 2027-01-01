@@ -169,4 +169,22 @@ test("PiccoloClient.preconnect falls back on failure and cleans up on network ch
   assert.equal(warm.closedCount, 0);
   c2.close();
   assert.ok(warm.closedCount >= 1, "close() must close warm preconnect link");
+
+  // leave() closes an unused warm link and transitions to Closed.
+  const c3 = new PiccoloClient({
+    url: "https://sfu.example.com/signal/v2",
+    callCid: "default:leave",
+    connector: {
+      async connect() {
+        const l = new FakePreconnectLink();
+        links.push(l);
+        return l;
+      },
+    },
+    tokens: () => new Uint8Array([9]),
+  });
+  await c3.preconnect();
+  const warmLeave = links[links.length - 1]!;
+  await c3.leave();
+  assert.ok(warmLeave.closedCount >= 1, "leave() must close warm preconnect link");
 });

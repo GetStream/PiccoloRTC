@@ -1595,4 +1595,32 @@ fn preconnect_reuses_idle_engine_preserves_pending_state_and_closes() {
         assert_eq!(qa_signal_preconnect(h2, url.as_ptr(), 6), -2);
         qa_signal_free(h2);
     }
+
+    // A failed qa_signal_join that closes the engine (empty token, no provider)
+    // must not poison a subsequent retry with a valid token.
+    let mut cfg_no_tok = default_cfg(3);
+    cfg_no_tok.has_token_provider = false;
+    // SAFETY: Config storage lives through this call.
+    let h3 = unsafe { qa_signal_new(&cfg_no_tok) };
+    // SAFETY: All pointers are live for this call.
+    unsafe {
+        assert_eq!(
+            qa_signal_join(
+                h3,
+                url.as_ptr(),
+                cid.as_ptr(),
+                core::ptr::null(),
+                0,
+                null,
+                1
+            ),
+            -5
+        );
+        assert_eq!(
+            qa_signal_join(h3, url.as_ptr(), cid.as_ptr(), b"jwt".as_ptr(), 3, null, 2),
+            0
+        );
+        assert_eq!(dialed(h3).len(), 1);
+        qa_signal_free(h3);
+    }
 }

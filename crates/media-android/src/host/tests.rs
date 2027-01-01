@@ -5555,13 +5555,25 @@ fn identity_cap_prunes_only_departed_participants() {
 }
 
 #[test]
-fn host_preconnect_before_join_and_close_does_not_panic() {
-    let host = Host::new(HostConfig {
-        url: "wss://127.0.0.1:1/signal/v2".into(),
-        call_cid: "default:preconn".into(),
-        ..HostConfig::default()
-    })
-    .expect("host init");
+fn host_preconnect_before_join_reuses_warm_link() {
+    let url = "wss://sfu.example:4433";
+    let conn = Arc::new(MockConnector::new());
+    let mut srv = conn.push(url);
+    let host = Host::new_with_connector(test_cfg(url, Some("jwt")), conn.clone()).unwrap();
+
     host.preconnect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while conn.seen().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(conn.seen(), vec![url.to_string()]);
+
+    host.join();
+    let _ = wait_req(&mut srv.req_rx);
+    assert_eq!(
+        conn.seen().len(),
+        1,
+        "join must reuse the preconnected link without redialing"
+    );
     host.close();
 }

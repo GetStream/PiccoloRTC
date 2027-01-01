@@ -217,3 +217,48 @@ func TestPreconnectFailureNetworkChangeAndCloseCleanup(t *testing.T) {
 		t.Fatal("expected Leave() to close warm preconnect connection")
 	}
 }
+
+func TestPreconnectHungDialBoundedAndClearedOnJoinContextCancel(t *testing.T) {
+	var dials atomic.Int32
+	dialCancelled := make(chan struct{}, 1)
+	entered := make(chan struct{}, 1)
+	conn := preconnectConnector{
+		fn: func(ctx context.Context, _ string) (ReliableConn, *quicmedia.Conn, error) {
+			n := dials.Add(1)
+			if n == 1 {
+				entered <- struct{}{}
+				<-ctx.Done()
+				dialCancelled <- struct{}{}
+				return nil, nil, ctx.Err()
+			}
+			cli, srv := newPipePair()
+			attachEchoServer(t, srv)
+			return &preconnectTestConn{pipeFrameConn: cli}, nil, nil
+		},
+	}
+
+	c := NewClient(ClientConfig{
+		URL:       "wss://sfu.example.com/signal/v2",
+		CallCID:   "default:hung",
+		Connector: conn,
+		Tokens:    staticToken("tok"),
+	})
+	defer func() { _ = c.Leave(context.Background(), nil) }()
+
+	preCtx, preCancel := context.WithCancel(context.Background())
+	defer preCancel()
+	go func() { _ = c.Preconnect(preCtx) }()
+	<-entered
+
+	// Cancel Join while preconnect is still dialing: must cancel the hung slot.
+	jCtx, jCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer jCancel()
+	if err := c.Join(jCtx); err == nil {
+		t.Fatal("expected Join to fail on expired context")
+	}
+	select {
+	case <-dialCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected hung preconnect dial to be cancelled when Join context ended")
+	}
+}

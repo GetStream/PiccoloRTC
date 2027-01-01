@@ -651,7 +651,10 @@ pub unsafe extern "C" fn qa_signal_join(
         Some(tok.to_vec())
     };
     if eng.join(init_tok, now_ms).is_err() {
-        h.eng = Some(eng);
+        // Drop a Closed engine so a retry with valid credentials starts fresh.
+        if eng.state() != media_signal::ClientState::Closed {
+            h.eng = Some(eng);
+        }
         h.sync_queues();
         return -5;
     }

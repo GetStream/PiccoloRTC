@@ -2323,7 +2323,21 @@ impl SignalEngine {
             return;
         }
         if self.preconnect.as_ref().is_some_and(|p| p.id == link_id) {
-            self.preconnect = None;
+            let mut p = self.preconnect.take().unwrap();
+            // Try the remaining transport fallback chain before giving up on preconnect.
+            if !from_server && !p.connected && !p.fallback.is_empty() {
+                let next_transport = p.fallback.remove(0);
+                p.id = self.alloc_link_id();
+                p.transport = next_transport;
+                p.dialed_at_ms = now_ms;
+                p.expires_at_ms = now_ms.saturating_add(self.cfg.attach_timeout_ms);
+                self.push_cmd(EngineCommand::Dial {
+                    link_id: p.id,
+                    transport: next_transport,
+                    url: Self::dial_url_for(&p.url, next_transport),
+                });
+                self.preconnect = Some(p);
+            }
             return;
         }
         if self.candidate.as_ref().is_some_and(|c| c.id == link_id) {
@@ -5620,5 +5634,39 @@ mod tests {
             .drain_commands()
             .iter()
             .any(|c| matches!(c, EngineCommand::CloseLink { link_id } if *link_id == id8)));
+
+        // Auto-mode preconnect falls back along its transport chain when QUIC fails.
+        let mut cfg6 = test_cfg();
+        cfg6.url = "sfu.example.com:443".into();
+        cfg6.transport_mode = TransportMode::Auto;
+        let mut eng6 = SignalEngine::new(cfg6).unwrap();
+        eng6.preconnect(Some("sfu.example.com:443".into()), 0)
+            .unwrap();
+        let (first_id, first_tr) = match eng6.drain_commands().as_slice() {
+            [EngineCommand::Dial {
+                link_id, transport, ..
+            }] => (*link_id, *transport),
+            other => panic!("expected initial Dial, got {other:?}"),
+        };
+        assert_eq!(first_tr, TransportKind::Quic);
+        eng6.on_link_failed(first_id, CloseCode::Unavailable, 10);
+        let (fb_id, fb_tr) = match eng6.drain_commands().as_slice() {
+            [EngineCommand::Dial {
+                link_id, transport, ..
+            }] => (*link_id, *transport),
+            other => panic!("expected fallback Dial, got {other:?}"),
+        };
+        assert_ne!(fb_id, first_id);
+        assert_ne!(fb_tr, first_tr);
+        eng6.on_link_connected(fb_id, 20);
+        assert_eq!(eng6.state(), ClientState::Idle);
+        eng6.join(Some(vec![1, 2, 3]), 30).unwrap();
+        let cmds6 = eng6.drain_commands();
+        assert!(!cmds6
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Dial { .. })));
+        assert!(cmds6
+            .iter()
+            .any(|c| matches!(c, EngineCommand::SendStream { link_id, .. } if *link_id == fb_id)));
     }
 }

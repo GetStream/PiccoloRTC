@@ -1390,8 +1390,8 @@ export class PiccoloCall {
   }
 
   /** Pre-warm the transport connection while `Idle` so `join()` skips dial RTT. */
-  preconnect(url?: string): Promise<void> {
-    return this.peer.preconnect(url);
+  preconnect(): Promise<void> {
+    return this.peer.preconnect();
   }
 
   async join(): Promise<AttachedInfo> {

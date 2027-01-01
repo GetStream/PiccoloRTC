@@ -399,20 +399,35 @@ struct LeaveGuard {
 impl Drop for LeaveGuard {
     fn drop(&mut self) {
         if self.armed {
-            let (read_task, handover_cancel, handover_task, retire_tasks, draining, sink) = {
+            let (
+                read_task,
+                handover_cancel,
+                handover_task,
+                retire_tasks,
+                draining,
+                preconnect,
+                rt,
+                sink,
+            ) = {
                 let mut st = lock_mu(&self.inner.mu);
                 st.state = ClientState::Closed;
                 st.early = Weak::new();
                 ClientInner::push_closed_locked(&mut st, self.prev, CloseCode::Leave);
+                let rt = rt_handle_or_current(&st);
                 (
                     st.read_task.take(),
                     st.handover_cancel.take(),
                     st.handover_task.take(),
                     core::mem::take(&mut st.retire_tasks),
                     ClientInner::take_draining_locked(&mut st),
+                    st.preconnect.take(),
+                    rt,
                     st.media_sink.take(),
                 )
             };
+            if let Some(slot) = preconnect {
+                ClientInner::close_preconnect_slot(slot, rt);
+            }
             if let Some(d) = draining {
                 d.retire_sync();
                 d.close_media_sync();
@@ -604,12 +619,38 @@ async fn close_raw_pair(mut raw_link: ReliableLink, media: Option<Arc<QuicMediaC
     .await;
 }
 
-async fn wait_preconnect_done(rx: &mut watch::Receiver<Option<bool>>) -> Result<(), SignalError> {
-    let _ = rx.wait_for(|v| v.is_some()).await;
-    if matches!(*rx.borrow(), Some(true)) {
-        Ok(())
-    } else {
-        Err(SignalError::Unavailable("preconnect failed".into()))
+async fn wait_preconnect_done(
+    rx: &mut watch::Receiver<Option<bool>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), SignalError> {
+    let waited = tokio::time::timeout_at(deadline, rx.wait_for(|v| v.is_some())).await;
+    match waited {
+        Ok(Ok(v)) if *v == Some(true) => Ok(()),
+        Ok(Err(_)) | Ok(Ok(_)) => Err(SignalError::Unavailable("preconnect failed".into())),
+        Err(_) => Err(SignalError::Timeout),
+    }
+}
+
+struct PreconnectDialGuard {
+    inner: Arc<ClientInner>,
+    id: u64,
+    done_tx: watch::Sender<Option<bool>>,
+    armed: bool,
+}
+
+impl Drop for PreconnectDialGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut st = lock_mu(&self.inner.mu);
+        if matches!(
+            &st.preconnect,
+            Some(PreconnectSlot::Dialing { id, .. }) if *id == self.id
+        ) {
+            st.preconnect = None;
+        }
+        let _ = self.done_tx.send(Some(false));
     }
 }
 
@@ -2908,6 +2949,12 @@ impl Client {
                     st.next_preconnect_id = st.next_preconnect_id.wrapping_add(1).max(1);
                     let my_id = st.next_preconnect_id;
                     let task = rt_handle.spawn(async move {
+                        let mut dial_guard = PreconnectDialGuard {
+                            inner: Arc::clone(&inner),
+                            id: my_id,
+                            done_tx: done_tx_task.clone(),
+                            armed: true,
+                        };
                         let deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
                         let res = inner
                             .cfg
@@ -2962,6 +3009,7 @@ impl Client {
                                         stale_pair = Some((raw_link, media));
                                     }
                                 }
+                                dial_guard.armed = false;
                                 if let Some((raw, m)) = stale_pair {
                                     close_raw_pair(raw, m).await;
                                     let _ = done_tx_task.send(Some(false));
@@ -2970,6 +3018,7 @@ impl Client {
                                 }
                             }
                             Err(_) => {
+                                dial_guard.armed = false;
                                 {
                                     let mut st = lock_mu(&inner.mu);
                                     if matches!(
@@ -3000,7 +3049,15 @@ impl Client {
         let Some(mut rx) = wait_rx else {
             return Ok(());
         };
-        wait_preconnect_done(&mut rx).await
+        let res = wait_preconnect_done(
+            &mut rx,
+            tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT,
+        )
+        .await;
+        if matches!(res, Err(SignalError::Timeout)) {
+            self.inner.clear_preconnect();
+        }
+        res
     }
 
     /// Perform the initial cold `Attach(Join)` and start the event loop.
@@ -3789,10 +3846,16 @@ mod tests {
             }
         }
 
-        // Warm adoption, network_changed invalidation, leave() cleanup, and Closed error.
+        struct FixedTok;
+        impl TokenProvider for FixedTok {
+            fn token(&self) -> BoxFuture<'_, Result<Vec<u8>, SignalError>> {
+                Box::pin(async { Ok(b"tok".to_vec()) })
+            }
+        }
+        // Warm adoption through public join(), network_changed, leave(), and Closed error.
         let dials = Arc::new(AtomicUsize::new(0));
         let closes = Arc::new(AtomicUsize::new(0));
-        let cfg = ClientConfig::new(
+        let mut cfg = ClientConfig::new(
             "wss://sfu-a.example/signal/v2",
             "default:pre",
             Arc::new(CountingConn {
@@ -3803,24 +3866,39 @@ mod tests {
                 gate: None,
             }),
         );
+        cfg.tokens = Some(Arc::new(FixedTok));
         let cli = Client::new(cfg);
         cli.preconnect().await.unwrap();
         assert_eq!(dials.load(Ordering::SeqCst), 1);
         assert_eq!(cli.state(), ClientState::Idle);
-        let taken = cli
-            .inner
-            .take_preconnect(
-                "wss://sfu-a.example/signal/v2",
-                tokio::time::Instant::now() + Duration::from_secs(5),
-            )
-            .await;
-        assert!(taken.is_some());
+        // Public join() reuses the warm link without issuing a second dial.
+        // FakeW fails write_frame immediately, so join() finishes quickly after adopting.
+        let _ = cli.join().await;
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "join() must adopt warm preconnect link without redialing"
+        );
+        let _ = cli.leave(None).await;
 
         // network_changed clears a warm link.
-        cli.preconnect().await.unwrap();
-        assert_eq!(dials.load(Ordering::SeqCst), 2);
-        cli.network_changed();
-        let taken_after_net = cli
+        let dials_n = Arc::new(AtomicUsize::new(0));
+        let closes_n = Arc::new(AtomicUsize::new(0));
+        let cli_n = Client::new(ClientConfig::new(
+            "wss://sfu-a.example/signal/v2",
+            "default:pre-net",
+            Arc::new(CountingConn {
+                dials: Arc::clone(&dials_n),
+                closes: Arc::clone(&closes_n),
+                fail_first: false,
+                entered: None,
+                gate: None,
+            }),
+        ));
+        cli_n.preconnect().await.unwrap();
+        assert_eq!(dials_n.load(Ordering::SeqCst), 1);
+        cli_n.network_changed();
+        let taken_after_net = cli_n
             .inner
             .take_preconnect(
                 "wss://sfu-a.example/signal/v2",
@@ -3830,12 +3908,12 @@ mod tests {
         assert!(taken_after_net.is_none());
 
         // leave() closes an unused warm link and transitions to Closed.
-        cli.preconnect().await.unwrap();
-        let closes_before_leave = closes.load(Ordering::SeqCst);
-        cli.leave(None).await.unwrap();
-        assert_eq!(cli.state(), ClientState::Closed);
+        cli_n.preconnect().await.unwrap();
+        let closes_before_leave = closes_n.load(Ordering::SeqCst);
+        cli_n.leave(None).await.unwrap();
+        assert_eq!(cli_n.state(), ClientState::Closed);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while closes.load(Ordering::SeqCst) == closes_before_leave {
+        while closes_n.load(Ordering::SeqCst) == closes_before_leave {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "leave() must close unused warm preconnect link"
@@ -3843,7 +3921,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(matches!(
-            cli.preconnect().await,
+            cli_n.preconnect().await,
             Err(SignalError::ClientClosed)
         ));
 
@@ -3900,5 +3978,104 @@ mod tests {
         cli2.preconnect().await.unwrap();
         assert_eq!(dials2.load(Ordering::SeqCst), 2);
         cli2.leave(None).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preconnect_ttl_expiry_and_connector_panic_clean_up_slot() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct CloseW(Arc<AtomicUsize>);
+        impl ReliableWriter for CloseW {
+            fn write_frame<'a>(
+                &'a mut self,
+                _frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {})
+            }
+        }
+        struct IdleR;
+        impl ReliableReader for IdleR {
+            fn read_frame<'a>(
+                &'a mut self,
+                _buf: &'a mut Vec<u8>,
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async {
+                    core::future::pending::<()>().await;
+                    unreachable!()
+                })
+            }
+        }
+        struct WarmConn(Arc<AtomicUsize>);
+        impl Connector for WarmConn {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                let closes = Arc::clone(&self.0);
+                Box::pin(async move {
+                    Ok((
+                        ReliableLink {
+                            writer: Box::new(CloseW(closes)),
+                            reader: Box::new(IdleR),
+                            transport: "ws",
+                        },
+                        None,
+                    ))
+                })
+            }
+        }
+        struct PanicOnceConn(Arc<AtomicUsize>);
+        impl Connector for PanicOnceConn {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        panic!("simulated connector panic");
+                    }
+                    Err(SignalError::Unavailable("second dial failed".into()))
+                })
+            }
+        }
+
+        // TTL expiry closes the warm link without blocking future preconnects.
+        let closes = Arc::new(AtomicUsize::new(0));
+        let cli = Client::new(ClientConfig::new(
+            "wss://sfu-a.example/signal/v2",
+            "default:ttl",
+            Arc::new(WarmConn(Arc::clone(&closes))),
+        ));
+        cli.preconnect().await.unwrap();
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        tokio::time::advance(crate::policy::PRECONNECT_TTL + Duration::from_millis(50)).await;
+        for _ in 0..16 {
+            if closes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+        cli.leave(None).await.unwrap();
+
+        // Connector panic clears the Dialing slot and wakes waiters instead of hanging.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let cli_p = Client::new(ClientConfig::new(
+            "wss://sfu-a.example/signal/v2",
+            "default:panic",
+            Arc::new(PanicOnceConn(Arc::clone(&dials))),
+        ));
+        assert!(cli_p.preconnect().await.is_err());
+        assert_eq!(cli_p.state(), ClientState::Idle);
+        assert!(cli_p.preconnect().await.is_err());
+        assert_eq!(dials.load(Ordering::SeqCst), 2);
+        cli_p.leave(None).await.unwrap();
     }
 }

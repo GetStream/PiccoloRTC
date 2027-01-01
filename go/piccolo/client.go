@@ -1185,7 +1185,7 @@ func (c *Client) Preconnect(ctx context.Context) error {
 			return nil
 		}
 	}
-	dCtx, dCancel := context.WithCancel(c.ctx)
+	dCtx, dCancel := context.WithTimeout(c.ctx, attachAttemptTimeout)
 	slot := &preconnectSlot{
 		url:    target,
 		cancel: dCancel,
@@ -1298,6 +1298,14 @@ func (c *Client) takePreconnect(ctx context.Context, target string) (ReliableCon
 	select {
 	case <-slot.done:
 	case <-ctx.Done():
+		c.mu.Lock()
+		if c.preconn == slot {
+			detached, timer, fc, mc := c.detachPreconnectLocked()
+			c.mu.Unlock()
+			closePreconnectResources(detached, timer, fc, mc)
+			return nil, nil
+		}
+		c.mu.Unlock()
 		return nil, nil
 	}
 	c.mu.Lock()

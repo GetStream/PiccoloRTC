@@ -310,12 +310,12 @@ export class PiccoloClient {
    * Warm the underlying transport connection while `Idle` so a subsequent `join()`
    * sends `Attach` immediately (1-RTT join click with no tokens in the URL).
    */
-  async preconnect(url?: string): Promise<void> {
+  async preconnect(): Promise<void> {
     if (this._state === ClientState.Closed) {
       throw new PiccoloError("closed", "client is closed");
     }
     if (this._state !== ClientState.Idle) return;
-    const targetUrl = url ?? this.activeUrl;
+    const targetUrl = this.activeUrl;
     const existing = this.preconnectSlot;
     if (existing) {
       const alive = !existing.done || (existing.link !== undefined && Date.now() < existing.expiresAt);
