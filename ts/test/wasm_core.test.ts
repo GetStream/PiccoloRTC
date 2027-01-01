@@ -816,3 +816,81 @@ test("join() times out cleanly, concurrent join() preserves first waiter, close(
   await leaveCli.leave();
   assert.deepEqual(leaveClosed, [CloseCode.Leave]);
 });
+
+test("PiccoloPeer unpublishAudio preserves RTP clock on unchanged SSRC and sets marker on resume", async () => {
+  const sentRtp: Uint8Array[] = [];
+  let sentAttach = false;
+  const peer = new PiccoloPeer({
+    url: "https://sfu.example.com/signal/v2",
+    callCid: "default:unpub-clock",
+    tokens: () => "tok",
+    connector: {
+      async connect() {
+        const l: TransportLink = {
+          transport: TransportKind.Quic,
+          mediaCapable: true,
+          usesDatagrams: true,
+          maxDatagramSize: 1200,
+          onFrame: undefined,
+          onUniFrame: undefined,
+          onRTP: undefined,
+          onRTCP: undefined,
+          onStats: undefined,
+          onEphemeral: undefined,
+          onClose: undefined,
+          sendFrame: async () => {
+            if (sentAttach) return;
+            sentAttach = true;
+            queueMicrotask(() => {
+              l.onFrame?.(
+                encodeEvent({
+                  type: "attached",
+                  attached: {
+                    sessionId: "s-unpub",
+                    resumeToken: new Uint8Array([1]),
+                    resumeTtlSeconds: 30,
+                    selfParticipantId: 7,
+                    epoch: 1,
+                    startedAtUnix: 1,
+                    e2eeEnabled: false,
+                  },
+                }),
+              );
+            });
+          },
+          sendRTP: (pkt) => {
+            sentRtp.push(pkt.slice());
+            return true;
+          },
+          sendRTCP: () => true,
+          sendStats: () => true,
+          sendEphemeral: () => true,
+          close: () => {},
+        };
+        return l;
+      },
+    },
+  });
+
+  await peer.join();
+  await peer.publishAudio({ red: false, rtx: false, dtx: false });
+  assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 1, 2, 3]), 960), true);
+  assert.equal(sentRtp.length, 1);
+  const first = parseRtpPacket(sentRtp[0]!);
+  assert.ok(first);
+
+  await peer.unpublishAudio();
+  await peer.publishAudio({ red: false, rtx: false, dtx: false });
+  assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 4, 5, 6]), 960), true);
+  assert.equal(sentRtp.length, 2);
+  const resumed = parseRtpPacket(sentRtp[1]!);
+  assert.ok(resumed);
+
+  assert.equal(resumed.ssrc, first.ssrc);
+  assert.equal(resumed.sequenceNumber, (first.sequenceNumber + 1) & 0xffff);
+  const tsDelta = (resumed.timestamp - first.timestamp) >>> 0;
+  assert.ok(tsDelta >= 960 && tsDelta < 48000 * 5, `unexpected timestamp jump: ${tsDelta}`);
+  assert.equal(resumed.marker, true);
+
+  peer.close();
+});

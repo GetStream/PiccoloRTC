@@ -28,7 +28,6 @@ pub struct MwMedia {
     out_buf: Vec<u8>,
     packet_offsets: Vec<(u32, u32)>,
     meta: [u32; META_SLOTS],
-    sent_first_sr: bool,
 }
 
 impl MwMedia {
@@ -59,7 +58,6 @@ pub extern "C" fn mw_media_new(
         out_buf: Vec::with_capacity(4096),
         packet_offsets: Vec::with_capacity(16),
         meta: [0u32; META_SLOTS],
-        sent_first_sr: false,
     }))
 }
 
@@ -160,12 +158,7 @@ pub unsafe extern "C" fn mw_media_configure_tx(
         initial_ts,
     };
     // SAFETY: Valid unique handle.
-    let m = unsafe { &mut *h };
-    let prev_ssrc = m.eng.packetizer_ssrc();
-    m.eng.configure_tx(tx);
-    if !tx.publish || !tx.preserve_clock || (tx.ssrc != 0 && tx.ssrc != prev_ssrc) {
-        m.sent_first_sr = false;
-    }
+    unsafe { (*h).eng.configure_tx(tx) };
 }
 
 /// # Safety
@@ -372,15 +365,9 @@ pub unsafe extern "C" fn mw_media_tick_rtcp(h: *mut MwMedia, now_ms: u64, rtt_ms
     // SAFETY: Valid unique handle.
     let m = unsafe { &mut *h };
     m.reset_out();
-    let tick_now = if !m.sent_first_sr && m.eng.tx_packets > 0 && now_ms < 500 {
-        m.eng.last_sr_ms = 0;
-        500
-    } else {
-        now_ms
-    };
     let out_buf = &mut m.out_buf;
     let offs = &mut m.packet_offsets;
-    m.eng.tick_rtcp(tick_now, rtt, |pkt| {
+    m.eng.tick_rtcp(now_ms, rtt, |pkt| {
         if offs.len() >= MAX_OUT_PACKETS {
             return false;
         }
@@ -389,11 +376,5 @@ pub unsafe extern "C" fn mw_media_tick_rtcp(h: *mut MwMedia, now_ms: u64, rtt_ms
         offs.push((off, pkt.len() as u32));
         true
     });
-    if !offs.is_empty() && !m.sent_first_sr && m.eng.tx_packets > 0 {
-        m.sent_first_sr = true;
-        if tick_now != now_ms {
-            m.eng.last_sr_ms = now_ms;
-        }
-    }
     offs.len() as i32
 }

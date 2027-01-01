@@ -1303,13 +1303,17 @@ mod tests {
             );
             assert_eq!(n1, 1);
 
-            // Emit initial SR immediately even when now_ms < 500 on a fresh handle.
+            // Emit initial SR immediately even when now_ms < 500, with real NTP time (not 500).
             let sr_n = media::mw_media_tick_rtcp(h, 100, 0);
             assert_eq!(sr_n, 1);
             let sr_off = media::mw_media_packet_offset(h, 0) as usize;
             let sr_len = media::mw_media_packet_len(h, 0) as usize;
             let sr = core::slice::from_raw_parts(media::mw_media_out_ptr(h).add(sr_off), sr_len);
             assert_eq!(sr[1], 200); // RFC 3550 SR
+            let ntp1 = u64::from_be_bytes(sr[8..16].try_into().unwrap());
+            assert_eq!(ntp1, media_rtp::rtcp::ntp_from_monotonic_ms(100));
+            // Subsequent tick within RTCP_INTERVAL_MS must not emit a duplicate SR.
+            assert_eq!(media::mw_media_tick_rtcp(h, 200, 0), 0);
 
             // Feed RR with fraction_lost=26 -> AdaptiveRed depth 3 -> coupled bitrate 16000.
             let mut rr = [0u8; 32];
@@ -1382,7 +1386,7 @@ mod tests {
                 0x3333_4445
             );
 
-            // Reconfiguring with preserve_clock=false and the same SSRC must reset sent_first_sr.
+            // Reconfiguring with preserve_clock=false and the same SSRC must reset sent_sr and use real NTP.
             media::mw_media_configure_tx(
                 h,
                 0x3333_4444,
@@ -1410,6 +1414,12 @@ mod tests {
                 1
             );
             assert_eq!(media::mw_media_tick_rtcp(h, 50, 0), 1);
+            let sr2_off = media::mw_media_packet_offset(h, 0) as usize;
+            let sr2_len = media::mw_media_packet_len(h, 0) as usize;
+            let sr2 = core::slice::from_raw_parts(media::mw_media_out_ptr(h).add(sr2_off), sr2_len);
+            let ntp2 = u64::from_be_bytes(sr2[8..16].try_into().unwrap());
+            assert_eq!(ntp2, media_rtp::rtcp::ntp_from_monotonic_ms(50));
+            assert_eq!(media::mw_media_tick_rtcp(h, 150, 0), 0);
 
             media::mw_media_free(h);
         }

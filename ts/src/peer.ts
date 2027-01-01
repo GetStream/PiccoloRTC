@@ -391,7 +391,7 @@ export class PiccoloPeer {
   async unpublishAudio(): Promise<void> {
     this.pauseAudioClock();
     this.publishedTrack = undefined;
-    this.configureMediaTx(false, false);
+    this.configureMediaTx(false, true);
     await this.client.publish([]);
   }
 

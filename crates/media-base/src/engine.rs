@@ -1275,6 +1275,7 @@ pub struct MediaEngine<C: AudioCodec> {
     pub tx_packets: u32,
     pub tx_octets: u32,
     pub last_sr_ms: u64,
+    sent_sr: bool,
     last_sent: (u32, u64),
     last_encode_ms: Option<u64>,
     pub last_rr_ms: u64,
@@ -1336,6 +1337,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             tx_packets: 0,
             tx_octets: 0,
             last_sr_ms: 0,
+            sent_sr: false,
             last_sent: (0, 0),
             last_encode_ms: None,
             last_rr_ms: 0,
@@ -1389,6 +1391,7 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.last_e2e_rtt_ms = None;
         self.last_report_loss.clear();
         self.last_sr_ms = 0;
+        self.sent_sr = false;
         self.last_encode_ms = None;
         if !self.publish_audio {
             self.tx_level.force_silence();
@@ -1440,6 +1443,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                 self.last_report_loss.clear();
                 self.last_e2e_rtt_ms = None;
                 self.last_sr_ms = 0;
+                self.sent_sr = false;
             }
             if !tx.publish {
                 self.reset_tx_state();
@@ -2142,9 +2146,12 @@ impl<C: AudioCodec> MediaEngine<C> {
         rtt_ms: Option<u32>,
         mut emit_rtcp: impl FnMut(&[u8]) -> bool,
     ) {
-        if now_ms.saturating_sub(self.last_sr_ms) >= RTCP_INTERVAL_MS {
+        let sr_due = (!self.sent_sr && self.publish_audio && self.tx_packets > 0)
+            || now_ms.saturating_sub(self.last_sr_ms) >= RTCP_INTERVAL_MS;
+        if sr_due {
             self.last_sr_ms = now_ms;
             if self.publish_audio && self.tx_packets > 0 {
+                self.sent_sr = true;
                 self.rtcp_buf.clear();
                 let ntp = ntp_from_monotonic_ms(now_ms);
                 let (timestamp, sent_ms) = self.last_sent;
