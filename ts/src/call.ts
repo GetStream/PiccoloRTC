@@ -231,7 +231,6 @@ export class PiccoloAudioController {
   private micGen = 0;
   private sourceGen = 0;
   private _rxPackets = 0;
-  private _packetsRecovered = 0;
   private _rxDuplicatesDropped = 0;
   private nextSourceEpoch = 1;
   private _levels: AudioLevels = { rx: 0, tx: 0 };
@@ -328,7 +327,6 @@ export class PiccoloAudioController {
           this._rxDuplicatesDropped++;
           return;
         }
-        this._packetsRecovered++;
         this.nackTrackers.get(primarySsrc >>> 0)?.markReceived(unwrapped.origSeq);
         this.peer.markSeqRecovered(primarySsrc, unwrapped.origSeq);
         let packet;
@@ -363,7 +361,6 @@ export class PiccoloAudioController {
             continue;
           }
           if (block.isRecovered) {
-            this._packetsRecovered++;
             this.peer.markSeqRecovered(ssrc, block.seq);
           }
           const marker = !block.isRecovered && frame.packet.marker;
@@ -765,7 +762,6 @@ export class PiccoloAudioController {
     this.clearStatsNotifyTimer();
     this.lastStatsNotifyAt = 0;
     this._rxPackets = 0;
-    this._packetsRecovered = 0;
     this._rxDuplicatesDropped = 0;
     this.ssrcToSession.clear();
     this.rxSeqDedup.clear();
@@ -853,7 +849,6 @@ export class PiccoloAudioController {
     this.rxSeqDedup.clear();
     this.rxTrackStats.clear();
     this.nackTrackers.clear();
-    this._packetsRecovered = 0;
     this._rxDuplicatesDropped = 0;
     this._participantLevels.clear();
     this._levels = { rx: 0, tx: 0 };

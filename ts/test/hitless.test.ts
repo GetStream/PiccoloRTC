@@ -7,10 +7,9 @@ import {
   PiccoloClient,
   PiccoloPeer,
   TrackType,
-  decodeRequest,
-  encodeEvent,
   type TransportLink,
 } from "../src/index.ts";
+import { decodeRequest, encodeEvent } from "./helpers/proto.ts";
 import { encodeRtpPacket } from "../src/rtp.ts";
 import { MediaTunnelLink } from "../src/transport.ts";
 
@@ -56,6 +55,14 @@ class MockMediaLink implements TransportLink {
   }
 }
 
+async function waitForLink(link: MockMediaLink, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!link.onFrame && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.ok(link.onFrame, "timed out waiting for link.onFrame to attach");
+}
+
 function makeOpusRtp(seq: number, ssrc: number): Uint8Array {
   return encodeRtpPacket({
     payloadType: 111,
@@ -95,7 +102,7 @@ test("TS PiccoloPeer hitless overlap merges dual-SFU RTP with 0 gaps and 0 dupli
   peer.onAudioFrame((f) => gotSeqs.push(f.packet.sequenceNumber));
 
   const joinP = peer.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -272,7 +279,7 @@ test("TS PiccoloPeer seq dedup handles diff 32..63, out-of-order fill, and forwa
   peer.onAudioFrame((f) => gotSeqs.push(f.packet.sequenceNumber));
 
   const joinP = peer.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(link);
   link.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -350,7 +357,7 @@ test("TS PiccoloClient resolves custom PT & RED on draining route and retires on
     },
   });
   const joinP = peer.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -496,7 +503,7 @@ test("cross-host Migrate Unauthorized refuses fresh JWT fallback without allowMi
     },
   });
   const joinP = cli.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -584,7 +591,7 @@ test("draining Close(REPLACED) immediately retires draining link and participant
     },
   });
   const joinP = peer.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -738,7 +745,7 @@ test("second Migrate supersedes stalled handover, reconnect preserves resumeToke
     },
   });
   const joinP = cli.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -811,8 +818,10 @@ test("second Migrate supersedes stalled handover, reconnect preserves resumeToke
 });
 
 test("WireFragmentAssembler drops partial entry on out-of-order chunk and MediaTunnelLink buffers pre-wire frames", async () => {
-  const { WireFragmentAssembler, splitWireFragments } = await import("../src/wire.ts");
-  const { FRAME_SERVER_EVENT, TransportKind } = await import("../src/types.ts");
+  const { FRAME_SERVER_EVENT, WireFragmentAssembler, splitWireFragments } = await import(
+    "./helpers/wire.ts"
+  );
+  const { TransportKind } = await import("../src/types.ts");
   const asm = new WireFragmentAssembler(64 * 1024, FRAME_SERVER_EVENT);
   const raw = new Uint8Array(10_000);
   raw[0] = FRAME_SERVER_EVENT;
@@ -895,7 +904,7 @@ test("handover Resume Unauthorized with failing token refresh rolls back instead
   cli.on("error", (ev) => errors.push(ev.error));
 
   const joinP = cli.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -964,7 +973,7 @@ test("networkChanged() wakes a sleeping reconnectLoop backoff immediately", asyn
   });
 
   const joinP = cli.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",
@@ -1029,15 +1038,22 @@ test("flushes publish/subscribe mutations made during a superseded handover on r
         if (url === "wss://sfu-a.example/signal/v2") return linkA;
         if (failDials) throw new Error("candidate unavailable");
         await new Promise<void>((resolve, reject) => {
-          signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-          setTimeout(resolve, 5000);
+          const timer = setTimeout(resolve, 5000);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
         });
         return new MockMediaLink();
       },
     },
   });
   const joinP = cli.join();
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForLink(linkA);
   linkA.onFrame?.(
     encodeEvent({
       type: "attached",

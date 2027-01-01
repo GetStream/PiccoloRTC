@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { BrowserConnector } from "../src/browser.ts";
 import { parseConnectorTarget } from "../src/policy.ts";
-import { encodeEvent } from "../src/proto.ts";
+import { encodeEvent } from "./helpers/proto.ts";
 
 async function waitFor(cond: () => boolean, timeoutMs = 1_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -22,10 +22,10 @@ import {
   FLOW_RTCP,
   FLOW_RTP,
   FLOW_STATS,
-  FRAME_SERVER_EVENT,
   TransportKind,
   TransportMode,
 } from "../src/types.ts";
+import { FRAME_SERVER_EVENT } from "./helpers/wire.ts";
 import { decodeFlow, encodeFlow, encodeVarintFrame } from "../src/wire.ts";
 import type { WebSocketLike } from "../src/transports/websocket.ts";
 

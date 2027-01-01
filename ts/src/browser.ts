@@ -138,7 +138,7 @@ export function createBrowserPeer(config: BrowserPeerConfig): PiccoloPeer {
 }
 
 export interface BrowserCallConfig
-  extends Omit<PiccoloCallConfig, "connector" | "networkWatcher">,
+  extends Omit<PiccoloCallConfig, "connector" | "networkWatcher" | "wasm">,
     BrowserConnectorOptions {
   /** Watch browser online/offline & visibility changes (default `true`). */
   watchNetwork?: boolean;
@@ -151,6 +151,7 @@ export function createBrowserCall(config: BrowserCallConfig): PiccoloCall {
   const { watchNetwork = true, wasm, audio, ...rest } = withoutConnector;
   return new PiccoloCall({
     ...rest,
+    ...(wasm ? { wasm } : {}),
     connector,
     audio: {
       ...audio,

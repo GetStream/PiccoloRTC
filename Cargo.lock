@@ -546,15 +546,11 @@ name = "media-protocol"
 version = "0.1.0"
 dependencies = [
  "hex",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "media-rtp"
 version = "0.1.0"
-dependencies = [
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "media-signal"
@@ -568,7 +564,6 @@ dependencies = [
  "rcgen",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -590,6 +585,9 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "media-base",
+ "media-protocol",
+ "media-rtp",
+ "media-signal",
 ]
 
 [[package]]

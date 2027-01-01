@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 default = ["transport"]
+json = []
 transport = [
   "dep:tokio",
   "dep:socket2",
@@ -22,7 +23,6 @@ transport = [
 
 [dependencies]
 media-protocol = { path = "../media-protocol", default-features = false }
-thiserror = { version = "2", default-features = false }
 tokio = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

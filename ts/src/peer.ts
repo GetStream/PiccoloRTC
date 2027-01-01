@@ -1,23 +1,7 @@
-import { parseRtcpCompound, reportRtt } from "./rtcp.ts";
 import { PiccoloClient, type PiccoloClientConfig } from "./client.ts";
+import { parseRtpPacket, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE } from "./rtp.ts";
 import { newSeqWindow, recordSeq, type SeqWindow } from "./seq-window.ts";
-import { encodeStatsReport } from "./qst1.ts";
-import {
-  AdaptiveRed,
-  BitrateController,
-  MIN_RTP_HEADER,
-  packRedMultiPacket,
-  packRtxPacket,
-  parseRtpPacket,
-  RED_PAYLOAD_TYPE,
-  RTX_PAYLOAD_TYPE,
-  RtpAudioPacketizer,
-  RtxHistory,
-} from "./rtp.ts";
-
-const RTX_COOLDOWN_MS = 40;
-/** Above this RTT a retransmission misses the default 200 ms playout delay limit. */
-const RTX_USEFUL_RTT_MS = 160;
+import { WasmMediaEngine } from "./wasm-core.ts";
 import {
   ClientState,
   CodecId,
@@ -25,7 +9,6 @@ import {
   DEFAULT_OPUS_CLOCK_RATE,
   DEFAULT_OPUS_FMTP,
   DEFAULT_OPUS_PAYLOAD_TYPE,
-  MAX_STATS_FRAME,
   MAX_STATS_TRACKS,
   TrackType,
   type AttachedInfo,
@@ -44,12 +27,7 @@ import {
   type TrackSubscription,
 } from "./types.ts";
 
-interface ReporterState {
-  cumulativeLost: number;
-  minRttMs: number | undefined;
-  minRttAtMs: number;
-  lastRttAtMs: number | undefined;
-}
+const DEFAULT_OPUS_BPS = 32_000;
 
 export interface PiccoloPeerConfig extends PiccoloClientConfig {
   /** Periodic QST1 stats interval in milliseconds (0 disables auto-reporting). */
@@ -90,6 +68,12 @@ function randomNonZeroU32(): number {
   return (buf[0]! >>> 0) || 1;
 }
 
+function randomU16(): number {
+  const buf = new Uint16Array(1);
+  crypto.getRandomValues(buf);
+  return buf[0]! & 0xffff;
+}
+
 function allocateDistinctRtxSsrc(primarySsrc: number): number {
   const primary = primarySsrc >>> 0;
   for (;;) {
@@ -99,10 +83,10 @@ function allocateDistinctRtxSsrc(primarySsrc: number): number {
 }
 
 /**
- * High-level media-capable Piccolo peer built on `PiccoloClient`.
- * Manages local audio publication, RTP packetization, inbound SSRC/codec
- * demuxing, automatic `SessionUpdate` grants/mute enforcement, and periodic/final
- * `QST1` stats reporting.
+ * High-level media-capable Piccolo peer built on `PiccoloClient` and the unified
+ * `#![no_std]` Rust `media-web` WASM `MediaEngine`.
+ * All RTP packetization, DTX suppression, RFC 2198 RED, RFC 4588 RTX history and
+ * NACK replies, RTCP SR/RR/RTT feedback, adaptive RED, and BWE execute in Rust.
  */
 export class PiccoloPeer {
   readonly client: PiccoloClient;
@@ -112,8 +96,12 @@ export class PiccoloPeer {
   private readonly clockRate: number;
   private readonly channels: number;
   private readonly statsIntervalMs: number;
+  private readonly baseBitrateBps: number;
+  private readonly onTargetBitrate: ((bps: number) => void) | undefined;
 
-  private packetizer: RtpAudioPacketizer;
+  private media: WasmMediaEngine | undefined;
+  private _audioSsrc: number;
+  private _payloadType: number;
   private publishedTrack: Track | undefined;
   private muted = false;
   private serverPaused = false;
@@ -123,13 +111,8 @@ export class PiccoloPeer {
   private redPayloadType = RED_PAYLOAD_TYPE;
   private rtxPayloadType = RTX_PAYLOAD_TYPE;
   private rtxSsrc = 0;
-  private rtxSeq = 0;
-  private readonly rtxHistory = new RtxHistory();
-  private readonly adaptiveRed = new AdaptiveRed();
-  private readonly bitrateController: BitrateController;
-  private readonly onTargetBitrate: ((bps: number) => void) | undefined;
+  private dtxEnabled = true;
   private appliedBitrateBps: number;
-  private readonly prevOpus: Array<{ seq: number; ts: number; payload: Uint8Array }> = [];
   private _grants: CallGrants | undefined;
   private statsTimer: ReturnType<typeof setInterval> | undefined;
   private statsSeq = 0;
@@ -142,14 +125,10 @@ export class PiccoloPeer {
   private _sequenceGaps = 0;
   private _rxPackets = 0;
   private _rxBytes = 0;
-  private lastReportMs = -Infinity;
-  private readonly reporters = new Map<number, ReporterState>();
-  private lastSentDtx = false;
-  private dtxSkipped = false;
-  private primaryPackets = 0;
-  private srOctets = 0;
   private _txPackets = 0;
   private _txBytes = 0;
+  private sentFirstSr = false;
+  private lastSrSentMs = 0;
   private lastAttachedSessionId = "";
   private readonly audioListeners = new Set<(frame: InboundAudioFrame) => void>();
   private readonly grantsListeners = new Set<(grants: CallGrants) => void>();
@@ -162,15 +141,11 @@ export class PiccoloPeer {
     this.clockRate = config.audioClockRate ?? DEFAULT_OPUS_CLOCK_RATE;
     this.channels = config.audioChannels ?? DEFAULT_OPUS_CHANNELS;
     this.statsIntervalMs = config.statsIntervalMs ?? 1_000;
-    this.bitrateController = new BitrateController(
-      config.audioBitrateBps ?? BitrateController.DEFAULT_OPUS_BPS,
-    );
+    this.baseBitrateBps = config.audioBitrateBps ?? DEFAULT_OPUS_BPS;
+    this.appliedBitrateBps = this.baseBitrateBps;
     this.onTargetBitrate = config.onTargetBitrate;
-    this.appliedBitrateBps = this.bitrateController.evaluate(0, 0).opusBitrateBps;
-    this.packetizer = new RtpAudioPacketizer({
-      ssrc: config.audioSsrc ?? randomNonZeroU32(),
-      payloadType: this.defaultPayloadType,
-    });
+    this._audioSsrc = (config.audioSsrc ?? randomNonZeroU32()) >>> 0;
+    this._payloadType = this.defaultPayloadType;
 
     this.client.setMediaSink({
       onRTP: (raw) => this.handleInboundRtp(raw),
@@ -182,7 +157,6 @@ export class PiccoloPeer {
         this.rxStats.clear();
       }
       this.lastAttachedSessionId = ev.info.sessionId;
-      if (ev.info.sessionUpdate) this.applySessionUpdate(ev.info.sessionUpdate);
     });
     this.client.on("session_update", (ev) => this.applySessionUpdate(ev.update));
     this.client.on("state_updated", (ev) => {
@@ -248,7 +222,7 @@ export class PiccoloPeer {
   }
 
   get audioSsrc(): number {
-    return this.packetizer.ssrc;
+    return this._audioSsrc;
   }
 
   get audioRtxSsrc(): number {
@@ -296,20 +270,61 @@ export class PiccoloPeer {
     return this.client.events();
   }
 
+  private configureMediaTx(publish: boolean, preserveClock: boolean): void {
+    if (!publish || !preserveClock) {
+      this.sentFirstSr = false;
+      this.lastSrSentMs = 0;
+    }
+    this.media?.configureTx({
+      ssrc: this._audioSsrc,
+      rtxSsrc: this.rtxSsrc,
+      pt: this._payloadType,
+      rtxPt: this.rtxPayloadType,
+      redPt: this.redPayloadType,
+      red: this.redEnabled,
+      rtx: this.rtxEnabled,
+      publish,
+      dtx: this.dtxEnabled,
+      preserveClock,
+      bitrateBps: this.baseBitrateBps,
+      initialSeq: randomU16(),
+      initialRtxSeq: randomU16(),
+      initialTs: randomNonZeroU32(),
+    });
+  }
+
+  private async ensureMedia(): Promise<WasmMediaEngine> {
+    if (this.media) return this.media;
+    const ex = await this.client.ensureCoreWasm();
+    if (!this.media) {
+      this.media = new WasmMediaEngine(
+        ex,
+        this._audioSsrc,
+        this.rtxSsrc,
+        this._payloadType,
+        this.rtxPayloadType,
+        this.redPayloadType,
+      );
+      this.configureMediaTx(Boolean(this.publishedTrack), false);
+    }
+    return this.media;
+  }
+
   async join(): Promise<AttachedInfo> {
     this.resetMediaState();
+    await this.ensureMedia();
     const info = await this.client.join();
     this.startStatsLoop();
     return info;
   }
 
   async publishAudio(options?: PublishAudioOptions): Promise<Track> {
-    const ssrc = (options?.ssrc ?? this.packetizer.ssrc) >>> 0;
+    const ssrc = (options?.ssrc ?? this._audioSsrc) >>> 0;
     const pt = options?.payloadType ?? this.defaultPayloadType;
-    if (ssrc !== this.packetizer.ssrc || pt !== this.packetizer.payloadType) {
-      this.packetizer = new RtpAudioPacketizer({ ssrc, payloadType: pt });
-      this.resetSender();
-    }
+    const ssrcOrPtChanged = ssrc !== this._audioSsrc || pt !== this._payloadType;
+    this._audioSsrc = ssrc;
+    this._payloadType = pt;
+
     const red = options?.red ?? true;
     const rtx = options?.rtx ?? true;
     const redPt = red ? (options?.redPayloadType ?? RED_PAYLOAD_TYPE) & 0x7f : 0;
@@ -330,8 +345,16 @@ export class PiccoloPeer {
     this.redPayloadType = redPt;
     this.rtxPayloadType = rtxPt;
     this.rtxSsrc = rtxSsrc;
-
+    this.dtxEnabled = options?.dtx ?? true;
     this.muted = options?.muted ?? this.muted;
+
+    const media = await this.ensureMedia();
+    this.configureMediaTx(true, !ssrcOrPtChanged);
+    media.setMuted(this.muted || this.serverPaused);
+    if (ssrcOrPtChanged) {
+      this.appliedBitrateBps = this.baseBitrateBps;
+    }
+
     const track: Track = {
       trackId: this.audioTrackId,
       trackType: TrackType.Audio,
@@ -346,7 +369,7 @@ export class PiccoloPeer {
           clockRate: this.clockRate,
           channels: this.channels,
           fmtp: DEFAULT_OPUS_FMTP,
-          dtx: options?.dtx ?? true,
+          dtx: this.dtxEnabled,
         },
       ],
       layers: [{ ssrc, rtxSsrc }],
@@ -362,15 +385,13 @@ export class PiccoloPeer {
    */
   pauseAudioClock(): void {
     this.audioPausedAt ??= performance.now();
-    this.prevOpus.length = 0;
-    this.lastSentDtx = false;
-    this.dtxSkipped = false;
+    this.media?.pauseTxClock();
   }
 
   async unpublishAudio(): Promise<void> {
     this.pauseAudioClock();
     this.publishedTrack = undefined;
-    this.resetSender();
+    this.configureMediaTx(false, true);
     await this.client.publish([]);
   }
 
@@ -381,6 +402,7 @@ export class PiccoloPeer {
     } else {
       this.serverPaused = false;
     }
+    this.media?.setMuted(this.muted || this.serverPaused);
     if (this.publishedTrack) {
       this.publishedTrack = { ...this.publishedTrack, muted };
       await this.client.publish([this.publishedTrack]);
@@ -389,115 +411,57 @@ export class PiccoloPeer {
 
   /** Packetize and transmit one encoded Opus frame. Returns `false` when muted or not published. */
   sendAudioFrame(opusPayload: Uint8Array, durationSamples = 960, marker = false): boolean {
-    if (this.muted || this.serverPaused || !this.publishedTrack) return false;
-    const isDtx = opusPayload.length === 1;
-    if (isDtx) {
-      this.prevOpus.length = 0;
-      if (this.lastSentDtx) {
-        this.packetizer.skip(durationSamples);
-        this.dtxSkipped = true;
-        return false;
-      }
-      this.lastSentDtx = true;
-    } else {
-      this.lastSentDtx = false;
-    }
+    if (this.muted || this.serverPaused || !this.publishedTrack || !this.media) return false;
     let skipped = false;
     if (this.audioPausedAt !== undefined) {
       const frameMs = (durationSamples * 1000) / this.clockRate;
       const frames = Math.floor((performance.now() - this.audioPausedAt) / frameMs);
       if (frames > 0) {
-        this.packetizer.skip(frames * durationSamples);
+        this.media.skipTxSamples(frames * durationSamples);
         skipped = true;
       }
       this.audioPausedAt = undefined;
     }
-    const seq = this.packetizer.nextSequence;
-    const ts = this.packetizer.nextTimestamp;
-    const pktMarker = marker || skipped || this.dtxSkipped;
-    this.dtxSkipped = false;
-    const primaryPkt = this.packetizer.packetize(opusPayload, durationSamples, pktMarker);
-    this.rtxHistory.store(seq, ts, pktMarker, opusPayload);
-
     const nowMs = Math.floor(performance.now());
-    const redEnabledQuic = this.redEnabled && this.client.usesDatagrams;
-    const requestedDepth = redEnabledQuic ? this.redDepth(nowMs) : 0;
-    const decision = this.bitrateController.evaluate(requestedDepth, nowMs);
-    if (Math.abs(decision.opusBitrateBps - this.appliedBitrateBps) >= 2_000) {
-      this.appliedBitrateBps = decision.opusBitrateBps;
-      this.onTargetBitrate?.(decision.opusBitrateBps);
+    const usesDatagrams = this.client.usesDatagrams;
+    const advice = this.media.rateAdvice(usesDatagrams, nowMs);
+    if (Math.abs(advice.bitrateBps - this.appliedBitrateBps) >= 2_000) {
+      this.appliedBitrateBps = advice.bitrateBps;
+      this.onTargetBitrate?.(advice.bitrateBps);
     }
-    const targetDepth = redEnabledQuic ? decision.redDepth : 0;
-    let outPkt = primaryPkt;
-    let sentRed = false;
-    if (redEnabledQuic && targetDepth > 0 && this.prevOpus.length > 0) {
-      const maxBack = Math.min(targetDepth, this.prevOpus.length, 3);
-      const prev: Array<{ ts: number; payload: Uint8Array }> = [];
-      let expectedSeq = (seq - 1) & 0xffff;
-      for (let step = 0; step < maxBack; step++) {
-        const entry = this.prevOpus[this.prevOpus.length - 1 - step]!;
-        if (entry.seq === expectedSeq) {
-          prev.push({ ts: entry.ts, payload: entry.payload });
-          expectedSeq = (expectedSeq - 1) & 0xffff;
-        } else {
-          break;
-        }
-      }
-      if (prev.length > 0) {
-        prev.reverse();
-        const liveMax = this.client.maxDatagramSize;
-        const maxBytes = liveMax > 1 ? liveMax - 1 : undefined;
-        const redPkt = packRedMultiPacket({
-          redPt: this.redPayloadType || RED_PAYLOAD_TYPE,
-          primaryPt: this.packetizer.payloadType,
-          marker: pktMarker,
-          seq,
-          ts,
-          ssrc: this.packetizer.ssrc,
-          prev,
-          currPayload: opusPayload,
-          ...(maxBytes !== undefined ? { maxBytes } : {}),
-        });
-        if (redPkt) {
-          outPkt = redPkt;
-          sentRed = true;
-        }
-      }
-    }
-    if (opusPayload.length > 1) {
-      const last = this.prevOpus[this.prevOpus.length - 1];
-      if (!last || last.seq !== ((seq - 1) & 0xffff)) {
-        this.prevOpus.length = 0;
-      }
-      this.prevOpus.push({ seq, ts, payload: new Uint8Array(opusPayload) });
-      if (this.prevOpus.length > 3) {
-        this.prevOpus.shift();
-      }
-    } else {
-      this.prevOpus.length = 0;
-    }
+    const liveMax = this.client.maxDatagramSize;
+    const maxBytes = usesDatagrams && liveMax > 1 ? liveMax : 0;
+    const res = this.media.pushEncodedOpusExt(
+      opusPayload,
+      usesDatagrams ? advice.redDepth : 0,
+      maxBytes,
+      durationSamples,
+      marker || skipped,
+      nowMs,
+    );
+    if (!res) return false;
 
+    let outPkt = res.packet;
     let ok = this.client.sendRTP(outPkt);
-    if (!ok && sentRed) {
-      outPkt = primaryPkt;
-      ok = this.client.sendRTP(primaryPkt);
+    if (!ok) {
+      if (res.fallback) {
+        outPkt = res.fallback;
+        ok = this.client.sendRTP(outPkt);
+        this.media.noteTxFallback(res.packet.byteLength, res.fallback.byteLength, !ok);
+      } else {
+        this.media.noteTxFallback(0, res.packet.byteLength, true);
+      }
     }
     if (ok) {
       this._txPackets++;
       this._txBytes += outPkt.byteLength;
-      this.primaryPackets++;
-      this.srOctets += outPkt.byteLength - MIN_RTP_HEADER;
-      if (nowMs - this.lastReportMs >= 500) {
-        this.lastReportMs = nowMs;
-        const sr = new DataView(new ArrayBuffer(28));
-        sr.setUint32(0, 0x80c80006); // RFC 3550 SR, no report blocks.
-        sr.setUint32(4, this.packetizer.ssrc);
-        sr.setUint32(8, Math.floor(nowMs / 1000));
-        sr.setUint32(12, (nowMs % 1000) * 2 ** 32 / 1000);
-        sr.setUint32(16, ts);
-        sr.setUint32(20, this.primaryPackets);
-        sr.setUint32(24, this.srOctets);
-        this.client.sendRTCP(new Uint8Array(sr.buffer));
+      if (!this.sentFirstSr || nowMs < this.lastSrSentMs || nowMs - this.lastSrSentMs >= 500) {
+        const srPkts = this.media.tickRtcp(nowMs, 0);
+        if (srPkts.length > 0) {
+          this.sentFirstSr = true;
+          this.lastSrSentMs = nowMs;
+          for (const sr of srPkts) this.client.sendRTCP(sr);
+        }
       }
     } else {
       // Local send refusal is not evidence of network loss: count drop without escalating RED.
@@ -552,20 +516,21 @@ export class PiccoloPeer {
     }
   }
 
-  private buildStatsReport(isFinal: boolean): StatsReport {
-    this.statsSeq++;
+  private buildTrackBatch(): TrackRxStats[] {
     const allTracks = [...this.rxStats.values()];
-    let tracks: TrackRxStats[];
-    if (allTracks.length <= MAX_STATS_TRACKS) {
-      tracks = allTracks;
-    } else {
-      const start = this.statsTrackCursor % allTracks.length;
-      this.statsTrackCursor = (start + MAX_STATS_TRACKS) % allTracks.length;
-      tracks = [];
-      for (let i = 0; i < MAX_STATS_TRACKS; i++) {
-        tracks.push(allTracks[(start + i) % allTracks.length]!);
-      }
+    if (allTracks.length <= MAX_STATS_TRACKS) return allTracks;
+    const start = this.statsTrackCursor % allTracks.length;
+    this.statsTrackCursor = (start + MAX_STATS_TRACKS) % allTracks.length;
+    const out: TrackRxStats[] = [];
+    for (let i = 0; i < MAX_STATS_TRACKS; i++) {
+      out.push(allTracks[(start + i) % allTracks.length]!);
     }
+    return out;
+  }
+
+  sendStatsNow(isFinal = false): StatsReport {
+    this.statsSeq++;
+    const tracks = this.buildTrackBatch();
     const health = { ...this.health };
     while (tracks.length > 0) {
       const candidate: StatsReport = {
@@ -574,27 +539,17 @@ export class PiccoloPeer {
         tracks,
         health,
       };
-      try {
-        if (encodeStatsReport(candidate).length <= MAX_STATS_FRAME) {
-          return candidate;
-        }
-      } catch {
-        // Shed trailing track until QST1 fits inside MAX_STATS_FRAME.
-      }
+      if (this.client.sendStats(candidate)) return candidate;
       tracks.pop();
     }
-    return {
+    const empty: StatsReport = {
       seq: this.statsSeq,
       ...(isFinal ? { isFinal: true } : {}),
       tracks: [],
       health,
     };
-  }
-
-  sendStatsNow(isFinal = false): StatsReport {
-    const report = this.buildStatsReport(isFinal);
-    this.client.sendStats(report);
-    return report;
+    this.client.sendStats(empty);
+    return empty;
   }
 
   subscribe(subscriptions: TrackSubscription[]): Promise<void> {
@@ -611,38 +566,13 @@ export class PiccoloPeer {
 
   /** Recommended Opus encoder bitrate (bps) after RED coupling and congestion control. */
   get recommendedBitrateBps(): number {
-    const nowMs = Math.floor(performance.now());
-    return this.bitrateController.evaluate(
-      this.redEnabled && this.client.usesDatagrams ? this.redDepth(nowMs) : 0,
-      nowMs,
-    ).opusBitrateBps;
-  }
-
-  private redDepth(nowMs: number): number {
-    // The slowest active listener decides.
-    let rttMs = 0;
-    for (const r of this.reporters.values()) {
-      if (
-        r.lastRttAtMs !== undefined &&
-        nowMs >= r.lastRttAtMs &&
-        nowMs - r.lastRttAtMs <= BitrateController.RTT_WINDOW_MS
-      ) {
-        rttMs = Math.max(rttMs, r.minRttMs ?? 0);
-      }
-    }
-    return this.adaptiveRed.depth(
-      nowMs,
-      this.bitrateController.baseRedDepth(nowMs),
-      rttMs > RTX_USEFUL_RTT_MS,
-    );
+    if (!this.media) return this.appliedBitrateBps;
+    return this.media.rateAdvice(this.client.usesDatagrams, Math.floor(performance.now()))
+      .bitrateBps;
   }
 
   networkChanged(): Promise<void> {
-    this.bitrateController.onPathChanged();
-    for (const r of this.reporters.values()) {
-      r.minRttMs = undefined;
-      r.lastRttAtMs = undefined;
-    }
+    this.media?.onPathChanged();
     return this.client.networkChanged();
   }
 
@@ -662,33 +592,35 @@ export class PiccoloPeer {
     this.stopStatsLoop();
     let finalReport: StatsReport | undefined;
     if (this.client.mediaCapable) {
-      finalReport = this.buildStatsReport(true);
+      this.statsSeq++;
+      finalReport = {
+        seq: this.statsSeq,
+        isFinal: true,
+        tracks: this.buildTrackBatch(),
+        health: { ...this.health },
+      };
     }
     this.resetMediaState();
     await this.client.leave(finalReport);
+    this.disposeMedia();
   }
 
   close(): void {
     this.stopStatsLoop();
     this.resetMediaState();
     this.client.close();
+    this.disposeMedia();
   }
 
-  private resetSender(): void {
-    this.lastReportMs = -Infinity;
-    this.reporters.clear();
-    this.lastSentDtx = false;
-    this.dtxSkipped = false;
-    this.primaryPackets = this.srOctets = 0;
-    this.rtxHistory.clear();
-    this.adaptiveRed.reset();
-    this.bitrateController.reset();
-    this.prevOpus.length = 0;
+  private disposeMedia(): void {
+    this.media?.dispose();
+    this.media = undefined;
   }
 
   private resetMediaState(): void {
     this.seqDedup.clear();
-    this.resetSender();
+    this.configureMediaTx(Boolean(this.publishedTrack), false);
+    this.appliedBitrateBps = this.baseBitrateBps;
     this.rxStats.clear();
     this.statsTrackCursor = 0;
     this._duplicatesDropped = 0;
@@ -697,6 +629,8 @@ export class PiccoloPeer {
     this._rxBytes = 0;
     this._txPackets = 0;
     this._txBytes = 0;
+    this.sentFirstSr = false;
+    this.lastSrSentMs = 0;
     this.lastAttachedSessionId = "";
     this.serverPaused = false;
     this.health = { maxGlitchMs: 0, uplinkDrops: 0 };
@@ -728,107 +662,21 @@ export class PiccoloPeer {
       }
       for (const fn of this.muteListeners) fn(rm);
     }
+    this.media?.setMuted(this.muted || this.serverPaused);
   }
 
   private handleInboundRtcp(raw: Uint8Array): void {
-    if (!this.publishedTrack) return;
-    const primarySsrc = this.packetizer.ssrc >>> 0;
-    const parsed = parseRtcpCompound(raw, primarySsrc);
-    if (!parsed) return;
-    const nowMs = Math.floor(performance.now());
-    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-    for (let i = 0; i < parsed.reports.length; i++) {
-      const rb = parsed.reports[i]!;
-      const reporter = parsed.reportSenders[i]! >>> 0;
-      const frac = raw[rb + 4]!;
-      const rawLost = (raw[rb + 5]! << 16) | (raw[rb + 6]! << 8) | raw[rb + 7]!;
-      const cumLost = (rawLost & 0x80_0000) !== 0 ? rawLost - 0x100_0000 : rawLost;
-      const prev = this.reporters.get(reporter);
-      const outageGap = prev !== undefined && cumLost - prev.cumulativeLost >= RtxHistory.SIZE;
-      if (prev) {
-        this.reporters.delete(reporter);
-      } else if (this.reporters.size >= 32) {
-        const oldest = this.reporters.keys().next().value;
-        if (oldest !== undefined) this.reporters.delete(oldest);
-      }
-      const state: ReporterState = {
-        cumulativeLost: cumLost,
-        minRttMs: prev?.minRttMs,
-        minRttAtMs: prev?.minRttAtMs ?? 0,
-        lastRttAtMs: prev?.lastRttAtMs,
-      };
-      this.reporters.set(reporter, state);
-      let rttMs = reportRtt(view, rb, nowMs);
-      if (rttMs !== undefined && rttMs > 0) {
-        if (
-          state.minRttMs === undefined ||
-          rttMs <= state.minRttMs ||
-          nowMs - state.minRttAtMs >= BitrateController.RTT_WINDOW_MS
-        ) {
-          state.minRttMs = rttMs;
-          state.minRttAtMs = nowMs;
-        }
-        state.lastRttAtMs = nowMs;
-        // Queueing above this listener's own baseline, so that listeners at different
-        // distances do not look like a queue.
-        rttMs = 1 + rttMs - state.minRttMs;
-      }
-      if (outageGap) {
-        if (rttMs !== undefined && rttMs > 0) {
-          this.bitrateController.onRtt(rttMs, nowMs);
-        }
-        continue;
-      }
-      this.adaptiveRed.onReceiverReport(frac, nowMs);
-      this.bitrateController.onFeedback(frac, rttMs, nowMs);
-    }
-    const nacks = parsed.nacks;
-    let lostForSelf = 0;
-    let uniqueLost = 0;
-    for (const n of nacks) {
-      if ((n.mediaSsrc >>> 0) === primarySsrc) {
-        lostForSelf++;
-        if (this.rtxHistory.markNacked(n.seq)) uniqueLost++;
-      }
-    }
-    if (uniqueLost > 0) {
-      this.adaptiveRed.onNack(uniqueLost, nowMs);
-    }
-    if (!this.rtxEnabled || this.rtxSsrc === 0 || lostForSelf === 0) return;
-    const rtxPt = this.rtxPayloadType || RTX_PAYLOAD_TYPE;
-    const seenRtx = new Set<number>();
-    let rtxSent = 0;
-    for (const n of nacks) {
-      if (rtxSent >= 16) break;
-      if ((n.mediaSsrc >>> 0) !== primarySsrc) continue;
-      const seq = n.seq & 0xffff;
-      if (seenRtx.has(seq)) continue;
-      seenRtx.add(seq);
-      const entry = this.rtxHistory.lookup(seq);
-      if (!entry) continue;
-      if (
-        entry.lastRtxSentMs !== undefined &&
-        nowMs >= entry.lastRtxSentMs &&
-        nowMs - entry.lastRtxSentMs < RTX_COOLDOWN_MS
-      ) {
-        continue;
-      }
-      const rtxPkt = packRtxPacket({
-        rtxPt,
-        marker: entry.marker,
-        rtxSeq: this.rtxSeq,
-        ts: entry.ts,
-        rtxSsrc: this.rtxSsrc,
-        origSeq: entry.seq,
-        origPayload: entry.payload,
-      });
-      if (!rtxPkt) continue;
-      this.rtxSeq = (this.rtxSeq + 1) & 0xffff;
+    if (!this.publishedTrack || !this.media) return;
+    const rtxPkts = this.media.ingestRtcp(
+      raw,
+      this.client.usesDatagrams,
+      0,
+      Math.floor(performance.now()),
+    );
+    for (const rtxPkt of rtxPkts) {
       if (this.client.sendRTP(rtxPkt)) {
-        entry.lastRtxSentMs = nowMs;
         this._txPackets++;
         this._txBytes += rtxPkt.byteLength;
-        rtxSent++;
       }
     }
   }

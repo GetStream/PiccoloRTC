@@ -131,6 +131,10 @@ pub struct EngineConfig {
     pub handover_overlap_ms: u64,
     /// Optional PRNG seed for equal jitter on reconnect/handover backoff (`0` = deterministic).
     pub jitter_seed: u64,
+    /// When `true`, the host connector performs transport selection/fallback itself:
+    /// the engine emits a single `Dial` with the verbatim target URL and learns the
+    /// resolved transport via [`SignalEngine::on_link_connected_with_transport`].
+    pub host_selects_transport: bool,
     pub codecs: Vec<CodecId>,
 }
 
@@ -154,6 +158,7 @@ impl Default for EngineConfig {
             token_timeout_ms: DEFAULT_TOKEN_TIMEOUT_MS,
             handover_overlap_ms: 0,
             jitter_seed: 0,
+            host_selects_transport: false,
             codecs: Vec::new(),
         }
     }
@@ -665,6 +670,16 @@ impl SignalEngine {
         self.events.drain(..)
     }
 
+    /// Pop one queued [`EngineCommand`] in FIFO order without discarding the rest.
+    pub fn pop_command(&mut self) -> Option<EngineCommand> {
+        self.commands.pop_front()
+    }
+
+    /// Pop one queued [`EngineEvent`] in FIFO order without discarding the rest.
+    pub fn pop_event(&mut self) -> Option<EngineEvent> {
+        self.events.pop_front()
+    }
+
     /// Peek the byte length of the next queued inbound tunneled media frame without popping it.
     pub fn peek_tunneled_datagram_len(&self) -> Option<usize> {
         self.inbound_tunneled.front().map(|(_, pkt)| pkt.len())
@@ -1123,6 +1138,33 @@ impl SignalEngine {
         Ok(())
     }
 
+    /// Notify the engine that the native socket for `link_id` finished connecting
+    /// using the host-chosen `transport`.
+    pub fn on_link_connected_with_transport(
+        &mut self,
+        link_id: u32,
+        transport: TransportKind,
+        now_ms: u64,
+    ) {
+        if self.state == ClientState::Closed {
+            return;
+        }
+        if let Some(l) = self
+            .primary
+            .as_mut()
+            .filter(|l| l.id == link_id && !l.connected && !l.attached)
+        {
+            l.transport = transport;
+        } else if let Some(l) = self
+            .candidate
+            .as_mut()
+            .filter(|l| l.id == link_id && !l.connected && !l.attached)
+        {
+            l.transport = transport;
+        }
+        self.on_link_connected(link_id, now_ms);
+    }
+
     /// Notify the engine that the native socket for `link_id` finished connecting.
     pub fn on_link_connected(&mut self, link_id: u32, now_ms: u64) {
         if self.state == ClientState::Closed {
@@ -1321,6 +1363,22 @@ impl SignalEngine {
                     code,
                     message: e.to_string(),
                 });
+                if code == "event_decode_failed" {
+                    if let Some(link) = self.link_ref(link_id) {
+                        if link.attached {
+                            let mut frame = Vec::with_capacity(16);
+                            if SfuRequest::Close(Close {
+                                code: CloseCode::Invalid,
+                            })
+                            .encode_frame_into(&mut frame)
+                            .is_ok()
+                            {
+                                let transport = link.transport;
+                                self.send_payload_on(link_id, transport, &frame);
+                            }
+                        }
+                    }
+                }
                 self.push_cmd(EngineCommand::CloseLink { link_id });
                 if self.attached_primary_id() == Some(link_id) {
                     self.store.mark_resync_needed();
@@ -1420,6 +1478,25 @@ impl SignalEngine {
         link_id: u32,
         dg: &'a [u8],
     ) -> Option<InboundDatagram<'a>> {
+        self.classify_datagram_inner(link_id, dg, true)
+    }
+
+    /// Same as [`Self::classify_datagram`], but returns `FLOW_EPHEMERAL` events directly
+    /// without also enqueueing [`EngineEvent::CustomEvent`].
+    pub fn classify_datagram_no_event<'a>(
+        &mut self,
+        link_id: u32,
+        dg: &'a [u8],
+    ) -> Option<InboundDatagram<'a>> {
+        self.classify_datagram_inner(link_id, dg, false)
+    }
+
+    fn classify_datagram_inner<'a>(
+        &mut self,
+        link_id: u32,
+        dg: &'a [u8],
+        emit_custom_event: bool,
+    ) -> Option<InboundDatagram<'a>> {
         let (is_primary, uses_datagrams, gen) = if let Some(p) = self
             .primary
             .as_mut()
@@ -1491,7 +1568,9 @@ impl SignalEngine {
             }
             FLOW_EPHEMERAL if is_primary => match decode_custom_event(payload, false) {
                 Ok(ev) => {
-                    self.push_event(EngineEvent::CustomEvent(ev.clone()));
+                    if emit_custom_event {
+                        self.push_event(EngineEvent::CustomEvent(ev.clone()));
+                    }
                     Some(InboundDatagram::CustomEvent { link_id, event: ev })
                 }
                 Err(_) => None,
@@ -2392,7 +2471,7 @@ impl SignalEngine {
         self.push_cmd(EngineCommand::Dial {
             link_id: l.id,
             transport,
-            url: Self::dial_url_for(&l.url, transport),
+            url: self.dial_url_for(&l.url, transport),
         });
         l
     }
@@ -2445,7 +2524,7 @@ impl SignalEngine {
         self.push_cmd(EngineCommand::Dial {
             link_id: id,
             transport: first,
-            url: Self::dial_url_for(&url, first),
+            url: self.dial_url_for(&url, first),
         });
     }
 
@@ -2481,11 +2560,14 @@ impl SignalEngine {
         self.push_cmd(EngineCommand::Dial {
             link_id: id,
             transport: first,
-            url: Self::dial_url_for(&url, first),
+            url: self.dial_url_for(&url, first),
         });
     }
 
-    fn dial_url_for(target: &str, transport: TransportKind) -> String {
+    fn dial_url_for(&self, target: &str, transport: TransportKind) -> String {
+        if self.cfg.host_selects_transport {
+            return target.to_string();
+        }
         if let Ok(parsed) = parse_connector_target(target, WS_PATH) {
             match transport {
                 TransportKind::Ws => parsed.ws_url,
@@ -2518,6 +2600,13 @@ impl SignalEngine {
         let ws_only = parse_connector_target(url, WS_PATH).is_ok_and(|p| p.ws_only);
         if ws_only {
             return (TransportKind::Ws, Vec::new());
+        }
+        if self.cfg.host_selects_transport {
+            return match self.cfg.transport_mode {
+                TransportMode::Ws => (TransportKind::Ws, Vec::new()),
+                TransportMode::Tcp => (TransportKind::Tcp, Vec::new()),
+                TransportMode::Auto | TransportMode::Quic => (TransportKind::Quic, Vec::new()),
+            };
         }
         match self.cfg.transport_mode {
             TransportMode::Auto => (

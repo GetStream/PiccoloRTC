@@ -34,7 +34,10 @@ mod bare {
     }
 }
 
-pub const MW_ABI_VERSION: u32 = 1;
+pub mod media;
+pub mod signal;
+
+pub const MW_ABI_VERSION: u32 = 2;
 
 pub const MW_OK: i32 = 0;
 pub const MW_ERR_INVALID_ARG: i32 = -1;
@@ -55,12 +58,11 @@ pub const MW_PUSH_PRIMARY: u32 = 0;
 pub const MW_PUSH_RETRANSMIT: u32 = 1;
 pub const MW_PUSH_REDUNDANT: u32 = 2;
 
-const MAX_ALLOC_BYTES: usize = 65_536;
-const ALLOC_ALIGN: usize = 4;
+pub(crate) const MAX_ALLOC_BYTES: usize = 512 * 1024;
+const ALLOC_ALIGN: usize = 8;
 const MAX_PAYLOAD_BYTES: usize = 1_500;
 const MAX_TSM_SAMPLES: usize = 4_096;
 const MAX_LEVEL_SAMPLES: usize = 4_096;
-const MAX_FLOOR_MS: u32 = 2_000;
 const MAX_FIFO_MS: u32 = 5_000;
 const MAX_TS_JUMP_SAMPLES: u64 = 5 * SAMPLE_RATE as u64;
 const META_LEN: usize = 6;
@@ -68,7 +70,7 @@ const STATS_LEN: usize = 9;
 const SPARE_PAYLOAD_CAP: usize = 16;
 
 #[inline]
-fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+pub(crate) fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
     if a_len == 0 || b_len == 0 {
         return false;
     }
@@ -138,7 +140,7 @@ pub extern "C" fn mw_abi_version() -> u32 {
     MW_ABI_VERSION
 }
 
-/// Allocates zero-initialized memory of `len` bytes (`1..=65536`) aligned to 4 bytes.
+/// Allocates zero-initialized memory of `len` bytes (`1..=524288`) aligned to 8 bytes.
 #[no_mangle]
 pub extern "C" fn mw_alloc(len: usize) -> *mut u8 {
     if len == 0 || len > MAX_ALLOC_BYTES {
@@ -147,7 +149,7 @@ pub extern "C" fn mw_alloc(len: usize) -> *mut u8 {
     let Ok(layout) = Layout::from_size_align(len, ALLOC_ALIGN) else {
         return core::ptr::null_mut();
     };
-    // SAFETY: layout has non-zero size (1..=MAX_ALLOC_BYTES) and power-of-two align (4).
+    // SAFETY: layout has non-zero size (1..=MAX_ALLOC_BYTES) and power-of-two align (8).
     unsafe { alloc::alloc::alloc_zeroed(layout) }
 }
 
@@ -231,20 +233,6 @@ pub unsafe extern "C" fn mw_jitter_reset(h: *mut MwJitter) {
     }
     // SAFETY: h is non-null, aligned, and uniquely accessed on one serial context.
     reset_jitter_state(unsafe { &mut *h });
-}
-
-/// Sets the minimum playout delay floor, clamped to `0..=2000` ms.
-///
-/// # Safety
-/// `h` must be null or a unique, live handle returned by [`mw_jitter_new`].
-#[no_mangle]
-pub unsafe extern "C" fn mw_jitter_set_floor_ms(h: *mut MwJitter, floor_ms: u32) {
-    if h.is_null() || !h.is_aligned() {
-        return;
-    }
-    // SAFETY: h is non-null, aligned, and uniquely accessed on one serial context.
-    let state = unsafe { &mut *h };
-    state.jb.set_floor_ms(floor_ms.min(MAX_FLOOR_MS));
 }
 
 /// Returns a pointer to the last popped frame payload buffer.
@@ -999,6 +987,441 @@ mod tests {
             let s = core::slice::from_raw_parts(p, 64);
             assert!(s.iter().all(|&b| b == 0));
             mw_free(p, 64);
+        }
+    }
+
+    #[test]
+    fn unified_signal_and_media_wasm_abi_roundtrip() {
+        fn put_str16(buf: &mut Vec<u8>, s: &str) {
+            let b = s.as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        let mut cfg = Vec::new();
+        let flags = (1u32 << 0) | (1u32 << 4); // include_metadata | wants_state_snapshots
+        cfg.extend_from_slice(&flags.to_le_bytes());
+        cfg.extend_from_slice(&3u32.to_le_bytes()); // Ws
+        cfg.extend_from_slice(&100u32.to_le_bytes());
+        cfg.extend_from_slice(&1000u32.to_le_bytes());
+        cfg.extend_from_slice(&3u32.to_le_bytes());
+        cfg.extend_from_slice(&5000u32.to_le_bytes());
+        cfg.extend_from_slice(&5000u32.to_le_bytes());
+        cfg.extend_from_slice(&200u32.to_le_bytes());
+        cfg.extend_from_slice(&42u64.to_le_bytes());
+        put_str16(&mut cfg, "wss://sfu.example.com/signal/v2");
+        put_str16(&mut cfg, "default:wasm");
+        put_str16(&mut cfg, "");
+        cfg.push(1);
+        cfg.push(1); // Opus
+
+        // SAFETY: All pointers are live stack/heap buffers for this call.
+        unsafe {
+            assert!(signal::mw_signal_new(core::ptr::null(), 8).is_null());
+            let sh = signal::mw_signal_new(cfg.as_ptr(), cfg.len());
+            assert!(!sh.is_null());
+            assert_eq!(signal::mw_signal_state(sh), 0); // Idle
+
+            let tok = b"jwt";
+            assert_eq!(
+                signal::mw_signal_join(sh, tok.as_ptr(), tok.len(), 0),
+                MW_OK
+            );
+            assert_eq!(signal::mw_signal_state(sh), 1); // Connecting
+            assert_eq!(signal::mw_signal_poll_command(sh), signal::MW_SIG_CMD_DIAL);
+            let meta = core::slice::from_raw_parts(signal::mw_signal_meta_ptr(sh), 4);
+            let link_id = meta[0];
+            assert_ne!(link_id, 0);
+            signal::mw_signal_on_link_connected_transport(sh, link_id, 3, 10);
+            assert_eq!(
+                signal::mw_signal_poll_command(sh),
+                signal::MW_SIG_CMD_SEND_STREAM
+            );
+            assert!(signal::mw_signal_out_len(sh) > 0);
+            assert_eq!(signal::mw_signal_poll_event(sh), signal::MW_SIG_EV_JSON);
+            let ev_json = core::slice::from_raw_parts(
+                signal::mw_signal_out_ptr(sh),
+                signal::mw_signal_out_len(sh),
+            );
+            assert!(core::str::from_utf8(ev_json)
+                .unwrap()
+                .contains("connecting"));
+            // Oversized and handle-overlapping inputs must be rejected cleanly.
+            assert_eq!(
+                signal::mw_signal_join(sh, tok.as_ptr(), MAX_ALLOC_BYTES + 1, 20),
+                MW_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 0, sh.cast::<u8>(), 8, 20),
+                MW_ERR_INVALID_ARG
+            );
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 0, tok.as_ptr(), MAX_ALLOC_BYTES + 1, 20),
+                MW_ERR_INVALID_ARG
+            );
+            signal::mw_signal_leave(sh, core::ptr::null(), 0);
+            assert_eq!(signal::mw_signal_state(sh), 5); // Closed
+            signal::mw_signal_free(sh);
+        }
+    }
+
+    #[test]
+    fn signal_poll_preserves_multi_command_and_multi_event_fifo() {
+        fn put_str16(buf: &mut Vec<u8>, s: &str) {
+            let b = s.as_bytes();
+            buf.extend_from_slice(&(b.len() as u16).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        let mut cfg = Vec::new();
+        let flags = (1u32 << 0) | (1u32 << 4) | (1u32 << 6); // include_metadata | snapshots | host_selects_transport
+        cfg.extend_from_slice(&flags.to_le_bytes());
+        cfg.extend_from_slice(&0u32.to_le_bytes()); // Auto
+        cfg.extend_from_slice(&100u32.to_le_bytes());
+        cfg.extend_from_slice(&1000u32.to_le_bytes());
+        cfg.extend_from_slice(&3u32.to_le_bytes());
+        cfg.extend_from_slice(&5000u32.to_le_bytes());
+        cfg.extend_from_slice(&5000u32.to_le_bytes());
+        cfg.extend_from_slice(&200u32.to_le_bytes());
+        cfg.extend_from_slice(&7u64.to_le_bytes());
+        put_str16(&mut cfg, "https://sfu.example.com/signal/v2");
+        put_str16(&mut cfg, "default:fifo");
+        put_str16(&mut cfg, "");
+        cfg.push(1);
+        cfg.push(1); // Opus
+
+        // SAFETY: All pointers are live stack/heap buffers for this call.
+        unsafe {
+            let sh = signal::mw_signal_new(cfg.as_ptr(), cfg.len());
+            assert!(!sh.is_null());
+
+            let tok = b"jwt";
+            assert_eq!(
+                signal::mw_signal_join(sh, tok.as_ptr(), tok.len(), 0),
+                MW_OK
+            );
+            assert_eq!(signal::mw_signal_poll_command(sh), signal::MW_SIG_CMD_DIAL);
+            let meta = core::slice::from_raw_parts(signal::mw_signal_meta_ptr(sh), 4);
+            let link_id = meta[0];
+            let dial_url = core::str::from_utf8(core::slice::from_raw_parts(
+                signal::mw_signal_out_ptr(sh),
+                signal::mw_signal_out_len(sh),
+            ))
+            .unwrap();
+            assert_eq!(dial_url, "https://sfu.example.com/signal/v2");
+            assert_eq!(signal::mw_signal_poll_command(sh), signal::MW_SIG_CMD_NONE);
+
+            // Report WS fallback transport from host connector.
+            signal::mw_signal_on_link_connected_transport(sh, link_id, 3, 10);
+            assert_eq!(
+                signal::mw_signal_poll_command(sh),
+                signal::MW_SIG_CMD_SEND_STREAM
+            );
+            assert_eq!(signal::mw_signal_active_transport(sh), 3);
+
+            // Clear initial Connecting event.
+            assert_eq!(signal::mw_signal_poll_event(sh), signal::MW_SIG_EV_JSON);
+            assert_eq!(signal::mw_signal_poll_event(sh), signal::MW_SIG_EV_NONE);
+
+            // Inject Attached with session_update; must yield state_changed, attached, AND session_update in FIFO order!
+            let att_ev = media_signal::proto::SfuEvent::Attached(media_signal::proto::Attached {
+                session_id: "s1".into(),
+                resume_token: alloc::vec![1, 2],
+                resume_ttl_seconds: 60,
+                self_participant_id: 9,
+                epoch: 1,
+                started_at_unix: 100,
+                e2ee_enabled: false,
+                session_update: Some(media_signal::proto::SessionUpdate {
+                    grants: Some(media_signal::proto::CallGrants {
+                        can_publish_audio: true,
+                        can_publish_video: false,
+                        can_screenshare: false,
+                    }),
+                    ..media_signal::proto::SessionUpdate::default()
+                }),
+            });
+            let mut wire = Vec::new();
+            att_ev.encode_frame_into(&mut wire).unwrap();
+            assert_eq!(
+                signal::mw_signal_on_link_message(sh, link_id, wire.as_ptr(), wire.len(), 20),
+                MW_OK
+            );
+            let mut types = Vec::new();
+            while signal::mw_signal_poll_event(sh) == signal::MW_SIG_EV_JSON {
+                let s = core::str::from_utf8(core::slice::from_raw_parts(
+                    signal::mw_signal_out_ptr(sh),
+                    signal::mw_signal_out_len(sh),
+                ))
+                .unwrap();
+                types.push(alloc::string::String::from(s));
+            }
+            assert_eq!(types.len(), 3, "expected 3 FIFO events, got: {types:?}");
+            assert!(types[0].contains("\"type\":\"state_changed\""));
+            assert!(types[1].contains("\"type\":\"attached\""));
+            assert!(types[1].contains("\"session_update\""));
+            assert!(types[2].contains("\"type\":\"session_update\""));
+
+            // Inbound FLOW_EPHEMERAL custom event decodes into out_buf; FLOW_RTP returns NONE.
+            let ephem = [4u8, b'p', b'i', b'n', b'g', 0xca, 0xfe];
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 3, ephem.as_ptr(), ephem.len(), 25),
+                signal::MW_SIG_DGRAM_CUSTOM_EVENT
+            );
+            let ev_out = core::slice::from_raw_parts(
+                signal::mw_signal_out_ptr(sh),
+                signal::mw_signal_out_len(sh),
+            );
+            assert_eq!(ev_out, &ephem);
+            // Must not enqueue a duplicate EngineEvent::CustomEvent in poll_event.
+            assert_eq!(signal::mw_signal_poll_event(sh), signal::MW_SIG_EV_NONE);
+            let rtp = [0x80u8, 111, 0, 1, 0, 0, 3, 192, 0, 0, 0, 7, 0xaa];
+            // Unknown/unattached link must be rejected.
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id + 99, 0, rtp.as_ptr(), rtp.len(), 25),
+                signal::MW_SIG_DGRAM_NONE
+            );
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 0, rtp.as_ptr(), rtp.len(), 25),
+                signal::MW_SIG_DGRAM_RTP
+            );
+
+            // Valid QST1 stats report decodes to JSON and deduplicates non-monotonic seq.
+            let mut stats_buf = Vec::new();
+            media_protocol::framing::encode_stats_report(
+                7,
+                false,
+                &[media_protocol::framing::TrackRxStats {
+                    track_id: 3,
+                    source_epoch: 2,
+                    played_ms: 400,
+                    concealed_ms: 20,
+                    underruns: 1,
+                    buffer_ms: 60,
+                    packets_lost: 1,
+                    packets_recovered: 2,
+                }],
+                media_protocol::framing::AudioHealthStats {
+                    max_glitch_ms: 40,
+                    uplink_drops: 0,
+                },
+                &mut stats_buf,
+            )
+            .unwrap();
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 2, stats_buf.as_ptr(), stats_buf.len(), 26),
+                signal::MW_SIG_DGRAM_STATS
+            );
+            let stats_json = core::str::from_utf8(core::slice::from_raw_parts(
+                signal::mw_signal_out_ptr(sh),
+                signal::mw_signal_out_len(sh),
+            ))
+            .unwrap();
+            assert!(stats_json.contains("\"seq\":7"), "{stats_json}");
+            assert!(stats_json.contains("\"played_ms\":400"), "{stats_json}");
+            assert!(stats_json.contains("\"max_glitch_ms\":40"), "{stats_json}");
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 2, stats_buf.as_ptr(), stats_buf.len(), 27),
+                signal::MW_SIG_DGRAM_NONE
+            );
+
+            // Unviable link receiving FLOW_RTCP must renew deadline instead of closing at grace expiry.
+            let rtcp = [0x80u8, 201, 0, 1, 0, 0, 0, 7];
+            signal::mw_signal_network_path(sh, 0, core::ptr::null(), 0, 30);
+            let mut dl = 0u64;
+            assert_eq!(signal::mw_signal_next_deadline_ms(sh, &mut dl), 1);
+            assert_eq!(dl, 5_030);
+            assert_eq!(
+                signal::mw_signal_on_flow(sh, link_id, 1, rtcp.as_ptr(), rtcp.len(), 4_000),
+                signal::MW_SIG_DGRAM_RTCP
+            );
+            signal::mw_signal_poll_timers(sh, 5_030);
+            assert_eq!(signal::mw_signal_state(sh), 2); // Still Attached
+            assert_eq!(signal::mw_signal_next_deadline_ms(sh, &mut dl), 1);
+            assert_eq!(dl, 10_030);
+
+            // Send two unreliable events; both must come out of poll_command without dropping the second.
+            let e1 = b"ev1";
+            let e2 = b"ev2";
+            assert_eq!(
+                signal::mw_signal_send_event(sh, b"a".as_ptr(), 1, e1.as_ptr(), e1.len(), 0),
+                MW_OK
+            );
+            assert_eq!(
+                signal::mw_signal_send_event(sh, b"b".as_ptr(), 1, e2.as_ptr(), e2.len(), 0),
+                MW_OK
+            );
+            assert_eq!(
+                signal::mw_signal_poll_command(sh),
+                signal::MW_SIG_CMD_SEND_STREAM
+            );
+            assert_eq!(
+                signal::mw_signal_poll_command(sh),
+                signal::MW_SIG_CMD_SEND_STREAM
+            );
+            assert_eq!(signal::mw_signal_poll_command(sh), signal::MW_SIG_CMD_NONE);
+
+            signal::mw_signal_free(sh);
+        }
+    }
+
+    #[test]
+    fn media_rate_advice_red_fallback_and_rtcp_nack_rtx_roundtrip() {
+        // SAFETY: All pointers are live stack/heap buffers for this call.
+        unsafe {
+            let h = media::mw_media_new(0x3333_4444, 0x3333_4445, 111, 112, 63);
+            assert!(!h.is_null());
+            // flags: red(1) | rtx(2) | publish(4) = 7
+            media::mw_media_configure_tx(
+                h,
+                0x3333_4444,
+                0x3333_4445,
+                111,
+                112,
+                63,
+                7,
+                32_000,
+                10,
+                1,
+                9600,
+            );
+
+            assert_eq!(media::mw_media_rate_advice(h, 1, 1_000), 1);
+            let meta0 = core::slice::from_raw_parts(media::mw_media_meta_ptr(h), 3);
+            assert_eq!(meta0[0], 32_000);
+            assert_eq!(meta0[1], 0);
+
+            // First packet (seq 10) emits plain primary only.
+            let f1 = [0xf8u8, 1, 2];
+            let n1 = media::mw_media_push_encoded_opus_ext(
+                h,
+                f1.as_ptr(),
+                f1.len(),
+                0,
+                1200,
+                960,
+                0,
+                1_000,
+            );
+            assert_eq!(n1, 1);
+
+            // Emit initial SR immediately even when now_ms < 500, with real NTP time (not 500).
+            let sr_n = media::mw_media_tick_rtcp(h, 100, 0);
+            assert_eq!(sr_n, 1);
+            let sr_off = media::mw_media_packet_offset(h, 0) as usize;
+            let sr_len = media::mw_media_packet_len(h, 0) as usize;
+            let sr = core::slice::from_raw_parts(media::mw_media_out_ptr(h).add(sr_off), sr_len);
+            assert_eq!(sr[1], 200); // RFC 3550 SR
+            let ntp1 = u64::from_be_bytes(sr[8..16].try_into().unwrap());
+            assert_eq!(ntp1, media_rtp::rtcp::ntp_from_monotonic_ms(100));
+            // Subsequent tick within RTCP_INTERVAL_MS must not emit a duplicate SR.
+            assert_eq!(media::mw_media_tick_rtcp(h, 200, 0), 0);
+
+            // Feed RR with fraction_lost=26 -> AdaptiveRed depth 3 -> coupled bitrate 16000.
+            let mut rr = [0u8; 32];
+            rr[0] = 0x81;
+            rr[1] = 201;
+            rr[2..4].copy_from_slice(&7u16.to_be_bytes());
+            rr[4..8].copy_from_slice(&0x9999u32.to_be_bytes());
+            rr[8..12].copy_from_slice(&0x3333_4444u32.to_be_bytes());
+            rr[12] = 26;
+            let rtx_none = media::mw_media_ingest_rtcp(h, rr.as_ptr(), rr.len(), 1, 0, 1_020);
+            assert_eq!(rtx_none, 0);
+
+            assert_eq!(media::mw_media_rate_advice(h, 1, 1_020), 1);
+            let meta1 = core::slice::from_raw_parts(media::mw_media_meta_ptr(h), 3);
+            assert_eq!(meta1[0], 16_000);
+            assert!(meta1[1] >= 1);
+
+            // Second packet with RED requested returns packet 0 (RED) AND packet 1 (plain fallback).
+            let f2 = [0xf8u8, 3, 4];
+            let n2 = media::mw_media_push_encoded_opus_ext(
+                h,
+                f2.as_ptr(),
+                f2.len(),
+                meta1[1],
+                1200,
+                960,
+                0,
+                1_020,
+            );
+            assert_eq!(n2, 2);
+            let red_len = media::mw_media_packet_len(h, 0);
+            let pri_len = media::mw_media_packet_len(h, 1);
+            let pri_off = media::mw_media_packet_offset(h, 1) as usize;
+            let red_off = media::mw_media_packet_offset(h, 0) as usize;
+            assert_eq!(
+                core::slice::from_raw_parts(
+                    media::mw_media_out_ptr(h).add(red_off),
+                    red_len as usize
+                )[1] & 0x7f,
+                63
+            );
+            assert_eq!(
+                core::slice::from_raw_parts(
+                    media::mw_media_out_ptr(h).add(pri_off),
+                    pri_len as usize
+                )[1] & 0x7f,
+                111
+            );
+
+            // Falling back to primary preserves tx_packets and adjusts counters cleanly.
+            media::mw_media_note_tx_fallback(h, red_len, pri_len, 0);
+
+            // Feed RTCP Generic NACK requesting seq 10 -> emits RTX packet on 0x3333_4445 PT 112.
+            let mut nack = [0u8; 16];
+            nack[0] = 0x81;
+            nack[1] = 205;
+            nack[2..4].copy_from_slice(&3u16.to_be_bytes());
+            nack[4..8].copy_from_slice(&0x9999u32.to_be_bytes());
+            nack[8..12].copy_from_slice(&0x3333_4444u32.to_be_bytes());
+            nack[12..14].copy_from_slice(&10u16.to_be_bytes());
+            nack[14..16].copy_from_slice(&0u16.to_be_bytes());
+            let rtx_n = media::mw_media_ingest_rtcp(h, nack.as_ptr(), nack.len(), 1, 0, 1_040);
+            assert_eq!(rtx_n, 1);
+            let roff = media::mw_media_packet_offset(h, 0) as usize;
+            let rlen = media::mw_media_packet_len(h, 0) as usize;
+            let rtx = core::slice::from_raw_parts(media::mw_media_out_ptr(h).add(roff), rlen);
+            assert_eq!(rtx[1] & 0x7f, 112);
+            assert_eq!(
+                u32::from_be_bytes([rtx[8], rtx[9], rtx[10], rtx[11]]),
+                0x3333_4445
+            );
+
+            // Reconfiguring with preserve_clock=false and the same SSRC must reset sent_sr and use real NTP.
+            media::mw_media_configure_tx(
+                h,
+                0x3333_4444,
+                0x3333_4445,
+                111,
+                112,
+                63,
+                7,
+                32_000,
+                20,
+                2,
+                19_200,
+            );
+            assert_eq!(
+                media::mw_media_push_encoded_opus_ext(
+                    h,
+                    f1.as_ptr(),
+                    f1.len(),
+                    0,
+                    1200,
+                    960,
+                    0,
+                    50
+                ),
+                1
+            );
+            assert_eq!(media::mw_media_tick_rtcp(h, 50, 0), 1);
+            let sr2_off = media::mw_media_packet_offset(h, 0) as usize;
+            let sr2_len = media::mw_media_packet_len(h, 0) as usize;
+            let sr2 = core::slice::from_raw_parts(media::mw_media_out_ptr(h).add(sr2_off), sr2_len);
+            let ntp2 = u64::from_be_bytes(sr2[8..16].try_into().unwrap());
+            assert_eq!(ntp2, media_rtp::rtcp::ntp_from_monotonic_ms(50));
+            assert_eq!(media::mw_media_tick_rtcp(h, 150, 0), 0);
+
+            media::mw_media_free(h);
         }
     }
 }

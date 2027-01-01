@@ -24,14 +24,23 @@ pub const STATS_EXT_AUDIO_HEALTH: u64 = 1;
 pub const MAX_STATS_TRACKS: usize = 16;
 pub const MAX_STATS_FRAME: usize = 600;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum WireError {
-    #[error("truncated input")]
     Truncated,
-    #[error("frame length {0} exceeds limit")]
     TooLong(usize),
-    #[error("invalid varint")]
     Varint,
-    #[error("invalid stats frame")]
     InvalidStats,
 }
+
+impl core::fmt::Display for WireError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("truncated input"),
+            Self::TooLong(n) => write!(f, "frame length {n} exceeds limit"),
+            Self::Varint => f.write_str("invalid varint"),
+            Self::InvalidStats => f.write_str("invalid stats frame"),
+        }
+    }
+}
+
+impl core::error::Error for WireError {}

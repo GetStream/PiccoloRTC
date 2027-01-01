@@ -1,4 +1,3 @@
-import { parseRtcpCompound, reportOffsets, type ParsedRtcpNack } from "./rtcp.ts";
 import { PiccoloError } from "./errors.ts";
 import type { RtpPacket } from "./types.ts";
 
@@ -6,16 +5,6 @@ export const MIN_RTP_HEADER = 12;
 export const MAX_RTP_DATAGRAM = 1400;
 export const RED_PAYLOAD_TYPE = 63;
 export const RTX_PAYLOAD_TYPE = 112;
-
-/** RFC 5761 RTP/RTCP demultiplexing (second byte in 192..=223 means RTCP). */
-export function isRtcp(packet: Uint8Array): boolean {
-  return packet.length >= 2 && packet[1]! >= 192 && packet[1]! <= 223;
-}
-
-/** RFC 5761: payload types 64..=95 conflict with RTCP. */
-export function isPayloadTypeMuxSafe(pt: number): boolean {
-  return Number.isInteger(pt) && pt >= 0 && pt < 128 && (pt < 64 || pt > 95);
-}
 
 /** Parse an RFC 3550 (+ RFC 8285 extension & padding) RTP packet without copying payload. */
 export function parseRtpPacket(raw: Uint8Array): RtpPacket {
@@ -140,75 +129,6 @@ export function encodeRtpPacket(opts: EncodeRtpOptions): Uint8Array {
   return out;
 }
 
-/** Return a copy of `raw` with its RTP SSRC overwritten. */
-export function rewriteRtpSsrc(raw: Uint8Array, ssrc: number): Uint8Array {
-  if (raw.length < MIN_RTP_HEADER) {
-    throw new PiccoloError("protocol", "truncated RTP header");
-  }
-  const out = raw.slice();
-  new DataView(out.buffer, out.byteOffset, out.byteLength).setUint32(8, ssrc >>> 0, false);
-  return out;
-}
-
-/** Stateful RTP audio packetizer with wrapping 16-bit sequence and 32-bit sample timestamp. */
-export class RtpAudioPacketizer {
-  readonly ssrc: number;
-  readonly payloadType: number;
-  private seq: number;
-  private ts: number;
-
-  constructor(options: {
-    ssrc: number;
-    payloadType: number;
-    initialSequence?: number;
-    initialTimestamp?: number;
-  }) {
-    this.ssrc = options.ssrc >>> 0;
-    this.payloadType = options.payloadType & 0x7f;
-    this.seq = (options.initialSequence ?? 1) & 0xffff;
-    this.ts = (options.initialTimestamp ?? 0) >>> 0;
-  }
-
-  packetize(payload: Uint8Array, durationSamples = 960, marker = false): Uint8Array {
-    const pkt = encodeRtpPacket({
-      payloadType: this.payloadType,
-      sequenceNumber: this.seq,
-      timestamp: this.ts,
-      ssrc: this.ssrc,
-      payload,
-      marker,
-    });
-    this.seq = (this.seq + 1) & 0xffff;
-    this.ts = (this.ts + (durationSamples >>> 0)) >>> 0;
-    return pkt;
-  }
-
-  /** Advance the media clock over audio that was never sent, leaving the sequence contiguous. */
-  skip(durationSamples: number): void {
-    this.ts = (this.ts + (durationSamples >>> 0)) >>> 0;
-  }
-
-  get nextSequence(): number {
-    return this.seq;
-  }
-
-  get nextTimestamp(): number {
-    return this.ts;
-  }
-}
-
-export interface PackRedOptions {
-  redPt?: number;
-  primaryPt: number;
-  marker?: boolean;
-  seq: number;
-  ts: number;
-  ssrc: number;
-  prevTs: number;
-  prevPayload: Uint8Array;
-  currPayload: Uint8Array;
-}
-
 export interface RedBlock {
   readonly seq: number;
   readonly ts: number;
@@ -217,122 +137,6 @@ export interface RedBlock {
   readonly isRecovered: boolean;
 }
 
-/**
- * Pack 1 redundant previous frame + 1 primary frame using RFC 2198 RED.
- * Returns `null` if timestamp delta >= 16384, previous payload exceeds 1023 B,
- * either payload is empty, or the resulting packet exceeds `MAX_RTP_DATAGRAM`.
- */
-export function packRedPacket(opts: PackRedOptions): Uint8Array | null {
-  const prevLen = opts.prevPayload.length;
-  const currLen = opts.currPayload.length;
-  if (prevLen === 0 || prevLen > 1023 || currLen === 0) {
-    return null;
-  }
-  const tsOffset = (opts.ts - opts.prevTs) >>> 0;
-  if (tsOffset === 0 || tsOffset >= 16384) {
-    return null;
-  }
-  const redPt = (opts.redPt ?? RED_PAYLOAD_TYPE) & 0x7f;
-  const primaryPt = opts.primaryPt & 0x7f;
-  const total = MIN_RTP_HEADER + 4 + 1 + prevLen + currLen;
-  if (total > MAX_RTP_DATAGRAM) {
-    return null;
-  }
-  const out = new Uint8Array(total);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  out[0] = 0x80;
-  out[1] = (opts.marker ? 0x80 : 0) | redPt;
-  view.setUint16(2, opts.seq & 0xffff, false);
-  view.setUint32(4, opts.ts >>> 0, false);
-  view.setUint32(8, opts.ssrc >>> 0, false);
-  const hdr = (((0x80 | primaryPt) << 24) | ((tsOffset & 0x3fff) << 10) | (prevLen & 0x3ff)) >>> 0;
-  view.setUint32(MIN_RTP_HEADER, hdr, false);
-  out[MIN_RTP_HEADER + 4] = primaryPt;
-  out.set(opts.prevPayload, MIN_RTP_HEADER + 5);
-  out.set(opts.currPayload, MIN_RTP_HEADER + 5 + prevLen);
-  return out;
-}
-
-export interface RedPrevFrame {
-  readonly ts: number;
-  readonly payload: Uint8Array;
-}
-
-export interface PackRedMultiOptions {
-  redPt?: number;
-  primaryPt: number;
-  marker?: boolean;
-  seq: number;
-  ts: number;
-  ssrc: number;
-  prev: readonly RedPrevFrame[];
-  currPayload: Uint8Array;
-  maxBytes?: number;
-}
-
-/**
- * Pack up to 3 consecutive redundant frames (ordered oldest-first: n-k .. n-1)
- * plus primary frame using RFC 2198 RED. Drops any oldest prefix that exceeds
- * the 14-bit timestamp offset, 10-bit length, or `maxBytes` (clamped to MAX_RTP_DATAGRAM).
- */
-export function packRedMultiPacket(opts: PackRedMultiOptions): Uint8Array | null {
-  const currLen = opts.currPayload.length;
-  if (currLen === 0) return null;
-  const maxBytes =
-    opts.maxBytes !== undefined && opts.maxBytes > 0
-      ? Math.min(opts.maxBytes, MAX_RTP_DATAGRAM)
-      : MAX_RTP_DATAGRAM;
-  const minIdx = Math.max(0, opts.prev.length - 3);
-  let chosenStart = opts.prev.length;
-  let prevOffset = 0;
-  for (let i = opts.prev.length - 1; i >= minIdx; i--) {
-    const p = opts.prev[i]!;
-    const offset = (opts.ts - p.ts) >>> 0;
-    if (p.payload.length === 0 || p.payload.length > 1023 || offset === 0 || offset >= 16384) {
-      break;
-    }
-    if (chosenStart < opts.prev.length && offset <= prevOffset) {
-      break;
-    }
-    chosenStart = i;
-    prevOffset = offset;
-  }
-  let chosen = opts.prev.slice(chosenStart);
-  let total = 0;
-  while (true) {
-    if (chosen.length === 0) return null;
-    const hdrLen = 4 * chosen.length + 1;
-    let dataLen = 0;
-    for (const b of chosen) dataLen += b.payload.length;
-    total = MIN_RTP_HEADER + hdrLen + dataLen + currLen;
-    if (total <= maxBytes) break;
-    chosen = chosen.slice(1);
-  }
-  const redPt = (opts.redPt ?? RED_PAYLOAD_TYPE) & 0x7f;
-  const primaryPt = opts.primaryPt & 0x7f;
-  const out = new Uint8Array(total);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  out[0] = 0x80;
-  out[1] = (opts.marker ? 0x80 : 0) | redPt;
-  view.setUint16(2, opts.seq & 0xffff, false);
-  view.setUint32(4, opts.ts >>> 0, false);
-  view.setUint32(8, opts.ssrc >>> 0, false);
-  let pos = MIN_RTP_HEADER;
-  for (const b of chosen) {
-    const tsOffset = (opts.ts - b.ts) >>> 0;
-    const hdr =
-      (((0x80 | primaryPt) << 24) | ((tsOffset & 0x3fff) << 10) | (b.payload.length & 0x3ff)) >>> 0;
-    view.setUint32(pos, hdr, false);
-    pos += 4;
-  }
-  out[pos++] = primaryPt;
-  for (const b of chosen) {
-    out.set(b.payload, pos);
-    pos += b.payload.length;
-  }
-  out.set(opts.currPayload, pos);
-  return out;
-}
 
 export function opusPacketDuration48k(payload: Uint8Array): number | undefined {
   if (payload.length === 0) return undefined;
@@ -452,15 +256,6 @@ export function unpackRedPacket(pkt: Uint8Array, expectedPt?: number): RedBlock[
   return out;
 }
 
-export interface PackRtxOptions {
-  rtxPt?: number;
-  marker?: boolean;
-  rtxSeq: number;
-  ts: number;
-  rtxSsrc: number;
-  origSeq: number;
-  origPayload: Uint8Array;
-}
 
 export interface UnwrappedRtx {
   readonly origSeq: number;
@@ -470,35 +265,7 @@ export interface UnwrappedRtx {
   readonly rtp: Uint8Array;
 }
 
-/**
- * Pack an RFC 4588 RTX packet:
- * `[RTP hdr w/ rtxPt, rtxSeq, ts, rtxSsrc][2B BE OSN][origPayload]`.
- */
-export function packRtxPacket(opts: PackRtxOptions): Uint8Array | null {
-  if (opts.origPayload.length === 0) {
-    return null;
-  }
-  const total = MIN_RTP_HEADER + 2 + opts.origPayload.length;
-  if (total > MAX_RTP_DATAGRAM) {
-    return null;
-  }
-  const rtxPt = (opts.rtxPt ?? RTX_PAYLOAD_TYPE) & 0x7f;
-  const out = new Uint8Array(total);
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  out[0] = 0x80;
-  out[1] = (opts.marker ? 0x80 : 0) | rtxPt;
-  view.setUint16(2, opts.rtxSeq & 0xffff, false);
-  view.setUint32(4, opts.ts >>> 0, false);
-  view.setUint32(8, opts.rtxSsrc >>> 0, false);
-  view.setUint16(MIN_RTP_HEADER, opts.origSeq & 0xffff, false);
-  out.set(opts.origPayload, MIN_RTP_HEADER + 2);
-  return out;
-}
 
-/**
- * Validate and unwrap an RFC 4588 RTX packet into a clean primary RTP v2 packet.
- * Requires `payload.length >= 2`. Returns `null` on malformed input.
- */
 export function unwrapRtxPacket(
   pkt: Uint8Array,
   primarySsrc: number,
@@ -532,7 +299,7 @@ export function unwrapRtxPacket(
   };
 }
 
-export type ParsedNack = ParsedRtcpNack;
+
 
 /**
  * Encode a compound RTCP packet `[empty RR][RFC 4585 Generic NACK PT=205 FMT=1]`.
@@ -596,378 +363,6 @@ export function encodeNackCompound(
   return out;
 }
 
-/** Parse all RFC 4585 Generic NACK entries (PT=205, FMT=1) from a compound RTCP packet. */
-export function parseNacks(compound: Uint8Array): ParsedNack[] {
-  return parseRtcpCompound(compound)?.nacks ?? [];
-}
-
-/** Parse RFC 3550 RR/SR `fraction_lost` values (0..255) matching `mediaSsrc`. */
-export function parseReceiverReportLoss(compound: Uint8Array, mediaSsrc: number): number[] {
-  return reportOffsets(compound, mediaSsrc).map((rb) => compound[rb + 4]!);
-}
-
-/**
- * Adaptive RFC 2198 RED depth controller (0..3 redundant prior frames).
- * Starts at 0 on clean links, steps up immediately on NACK or RTCP RR fraction_lost,
- * and holds each tier independently (6 s for tier 1, 4 s for tiers 2-3).
- */
-export class AdaptiveRed {
-  static readonly MAX_DEPTH = 3;
-  static readonly BURST_WINDOW_MS = 1_000;
-  static readonly HOLD_MS = 6_000;
-  static readonly BURST_HOLD_MS = 4_000;
-  static readonly MED_LOSS_FRAC = 13;
-  static readonly HIGH_LOSS_FRAC = 26;
-
-  private readonly tierUntilMs = [0, 0, 0];
-  private nacksInWindow = 0;
-  private windowStartMs = 0;
-
-  private expire(nowMs: number): void {
-    for (let i = 0; i < this.tierUntilMs.length; i++) {
-      if (this.tierUntilMs[i]! !== 0 && nowMs >= this.tierUntilMs[i]!) {
-        this.tierUntilMs[i] = 0;
-      }
-    }
-  }
-
-  private raiseTo(target: number, nowMs: number): void {
-    const clamped = Math.min(Math.max(0, target), AdaptiveRed.MAX_DEPTH);
-    for (let d = 1; d <= clamped; d++) {
-      const hold = d === 1 ? AdaptiveRed.HOLD_MS : AdaptiveRed.BURST_HOLD_MS;
-      const until = nowMs + hold;
-      if (until > this.tierUntilMs[d - 1]!) {
-        this.tierUntilMs[d - 1] = until;
-      }
-    }
-  }
-
-  onNack(lostCount: number, nowMs: number): void {
-    if (lostCount <= 0) return;
-    this.expire(nowMs);
-    if (this.nacksInWindow === 0 || (nowMs >= this.windowStartMs ? nowMs - this.windowStartMs : 0) > AdaptiveRed.BURST_WINDOW_MS) {
-      this.windowStartMs = nowMs;
-      this.nacksInWindow = 1;
-    } else if (this.nacksInWindow < 255) {
-      this.nacksInWindow++;
-    }
-    const target =
-      lostCount >= 3 || this.nacksInWindow >= 4
-        ? AdaptiveRed.MAX_DEPTH
-        : lostCount >= 2 || this.nacksInWindow >= 2
-          ? 2
-          : 1;
-    this.raiseTo(target, nowMs);
-  }
-
-  onReceiverReport(fractionLost: number, nowMs: number): void {
-    if (fractionLost <= 0) return;
-    this.expire(nowMs);
-    const target =
-      fractionLost >= AdaptiveRed.HIGH_LOSS_FRAC
-        ? AdaptiveRed.MAX_DEPTH
-        : fractionLost >= AdaptiveRed.MED_LOSS_FRAC
-          ? 2
-          : 1;
-    this.raiseTo(target, nowMs);
-  }
-
-  /**
-   * RED depth for this frame, at least `base`. When a retransmission would miss its playout
-   * deadline (`rtxTooLate`), recent loss raises the depth to 2, since RED is then the only repair.
-   */
-  depth(nowMs: number, base = 0, rtxTooLate = false): number {
-    this.expire(nowMs);
-    const safeBase = Number.isFinite(base) ? Math.trunc(base) : 0;
-    let d = Math.min(3, Math.max(0, safeBase));
-    if (rtxTooLate && this.tierUntilMs[0]! > nowMs) {
-      d = Math.max(d, 2);
-    }
-    for (let i = 0; i < this.tierUntilMs.length; i++) {
-      if (this.tierUntilMs[i]! > nowMs) {
-        d = Math.max(d, i + 1);
-      }
-    }
-    return d;
-  }
-
-  reset(): void {
-    this.tierUntilMs[0] = 0;
-    this.tierUntilMs[1] = 0;
-    this.tierUntilMs[2] = 0;
-    this.nacksInWindow = 0;
-    this.windowStartMs = 0;
-  }
-}
-
-export interface RateDecision {
-  readonly opusBitrateBps: number;
-  readonly redDepth: number;
-}
-
-export function redCoupledBitrateBps(baseBps: number, redDepth: number): number {
-  const base = Math.max(12_000, baseBps);
-  const scaled =
-    redDepth <= 1
-      ? base
-      : redDepth === 2
-        ? Math.floor((base * 5) / 8)
-        : Math.floor(base / 2);
-  return Math.min(base, Math.max(12_000, scaled));
-}
-
-/**
- * Delay-gradient and loss-based rate controller with RED coupling, matching
- * Rust `media_rtp::bwe::BitrateController`.
- */
-export class BitrateController {
-  static readonly MIN_OPUS_BPS = 12_000;
-  static readonly MAX_OPUS_BPS = 64_000;
-  static readonly DEFAULT_OPUS_BPS = 32_000;
-  static readonly MIN_WIRE_BPS = 32_000;
-  static readonly OVERHEAD_BPS = 16_000;
-  static readonly RTT_WINDOW_MS = 10_000;
-  static readonly QUEUE_HIGH_MS = 50;
-  static readonly QUEUE_LOW_MS = 25;
-  static readonly CONGESTION_HOLD_MS = 3_500;
-  static readonly BACKOFF_COOLDOWN_MS = 400;
-  static readonly PROBE_STEP_MS = 500;
-  static readonly PROBE_INC_BPS = 6_000;
-  /** How long the RTT baseline settles before the spare RED frame is added. */
-  static readonly SPARE_RED_SETTLE_MS = 1_000;
-  /** How long depth 1 shares a reduced rate after startup/retry; also applies while spare RED is held back. */
-  static readonly SPARE_RED_PROBE_MS = 4_000;
-  /** How long a queue keeps the spare RED frame off; doubles on each failed retry. */
-  static readonly SPARE_RED_HOLD_MS = 60_000;
-  static readonly SPARE_RED_MAX_HOLD_MS = 960_000;
-
-  private baseBitrateBps: number;
-  private maxWireBps: number;
-  private _wireBudgetBps: number;
-  private smoothedRttMs = 0;
-  private minRttMs: number | undefined;
-  private minRttAtMs = 0;
-  private lastRttSampleMs: number | undefined;
-  private lastQDelayMs = 0;
-  private lastBackoffMs: number | undefined;
-  private lastProbeMs: number | undefined;
-  private congestedUntilMs = 0;
-  private spareRedAtMs = Infinity;
-  private spareRedHoldMs = BitrateController.SPARE_RED_HOLD_MS;
-
-  constructor(baseBitrateBps = BitrateController.DEFAULT_OPUS_BPS) {
-    this.baseBitrateBps = Math.min(
-      BitrateController.MAX_OPUS_BPS,
-      Math.max(BitrateController.MIN_OPUS_BPS, baseBitrateBps),
-    );
-    this.maxWireBps = Math.max(96_000, this.baseBitrateBps * 4);
-    this._wireBudgetBps = this.maxWireBps;
-  }
-
-  get wireBudgetBps(): number {
-    return this._wireBudgetBps;
-  }
-
-  setBaseBitrate(bps: number): void {
-    this.baseBitrateBps = Math.min(
-      BitrateController.MAX_OPUS_BPS,
-      Math.max(BitrateController.MIN_OPUS_BPS, bps),
-    );
-    this.maxWireBps = Math.max(96_000, this.baseBitrateBps * 4);
-    if (this._wireBudgetBps > this.maxWireBps) {
-      this._wireBudgetBps = this.maxWireBps;
-    }
-  }
-
-  reset(): void {
-    this._wireBudgetBps = this.maxWireBps;
-    this.onPathChanged();
-  }
-
-  onPathChanged(): void {
-    this.lastBackoffMs = undefined;
-    this.lastProbeMs = undefined;
-    this.minRttMs = undefined;
-    this.minRttAtMs = 0;
-    this.lastRttSampleMs = undefined;
-    this.lastQDelayMs = 0;
-    this.congestedUntilMs = 0;
-    this.spareRedAtMs = Infinity;
-    this.spareRedHoldMs = BitrateController.SPARE_RED_HOLD_MS;
-  }
-
-  private holdSpareRed(nowMs: number): void {
-    let hold = BitrateController.SPARE_RED_HOLD_MS;
-    if (nowMs >= this.spareRedAtMs) {
-      hold = this.spareRedHoldMs;
-      this.spareRedHoldMs = Math.min(hold * 2, BitrateController.SPARE_RED_MAX_HOLD_MS);
-    }
-    this.spareRedAtMs = Math.max(this.spareRedAtMs, nowMs + hold);
-  }
-
-  /** RED depth to send without any loss: one spare frame, unless it recently filled a queue. */
-  baseRedDepth(nowMs: number): number {
-    return nowMs >= this.spareRedAtMs ? 1 : 0;
-  }
-
-  onRtt(sampleMs: number, nowMs: number, fractionLost = 0): boolean {
-    if (!Number.isFinite(sampleMs) || sampleMs <= 0) return false;
-    if (this.minRttMs === undefined) {
-      const settled = nowMs + BitrateController.SPARE_RED_SETTLE_MS;
-      this.spareRedAtMs = this.spareRedAtMs === Infinity ? settled : Math.max(this.spareRedAtMs, settled);
-    }
-    const rttMs = this.minRttMs === undefined
-      ? sampleMs
-      : Math.floor((2 * this.smoothedRttMs + sampleMs + 1) / 3);
-    this.smoothedRttMs = rttMs;
-    this.lastRttSampleMs = nowMs;
-    if (
-      this.minRttMs === undefined ||
-      rttMs <= this.minRttMs ||
-      nowMs - this.minRttAtMs >= BitrateController.RTT_WINDOW_MS
-    ) {
-      this.minRttMs = rttMs;
-      this.minRttAtMs = nowMs;
-    }
-    this.lastQDelayMs = Math.max(0, Math.min(sampleMs, rttMs) - this.minRttMs);
-    if (
-      this.lastQDelayMs >= BitrateController.QUEUE_HIGH_MS &&
-      (this.lastBackoffMs === undefined ||
-        nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS)
-    ) {
-      const budget = this.lastQDelayMs >= 2 * BitrateController.QUEUE_HIGH_MS || nowMs < this.congestedUntilMs
-        ? Math.min(this._wireBudgetBps, this.baseBitrateBps + BitrateController.OVERHEAD_BPS)
-        : this._wireBudgetBps;
-      const num = fractionLost >= 13 ? 2 : 3;
-      const den = fractionLost >= 13 ? 3 : 4;
-      this._wireBudgetBps = Math.max(
-        BitrateController.MIN_WIRE_BPS,
-        Math.floor((budget * num) / den),
-      );
-      this.holdSpareRed(nowMs);
-      this.lastBackoffMs = nowMs;
-      this.congestedUntilMs = Math.max(
-        this.congestedUntilMs,
-        nowMs + BitrateController.CONGESTION_HOLD_MS,
-      );
-      return true;
-    }
-    return false;
-  }
-
-  onFeedback(fractionLost: number, rttMs: number | undefined, nowMs: number): void {
-    const backedOff =
-      rttMs !== undefined && rttMs > 0 ? this.onRtt(rttMs, nowMs, fractionLost) : false;
-    if (
-      this.lastRttSampleMs === undefined ||
-      nowMs - this.lastRttSampleMs > BitrateController.RTT_WINDOW_MS
-    ) {
-      this.lastQDelayMs = 0;
-    }
-    const canBackoff =
-      this.lastBackoffMs === undefined ||
-      nowMs - this.lastBackoffMs >= BitrateController.BACKOFF_COOLDOWN_MS;
-    if (!backedOff && canBackoff && fractionLost >= 64) {
-      this._wireBudgetBps = Math.max(
-        BitrateController.MIN_WIRE_BPS,
-        Math.floor((this._wireBudgetBps * 7) / 8),
-      );
-      this.lastBackoffMs = nowMs;
-      this.congestedUntilMs = Math.max(this.congestedUntilMs, nowMs + 2_500);
-    } else if (
-      fractionLost <= 5 &&
-      this.lastQDelayMs < BitrateController.QUEUE_LOW_MS &&
-      nowMs >= this.congestedUntilMs &&
-      (this.lastProbeMs === undefined || nowMs - this.lastProbeMs >= BitrateController.PROBE_STEP_MS)
-    ) {
-      this._wireBudgetBps = Math.min(
-        this.maxWireBps,
-        this._wireBudgetBps + BitrateController.PROBE_INC_BPS,
-      );
-      this.lastProbeMs = nowMs;
-    }
-  }
-
-  evaluate(requestedRedDepth: number, nowMs: number): RateDecision {
-    const payloadBps = Math.max(0, this._wireBudgetBps - BitrateController.OVERHEAD_BPS);
-    const req = Number.isFinite(requestedRedDepth) ? Math.trunc(requestedRedDepth) : 0;
-    let cap = Math.min(3, Math.max(0, req));
-    if (nowMs < this.congestedUntilMs && this._wireBudgetBps <= 72_000) {
-      cap = Math.min(cap, 1);
-      if (this._wireBudgetBps <= 44_000) {
-        cap = 0;
-      }
-    }
-    let chosenDepth = 0;
-    for (let d = cap; d >= 0; d--) {
-      if (Math.floor(payloadBps / (1 + d)) >= BitrateController.MIN_OPUS_BPS) {
-        chosenDepth = d;
-        break;
-      }
-    }
-    const share = Math.floor(payloadBps / (1 + chosenDepth));
-    let coupled = redCoupledBitrateBps(this.baseBitrateBps, chosenDepth);
-    if (chosenDepth === 1 && nowMs < this.spareRedAtMs + BitrateController.SPARE_RED_PROBE_MS) {
-      coupled = Math.floor((coupled * 3) / 4);
-    }
-    return {
-      opusBitrateBps: Math.min(this.baseBitrateBps, Math.max(BitrateController.MIN_OPUS_BPS, Math.min(share, coupled))),
-      redDepth: chosenDepth,
-    };
-  }
-}
-
-export interface RtxHistoryEntry {
-  readonly seq: number;
-  readonly ts: number;
-  readonly marker: boolean;
-  readonly payload: Uint8Array;
-  nacked?: boolean;
-  lastRtxSentMs?: number;
-}
-
-/** Bounded 64-slot ring buffer storing plain primary Opus packets for RFC 4588 RTX. */
-export class RtxHistory {
-  static readonly SIZE = 64;
-  private readonly slots: Array<RtxHistoryEntry | undefined> = new Array(RtxHistory.SIZE);
-
-  store(seq: number, ts: number, marker: boolean, payload: Uint8Array): void {
-    if (payload.length === 0 || payload.length > MAX_RTP_DATAGRAM) {
-      return;
-    }
-    const s = seq & 0xffff;
-    this.slots[s & (RtxHistory.SIZE - 1)] = {
-      seq: s,
-      ts: ts >>> 0,
-      marker,
-      payload: new Uint8Array(payload),
-      nacked: false,
-    };
-  }
-
-  markNacked(seq: number): boolean {
-    const s = seq & 0xffff;
-    const entry = this.slots[s & (RtxHistory.SIZE - 1)];
-    if (!entry || entry.seq !== s || entry.nacked) {
-      return false;
-    }
-    entry.nacked = true;
-    return true;
-  }
-
-  lookup(seq: number): RtxHistoryEntry | undefined {
-    const s = seq & 0xffff;
-    const entry = this.slots[s & (RtxHistory.SIZE - 1)];
-    if (!entry || entry.seq !== s) {
-      return undefined;
-    }
-    return entry;
-  }
-
-  clear(): void {
-    this.slots.fill(undefined);
-  }
-}
 
 export interface NackTrackerOptions {
   maxGapWindow?: number;
@@ -989,8 +384,6 @@ export class NackTracker {
   private readonly maxRetries: number;
   private initialized = false;
   private maxSeq = 0;
-  private hi = 0;
-  private lo = 0;
   private lastSentMs = -Infinity;
   private readonly pending = new Map<number, { retries: number; lastSentMs: number }>();
 
@@ -1012,8 +405,6 @@ export class NackTracker {
     if (!this.initialized) {
       this.initialized = true;
       this.maxSeq = s;
-      this.hi = 0;
-      this.lo = 1;
       return;
     }
     let diff = (s - this.maxSeq) & 0xffff;
@@ -1023,7 +414,6 @@ export class NackTracker {
         this.reset();
         this.initialized = true;
         this.maxSeq = s;
-        this.lo = 1;
         return;
       }
       if (diff > 1) {
@@ -1040,16 +430,6 @@ export class NackTracker {
           }
         }
       }
-      if (diff >= 64) {
-        this.hi = 0;
-        this.lo = 1;
-      } else if (diff >= 32) {
-        this.hi = (this.lo << (diff - 32)) >>> 0;
-        this.lo = 1;
-      } else {
-        this.hi = ((this.hi << diff) | (this.lo >>> (32 - diff))) >>> 0;
-        this.lo = ((this.lo << diff) | 1) >>> 0;
-      }
       this.maxSeq = s;
       for (const m of [...this.pending.keys()]) {
         const ago = (this.maxSeq - m) & 0xffff;
@@ -1063,15 +443,7 @@ export class NackTracker {
         this.reset();
         this.initialized = true;
         this.maxSeq = s;
-        this.lo = 1;
         return;
-      }
-      if (ago < 64) {
-        if (ago >= 32) {
-          this.hi = (this.hi | (1 << (ago - 32))) >>> 0;
-        } else {
-          this.lo = (this.lo | (1 << ago)) >>> 0;
-        }
       }
       this.pending.delete(s);
     }
@@ -1101,26 +473,12 @@ export class NackTracker {
 
   /** Mark a sequence number as recovered (e.g. via RED or RTX) without emitting NACKs. */
   markReceived(seq: number): void {
-    const s = seq & 0xffff;
-    this.pending.delete(s);
-    if (!this.initialized) return;
-    let diff = (s - this.maxSeq) & 0xffff;
-    if (diff >= 0x8000) diff -= 0x10000;
-    if (diff <= 0) {
-      const ago = -diff;
-      if (ago < 32) {
-        this.lo = (this.lo | (1 << ago)) >>> 0;
-      } else if (ago < 64) {
-        this.hi = (this.hi | (1 << (ago - 32))) >>> 0;
-      }
-    }
+    this.pending.delete(seq & 0xffff);
   }
 
   reset(): void {
     this.initialized = false;
     this.maxSeq = 0;
-    this.hi = 0;
-    this.lo = 0;
     this.lastSentMs = -Infinity;
     this.pending.clear();
   }

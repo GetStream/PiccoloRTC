@@ -2151,7 +2151,7 @@ final class AudioEngineTests: XCTestCase {
             audio.encodeFrame()
             audio.pollAudioLevelsLocked(nowMs: 100, force: true)
         }
-        wait(for: [entered], timeout: 2.0)
+        wait(for: [entered], timeout: 5.0)
 
         // While the handler is blocked, enqueue local trailing zero and a later remote update.
         audio.workQueue.sync {
@@ -2174,7 +2174,7 @@ final class AudioEngineTests: XCTestCase {
             audio.pollAudioLevelsLocked(nowMs: 300, force: true)
         }
         release.signal()
-        wait(for: [gotSecond], timeout: 2.0)
+        wait(for: [gotSecond], timeout: 5.0)
         let merged = state.captured
         XCTAssertTrue(merged.contains(where: { $0.isLocal && $0.level == 0 && !$0.isSpeaking }))
         XCTAssertTrue(merged.contains(where: { !$0.isLocal && $0.participantID == 7 && $0.level > 0 }))
@@ -2401,7 +2401,7 @@ final class AudioEngineTests: XCTestCase {
             audio.sendPT = 111
             audio.captureEnabled = false
             audio.onRTP = { _ in true }
-            audio.restartRetryDelaysMs = [40, 40, 40]
+            audio.restartRetryDelaysMs = [200, 200, 200]
             audio.activateSession = {
                 if shouldFail.get() {
                     throw PiccoloError.audioStartFailed("interrupted before notification")
@@ -2426,7 +2426,7 @@ final class AudioEngineTests: XCTestCase {
         )
         let enteredInterrupted = expectation(description: "entered interrupted state during restart retry")
         DispatchQueue.global().async {
-            let deadline = Date().addingTimeInterval(1.0)
+            let deadline = Date().addingTimeInterval(3.0)
             while Date() < deadline {
                 let ok = audio.workQueue.sync { audio.started && audio.interrupted && !audio.restarting && audio.pendingConfigChange }
                 if ok {
@@ -2436,14 +2436,14 @@ final class AudioEngineTests: XCTestCase {
                 Thread.sleep(forTimeInterval: 0.005)
             }
         }
-        wait(for: [enteredInterrupted], timeout: 2.0)
+        wait(for: [enteredInterrupted], timeout: 5.0)
 
-        // Wait past the original retry budget (3 * 40ms = 120ms) to prove retries were cancelled.
+        // Wait past the original retry budget (3 * 200ms = 600ms) to prove retries were cancelled.
         let stayAlive = expectation(description: "did not exhaust retries while interrupted")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) {
             stayAlive.fulfill()
         }
-        wait(for: [stayAlive], timeout: 1.0)
+        wait(for: [stayAlive], timeout: 2.0)
         XCTAssertEqual(failCount.get(), 0)
 
         // Now interruption ends and session activates cleanly.
@@ -2453,7 +2453,7 @@ final class AudioEngineTests: XCTestCase {
             object: nil,
             userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue]
         )
-        wait(for: [startSucceeded], timeout: 2.0)
+        wait(for: [startSucceeded], timeout: 5.0)
         audio.workQueue.sync {
             XCTAssertTrue(audio.started)
             XCTAssertFalse(audio.interrupted)

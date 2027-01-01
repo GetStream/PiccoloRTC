@@ -22,6 +22,7 @@ import {
   type MediaWasm,
   type WasmJitterBuffer,
   type WasmLevelTracker,
+  type WasmSource,
 } from "./wasm-media.ts";
 
 const PLAYOUT_WORKLET = `
@@ -273,10 +274,10 @@ export interface BrowserAudioAdapterOptions {
    */
   dtx?: boolean;
   /**
-   * Optional custom `media-web` WASM module/bytes, or `false` to disable the Rust WASM
-   * jitter/TSM/level engine and use the fixed JS fallback buffer.
+   * Optional custom `media-web` WASM source (`BufferSource`, `Module`, or streaming `Response`),
+   * or `false` to disable the Rust WASM jitter/TSM/level engine and use the fixed JS fallback buffer.
    */
-  wasm?: BufferSource | WebAssembly.Module | false;
+  wasm?: WasmSource | false;
 }
 
 /**

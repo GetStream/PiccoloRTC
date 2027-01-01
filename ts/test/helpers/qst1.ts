@@ -1,15 +1,16 @@
-import { PiccoloError } from "./errors.ts";
+import { PiccoloError } from "../../src/errors.ts";
 import {
-  MAX_STATS_FRAME,
   MAX_STATS_TRACKS,
-  STATS_EXT_AUDIO_HEALTH,
   STATS_FLAG_FINAL,
-  STATS_FLAG_HAS_EXT,
   STATS_VERSION,
   type AudioHealthStats,
   type StatsReport,
   type TrackRxStats,
-} from "./types.ts";
+} from "../../src/types.ts";
+
+export const MAX_STATS_FRAME = 600;
+export const STATS_FLAG_HAS_EXT = 0x02;
+export const STATS_EXT_AUDIO_HEALTH = 1;
 
 /** RFC 9000 §16 QUIC variable-length integer encoding. */
 export function putQuicVarint(value: number | bigint, dst: number[]): void {

@@ -27,25 +27,3 @@ export class PiccoloError extends Error {
     this.closeCode = options?.closeCode;
   }
 }
-
-export const CloseAction = {
-  Terminal: "terminal",
-  RetryBackoff: "retry_backoff",
-  RefreshToken: "refresh_token",
-} as const;
-export type CloseAction = (typeof CloseAction)[keyof typeof CloseAction];
-
-/** Derive client reconnect behavior solely from `code`. Unknown codes fail closed to terminal. */
-export function actionForCloseCode(code: number): CloseAction {
-  switch (code) {
-    case CloseCode.Drain:
-    case CloseCode.CallFull:
-    case CloseCode.Unavailable:
-      return CloseAction.RetryBackoff;
-    case CloseCode.ResumeExpired:
-    case CloseCode.Unauthorized:
-      return CloseAction.RefreshToken;
-    default:
-      return CloseAction.Terminal;
-  }
-}

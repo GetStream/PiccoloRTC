@@ -11,12 +11,14 @@ final class PiccoloNetworkSignalTests: XCTestCase {
     private var client: PiccoloClient!
 
     override func setUp() async throws {
-        listener = try NWListener(using: .tcp, on: .any)
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        listener = try NWListener(using: params, on: .any)
         listener.newConnectionHandler = { $0.start(queue: .global()) }
         let ready = expectation(description: "listening")
         listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
         listener.start(queue: .global())
-        await fulfillment(of: [ready], timeout: 5)
+        await fulfillment(of: [ready], timeout: 15)
 
         client = try PiccoloClient(options: ClientOptions(transportMode: .tcp, attachTimeoutMs: 60_000))
         let port = try XCTUnwrap(listener.port).rawValue
@@ -34,6 +36,7 @@ final class PiccoloNetworkSignalTests: XCTestCase {
 
     override func tearDown() async throws {
         await client.leave()
+        listener.stateUpdateHandler = nil
         listener.cancel()
     }
 

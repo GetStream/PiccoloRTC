@@ -448,7 +448,7 @@ fn rejects_invalid_config_e2ee_and_bad_ca() {
     let mut c = test_cfg("", None);
     assert!(Host::new(c.clone()).is_err());
     // Unsupported scheme rejected by parse_connector_target.
-    c.url = "https://127.0.0.1:4433".into();
+    c.url = "http://127.0.0.1:4433".into();
     assert!(Host::new(c.clone()).is_err());
     // e2ee: true rejected in both Host::new and new_with_connector.
     c.url = "wss://127.0.0.1:4433".into();

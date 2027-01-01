@@ -2,9 +2,9 @@
 
 use alloc::string::String;
 
-use media_signal::policy::AttachedInfo;
-use media_signal::proto::{CloseCode, SessionUpdate, Track};
-use media_signal::state::{CallSnapshot, ParticipantView, StateDelta};
+use crate::policy::AttachedInfo;
+use crate::proto::{CloseCode, SessionUpdate, Track};
+use crate::state::{CallSnapshot, ParticipantView, StateDelta};
 
 // -----------------------------------------------------------------------------
 // Compact JSON Writer
@@ -83,6 +83,28 @@ impl JsonWriter {
         // SAFETY: `tmp[i..]` contains only ASCII digits `b'0'..=b'9'`.
         let digits = unsafe { core::str::from_utf8_unchecked(&tmp[i..]) };
         self.buf.push_str(digits);
+    }
+
+    pub fn u64_val(&mut self, mut v: u64) {
+        self.comma();
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        // SAFETY: `tmp[i..]` contains only ASCII digits `b'0'..=b'9'`.
+        let digits = unsafe { core::str::from_utf8_unchecked(&tmp[i..]) };
+        self.buf.push_str(digits);
+    }
+
+    pub fn kv_u64(&mut self, k: &str, v: u64) {
+        self.key(k);
+        self.u64_val(v);
     }
 
     pub fn bool_val(&mut self, v: bool) {
@@ -193,6 +215,14 @@ pub fn format_state_changed(from: &str, to: &str) -> String {
 }
 
 pub fn format_attached(att: &AttachedInfo) -> String {
+    format_attached_inner(att, false)
+}
+
+pub fn format_attached_full(att: &AttachedInfo) -> String {
+    format_attached_inner(att, true)
+}
+
+fn format_attached_inner(att: &AttachedInfo, embed_session_update: bool) -> String {
     let mut w = JsonWriter::with_capacity(256 + att.url.len());
     w.begin_obj();
     w.kv_str("type", "attached");
@@ -206,8 +236,16 @@ pub fn format_attached(att: &AttachedInfo) -> String {
     w.kv_str("transport", att.transport);
     w.kv_bool("media_capable", att.media_capable);
     w.kv_bool("has_session_update", att.session_update.is_some());
-    if let Some(grants) = att.session_update.as_ref().and_then(|u| u.grants.as_ref()) {
-        w.kv_bool("can_publish_audio", grants.can_publish_audio);
+    if let Some(su) = att.session_update.as_ref() {
+        if let Some(grants) = su.grants.as_ref() {
+            w.kv_bool("can_publish_audio", grants.can_publish_audio);
+        }
+        if embed_session_update {
+            w.key("session_update");
+            w.begin_obj();
+            write_session_update_fields(&mut w, su);
+            w.end_obj();
+        }
     }
     w.end_obj();
     w.finish()
@@ -237,6 +275,13 @@ pub fn format_session_update(dir: &SessionUpdate) -> String {
     let mut w = JsonWriter::with_capacity(256);
     w.begin_obj();
     w.kv_str("type", "session_update");
+    write_session_update_fields(&mut w, dir);
+    w.end_obj();
+    w.finish()
+}
+
+#[inline(never)]
+fn write_session_update_fields(w: &mut JsonWriter, dir: &SessionUpdate) {
     if let Some(g) = &dir.grants {
         w.key("grants");
         w.begin_obj();
@@ -266,7 +311,29 @@ pub fn format_session_update(dir: &SessionUpdate) -> String {
                     w.kv_str("rid", &l.rid);
                     w.kv_bool("active", l.active);
                     w.kv_u32("max_bitrate_bps", l.max_bitrate_bps);
+                    if l.scale_resolution_down_by_bits != 0 {
+                        w.kv_u32(
+                            "scale_resolution_down_by_bits",
+                            l.scale_resolution_down_by_bits,
+                        );
+                    }
+                    if !l.scalability_mode.is_empty() {
+                        w.kv_str("scalability_mode", &l.scalability_mode);
+                    }
                     w.end_obj();
+                }
+                w.end_arr();
+            }
+            if o.audio_bitrates.iter().any(|&b| b != 0) {
+                w.key("audio_bitrates");
+                w.begin_arr();
+                for (profile, &bps) in o.audio_bitrates.iter().enumerate() {
+                    if bps != 0 {
+                        w.begin_obj();
+                        w.kv_u32("profile", profile as u32);
+                        w.kv_u32("max_bitrate_bps", bps);
+                        w.end_obj();
+                    }
                 }
                 w.end_arr();
             }
@@ -311,8 +378,6 @@ pub fn format_session_update(dir: &SessionUpdate) -> String {
     // Never log or expose raw resume_token contents in event JSON.
     w.kv_bool("resume_token_rotated", !dir.resume_token.is_empty());
     w.kv_u32("resume_ttl_seconds", dir.resume_ttl_seconds);
-    w.end_obj();
-    w.finish()
 }
 
 pub fn format_snapshot(snap: &CallSnapshot, event_type: &str) -> String {

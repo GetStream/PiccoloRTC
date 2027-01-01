@@ -3,8 +3,13 @@ import { describe, it } from "node:test";
 import { PiccoloClient } from "../src/client.ts";
 import { PiccoloError } from "../src/errors.ts";
 import { PiccoloPeer } from "../src/peer.ts";
-import { decodeRequest, encodeEvent } from "../src/proto.ts";
-import { decodeStatsReport } from "../src/qst1.ts";
+import {
+  decodeRequest,
+  encodeEvent,
+  type SfuEvent,
+  type SfuRequest,
+} from "./helpers/proto.ts";
+import { decodeStatsReport, MAX_STATS_FRAME } from "./helpers/qst1.ts";
 import {
   encodeNackCompound,
   encodeRtpPacket,
@@ -18,19 +23,20 @@ import {
   ClientState,
   CloseCode,
   CodecId,
-  FRAME_CLIENT_EVENT,
-  FRAME_FRAGMENT,
-  FRAME_SERVER_EVENT,
-  MAX_STATS_FRAME,
   TrackType,
   TransportKind,
   type CallEvent,
   type Connector,
-  type SfuEvent,
-  type SfuRequest,
   type TransportLink,
 } from "../src/types.ts";
-import { decodeCustomEvent, encodeCustomEventFrame, WireFragmentAssembler } from "../src/wire.ts";
+import {
+  decodeCustomEvent,
+  encodeCustomEventFrame,
+  FRAME_CLIENT_EVENT,
+  FRAME_FRAGMENT,
+  FRAME_SERVER_EVENT,
+  WireFragmentAssembler,
+} from "./helpers/wire.ts";
 
 class MockLink implements TransportLink {
   readonly transport: TransportKind;
@@ -1224,7 +1230,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     dv.setUint16(2, 7, false);
     dv.setUint32(8, 0x3333_4444, false);
     const redBlocks = (): number => {
-      peer.sendAudioFrame(Uint8Array.of(0xf8, 1));
+      peer.sendAudioFrame(Uint8Array.of(0xf8, 1, 2));
       const pkt = links[0]!.sentRTP.at(-1)!;
       return parseRtpPacket(pkt).payloadType === RED_PAYLOAD_TYPE
         ? unpackRedPacket(pkt, 111)!.length - 1
@@ -1232,7 +1238,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     };
     const report = (listener: number, rttMs: number, lost: number): void => {
       now += 1_000;
-      peer.sendAudioFrame(Uint8Array.of(0xf8, 1));
+      peer.sendAudioFrame(Uint8Array.of(0xf8, 1, 2));
       rr.set(links[0]!.sentRTCP.at(-1)!.subarray(10, 14), 24);
       dv.setUint32(4, listener, false);
       rr[12] = lost;
@@ -1294,7 +1300,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     // Clean link: repeated send refusals must record uplinkDrops without escalating RED.
     links[0]!.onSendRTP = () => false;
     for (let i = 0; i < 4; i++) {
-      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, i])), false);
+      assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 1, i])), false);
     }
     assert.equal(peer.sendStatsNow().health?.uplinkDrops, 4);
     assert.equal(peer.recommendedBitrateBps, 32_000);
@@ -1320,11 +1326,11 @@ describe("PiccoloClient & PiccoloPeer", () => {
       }
       return true;
     };
-    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0xaa])), true);
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0xaa, 0xbb])), true);
     assert.equal(redRefused, 1);
     const fallbackPkt = parseRtpPacket(links[0]!.sentRTP.at(-1)!);
     assert.equal(fallbackPkt.payloadType, 111);
-    assert.deepEqual(fallbackPkt.payload, new Uint8Array([0xf8, 0xaa]));
+    assert.deepEqual(fallbackPkt.payload, new Uint8Array([0xf8, 0xaa, 0xbb]));
     assert.equal(peer.sendStatsNow().health?.uplinkDrops, 4);
     assert.equal(peer.recommendedBitrateBps, 24_000);
     await peer.leave();
@@ -1369,7 +1375,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     await peer.join();
     await peer.publishAudio();
 
-    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x11])), true);
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x11, 0x22])), true);
     const seq1 = parseRtpPacket(links[0]!.sentRTP[0]!).sequenceNumber;
 
     // Unknown seq must not escalate RED.
@@ -1389,7 +1395,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     const unwrapped = unwrapRtxPacket(links[0]!.sentRTP[1]!, 0x5555_6666, 111);
     assert.ok(unwrapped);
     assert.equal(unwrapped.origSeq, seq1);
-    assert.deepEqual(unwrapped.payload, new Uint8Array([0xf8, 0x11]));
+    assert.deepEqual(unwrapped.payload, new Uint8Array([0xf8, 0x11, 0x22]));
 
     // After 40ms cooldown expires, RTX may resend once.
     now += 40;
@@ -1397,7 +1403,7 @@ describe("PiccoloClient & PiccoloPeer", () => {
     assert.equal(links[0]!.sentRTP.length, 3);
 
     // NACKing a second distinct seq escalates RED to depth 2 (20000 bps).
-    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x22])), true);
+    assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0x22, 0x33])), true);
     const seq2 = (seq1 + 1) & 0xffff;
     links[0]!.onRTCP?.(encodeNackCompound(0x9999, 0x5555_6666, [seq2]));
     assert.equal(peer.recommendedBitrateBps, 20_000);
@@ -1516,10 +1522,11 @@ describe("PiccoloClient & PiccoloPeer", () => {
       assert.equal(peer.sendAudioFrame(Uint8Array.of(0xf8)), true);
       assert.equal(peer.sendAudioFrame(Uint8Array.of(0xf8)), false);
       assert.equal(links[0]!.sentRTP.length, 1);
+      const dtxPkt = parseRtpPacket(links[0]!.sentRTP[0]!);
       assert.equal(peer.sendAudioFrame(new Uint8Array([0xf8, 0xaa, 0xbb])), true);
       const afterDtx = parseRtpPacket(links[0]!.sentRTP[1]!);
       assert.equal(afterDtx.marker, true);
-      assert.equal(afterDtx.timestamp, 960 * 2);
+      assert.equal((afterDtx.timestamp - dtxPkt.timestamp) >>> 0, 960 * 2);
 
       // Malformed compound (valid RR with loss + bad trailing SDES) must NOT mutate RED/BWE.
       const badCompound = new Uint8Array(36);

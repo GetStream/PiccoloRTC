@@ -87,7 +87,8 @@ pub fn parse_connector_target(
     if let Some((scheme, rest)) = target.split_once("://") {
         let lower_ws = scheme.eq_ignore_ascii_case("ws");
         let lower_wss = scheme.eq_ignore_ascii_case("wss");
-        if !lower_ws && !lower_wss {
+        let lower_https = scheme.eq_ignore_ascii_case("https");
+        if !lower_ws && !lower_wss && !lower_https {
             return Err(SignalError::Invalid("unsupported scheme"));
         }
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -111,10 +112,18 @@ pub fn parse_connector_target(
             None => "443",
         };
         let host_port = join_host_port(host, port);
+        let ws_url = if lower_https {
+            let mut s = String::with_capacity(6 + rest.len());
+            s.push_str("wss://");
+            s.push_str(rest);
+            s
+        } else {
+            target.to_string()
+        };
         return Ok(ParsedTarget {
             host_port,
             host: host.to_string(),
-            ws_url: target.to_string(),
+            ws_url,
             ws_only: lower_ws,
         });
     }
@@ -340,9 +349,13 @@ mod tests {
             "ws://localhost:8080/signal/v2",
             "ws://localhost:8081/signal/v2"
         ));
-        assert!(!is_valid_migrate_url(
+        assert!(is_valid_migrate_url(
             "sfu.example.com:443",
             "https://sfu2.example.com"
+        ));
+        assert!(!is_valid_migrate_url(
+            "sfu.example.com:443",
+            "http://sfu2.example.com"
         ));
         assert!(!is_valid_migrate_url(
             "sfu.example.com:443",
@@ -385,6 +398,21 @@ mod tests {
         let wss = parse_connector_target("wss://edge.stream.io/v2", "").unwrap();
         assert_eq!(wss.host_port, "edge.stream.io:443");
         assert!(!wss.ws_only);
+
+        let https = parse_connector_target("https://sfu.example.com/signal/v2", "").unwrap();
+        assert_eq!(https.host_port, "sfu.example.com:443");
+        assert_eq!(https.host, "sfu.example.com");
+        assert_eq!(https.ws_url, "wss://sfu.example.com/signal/v2");
+        assert!(!https.ws_only);
+
+        let https_port =
+            parse_connector_target("https://sfu.example.com:8443/signal/v2?x=1", "").unwrap();
+        assert_eq!(https_port.host_port, "sfu.example.com:8443");
+        assert_eq!(
+            https_port.ws_url,
+            "wss://sfu.example.com:8443/signal/v2?x=1"
+        );
+        assert!(!https_port.ws_only);
 
         let ws = parse_connector_target("ws://127.0.0.1/sig", "").unwrap();
         assert_eq!(ws.host_port, "127.0.0.1:80");

@@ -83,6 +83,37 @@ const VAR_JITTER_MAX_HOLD_FRAMES: u32 = 40;
 const MAX_TS_JUMP_SAMPLES: u32 = 5 * SAMPLE_RATE;
 const LATE_REANCHOR_THRESHOLD: u8 = 8;
 
+/// Zero-sized no-op [`AudioCodec`] for hosts that run Opus asynchronously outside
+/// Rust (for example WebCodecs in browsers).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopCodec;
+
+impl AudioCodec for NoopCodec {
+    fn encode(&mut self, _pcm: &[f32], _out: &mut [u8]) -> Option<usize> {
+        None
+    }
+    fn open_decoder(&mut self, _id: u32) {}
+    fn close_decoder(&mut self, _id: u32) {}
+    fn reset_decoder(&mut self, _id: u32) {}
+    fn decode(&mut self, _id: u32, _packet: Option<&[u8]>, _out: &mut [f32]) -> bool {
+        false
+    }
+    fn decode_fec(&mut self, _id: u32, _next: &[u8], _out: &mut [f32]) -> bool {
+        false
+    }
+    fn set_bitrate(&mut self, _bps: i32) {}
+    fn set_loss_hint(&mut self, _pct: u8) {}
+    fn set_dtx(&mut self, _dtx: bool) {}
+}
+
+/// Bitrate, RED, and loss-hint advice returned by [`MediaEngine::rate_advice`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxRateAdvice {
+    pub opus_bitrate_bps: u32,
+    pub red_depth: u8,
+    pub loss_hint_pct: u8,
+}
+
 /// Minimal codec contract implemented by `media-android`'s `OpusCodec` and the iOS
 /// C function-pointer vtable over `PiccoloOpusCore`.
 pub trait AudioCodec {
@@ -1244,6 +1275,7 @@ pub struct MediaEngine<C: AudioCodec> {
     pub tx_packets: u32,
     pub tx_octets: u32,
     pub last_sr_ms: u64,
+    sent_sr: bool,
     last_sent: (u32, u64),
     last_encode_ms: Option<u64>,
     pub last_rr_ms: u64,
@@ -1305,6 +1337,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             tx_packets: 0,
             tx_octets: 0,
             last_sr_ms: 0,
+            sent_sr: false,
             last_sent: (0, 0),
             last_encode_ms: None,
             last_rr_ms: 0,
@@ -1358,6 +1391,7 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.last_e2e_rtt_ms = None;
         self.last_report_loss.clear();
         self.last_sr_ms = 0;
+        self.sent_sr = false;
         self.last_encode_ms = None;
         if !self.publish_audio {
             self.tx_level.force_silence();
@@ -1409,6 +1443,7 @@ impl<C: AudioCodec> MediaEngine<C> {
                 self.last_report_loss.clear();
                 self.last_e2e_rtt_ms = None;
                 self.last_sr_ms = 0;
+                self.sent_sr = false;
             }
             if !tx.publish {
                 self.reset_tx_state();
@@ -1616,6 +1651,71 @@ impl<C: AudioCodec> MediaEngine<C> {
         }
     }
 
+    /// Return the active primary TX SSRC.
+    pub fn packetizer_ssrc(&self) -> u32 {
+        self.packetizer.ssrc
+    }
+
+    /// Return the current BWE/RED rate advice without advancing the TX clock or sequence.
+    pub fn rate_advice(&mut self, is_quic: bool, now_ms: u64) -> TxRateAdvice {
+        let decision = self.rate_decision(is_quic, now_ms);
+        let loss_hint_pct = if decision.red_depth == 0 {
+            self.loss_hint_pct
+        } else {
+            0
+        };
+        TxRateAdvice {
+            opus_bitrate_bps: decision.opus_bitrate_bps,
+            red_depth: decision.red_depth,
+            loss_hint_pct,
+        }
+    }
+
+    /// Clear RED history and DTX state across a capture pause.
+    pub fn pause_tx_clock(&mut self) {
+        self.clear_red_history();
+        self.in_dtx_silence = false;
+    }
+
+    /// Advance the outbound RTP timestamp by `samples` and mark the next packet.
+    pub fn skip_tx_samples(&mut self, samples: u32) {
+        self.packetizer.skip_samples(samples);
+        self.clear_red_history();
+        self.in_dtx_silence = false;
+    }
+
+    /// Borrow the last plain primary RTP packet written into the internal buffer.
+    pub fn last_primary_rtp(&self, len: usize) -> &[u8] {
+        &self.rtp_buf[..len.min(self.rtp_buf.len())]
+    }
+
+    /// Adjust TX counters when the caller fell back from a RED datagram to the plain
+    /// primary packet (or dropped the frame entirely after send refusal).
+    pub fn undo_last_tx_for_fallback(
+        &mut self,
+        red_wire_len: usize,
+        primary_wire_len: usize,
+        dropped: bool,
+    ) {
+        if red_wire_len >= 12 {
+            self.tx_red_sent = self.tx_red_sent.saturating_sub(1);
+            let red_payload = (red_wire_len - 12) as u32;
+            self.tx_octets = self.tx_octets.wrapping_sub(red_payload);
+            if dropped {
+                self.tx_packets = self.tx_packets.wrapping_sub(1);
+                self.uplink_drops = self.uplink_drops.saturating_add(1);
+            } else if primary_wire_len >= 12 {
+                self.tx_octets = self.tx_octets.wrapping_add((primary_wire_len - 12) as u32);
+            }
+        } else if dropped {
+            self.tx_packets = self.tx_packets.wrapping_sub(1);
+            if primary_wire_len >= 12 {
+                self.tx_octets = self.tx_octets.wrapping_sub((primary_wire_len - 12) as u32);
+            }
+            self.uplink_drops = self.uplink_drops.saturating_add(1);
+        }
+    }
+
     /// Advance the outbound RTP clock across a capture pause, clearing RED and DTX state.
     pub fn skip_frames(&mut self, count: u64) {
         let n = count.min(500);
@@ -1627,65 +1727,72 @@ impl<C: AudioCodec> MediaEngine<C> {
         self.last_encode_ms = self.last_encode_ms.map(|m| m.saturating_add(n * FRAME_MS));
     }
 
-    /// Encode one 20 ms mono 48 kHz PCM frame, adapting Opus bitrate, LBRR, and RED depth.
-    pub fn encode_frame(
+    /// Packetize and emit one externally encoded Opus frame using the engine's
+    /// sequence/timestamp clock, DTX suppression, RTX history, and RFC 2198 RED,
+    /// supporting explicit sample duration and marker bit.
+    /// Returns `(sent, sent_red, primary_rtp_len)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_encoded_opus_ext(
         &mut self,
-        pcm: &[f32],
-        is_quic: bool,
+        primary: &[u8],
+        target_depth: usize,
         max_datagram_bytes: Option<usize>,
+        duration_samples: u32,
+        force_marker: bool,
+        now_ms: u64,
+        emit_rtp: impl FnMut(&[u8]) -> bool,
+    ) -> (bool, bool, usize) {
+        if !self.publish_audio || self.muted || self.track_muted {
+            return (false, false, 0);
+        }
+        let step_samples = if duration_samples != 0 {
+            duration_samples
+        } else {
+            FRAME_SAMPLES as u32
+        };
+        if primary.is_empty() || primary.len() > MAX_OPUS_FRAME_BYTES {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.packetizer.skip_samples(step_samples);
+            return (false, false, 0);
+        }
+        let n = primary.len();
+        self.enc_buf[..n].copy_from_slice(primary);
+        self.packetize_enc_buf(
+            n,
+            target_depth,
+            max_datagram_bytes,
+            step_samples,
+            force_marker,
+            now_ms,
+            emit_rtp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn packetize_enc_buf(
+        &mut self,
+        n: usize,
+        target_depth: usize,
+        max_datagram_bytes: Option<usize>,
+        duration_samples: u32,
+        force_marker: bool,
         now_ms: u64,
         mut emit_rtp: impl FnMut(&[u8]) -> bool,
-    ) {
-        if !self.publish_audio || pcm.len() != FRAME_SAMPLES {
-            return;
-        }
-        if let Some(prev_ms) = self.last_encode_ms {
-            let missing_ms = now_ms.saturating_sub(prev_ms).saturating_sub(FRAME_MS);
-            if missing_ms >= 60 {
-                self.skip_frames(missing_ms / FRAME_MS);
-            }
-        }
-        self.last_encode_ms = Some(now_ms);
-        if self.muted || self.track_muted {
-            self.clear_red_history();
-            self.in_dtx_silence = false;
-            self.last_tx_rms = 0.0;
-            self.tx_level.force_silence();
-            self.packetizer.skip_frame();
-            return;
-        }
-        self.last_tx_rms = compute_rms(pcm);
-        if self.audio_level_interval_ms > 0 {
-            self.tx_level.record_rms(self.last_tx_rms);
-        }
-
-        let decision = self.rate_decision(is_quic, now_ms);
-        let target_depth = decision.red_depth as usize;
-        if decision.opus_bitrate_bps.abs_diff(self.applied_bitrate_bps) >= 2_000 {
-            self.codec.set_bitrate(decision.opus_bitrate_bps as i32);
-            self.applied_bitrate_bps = decision.opus_bitrate_bps;
-        }
-        self.apply_loss_hint(decision.red_depth);
-
-        let Some(n) = self.codec.encode(pcm, &mut self.enc_buf) else {
-            self.clear_red_history();
-            self.in_dtx_silence = false;
-            self.packetizer.skip_frame();
-            return;
-        };
-        if n == 0 || n > self.enc_buf.len() {
-            self.clear_red_history();
-            self.in_dtx_silence = false;
-            self.packetizer.skip_frame();
-            return;
-        }
+    ) -> (bool, bool, usize) {
         let primary = &self.enc_buf[..n];
         let dtx = opus_silence(primary);
+        let step_samples = if duration_samples != 0 {
+            duration_samples
+        } else {
+            FRAME_SAMPLES as u32
+        };
         if dtx && self.in_dtx_silence && n <= 1 {
-            self.packetizer.skip_frame();
-            return;
+            self.packetizer.skip_samples(step_samples);
+            return (false, false, 0);
         }
-        let hdr = self.packetizer.next_header();
+        let mut hdr = self.packetizer.next_header();
+        hdr.marker |= force_marker;
         let Some(pkt_len) = encode_rtp_into(
             hdr.payload_type,
             hdr.marker,
@@ -1695,23 +1802,24 @@ impl<C: AudioCodec> MediaEngine<C> {
             primary,
             &mut self.rtp_buf,
         ) else {
-            self.packetizer.skip_frame();
-            return;
+            self.packetizer.skip_samples(step_samples);
+            return (false, false, 0);
         };
         if dtx {
             let dtx_fits = max_datagram_bytes.is_none_or(|m| pkt_len < m);
-            if dtx_fits && emit_rtp(&self.rtp_buf[..pkt_len]) {
+            let sent = dtx_fits && emit_rtp(&self.rtp_buf[..pkt_len]);
+            if sent {
                 self.last_sent = (hdr.timestamp, now_ms);
                 self.tx_packets = self.tx_packets.wrapping_add(1);
                 self.tx_octets = self.tx_octets.wrapping_add(n as u32);
-                self.packetizer.commit(true);
+                self.packetizer.commit_samples(step_samples, true);
                 self.in_dtx_silence = true;
             } else {
                 self.uplink_drops = self.uplink_drops.saturating_add(1);
-                self.packetizer.skip_frame();
+                self.packetizer.skip_samples(step_samples);
             }
             self.clear_red_history();
-            return;
+            return (sent, false, pkt_len);
         }
 
         self.in_dtx_silence = false;
@@ -1720,12 +1828,11 @@ impl<C: AudioCodec> MediaEngine<C> {
 
         let mut wire_pkt: &[u8] = &self.rtp_buf[..pkt_len];
         let mut sent_red = false;
-        if target_depth > 0 {
-            // RTX already owns the contiguous primary payloads. Stop at
-            // the most recent silence or mute boundary even across wrap.
+        let depth = target_depth.min(RED_MAX_REDUNDANT_BLOCKS);
+        if depth > 0 {
             let mut prev = [(0, &[][..]); 3];
             let mut count = 0;
-            for back in 1..=target_depth.min(self.prev_tx_len) {
+            for back in 1..=depth.min(self.prev_tx_len) {
                 let Some(f) = self.rtx_history.get(hdr.sequence.wrapping_sub(back as u16)) else {
                     break;
                 };
@@ -1780,8 +1887,72 @@ impl<C: AudioCodec> MediaEngine<C> {
         } else {
             self.uplink_drops = self.uplink_drops.saturating_add(1);
         }
-        self.packetizer.commit(false);
+        self.packetizer.commit_samples(step_samples, false);
         self.prev_tx_len = (self.prev_tx_len + 1).min(3);
+        (sent, sent_red, pkt_len)
+    }
+
+    /// Encode one 20 ms mono 48 kHz PCM frame, adapting Opus bitrate, LBRR, and RED depth.
+    pub fn encode_frame(
+        &mut self,
+        pcm: &[f32],
+        is_quic: bool,
+        max_datagram_bytes: Option<usize>,
+        now_ms: u64,
+        emit_rtp: impl FnMut(&[u8]) -> bool,
+    ) {
+        if !self.publish_audio || pcm.len() != FRAME_SAMPLES {
+            return;
+        }
+        if let Some(prev_ms) = self.last_encode_ms {
+            let missing_ms = now_ms.saturating_sub(prev_ms).saturating_sub(FRAME_MS);
+            if missing_ms >= 60 {
+                self.skip_frames(missing_ms / FRAME_MS);
+            }
+        }
+        self.last_encode_ms = Some(now_ms);
+        if self.muted || self.track_muted {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.last_tx_rms = 0.0;
+            self.tx_level.force_silence();
+            self.packetizer.skip_frame();
+            return;
+        }
+        self.last_tx_rms = compute_rms(pcm);
+        if self.audio_level_interval_ms > 0 {
+            self.tx_level.record_rms(self.last_tx_rms);
+        }
+
+        let decision = self.rate_decision(is_quic, now_ms);
+        let target_depth = decision.red_depth as usize;
+        if decision.opus_bitrate_bps.abs_diff(self.applied_bitrate_bps) >= 2_000 {
+            self.codec.set_bitrate(decision.opus_bitrate_bps as i32);
+            self.applied_bitrate_bps = decision.opus_bitrate_bps;
+        }
+        self.apply_loss_hint(decision.red_depth);
+
+        let Some(n) = self.codec.encode(pcm, &mut self.enc_buf) else {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.packetizer.skip_frame();
+            return;
+        };
+        if n == 0 || n > self.enc_buf.len() {
+            self.clear_red_history();
+            self.in_dtx_silence = false;
+            self.packetizer.skip_frame();
+            return;
+        }
+        let _ = self.packetize_enc_buf(
+            n,
+            target_depth,
+            max_datagram_bytes,
+            FRAME_SAMPLES as u32,
+            false,
+            now_ms,
+            emit_rtp,
+        );
     }
 
     // The local transport hop and the full media path have different base delays.
@@ -1975,9 +2146,12 @@ impl<C: AudioCodec> MediaEngine<C> {
         rtt_ms: Option<u32>,
         mut emit_rtcp: impl FnMut(&[u8]) -> bool,
     ) {
-        if now_ms.saturating_sub(self.last_sr_ms) >= RTCP_INTERVAL_MS {
+        let sr_due = (!self.sent_sr && self.publish_audio && self.tx_packets > 0)
+            || now_ms.saturating_sub(self.last_sr_ms) >= RTCP_INTERVAL_MS;
+        if sr_due {
             self.last_sr_ms = now_ms;
             if self.publish_audio && self.tx_packets > 0 {
+                self.sent_sr = true;
                 self.rtcp_buf.clear();
                 let ntp = ntp_from_monotonic_ms(now_ms);
                 let (timestamp, sent_ms) = self.last_sent;
@@ -6068,5 +6242,83 @@ mod tests {
                     .is_empty()
         );
         assert_ne!(engine.rx_tracks[&7].source_epoch, epoch_before);
+    }
+
+    #[test]
+    fn external_encoded_opus_tx_and_fallback_roundtrip() {
+        let mut tx = MediaEngine::new(
+            NoopCodec,
+            TxConfig {
+                ssrc: 0x1111,
+                rtx_ssrc: 0x1112,
+                payload_type: 111,
+                rtx_pt: 112,
+                red_pt: 63,
+                red: true,
+                rtx: true,
+                publish: true,
+                dtx: false,
+                initial_seq: 10,
+                initial_ts: 9_600,
+                ..TxConfig::default()
+            },
+        );
+        assert_eq!(tx.packetizer_ssrc(), 0x1111);
+
+        let adv = tx.rate_advice(true, 0);
+        assert!(adv.opus_bitrate_bps > 0);
+
+        let mut sent = Vec::new();
+        let f1 = [0xfc, 0x10, 0x22, 0x33];
+        let (ok1, red1, pri_len1) =
+            tx.push_encoded_opus_ext(&f1, 0, Some(1200), 960, false, 0, |p| {
+                sent.push(p.to_vec());
+                true
+            });
+        assert!(ok1 && !red1 && pri_len1 == 12 + f1.len());
+        assert_eq!(tx.last_primary_rtp(pri_len1), sent[0].as_slice());
+
+        // Second frame with RED depth 1 wraps f1 inside RED; fallback adjusts counters cleanly.
+        let f2 = [0xfc, 0x11, 0x22, 0x33];
+        let (ok2, red2, pri_len2) =
+            tx.push_encoded_opus_ext(&f2, 1, Some(1200), 960, false, 20, |p| {
+                sent.push(p.to_vec());
+                true
+            });
+        assert!(ok2 && red2);
+        assert_eq!(sent[1][1] & 0x7f, 63);
+        let packets_before = tx.tx_packets;
+        let red_before = tx.tx_red_sent;
+        tx.undo_last_tx_for_fallback(sent[1].len(), pri_len2, false);
+        assert_eq!(tx.tx_packets, packets_before);
+        assert_eq!(tx.tx_red_sent, red_before - 1);
+
+        // Pausing and skipping advances RTP timestamp and clears RED history.
+        tx.pause_tx_clock();
+        tx.skip_tx_samples(1920);
+        let f3 = [0xfc, 0x12, 0x22, 0x33];
+        let (ok3, red3, _) = tx.push_encoded_opus_ext(&f3, 1, Some(1200), 960, false, 60, |p| {
+            sent.push(p.to_vec());
+            true
+        });
+        assert!(ok3 && !red3);
+        let ts3 = u32::from_be_bytes([sent[2][4], sent[2][5], sent[2][6], sent[2][7]]);
+        assert_eq!(ts3, 9_600 + 960 + 960 + 1920);
+        assert_ne!(sent[2][1] & 0x80, 0);
+
+        // Invalid (empty) Opus frame advances RTP timestamp by duration_samples (1920), not fixed 960.
+        let (ok_empty, _, _) =
+            tx.push_encoded_opus_ext(&[], 0, Some(1200), 1920, false, 100, |p| {
+                sent.push(p.to_vec());
+                true
+            });
+        assert!(!ok_empty);
+        let (ok4, _, _) = tx.push_encoded_opus_ext(&f3, 0, Some(1200), 960, false, 140, |p| {
+            sent.push(p.to_vec());
+            true
+        });
+        assert!(ok4);
+        let ts4 = u32::from_be_bytes([sent[3][4], sent[3][5], sent[3][6], sent[3][7]]);
+        assert_eq!(ts4, ts3 + 960 + 1920);
     }
 }
