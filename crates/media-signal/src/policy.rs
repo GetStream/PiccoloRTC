@@ -6,6 +6,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::fsm::parse_connector_target;
 use crate::proto::{
@@ -25,6 +26,11 @@ pub const MAX_SESSION_ID_LEN: usize = 256;
 pub const MAX_ATTACH_OVERHEAD_MARGIN: usize = 1024;
 /// Maximum serialized byte budget for `Publish.tracks` / `Attach.active_tracks`.
 pub const MAX_PUBLISH_TRACKS_BYTES: usize = 3584;
+/// Lifetime of an idle preconnected transport link before it is closed cleanly.
+/// Kept safely inside the SFU's 5000 ms pre-Attach idle timeout.
+pub const PRECONNECT_TTL_MS: u64 = 3_500;
+/// Duration form of [`PRECONNECT_TTL_MS`].
+pub const PRECONNECT_TTL: Duration = Duration::from_millis(PRECONNECT_TTL_MS);
 
 /// Committed attachment metadata delivered when a link attaches.
 #[derive(Debug, Clone, PartialEq, Eq)]

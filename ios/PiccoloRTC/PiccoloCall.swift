@@ -1272,6 +1272,15 @@ public final class PiccoloCall: @unchecked Sendable {
 
     public var stats: CallStats { state.stats }
 
+    /// Pre-warm the transport connection while idle so `join()` skips handshake RTT.
+    public func preconnect(url: String? = nil) async throws {
+        let target = url ?? config.url
+        guard let target, !target.isEmpty else {
+            throw PiccoloError.invalidArgument("Config.url is required for preconnect()")
+        }
+        try await client.preconnect(url: target)
+    }
+
     public func join() async throws {
         guard let url = config.url, !url.isEmpty else {
             throw PiccoloError.invalidArgument("Config.url is required for join()")

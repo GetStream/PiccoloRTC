@@ -647,6 +647,12 @@ class PiccoloCall @JvmOverloads constructor(
         client.listener = PiccoloClient.Listener(::handleEvent)
     }
 
+    /** Warm the transport connection while idle so [join] skips handshake RTT. Non-blocking. */
+    fun preconnect() {
+        check(!closed && connection != ConnectionState.CLOSED) { "call is closed" }
+        client.preconnect()
+    }
+
     fun join() {
         check(!closed && connection != ConnectionState.CLOSED) { "call is closed" }
         if (!audio.start()) {

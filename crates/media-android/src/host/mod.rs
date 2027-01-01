@@ -252,6 +252,7 @@ impl CtlRequest {
 }
 
 enum Ctl {
+    Preconnect,
     Join,
     Publish {
         tracks: Vec<Track>,
@@ -679,6 +680,12 @@ impl Host {
             &self.shutdown,
             command,
         );
+    }
+
+    /// Warm the transport connection while idle so [`Self::join`] skips handshake RTT.
+    /// Non-blocking; failures are ignored because `join()` dials fresh automatically.
+    pub fn preconnect(&self) {
+        self.enqueue(Ctl::Preconnect);
     }
 
     /// Start connecting (`Attach(Join)`). Non-blocking; observe progress via [`Self::poll_event`].
@@ -1153,6 +1160,7 @@ async fn host_loop(
             }
         }
     });
+    let mut preconnect_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut join_task: Option<tokio::task::JoinHandle<Result<(), SignalError>>> = None;
 
     loop {
@@ -1166,6 +1174,14 @@ async fn host_loop(
             biased;
             _ = shutdown.notified() => break,
             c = ctl.recv() => match c {
+                Some(Ctl::Preconnect) => {
+                    if !joined && preconnect_task.as_ref().is_none_or(|t| t.is_finished()) {
+                        let c2 = client.clone();
+                        preconnect_task = Some(tokio::spawn(async move {
+                            let _ = c2.preconnect().await;
+                        }));
+                    }
+                }
                 Some(Ctl::Join) => {
                     if !joined {
                         joined = true;
@@ -1414,6 +1430,9 @@ async fn host_loop(
 
     drop(mute_pub_tx);
     mute_pub_task.abort();
+    if let Some(t) = preconnect_task.take() {
+        t.abort();
+    }
     if let Some(t) = join_task.take() {
         t.abort();
     }

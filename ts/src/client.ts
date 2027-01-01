@@ -79,6 +79,17 @@ const MIGRATE_RETRY_BASE_MS = 150;
 const MIGRATE_RETRY_MAX_MS = 1_200;
 const DEFAULT_HANDOVER_OVERLAP_MS = 200;
 const MAX_HANDOVER_OVERLAP_MS = 500;
+const PRECONNECT_TTL_MS = 3_500;
+
+interface PreconnectSlot {
+  url: string;
+  abort: AbortController;
+  promise: Promise<TransportLink | undefined>;
+  link: TransportLink | undefined;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  done: boolean;
+}
 const MIN_HANDOVER_OVERLAP_GRACE_MS = 40;
 const HANDOVER_OVERLAP_NEW_RTP = 3;
 const HANDOVER_UPLINK_BICAST = 8;
@@ -182,6 +193,7 @@ export class PiccoloClient {
   private sentSubsRev = 0;
   private customMsgSeq = 0;
   private pendingAttach: PendingAttach | undefined;
+  private preconnectSlot: PreconnectSlot | undefined;
   private handoverPromise: Promise<void> | undefined;
   private handoverIncumbentLink: TransportLink | undefined;
   private handoverSeq = 0;
@@ -292,6 +304,142 @@ export class PiccoloClient {
         },
       }),
     };
+  }
+
+  /**
+   * Warm the underlying transport connection while `Idle` so a subsequent `join()`
+   * sends `Attach` immediately (1-RTT join click with no tokens in the URL).
+   */
+  async preconnect(url?: string): Promise<void> {
+    if (this._state === ClientState.Closed) {
+      throw new PiccoloError("closed", "client is closed");
+    }
+    if (this._state !== ClientState.Idle) return;
+    const targetUrl = url ?? this.activeUrl;
+    const existing = this.preconnectSlot;
+    if (existing) {
+      const alive = !existing.done || (existing.link !== undefined && Date.now() < existing.expiresAt);
+      if (existing.url === targetUrl && alive) {
+        const link = await existing.promise;
+        if (!link) {
+          if (this.isClosed()) {
+            throw new PiccoloError("closed", "client closed");
+          }
+          if (this._state === ClientState.Idle) {
+            throw new PiccoloError("transport", "preconnect failed");
+          }
+        }
+        return;
+      }
+      this.clearPreconnectSlot(existing);
+    }
+
+    const abort = new AbortController();
+    const slot: PreconnectSlot = {
+      url: targetUrl,
+      abort,
+      promise: Promise.resolve(undefined),
+      link: undefined,
+      expiresAt: 0,
+      timer: undefined,
+      done: false,
+    };
+    this.preconnectSlot = slot;
+    let firstErr: unknown;
+    const p = this.cfg.connector.connect(targetUrl, abort.signal).then(
+      (link) => {
+        slot.done = true;
+        if (
+          this.preconnectSlot !== slot ||
+          (this._state !== ClientState.Idle && this._state !== ClientState.Connecting) ||
+          abort.signal.aborted
+        ) {
+          link.close();
+          return undefined;
+        }
+        slot.link = link;
+        slot.expiresAt = Date.now() + PRECONNECT_TTL_MS;
+        link.onClose = () => {
+          if (this.preconnectSlot === slot) this.clearPreconnectSlot(slot);
+        };
+        slot.timer = setTimeout(() => {
+          if (this.preconnectSlot === slot) this.clearPreconnectSlot(slot);
+        }, PRECONNECT_TTL_MS);
+        (slot.timer as unknown as { unref?(): void })?.unref?.();
+        return link;
+      },
+      (err) => {
+        slot.done = true;
+        firstErr = err;
+        if (this.preconnectSlot === slot) this.clearPreconnectSlot(slot);
+        return undefined;
+      },
+    );
+    slot.promise = p;
+    const link = await p;
+    if (!link) {
+      if (firstErr !== undefined) throw firstErr;
+      if (this.isClosed()) {
+        throw new PiccoloError("closed", "client closed");
+      }
+    }
+  }
+
+  private clearPreconnectSlot(slot: PreconnectSlot): void {
+    if (this.preconnectSlot === slot) {
+      this.preconnectSlot = undefined;
+    }
+    if (slot.timer !== undefined) {
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+    }
+    slot.abort.abort();
+    const link = slot.link;
+    slot.link = undefined;
+    if (link) {
+      link.onClose = undefined;
+      link.close();
+    }
+  }
+
+  private async takePreconnectLink(targetUrl: string, signal: AbortSignal): Promise<TransportLink | undefined> {
+    const slot = this.preconnectSlot;
+    if (!slot) return undefined;
+    if (slot.url !== targetUrl) {
+      this.clearPreconnectSlot(slot);
+      return undefined;
+    }
+    if (!slot.done) {
+      if (signal.aborted) {
+        this.clearPreconnectSlot(slot);
+        return undefined;
+      }
+      await new Promise<void>((resolve) => {
+        const onAbort = (): void => {
+          this.clearPreconnectSlot(slot);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        void slot.promise.finally(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+    }
+    if (this.preconnectSlot !== slot) return undefined;
+    if (!slot.link || Date.now() >= slot.expiresAt || signal.aborted) {
+      this.clearPreconnectSlot(slot);
+      return undefined;
+    }
+    this.preconnectSlot = undefined;
+    if (slot.timer !== undefined) {
+      clearTimeout(slot.timer);
+      slot.timer = undefined;
+    }
+    const link = slot.link;
+    slot.link = undefined;
+    link.onClose = undefined;
+    return link;
   }
 
   async join(): Promise<AttachedInfo> {
@@ -672,7 +820,17 @@ export class PiccoloClient {
       this.nextAttemptGen = 0;
     }
 
-    const link = await this.cfg.connector.connect(opts.targetUrl, dialSignal);
+    let link: TransportLink | undefined;
+    if (!opts.isResume && !opts.isHandover) {
+      link = await this.takePreconnectLink(opts.targetUrl, dialSignal);
+    }
+    if (dialSignal.aborted) {
+      link?.close();
+      throw new PiccoloError("closed", "dial aborted");
+    }
+    if (!link) {
+      link = await this.cfg.connector.connect(opts.targetUrl, dialSignal);
+    }
     if (dialSignal.aborted) {
       link.close();
       throw new PiccoloError("closed", "dial aborted");
@@ -1334,6 +1492,9 @@ export class PiccoloClient {
     this.reconnectWake?.abort();
     this.reconnectWake = undefined;
     this.lifeAbort.abort();
+    if (this.preconnectSlot) {
+      this.clearPreconnectSlot(this.preconnectSlot);
+    }
     if (this.pendingAttach) {
       clearTimeout(this.pendingAttach.timer);
       this.pendingAttach.reject(new PiccoloError("closed", "client closed", { closeCode: code }));

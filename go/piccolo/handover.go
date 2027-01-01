@@ -827,9 +827,20 @@ func (c *Client) dialAndAttach(
 	joinTok []byte,
 	allowUnauthFresh bool,
 ) (*clientLink, *piccolopb.Attached, []*piccolopb.CallState, bool, uint64, error) {
-	fc, mc, err := c.cfg.Connector.Connect(ctx, target)
-	if err != nil {
-		return nil, nil, nil, false, 0, err
+	isJoin := len(joinTok) > 0 || len(resumeTok) == 0
+	var (
+		fc  ReliableConn
+		mc  *quicmedia.Conn
+		err error
+	)
+	if isJoin && len(resumeTok) == 0 {
+		fc, mc = c.takePreconnect(ctx, target)
+	}
+	if fc == nil {
+		fc, mc, err = c.cfg.Connector.Connect(ctx, target)
+		if err != nil {
+			return nil, nil, nil, false, 0, err
+		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if mc != nil {
@@ -844,7 +855,6 @@ func (c *Client) dialAndAttach(
 	if qp, ok := fc.(interface{ UnwrapQUIC() *quic.Conn }); ok {
 		lnk.qc = qp.UnwrapQUIC()
 	}
-	isJoin := len(joinTok) > 0 || len(resumeTok) == 0
 	var resumeEpoch, curVer uint32
 	if !isJoin {
 		resumeEpoch, curVer = c.store.Cursor()

@@ -837,6 +837,12 @@ class PiccoloClient(private val config: PiccoloConfig) : AudioIO, AutoCloseable 
         }
     }
 
+    /** Warm the transport connection while idle so [join] skips handshake RTT. Non-blocking. */
+    fun preconnect() {
+        val h = handle
+        if (h != 0L) NativeBridge.nativePreconnect(h)
+    }
+
     /** Start connecting (`Attach(Join)`). Non-blocking. */
     fun join() {
         val h = handle

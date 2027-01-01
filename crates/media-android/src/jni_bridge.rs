@@ -267,6 +267,19 @@ pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeCreate<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativePreconnect(
+    _: JNIEnv,
+    _: JClass,
+    h: jlong,
+) {
+    guard((), || {
+        if let Some(c) = get(h) {
+            c.preconnect();
+        }
+    });
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_getstream_piccolo_NativeBridge_nativeJoin(
     _: JNIEnv,
     _: JClass,

@@ -5553,3 +5553,15 @@ fn identity_cap_prunes_only_departed_participants() {
     assert!(!map.has_departed(1001), "oldest departed should be pruned");
     assert!(map.has_departed(1600), "newest departed should be retained");
 }
+
+#[test]
+fn host_preconnect_before_join_and_close_does_not_panic() {
+    let host = Host::new(HostConfig {
+        url: "wss://127.0.0.1:1/signal/v2".into(),
+        call_cid: "default:preconn".into(),
+        ..HostConfig::default()
+    })
+    .expect("host init");
+    host.preconnect();
+    host.close();
+}

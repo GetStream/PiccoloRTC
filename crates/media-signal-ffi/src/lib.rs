@@ -521,6 +521,50 @@ pub unsafe extern "C" fn qa_signal_free(h: *mut QASignal) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qa_signal_preconnect(
+    h: *mut QASignal,
+    url: *const c_char,
+    now_ms: u64,
+) -> i32 {
+    // SAFETY: The caller owns the handle and lends a NUL-terminated URL string.
+    let (Some(h), Some(url)) = (unsafe { signal_mut(h) }, unsafe { opt_cstr(url) }) else {
+        return -1;
+    };
+    if url.is_empty() {
+        return -1;
+    }
+    if h.eng.is_none() {
+        let mut cfg = h.cfg_template.clone();
+        cfg.url = String::from(url);
+        let mut eng = match SignalEngine::new(cfg) {
+            Ok(e) => e,
+            Err(_) => return -1,
+        };
+        if let Some(subs) = h.pending_subs.take() {
+            let _ = eng.subscribe(subs);
+        }
+        if let Some((online, network, addresses)) = h.pending_path.take() {
+            eng.network_path(online, &network, addresses.as_deref(), now_ms);
+        }
+        h.eng = Some(eng);
+    }
+    let Some(eng) = h.eng.as_mut() else {
+        return -1;
+    };
+    if eng.state() == media_signal::ClientState::Closed {
+        return -2;
+    }
+    if eng.state() != media_signal::ClientState::Idle {
+        return 0;
+    }
+    if eng.preconnect(Some(String::from(url)), now_ms).is_err() {
+        return -1;
+    }
+    h.sync_queues();
+    0
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qa_signal_join(
     h: *mut QASignal,
     url: *const c_char,
@@ -543,9 +587,6 @@ pub unsafe extern "C" fn qa_signal_join(
     if url.is_empty() || cid.is_empty() {
         return -1;
     }
-    if h.eng.is_some() {
-        return -2;
-    }
     // SAFETY: The optional session ID is null or a live terminated string.
     let usid = unsafe { opt_cstr(unified_session_id) }.unwrap_or("");
     let fnv = |bytes: &[u8]| -> u64 {
@@ -553,21 +594,49 @@ pub unsafe extern "C" fn qa_signal_join(
             (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
         })
     };
-    let mut cfg = h.cfg_template.clone();
-    cfg.url = String::from(url);
-    cfg.call_cid = String::from(cid);
-    cfg.unified_session_id = String::from(usid);
-    cfg.jitter_seed =
+    let seed =
         (fnv(url.as_bytes()) ^ fnv(cid.as_bytes()) ^ fnv(tok) ^ now_ms.rotate_left(17)).max(1);
-    let mut eng = match SignalEngine::new(cfg) {
-        Ok(e) => e,
-        Err(_) => return -1,
+    let mut eng = match h.eng.take() {
+        Some(mut existing) => {
+            if existing.state() != media_signal::ClientState::Idle {
+                h.eng = Some(existing);
+                return -2;
+            }
+            if existing
+                .set_join_target(
+                    String::from(url),
+                    String::from(cid),
+                    String::from(usid),
+                    seed,
+                )
+                .is_err()
+            {
+                h.eng = Some(existing);
+                return -1;
+            }
+            existing
+        }
+        None => {
+            let mut cfg = h.cfg_template.clone();
+            cfg.url = String::from(url);
+            cfg.call_cid = String::from(cid);
+            cfg.unified_session_id = String::from(usid);
+            cfg.jitter_seed = seed;
+            match SignalEngine::new(cfg) {
+                Ok(e) => e,
+                Err(_) => return -1,
+            }
+        }
     };
     if !h.last_tracks.is_empty() && eng.publish(h.last_tracks.clone()).is_err() {
+        h.eng = Some(eng);
+        h.sync_queues();
         return -3;
     }
     if let Some(subs) = h.pending_subs.take() {
         if eng.subscribe(subs).is_err() {
+            h.eng = Some(eng);
+            h.sync_queues();
             return -4;
         }
     }
@@ -580,6 +649,8 @@ pub unsafe extern "C" fn qa_signal_join(
         Some(tok.to_vec())
     };
     if eng.join(init_tok, now_ms).is_err() {
+        h.eng = Some(eng);
+        h.sync_queues();
         return -5;
     }
     h.eng = Some(eng);

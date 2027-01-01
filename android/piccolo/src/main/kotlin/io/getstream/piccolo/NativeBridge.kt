@@ -25,6 +25,7 @@ internal object NativeBridge {
         allowCrossHostMigrate: Boolean,
     ): Long
 
+    external fun nativePreconnect(h: Long)
     external fun nativeJoin(h: Long)
     external fun nativeSupplyToken(h: Long, requestId: Long, jwt: String)
     external fun nativePublishJson(h: Long, tracksJson: String)

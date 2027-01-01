@@ -1036,6 +1036,21 @@ public final class PiccoloClient: @unchecked Sendable {
         return ptr
     }
 
+    /// Pre-warm the transport connection while idle so `join()` skips handshake RTT.
+    public func preconnect(url: String) async throws {
+        try Self.validateNoNUL(url, field: "url")
+        try await onEngineQueueAsync { core, eq in
+            guard !core.closed else { throw PiccoloError.closed }
+            let rc: Int32 = url.withCString { urlPtr in
+                qa_signal_preconnect(core.handle, urlPtr, core.nowMs())
+            }
+            guard rc == 0 else {
+                throw rc == -2 ? PiccoloError.invalidState : PiccoloError.invalidArgument("preconnect failed (\(rc))")
+            }
+            core.drain(engineQueue: eq)
+        }
+    }
+
     public func join(
         url: String,
         callCID: String,

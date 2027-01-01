@@ -296,6 +296,11 @@ export class PiccoloPeer {
     return this.client.events();
   }
 
+  /** Pre-warm the transport connection while `Idle` so `join()` skips dial RTT. */
+  preconnect(url?: string): Promise<void> {
+    return this.client.preconnect(url);
+  }
+
   async join(): Promise<AttachedInfo> {
     this.resetMediaState();
     const info = await this.client.join();

@@ -224,6 +224,9 @@ uint32_t qa_signal_abi_version(void);
 QASignal *qa_signal_new(const QASignalConfig *cfg);
 void qa_signal_free(QASignal *h);
 
+/* Warm the transport connection while idle so qa_signal_join skips handshake RTT.
+ * Returns 0 on success, negative on invalid args/state. */
+int32_t qa_signal_preconnect(QASignal *h, const char *url, uint64_t now_ms);
 /* Lifecycle: return 0 on success, negative on invalid args/state. */
 int32_t qa_signal_join(QASignal *h,
                        const char *url,

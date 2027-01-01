@@ -29,7 +29,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "prepublishOnly": "npm run build",
-    "test": "node --test test/proto.test.ts test/wire.test.ts test/rtp_qst1.test.ts test/state_policy.test.ts test/client_peer.test.ts test/hitless.test.ts test/call.test.ts test/wasm_media.test.ts test/webtransport.test.ts",
+    "test": "node --test test/proto.test.ts test/wire.test.ts test/rtp_qst1.test.ts test/state_policy.test.ts test/client_peer.test.ts test/hitless.test.ts test/call.test.ts test/wasm_media.test.ts test/webtransport.test.ts test/preconnect.test.ts",
     "test:e2e": "node --test test/showcase_interop.test.ts",
     "typecheck": "tsc --noEmit"
   },

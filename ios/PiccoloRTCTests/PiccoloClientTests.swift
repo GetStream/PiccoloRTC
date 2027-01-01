@@ -717,4 +717,19 @@ final class PiccoloClientTests: XCTestCase {
         wait(for: [droppedExp], timeout: 3.0)
         XCTAssertGreaterThanOrEqual(dropCount.value, 1)
     }
+
+    func testPreconnectAndJoinDoesNotFailValidation() async throws {
+        let client = PiccoloClient(
+            options: PiccoloClientOptions(transportMode: .ws),
+            tokenProvider: { _ in Data("tok".utf8) }
+        )
+        defer { client.close() }
+        try await client.preconnect(url: "wss://127.0.0.1:1/signal/v2")
+        XCTAssertEqual(client.state, .idle)
+        try await client.join(
+            url: "wss://127.0.0.1:1/signal/v2",
+            callCID: "default:preconn",
+            token: Data("tok".utf8)
+        )
+    }
 }

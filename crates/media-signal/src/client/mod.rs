@@ -42,7 +42,8 @@ use crate::state::{
     MAX_PENDING_CHUNKS,
 };
 use crate::transport::{
-    BoxFuture, Connector, MediaSink, QuicMediaConn, ReliableReader, ReliableWriter, TunnelMediaConn,
+    BoxFuture, Connector, MediaSink, QuicMediaConn, ReliableLink, ReliableReader, ReliableWriter,
+    TunnelMediaConn,
 };
 use crate::{action_for_close_code, CloseAction, SignalError};
 
@@ -486,7 +487,16 @@ struct ClientOwnerGuard {
 
 impl Drop for ClientOwnerGuard {
     fn drop(&mut self) {
-        let (lnk, draining, read_task, handover_cancel, handover_task, retire_tasks, sink) = {
+        let (
+            lnk,
+            preconnect,
+            draining,
+            read_task,
+            handover_cancel,
+            handover_task,
+            retire_tasks,
+            sink,
+        ) = {
             let mut st = lock_mu(&self.inner.mu);
             if st.state == ClientState::Closed {
                 return;
@@ -497,6 +507,7 @@ impl Drop for ClientOwnerGuard {
             st.transition_custom_bytes = 0;
             (
                 st.lnk.take(),
+                st.preconnect.take(),
                 ClientInner::take_draining_locked(&mut st),
                 st.read_task.take(),
                 st.handover_cancel.take(),
@@ -505,6 +516,20 @@ impl Drop for ClientOwnerGuard {
                 st.media_sink.take(),
             )
         };
+        if let Some(slot) = preconnect {
+            match slot {
+                PreconnectSlot::Dialing { task, done_tx, .. } => {
+                    task.abort();
+                    let _ = done_tx.send(Some(false));
+                }
+                PreconnectSlot::Ready { ready, .. } => {
+                    ready.ttl_task.abort();
+                    if let Some(m) = ready.media {
+                        m.close();
+                    }
+                }
+            }
+        }
         if let Some(d) = draining {
             d.retire_sync();
             d.close_media_sync();
@@ -552,8 +577,49 @@ enum InstallOutcome {
 }
 
 /// What a client detaches under `mu` on its way to `Closed`.
+struct PreconnectReady {
+    raw_link: ReliableLink,
+    media: Option<Arc<QuicMediaConn>>,
+    expires_at: tokio::time::Instant,
+    ttl_task: JoinHandle<()>,
+}
+
+enum PreconnectSlot {
+    Dialing {
+        id: u64,
+        url: String,
+        done_tx: watch::Sender<Option<bool>>,
+        done_rx: watch::Receiver<Option<bool>>,
+        task: JoinHandle<()>,
+    },
+    Ready {
+        id: u64,
+        url: String,
+        ready: PreconnectReady,
+    },
+}
+
+async fn ready_into_pair(
+    ready: PreconnectReady,
+    now: tokio::time::Instant,
+) -> Option<(ReliableLink, Option<Arc<QuicMediaConn>>)> {
+    ready.ttl_task.abort();
+    if now < ready.expires_at {
+        Some((ready.raw_link, ready.media))
+    } else {
+        if let Some(m) = ready.media {
+            m.close();
+        }
+        let mut w = ready.raw_link.writer;
+        let _ =
+            tokio::time::timeout_at(tokio::time::Instant::now() + GRACEFUL_DRAIN, w.close()).await;
+        None
+    }
+}
+
 struct ClosedParts {
     lnk: Option<Arc<ClientLink>>,
+    preconnect: Option<PreconnectSlot>,
     handover_cancel: Option<watch::Sender<bool>>,
     handover_task: Option<JoinHandle<()>>,
     retire_tasks: Vec<JoinHandle<()>>,
@@ -620,6 +686,8 @@ struct MutableState {
     active_gen: u32,
     session_gen: u64,
     next_link_id: u64,
+    next_preconnect_id: u64,
+    preconnect: Option<PreconnectSlot>,
     active_url: String,
     resume_token: Vec<u8>,
     lnk: Option<Arc<ClientLink>>,
@@ -939,7 +1007,18 @@ impl ClientInner {
     }
 
     fn on_network_changed_inner(self: &Arc<Self>, bump_changes: bool) {
-        lock_mu(&self.mu).flaps.on_network_changed();
+        let (stale_preconn, rt) = {
+            let mut st = lock_mu(&self.mu);
+            st.flaps.on_network_changed();
+            let rt = st
+                .rt_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            (st.preconnect.take(), rt)
+        };
+        if let Some(slot) = stale_preconn {
+            Self::close_preconnect_slot(slot, rt);
+        }
         if bump_changes {
             // Wakes backoffs and restarts in-flight dials; an attached link migrates below.
             self.net_tx.send_modify(|s| s.changes += 1);
@@ -1204,6 +1283,7 @@ impl ClientInner {
         }
         ClosedParts {
             lnk: st.lnk.take(),
+            preconnect: st.preconnect.take(),
             handover_cancel: st.handover_cancel.take(),
             handover_task: st.handover_task.take(),
             retire_tasks: core::mem::take(&mut st.retire_tasks),
@@ -1211,8 +1291,87 @@ impl ClientInner {
         }
     }
 
+    fn close_preconnect_slot(slot: PreconnectSlot, rt_handle: Option<tokio::runtime::Handle>) {
+        match slot {
+            PreconnectSlot::Dialing { task, done_tx, .. } => {
+                task.abort();
+                let _ = done_tx.send(Some(false));
+            }
+            PreconnectSlot::Ready { ready, .. } => {
+                ready.ttl_task.abort();
+                if let Some(m) = ready.media {
+                    m.close();
+                }
+                if let Some(h) = rt_handle {
+                    h.spawn(async move {
+                        let deadline = tokio::time::Instant::now() + GRACEFUL_DRAIN;
+                        let mut writer = ready.raw_link.writer;
+                        let _ = tokio::time::timeout_at(deadline, writer.close()).await;
+                    });
+                }
+            }
+        }
+    }
+
+    async fn take_preconnect(
+        self: &Arc<Self>,
+        target: &str,
+        deadline: tokio::time::Instant,
+    ) -> Option<(ReliableLink, Option<Arc<QuicMediaConn>>)> {
+        let (wait_rx, stale) = {
+            let mut st = lock_mu(&self.mu);
+            match &st.preconnect {
+                None => return None,
+                Some(PreconnectSlot::Dialing { url, done_rx, .. }) if url == target => {
+                    (Some(done_rx.clone()), None)
+                }
+                Some(PreconnectSlot::Ready { url, .. }) if url == target => (None, None),
+                Some(_) => (None, st.preconnect.take()),
+            }
+        };
+        if let Some(slot) = stale {
+            let rt = lock_mu(&self.mu)
+                .rt_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            Self::close_preconnect_slot(slot, rt);
+            return None;
+        }
+        if let Some(mut rx) = wait_rx {
+            let _ = tokio::time::timeout_at(deadline, rx.wait_for(|v| v.is_some())).await;
+        }
+        let taken = {
+            let mut st = lock_mu(&self.mu);
+            match st.preconnect.take() {
+                Some(PreconnectSlot::Ready { url, ready, .. }) if url == target => Some(ready),
+                Some(other) => {
+                    if matches!(&other, PreconnectSlot::Dialing { url, .. } if url == target) {
+                        st.preconnect = Some(other);
+                        return None;
+                    }
+                    let rt = st
+                        .rt_handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok());
+                    drop(st);
+                    Self::close_preconnect_slot(other, rt);
+                    return None;
+                }
+                None => None,
+            }
+        }?;
+        ready_into_pair(taken, tokio::time::Instant::now()).await
+    }
+
     /// Tear down what [`Self::close_locked`] detached. Call without holding `mu`.
     fn finish_closed_parts(self: &Arc<Self>, parts: ClosedParts) {
+        if let Some(slot) = parts.preconnect {
+            let rt = lock_mu(&self.mu)
+                .rt_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            Self::close_preconnect_slot(slot, rt);
+        }
         if let Some(tx) = parts.handover_cancel {
             let _ = tx.send(true);
         }
@@ -1308,11 +1467,20 @@ impl ClientInner {
                 s.epoch()
             }
         };
-        let (mut raw_link, media) = self
-            .cfg
-            .connector
-            .connect_with_deadline(target, deadline)
-            .await?;
+        let preconn = if is_join && expected_handover_id.is_none() {
+            self.take_preconnect(target, deadline).await
+        } else {
+            None
+        };
+        let (mut raw_link, media) = match preconn {
+            Some(pair) => pair,
+            None => {
+                self.cfg
+                    .connector
+                    .connect_with_deadline(target, deadline)
+                    .await?
+            }
+        };
         let params = {
             let mut st = lock_mu(&self.mu);
             let owner_ok = if let Some(hid) = expected_handover_id {
@@ -2332,6 +2500,8 @@ impl Client {
                 active_gen: 0,
                 session_gen: 0,
                 next_link_id: 0,
+                next_preconnect_id: 0,
+                preconnect: None,
                 active_url,
                 resume_token: Vec::new(),
                 lnk: None,
@@ -2702,6 +2872,168 @@ impl Client {
             PathChange::Unchanged => {}
             PathChange::Offline => self.inner.watch_offline_link(),
             PathChange::Changed => self.inner.on_network_changed_inner(false),
+        }
+    }
+
+    /// Warm the transport connection while [`ClientState::Idle`] so a subsequent
+    /// [`Self::join`] sends `Attach` immediately without waiting for handshake RTT.
+    pub async fn preconnect(&self) -> Result<(), SignalError> {
+        let target = self.inner.cfg.url.clone();
+        let (wait_rx, stale, rt_opt, mut spawned_rx) = {
+            let mut st = lock_mu(&self.inner.mu);
+            if st.state == ClientState::Closed {
+                return Err(SignalError::ClientClosed);
+            }
+            if st.state != ClientState::Idle {
+                return Ok(());
+            }
+            let rt = st
+                .rt_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            st.rt_handle = rt.clone();
+            match &st.preconnect {
+                Some(PreconnectSlot::Dialing { url, done_rx, .. }) if url == &target => {
+                    (Some(done_rx.clone()), None, rt, None)
+                }
+                Some(PreconnectSlot::Ready { url, ready, .. })
+                    if url == &target && tokio::time::Instant::now() < ready.expires_at =>
+                {
+                    return Ok(());
+                }
+                _ => {
+                    let stale = st.preconnect.take();
+                    let Some(rt_handle) = rt.clone() else {
+                        drop(st);
+                        if let Some(slot) = stale {
+                            ClientInner::close_preconnect_slot(slot, None);
+                        }
+                        return Err(SignalError::Unavailable("no tokio runtime".into()));
+                    };
+                    let (done_tx, done_rx) = watch::channel(None);
+                    let inner = Arc::clone(&self.inner);
+                    let url_clone = target.clone();
+                    let done_tx_task = done_tx.clone();
+                    st.next_preconnect_id = st.next_preconnect_id.wrapping_add(1).max(1);
+                    let my_id = st.next_preconnect_id;
+                    let task = rt_handle.spawn(async move {
+                        let deadline = tokio::time::Instant::now() + ATTACH_ATTEMPT_TIMEOUT;
+                        let res = inner
+                            .cfg
+                            .connector
+                            .connect_with_deadline(&url_clone, deadline)
+                            .await;
+                        match res {
+                            Ok((raw_link, media)) => {
+                                let ttl_inner = Arc::clone(&inner);
+                                let expires_at =
+                                    tokio::time::Instant::now() + crate::policy::PRECONNECT_TTL;
+                                let ttl_task = tokio::spawn(async move {
+                                    tokio::time::sleep_until(expires_at).await;
+                                    let expired = {
+                                        let mut st = lock_mu(&ttl_inner.mu);
+                                        match &st.preconnect {
+                                            Some(PreconnectSlot::Ready { id, .. })
+                                                if *id == my_id =>
+                                            {
+                                                st.preconnect.take()
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some(slot) = expired {
+                                        let rt = lock_mu(&ttl_inner.mu)
+                                            .rt_handle
+                                            .clone()
+                                            .or_else(|| tokio::runtime::Handle::try_current().ok());
+                                        ClientInner::close_preconnect_slot(slot, rt);
+                                    }
+                                });
+                                let mut stale_pair = None;
+                                {
+                                    let mut st = lock_mu(&inner.mu);
+                                    let ours = matches!(
+                                        st.state,
+                                        ClientState::Idle | ClientState::Connecting
+                                    ) && matches!(
+                                        &st.preconnect,
+                                        Some(PreconnectSlot::Dialing { id, .. }) if *id == my_id
+                                    );
+                                    if ours {
+                                        st.preconnect = Some(PreconnectSlot::Ready {
+                                            id: my_id,
+                                            url: url_clone,
+                                            ready: PreconnectReady {
+                                                raw_link,
+                                                media,
+                                                expires_at,
+                                                ttl_task,
+                                            },
+                                        });
+                                    } else {
+                                        ttl_task.abort();
+                                        stale_pair = Some((raw_link, media));
+                                    }
+                                }
+                                if let Some((raw, m)) = stale_pair {
+                                    if let Some(mc) = m {
+                                        mc.close();
+                                    }
+                                    let mut w = raw.writer;
+                                    let _ = tokio::time::timeout_at(
+                                        tokio::time::Instant::now() + GRACEFUL_DRAIN,
+                                        w.close(),
+                                    )
+                                    .await;
+                                    let _ = done_tx_task.send(Some(false));
+                                } else {
+                                    let _ = done_tx_task.send(Some(true));
+                                }
+                            }
+                            Err(_) => {
+                                {
+                                    let mut st = lock_mu(&inner.mu);
+                                    if matches!(
+                                        &st.preconnect,
+                                        Some(PreconnectSlot::Dialing { id, .. }) if *id == my_id
+                                    ) {
+                                        st.preconnect = None;
+                                    }
+                                }
+                                let _ = done_tx_task.send(Some(false));
+                            }
+                        }
+                    });
+                    st.preconnect = Some(PreconnectSlot::Dialing {
+                        id: my_id,
+                        url: target,
+                        done_tx,
+                        done_rx: done_rx.clone(),
+                        task,
+                    });
+                    (None, stale, rt, Some(done_rx))
+                }
+            }
+        };
+        if let Some(slot) = stale {
+            ClientInner::close_preconnect_slot(slot, rt_opt);
+        }
+        if let Some(mut rx) = wait_rx {
+            let _ = rx.wait_for(|v| v.is_some()).await;
+            return if matches!(*rx.borrow(), Some(true)) {
+                Ok(())
+            } else {
+                Err(SignalError::Unavailable("preconnect failed".into()))
+            };
+        }
+        let Some(rx) = spawned_rx.as_mut() else {
+            return Ok(());
+        };
+        let _ = rx.wait_for(|v| v.is_some()).await;
+        if matches!(*rx.borrow(), Some(true)) {
+            Ok(())
+        } else {
+            Err(SignalError::Unavailable("preconnect failed".into()))
         }
     }
 
@@ -3417,5 +3749,110 @@ mod tests {
         assert!(!on.offline);
         assert_eq!(on.changes, 1);
         assert!(!rx.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn preconnect_adopts_warm_coalesces_falls_back_and_closes() {
+        use core::sync::atomic::AtomicUsize;
+
+        struct FakeW;
+        impl ReliableWriter for FakeW {
+            fn write_frame<'a>(
+                &'a mut self,
+                _frame: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Err(SignalError::Closed(CloseCode::Leave)) })
+            }
+            fn close<'a>(&'a mut self) -> BoxFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+        struct FakeR;
+        impl ReliableReader for FakeR {
+            fn read_frame<'a>(
+                &'a mut self,
+                _buf: &'a mut Vec<u8>,
+            ) -> BoxFuture<'a, Result<(), SignalError>> {
+                Box::pin(async { Err(SignalError::Closed(CloseCode::Leave)) })
+            }
+        }
+        struct CountingConn {
+            dials: Arc<AtomicUsize>,
+            fail_first: bool,
+            gate: Option<Arc<tokio::sync::Notify>>,
+        }
+        impl Connector for CountingConn {
+            fn connect<'a>(
+                &'a self,
+                _target: &'a str,
+            ) -> BoxFuture<'a, Result<(ReliableLink, Option<Arc<QuicMediaConn>>), SignalError>>
+            {
+                let dials = Arc::clone(&self.dials);
+                let fail_first = self.fail_first;
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    let n = dials.fetch_add(1, Ordering::SeqCst);
+                    if let Some(g) = gate {
+                        g.notified().await;
+                    }
+                    if fail_first && n == 0 {
+                        return Err(SignalError::Unavailable("dial failed".into()));
+                    }
+                    Ok((
+                        ReliableLink {
+                            writer: Box::new(FakeW),
+                            reader: Box::new(FakeR),
+                            transport: "ws",
+                        },
+                        None,
+                    ))
+                })
+            }
+        }
+
+        // Warm adoption + close cleanup.
+        let dials = Arc::new(AtomicUsize::new(0));
+        let cfg = ClientConfig::new(
+            "wss://sfu-a.example/signal/v2",
+            "default:pre",
+            Arc::new(CountingConn {
+                dials: Arc::clone(&dials),
+                fail_first: false,
+                gate: None,
+            }),
+        );
+        let cli = Client::new(cfg);
+        cli.preconnect().await.unwrap();
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        assert_eq!(cli.state(), ClientState::Idle);
+        let taken = cli
+            .inner
+            .take_preconnect(
+                "wss://sfu-a.example/signal/v2",
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        assert!(taken.is_some());
+        cli.preconnect().await.unwrap();
+        cli.inner.finish_close(CloseCode::Leave);
+        assert_eq!(cli.state(), ClientState::Closed);
+
+        // Failure does not break Idle state; next preconnect succeeds.
+        let dials2 = Arc::new(AtomicUsize::new(0));
+        let cfg2 = ClientConfig::new(
+            "wss://sfu-a.example/signal/v2",
+            "default:pre2",
+            Arc::new(CountingConn {
+                dials: Arc::clone(&dials2),
+                fail_first: true,
+                gate: None,
+            }),
+        );
+        let cli2 = Client::new(cfg2);
+        assert!(cli2.preconnect().await.is_err());
+        assert_eq!(cli2.state(), ClientState::Idle);
+        cli2.preconnect().await.unwrap();
+        assert_eq!(dials2.load(Ordering::SeqCst), 2);
+        cli2.inner.finish_close(CloseCode::Leave);
     }
 }
