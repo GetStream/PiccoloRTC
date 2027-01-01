@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 default = ["transport"]
+json = []
 transport = [
   "dep:tokio",
   "dep:socket2",

@@ -11,32 +11,30 @@ import {
   type AudioSource,
   type PiccoloCallState,
 } from "../src/call.ts";
-import { decodeRequest, encodeEvent } from "../src/proto.ts";
-import { decodeStatsReport } from "../src/qst1.ts";
+import { decodeRequest, encodeEvent } from "./helpers/proto.ts";
+import { decodeStatsReport } from "./helpers/qst1.ts";
 import {
   encodeNackCompound,
   encodeRtpPacket,
-  packRedPacket,
-  packRtxPacket,
-  parseNacks,
+  NackTracker,
   parseRtpPacket,
   RED_PAYLOAD_TYPE,
   RTX_PAYLOAD_TYPE,
   unpackRedPacket,
   unwrapRtxPacket,
 } from "../src/rtp.ts";
+import { packRedPacket, packRtxPacket, parseNacks } from "./helpers/rtp.ts";
 import { WebSocketConnector, type WebSocketLike } from "../src/transports/websocket.ts";
 import {
   CloseCode,
   CodecId,
-  FRAME_SERVER_EVENT,
   TrackType,
   TransportKind,
   type Connector,
   type InboundAudioFrame,
   type TransportLink,
 } from "../src/types.ts";
-import { encodeCustomEventFrame } from "../src/wire.ts";
+import { encodeCustomEventFrame, FRAME_SERVER_EVENT } from "./helpers/wire.ts";
 
 class MockAudioAdapter implements AudioAdapter {
   targetBitrate = 0;
@@ -1245,16 +1243,19 @@ describe("PiccoloCall", () => {
     assert.equal(parseRtpPacket(qLink.sentRTP[1]!).payloadType, 111);
     assert.equal(parseRtpPacket(qLink.sentRTP[2]!).payloadType, 111);
 
-    // Answer inbound RTCP NACK for primary seq 1 with RFC 4588 RTX on rtxSsrc (PT 112)
+    // Answer inbound RTCP NACK for primary seq 0 with RFC 4588 RTX on rtxSsrc (PT 112)
     // and step adaptive RED up to depth 1 (n-1, n).
-    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [1]));
+    const seq0 = parseRtpPacket(qLink.sentRTP[0]!).sequenceNumber;
+    const seq1 = parseRtpPacket(qLink.sentRTP[1]!).sequenceNumber;
+    const seq2 = parseRtpPacket(qLink.sentRTP[2]!).sequenceNumber;
+    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [seq0]));
     assert.equal(qLink.sentRTP.length, 4);
     const rtxOut = parseRtpPacket(qLink.sentRTP[3]!);
     assert.equal(rtxOut.payloadType, RTX_PAYLOAD_TYPE);
     assert.equal(rtxOut.ssrc, rtxSsrc);
     const unwrapped = unwrapRtxPacket(qLink.sentRTP[3]!, primarySsrc, 111);
     assert.ok(unwrapped);
-    assert.equal(unwrapped.origSeq, 1);
+    assert.equal(unwrapped.origSeq, seq0);
     assert.deepEqual(unwrapped.payload, new Uint8Array([0xf8, 1, 2, 3]));
 
     qAudio.pushTestOpus(new Uint8Array([0xf8, 10, 11, 12]));
@@ -1267,7 +1268,8 @@ describe("PiccoloCall", () => {
     assert.deepEqual(blocks[1]!.payload, new Uint8Array([0xf8, 10, 11, 12]));
 
     // Burst NACK (>= 3 unique seqs) escalates adaptive RED to depth 3 (n-3, n-2, n-1, n).
-    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [2, 3, 4]));
+    const seq3 = parseRtpPacket(qLink.sentRTP[4]!).sequenceNumber;
+    qLink.onRTCP?.(encodeNackCompound(0x777, primarySsrc, [seq1, seq2, seq3]));
     qAudio.pushTestOpus(new Uint8Array([0xf8, 13, 14, 15]));
     const blocks2 = unpackRedPacket(qLink.sentRTP[qLink.sentRTP.length - 1]!, 111);
     assert.ok(blocks2 && blocks2.length === 4);

@@ -11,9 +11,9 @@ export const TSM_NORMAL = 0;
 export const TSM_EXPAND = 1;
 export const TSM_COMPRESS = 2;
 
-export const PUSH_PRIMARY = 0;
-export const PUSH_RETRANSMIT = 1;
-export const PUSH_REDUNDANT = 2;
+const PUSH_PRIMARY = 0;
+const PUSH_RETRANSMIT = 1;
+const PUSH_REDUNDANT = 2;
 
 const MAX_PAYLOAD_BYTES = 1_500;
 const MAX_TSM_SAMPLES = 4_096;
@@ -21,17 +21,17 @@ const MAX_LEVEL_SAMPLES = 4_096;
 const META_WORDS = 6;
 const STATS_WORDS = 9;
 
-function toSafeU64(n: number): bigint {
+export function toSafeU64(n: number): bigint {
   if (!Number.isFinite(n) || n <= 0) return 0n;
   return BigInt(Math.floor(n));
 }
 
-function toSafeU32(n: number): number {
+export function toSafeU32(n: number): number {
   if (!Number.isFinite(n) || n <= 0) return 0;
   return Math.min(0xffff_ffff, Math.floor(n));
 }
 
-interface MediaWasmExports {
+export interface MediaWasmExports {
   memory: WebAssembly.Memory;
   mw_abi_version(): number;
   mw_alloc(len: number): number;
@@ -44,7 +44,6 @@ interface MediaWasmExports {
   ): number;
   mw_jitter_free(h: number): void;
   mw_jitter_reset(h: number): void;
-  mw_jitter_set_floor_ms(h: number, floorMs: number): void;
   mw_jitter_payload_ptr(h: number): number;
   mw_jitter_push(
     h: number,
@@ -113,8 +112,50 @@ export interface MediaWasm {
   createLevelTracker(): WasmLevelTracker;
 }
 
+export class WasmMemViews {
+  private readonly mem: WebAssembly.Memory;
+  private buf: ArrayBuffer | undefined;
+  private _u8!: Uint8Array;
+  private _u32!: Uint32Array;
+  private _f32!: Float32Array;
+  private _dv!: DataView;
+
+  constructor(mem: WebAssembly.Memory) {
+    this.mem = mem;
+  }
+
+  private sync(): void {
+    const b = this.mem.buffer;
+    if (this.buf !== b) {
+      this.buf = b;
+      this._u8 = new Uint8Array(b);
+      this._u32 = new Uint32Array(b);
+      this._f32 = new Float32Array(b);
+      this._dv = new DataView(b);
+    }
+  }
+
+  get u8(): Uint8Array {
+    this.sync();
+    return this._u8;
+  }
+  get u32(): Uint32Array {
+    this.sync();
+    return this._u32;
+  }
+  get f32(): Float32Array {
+    this.sync();
+    return this._f32;
+  }
+  get dv(): DataView {
+    this.sync();
+    return this._dv;
+  }
+}
+
 export class WasmJitterBuffer {
   private readonly ex: MediaWasmExports;
+  private readonly mem: WasmMemViews;
   private handle: number;
   private disposed = false;
   private readonly payloadPtr: number;
@@ -131,6 +172,7 @@ export class WasmJitterBuffer {
     catchup: boolean,
   ) {
     this.ex = ex;
+    this.mem = new WasmMemViews(ex.memory);
     this.handle = ex.mw_jitter_new(minDelayMs, maxDelayMs, startDelayMs, catchup ? 1 : 0);
     if (!this.handle) throw new Error("media-web: failed to allocate jitter buffer");
     this.payloadPtr = ex.mw_alloc(MAX_PAYLOAD_BYTES);
@@ -160,7 +202,7 @@ export class WasmJitterBuffer {
     if (!this.handle || payload.byteLength > MAX_PAYLOAD_BYTES) return false;
     const len = payload.byteLength;
     if (len > 0) {
-      new Uint8Array(this.ex.memory.buffer, this.payloadPtr, len).set(payload);
+      this.mem.u8.set(payload, this.payloadPtr);
     }
     const kind =
       opts?.kind === "retransmit"
@@ -210,18 +252,18 @@ export class WasmJitterBuffer {
         currentMs: 0,
       };
     }
-    const meta = new Uint32Array(this.ex.memory.buffer, this.metaPtr, META_WORDS);
-    const payloadLen = meta[0]!;
-    const ts = meta[1]! >>> 0;
-    const timescale = meta[2]!;
-    const dtx = meta[3]! !== 0;
-    const targetMs = meta[4]!;
-    const currentMs = meta[5]!;
+    const u32 = this.mem.u32;
+    const m = this.metaPtr >>> 2;
+    const payloadLen = u32[m]!;
+    const ts = u32[m + 1]! >>> 0;
+    const timescale = u32[m + 2]!;
+    const dtx = u32[m + 3]! !== 0;
+    const targetMs = u32[m + 4]!;
+    const currentMs = u32[m + 5]!;
     let payload: Uint8Array | undefined;
     if (status === PLAYOUT_FRAME && payloadLen > 0) {
       const ptr = this.ex.mw_jitter_payload_ptr(this.handle);
-      payload = new Uint8Array(payloadLen);
-      payload.set(new Uint8Array(this.ex.memory.buffer, ptr, payloadLen));
+      payload = this.mem.u8.slice(ptr, ptr + payloadLen);
     }
     return { status, payload, ts, timescale, dtx, targetMs, currentMs };
   }
@@ -235,7 +277,7 @@ export class WasmJitterBuffer {
     ) {
       return pcm;
     }
-    new Float32Array(this.ex.memory.buffer, this.tsmInPtr, pcm.length).set(pcm);
+    this.mem.f32.set(pcm, this.tsmInPtr >>> 2);
     const written = this.ex.mw_jitter_tsm(
       this.handle,
       action,
@@ -246,13 +288,8 @@ export class WasmJitterBuffer {
       MAX_TSM_SAMPLES,
     );
     if (written <= 0) return pcm;
-    const out = new Float32Array(written);
-    out.set(new Float32Array(this.ex.memory.buffer, this.tsmOutPtr, written));
-    return out;
-  }
-
-  setFloorMs(ms: number): void {
-    if (this.handle) this.ex.mw_jitter_set_floor_ms(this.handle, toSafeU32(ms));
+    const outStart = this.tsmOutPtr >>> 2;
+    return this.mem.f32.slice(outStart, outStart + written);
   }
 
   stats(): JitterStatsSnapshot {
@@ -283,17 +320,18 @@ export class WasmJitterBuffer {
         frames: 0,
       };
     }
-    const s = new Uint32Array(this.ex.memory.buffer, this.statsPtr, STATS_WORDS);
+    const u32 = this.mem.u32;
+    const s = this.statsPtr >>> 2;
     return {
-      targetMs: s[0]!,
-      currentMs: s[1]!,
-      received: s[2]!,
-      late: s[3]!,
-      lost: s[4]!,
-      trimmed: s[5]!,
-      resyncs: s[6]!,
-      held: s[7]!,
-      frames: s[8]!,
+      targetMs: u32[s]!,
+      currentMs: u32[s + 1]!,
+      received: u32[s + 2]!,
+      late: u32[s + 3]!,
+      lost: u32[s + 4]!,
+      trimmed: u32[s + 5]!,
+      resyncs: u32[s + 6]!,
+      held: u32[s + 7]!,
+      frames: u32[s + 8]!,
     };
   }
 
@@ -318,6 +356,7 @@ export class WasmJitterBuffer {
 
 export class WasmLevelTracker {
   private readonly ex: MediaWasmExports;
+  private readonly mem: WasmMemViews;
   private handle: number;
   private disposed = false;
   private readonly pcmPtr: number;
@@ -326,6 +365,7 @@ export class WasmLevelTracker {
 
   constructor(ex: MediaWasmExports) {
     this.ex = ex;
+    this.mem = new WasmMemViews(ex.memory);
     this.handle = ex.mw_level_new();
     if (!this.handle) throw new Error("media-web: failed to allocate level tracker");
     this.pcmPtr = ex.mw_alloc(MAX_LEVEL_SAMPLES * 4);
@@ -355,7 +395,7 @@ export class WasmLevelTracker {
     const chunkSize = Math.ceil(pcm.length / numChunks);
     for (let off = 0; off < pcm.length; off += chunkSize) {
       const slice = pcm.subarray(off, Math.min(pcm.length, off + chunkSize));
-      new Float32Array(this.ex.memory.buffer, this.pcmPtr, slice.length).set(slice);
+      this.mem.f32.set(slice, this.pcmPtr >>> 2);
       this.ex.mw_level_record_pcm(this.handle, this.pcmPtr, slice.length, now);
     }
   }
@@ -373,8 +413,8 @@ export class WasmLevelTracker {
       this.outVoicePtr,
     );
     if (rc <= 0) return null;
-    const level = new Float32Array(this.ex.memory.buffer, this.outLevelPtr, 1)[0]!;
-    const voice = new Uint32Array(this.ex.memory.buffer, this.outVoicePtr, 1)[0]! !== 0;
+    const level = this.mem.f32[this.outLevelPtr >>> 2]!;
+    const voice = this.mem.u32[this.outVoicePtr >>> 2]! !== 0;
     return { level, isSpeaking: voice };
   }
 
@@ -395,7 +435,7 @@ export class WasmLevelTracker {
   }
 }
 
-function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
+export function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
   if (typeof Buffer !== "undefined") {
     const buf = Buffer.from(b64, "base64");
     const out = new Uint8Array(new ArrayBuffer(buf.byteLength));
@@ -412,7 +452,7 @@ function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {
 
 function wrapExports(instance: WebAssembly.Instance): MediaWasm {
   const ex = instance.exports as unknown as MediaWasmExports;
-  if (ex.mw_abi_version() !== 1) {
+  if (ex.mw_abi_version() !== 2) {
     throw new Error(`media-web: unexpected ABI version ${ex.mw_abi_version()}`);
   }
   return {
@@ -431,26 +471,76 @@ function wrapExports(instance: WebAssembly.Instance): MediaWasm {
   };
 }
 
-let defaultWasmPromise: Promise<MediaWasm | null> | undefined;
+export type WasmSource = BufferSource | WebAssembly.Module | Response | PromiseLike<Response>;
 
-export function loadMediaWasm(
-  custom?: BufferSource | WebAssembly.Module,
-): Promise<MediaWasm | null> {
+let defaultInstancePromise: Promise<WebAssembly.Instance | null> | undefined;
+let defaultWasmPromise: Promise<MediaWasm | null> | undefined;
+const customInstanceCache = new WeakMap<object, Promise<WebAssembly.Instance | null>>();
+
+function isResponseLike(v: unknown): v is Response {
+  return typeof Response !== "undefined" && v instanceof Response;
+}
+
+function isPromiseLike(v: unknown): v is PromiseLike<Response> {
+  return typeof v === "object" && v !== null && typeof (v as PromiseLike<Response>).then === "function";
+}
+
+async function instantiateFromResponse(src: Response | PromiseLike<Response>): Promise<WebAssembly.Instance> {
+  const res = await src;
+  const contentType = res.headers?.get("content-type") ?? "";
+  if (
+    typeof WebAssembly.instantiateStreaming === "function" &&
+    contentType.toLowerCase().includes("application/wasm")
+  ) {
+    const clone = typeof res.clone === "function" ? res.clone() : undefined;
+    try {
+      return (await WebAssembly.instantiateStreaming(res)).instance;
+    } catch {
+      if (clone) {
+        return (await WebAssembly.instantiate(await clone.arrayBuffer())).instance;
+      }
+      throw new Error("media-web: instantiateStreaming failed");
+    }
+  }
+  return (await WebAssembly.instantiate(await res.arrayBuffer())).instance;
+}
+
+export function loadRawWasmInstance(
+  custom?: WasmSource,
+): Promise<WebAssembly.Instance | null> {
   if (typeof WebAssembly === "undefined") return Promise.resolve(null);
   if (custom) {
-    return (
-      custom instanceof WebAssembly.Module
-        ? WebAssembly.instantiate(custom)
-        : WebAssembly.instantiate(custom).then((r) => r.instance)
-    )
-      .then(wrapExports)
+    const cached = customInstanceCache.get(custom as object);
+    if (cached) return cached;
+    const promise = (async () => {
+      if (custom instanceof WebAssembly.Module) {
+        return await WebAssembly.instantiate(custom);
+      }
+      if (isResponseLike(custom) || isPromiseLike(custom)) {
+        return await instantiateFromResponse(custom);
+      }
+      return (await WebAssembly.instantiate(custom)).instance;
+    })().catch(() => null);
+    customInstanceCache.set(custom as object, promise);
+    return promise;
+  }
+  if (!defaultInstancePromise) {
+    defaultInstancePromise = Promise.resolve()
+      .then(() => WebAssembly.instantiate(decodeBase64(MEDIA_WASM_BASE64)))
+      .then((r) => r.instance)
       .catch(() => null);
   }
+  return defaultInstancePromise;
+}
+
+export function loadMediaWasm(
+  custom?: WasmSource,
+): Promise<MediaWasm | null> {
+  if (custom) {
+    return loadRawWasmInstance(custom).then((inst) => (inst ? wrapExports(inst) : null));
+  }
   if (!defaultWasmPromise) {
-    defaultWasmPromise = Promise.resolve()
-      .then(() => WebAssembly.instantiate(decodeBase64(MEDIA_WASM_BASE64)))
-      .then((r) => wrapExports(r.instance))
-      .catch(() => null);
+    defaultWasmPromise = loadRawWasmInstance().then((inst) => (inst ? wrapExports(inst) : null));
   }
   return defaultWasmPromise;
 }

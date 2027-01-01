@@ -21,7 +21,7 @@ bare = []
 # Direct paths: workspace inheritance would ignore default-features = false.
 media-base = { path = "../media-base", default-features = false, features = ["tsm"] }
 media-rtp = { path = "../media-rtp", default-features = false }
-media-signal = { path = "../media-signal", default-features = false }
+media-signal = { path = "../media-signal", default-features = false, features = ["json"] }
 media-protocol = { path = "../media-protocol", default-features = false }
 
 [lints]

@@ -7,29 +7,22 @@ import { join } from "node:path";
 import tls from "node:tls";
 import { describe, it } from "node:test";
 import { PiccoloError } from "../src/errors.ts";
-import { encodeStatsReport } from "../src/qst1.ts";
+import { encodeStatsReport } from "./helpers/qst1.ts";
 import { MediaTunnelLink, type ReliableFrameChannel } from "../src/transport.ts";
 import { NodeConnector } from "../src/transports/node-tcp.ts";
 import { TransportKind, TransportMode } from "../src/types.ts";
 import {
-  decodeCustomEvent,
   decodeFlow,
   decodeUvarint,
-  encodeCustomEventFrame,
-  encodeCustomEventPayload,
   encodeFlow,
   encodeUvarint,
   encodeVarintFrame,
-  splitWireFragments,
-  validateCustomEvent,
   VarintFrameReader,
-  WireFragmentAssembler,
 } from "../src/wire.ts";
 import {
-  FLOW_EPHEMERAL,
-  FLOW_RTCP,
-  FLOW_RTP,
-  FLOW_STATS,
+  decodeCustomEvent,
+  encodeCustomEventFrame,
+  encodeCustomEventPayload,
   FRAME_CLIENT_EVENT,
   FRAME_FRAGMENT,
   FRAME_SERVER_EVENT,
@@ -38,7 +31,11 @@ import {
   MAX_INFLIGHT_FRAGMENT_BYTES,
   MAX_TUNNEL_FRAGMENT_PAYLOAD,
   MAX_UNRELIABLE_CUSTOM_EVENT_DATA,
-} from "../src/types.ts";
+  splitWireFragments,
+  validateCustomEvent,
+  WireFragmentAssembler,
+} from "./helpers/wire.ts";
+import { FLOW_EPHEMERAL, FLOW_RTCP, FLOW_RTP, FLOW_STATS } from "../src/types.ts";
 
 describe("wire framing", () => {
   it("encodes and decodes LEB128 varints and rejects overflow", () => {

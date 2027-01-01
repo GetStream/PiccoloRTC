@@ -24,6 +24,8 @@ pub mod client;
 pub mod connectivity;
 pub mod engine;
 pub mod fsm;
+#[cfg(feature = "json")]
+pub mod json;
 pub mod policy;
 pub mod proto;
 pub mod state;

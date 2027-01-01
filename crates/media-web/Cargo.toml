@@ -17,6 +17,9 @@ bare = ["dep:dlmalloc"]
 
 [dependencies]
 media-base = { path = "../media-base", default-features = false, features = ["tsm"] }
+media-protocol = { path = "../media-protocol", default-features = false }
+media-rtp = { path = "../media-rtp", default-features = false }
+media-signal = { path = "../media-signal", default-features = false, features = ["json"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 dlmalloc = { version = "0.2", features = ["global"], optional = true }

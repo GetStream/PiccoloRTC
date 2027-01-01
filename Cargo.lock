@@ -590,6 +590,9 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "media-base",
+ "media-protocol",
+ "media-rtp",
+ "media-signal",
 ]
 
 [[package]]

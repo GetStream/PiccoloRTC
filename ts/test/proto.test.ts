@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { decodeEvent, decodeRequest, encodeEvent, encodeRequest } from "../src/proto.ts";
+import {
+  decodeEvent,
+  decodeRequest,
+  encodeEvent,
+  encodeRequest,
+  GoAwayReason,
+  type SfuEvent,
+  type SfuRequest,
+} from "./helpers/proto.ts";
 import {
   CloseCode,
   CodecId,
-  GoAwayReason,
   TrackType,
   TrackUnpublishReason,
   type SessionUpdate,
-  type SfuEvent,
-  type SfuRequest,
   type Track,
 } from "../src/types.ts";
 

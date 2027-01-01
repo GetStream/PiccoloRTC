@@ -1,28 +1,31 @@
-import { actionForCloseCode, CloseAction, PiccoloError } from "./errors.ts";
+import { PiccoloError } from "./errors.ts";
+import { sameHost } from "./policy.ts";
 import {
-  isValidMigrateUrl,
-  sameHost,
-  SubscriptionTracker,
-  validatePublishTracks,
-} from "./policy.ts";
-import { decodeEvent, encodeRequest } from "./proto.ts";
-import { decodeStatsReport, encodeStatsReport } from "./qst1.ts";
-import { CallStateStore, type RouteSnapshot, validateAttached } from "./state.ts";
+  loadCoreWasm,
+  WasmSignalEngine,
+  type CoreWasmExports,
+  type WasmSignalCommand,
+  type WasmSignalEvent,
+} from "./wasm-core.ts";
+import { decodeBase64, loadRawWasmInstance, type WasmSource } from "./wasm-media.ts";
 import {
   ClientState,
   CloseCode,
   CodecId,
-  FRAME_CLIENT_EVENT,
-  FRAME_FRAGMENT,
-  FRAME_SERVER_EVENT,
-  MAX_CUSTOM_EVENT_SINGLE_DATA,
+  FLOW_EPHEMERAL,
+  FLOW_RTCP,
+  FLOW_RTP,
+  FLOW_STATS,
   MAX_PENDING_EVENTS,
-  MAX_TUNNEL_FRAGMENT_PAYLOAD,
-  MAX_UNI_STREAM_MESSAGE_BYTES,
-  type Attached,
+  MAX_TUNNEL_MEDIA_FRAME,
+  TrackType,
+  TransportKind,
+  TransportMode,
   type AttachedInfo,
   type CallEvent,
+  type CallGrants,
   type CallSnapshot,
+  type CallStateDelta,
   type ClientDetails,
   type Connector,
   type InboundTrack,
@@ -37,18 +40,7 @@ import {
   type TrackSubscription,
   type TransportLink,
 } from "./types.ts";
-import {
-  decodeCustomEvent,
-  encodeCustomEventFrame,
-  encodeCustomEventPayload,
-  splitWireFragments,
-  WireFragmentAssembler,
-} from "./wire.ts";
-
-function jitterBackoffMs(ms: number): number {
-  if (ms < 4) return ms;
-  return ms - Math.floor(Math.random() * (Math.floor(ms / 4) + 1));
-}
+import { decodeUvarint } from "./wire.ts";
 
 export interface PiccoloClientConfig {
   url: string;
@@ -68,20 +60,12 @@ export interface PiccoloClientConfig {
   maxRetries?: number;
   /** Bounded overlap keeping the previous media-capable link open during same-session handover (default 200ms, 0 disables, max 500ms). */
   handoverOverlapMs?: number;
+  /** Optional custom `media-web` WASM source (`BufferSource`, `Module`, or streaming `Response`). */
+  wasm?: WasmSource;
 }
 
 type EventType = CallEvent["type"];
 type EventHandler<K extends EventType> = (event: Extract<CallEvent, { type: K }>) => void;
-
-const DEFAULT_MIGRATE_DEADLINE_MS = 10_000;
-const MAX_MIGRATE_DEADLINE_MS = 30_000;
-const MIGRATE_RETRY_BASE_MS = 150;
-const MIGRATE_RETRY_MAX_MS = 1_200;
-const DEFAULT_HANDOVER_OVERLAP_MS = 200;
-const MAX_HANDOVER_OVERLAP_MS = 500;
-const MIN_HANDOVER_OVERLAP_GRACE_MS = 40;
-const HANDOVER_OVERLAP_NEW_RTP = 3;
-const HANDOVER_UPLINK_BICAST = 8;
 
 const textEncoder = new TextEncoder();
 
@@ -89,175 +73,201 @@ function toBytes(v: Uint8Array | string): Uint8Array {
   return typeof v === "string" ? textEncoder.encode(v) : v;
 }
 
+function nowMs(): number {
+  return Math.floor(performance.now());
+}
+
+function randomSeed64(): bigint {
+  const arr = new Uint32Array(2);
+  crypto.getRandomValues(arr);
+  return (BigInt(arr[0]!) | (BigInt(arr[1]!) << 32n)) || 1n;
+}
+
+function parseState(s: unknown): ClientState {
+  switch (s) {
+    case "connecting":
+      return ClientState.Connecting;
+    case "attached":
+      return ClientState.Attached;
+    case "handover":
+      return ClientState.Handover;
+    case "reconnecting":
+      return ClientState.Reconnecting;
+    case "closed":
+      return ClientState.Closed;
+    default:
+      return ClientState.Idle;
+  }
+}
+
+function parseTransportKind(s: unknown): TransportKind {
+  if (s === "quic") return TransportKind.Quic;
+  if (s === "tcp") return TransportKind.Tcp;
+  return TransportKind.Ws;
+}
+
+function parseParticipant(raw: Record<string, unknown>): ParticipantView {
+  const tracksRaw = Array.isArray(raw.tracks) ? raw.tracks : undefined;
+  const tracks: Track[] | undefined = tracksRaw?.map((rt) => {
+    const tr = rt as Record<string, unknown>;
+    return {
+      trackId: Number(tr.track_id ?? 0),
+      trackType: Number(tr.track_type ?? 0) as TrackType,
+      muted: Boolean(tr.muted),
+      paused: Boolean(tr.paused),
+      encodings: (Array.isArray(tr.encodings) ? tr.encodings : []).map((re) => {
+        const e = re as Record<string, unknown>;
+        return {
+          codec: Number(e.codec ?? 0) as CodecId,
+          payloadType: Number(e.payload_type ?? 0),
+          rtxPayloadType: Number(e.rtx_payload_type ?? 0),
+          redPayloadType: Number(e.red_payload_type ?? 0),
+          clockRate: Number(e.clock_rate ?? 0),
+          channels: Number(e.channels ?? 0),
+          dtx: Boolean(e.dtx),
+          ...(typeof e.fmtp === "string" ? { fmtp: e.fmtp } : {}),
+        };
+      }),
+      layers: (Array.isArray(tr.layers) ? tr.layers : []).map((rl) => {
+        const l = rl as Record<string, unknown>;
+        return {
+          ssrc: Number(l.ssrc ?? 0) >>> 0,
+          rtxSsrc: Number(l.rtx_ssrc ?? 0) >>> 0,
+          ...(typeof l.rid === "string" ? { rid: l.rid } : {}),
+          width: Number(l.width ?? 0),
+          height: Number(l.height ?? 0),
+          fps: Number(l.fps ?? 0),
+          maxBitrateBps: Number(l.max_bitrate_bps ?? 0),
+          inactive: Boolean(l.inactive),
+        };
+      }),
+    };
+  });
+  const mdRaw = raw.metadata as Record<string, unknown> | undefined;
+  const metadata = mdRaw
+    ? {
+        name: String(mdRaw.name ?? ""),
+        image: String(mdRaw.image ?? ""),
+        roles: Array.isArray(mdRaw.roles) ? mdRaw.roles.map(String) : [],
+        joinedAtOffsetSeconds: Number(mdRaw.joined_at_offset_seconds ?? 0),
+        custom:
+          typeof mdRaw.custom === "string"
+            ? textEncoder.encode(mdRaw.custom)
+            : typeof mdRaw.custom_b64 === "string"
+              ? decodeBase64(mdRaw.custom_b64)
+              : new Uint8Array(0),
+      }
+    : undefined;
+  return {
+    participantId: Number(raw.participant_id ?? 0),
+    backstage: Boolean(raw.backstage),
+    userId: String(raw.user_id ?? ""),
+    sessionId: String(raw.session_id ?? ""),
+    tracks,
+    metadata,
+  };
+}
+
 function isDroppable(ev: CallEvent): boolean {
   return ev.type === "custom_event" || ev.type === "state_updated";
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted || ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-interface PendingAttach {
-  link: TransportLink;
-  assembler: WireFragmentAssembler;
-  generation: number;
-  url: string;
-  isResume: boolean;
-  sentTracksRev: number;
-  sentSubsRev: number;
-  sentSubs: TrackSubscription[] | undefined;
-  resolve: (info: AttachedInfo) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+function isWsTarget(url: string): boolean {
+  return url.startsWith("ws://") || url.startsWith("wss://");
 }
 
 /**
- * Piccolo signaling + media client with a 6-state FSM, monotonic generation
- * fencing, 1-RTT Join/Resume, make-before-break Migrate/network handover,
- * 256 KiB reliable CustomEvents (uni-stream or `0x30` fragmentation), and
- * bounded event delivery.
+ * Thin zero-dependency Signal v2 client backed by the unified `#![no_std]` Rust
+ * `media-web` WASM `SignalEngine`. Preserves the full public `PiccoloClient` API
+ * across browsers, Web Workers, and Node.js.
  */
 export class PiccoloClient {
-  private readonly cfg: Required<
-    Pick<
-      PiccoloClientConfig,
-      | "url"
-      | "callCid"
-      | "connector"
-      | "tokens"
-      | "includeMetadata"
-      | "e2ee"
-      | "allowCrossHostMigrate"
-      | "attachTimeoutMs"
-      | "reconnectBackoffMs"
-      | "maxBackoffMs"
-      | "maxRetries"
-      | "handoverOverlapMs"
-    >
-  > & {
-    unifiedSessionId: string | undefined;
-    clientDetails: ClientDetails | undefined;
-    allowMigrate: ((url: string) => boolean) | undefined;
-    codecs: CodecId[];
-  };
-
-  private readonly store = new CallStateStore();
-  private readonly subs = new SubscriptionTracker();
-  private readonly listeners = new Map<EventType, Set<(ev: CallEvent) => void>>();
+  private readonly cfg: PiccoloClientConfig;
+  private wasmPromise: Promise<CoreWasmExports> | undefined;
+  private eng: WasmSignalEngine | undefined;
+  private readonly links = new Map<number, TransportLink>();
+  private readonly dialAborts = new Map<number, AbortController>();
+  private readonly tokenAborts = new Map<string, AbortController>();
+  private readonly listeners = new Map<EventType, Set<(ev: never) => void>>();
   private readonly anyListeners = new Set<(ev: CallEvent) => void>();
   private readonly eventQueue: CallEvent[] = [];
-  private readonly eventWaiters: Array<(res: IteratorResult<CallEvent>) => void> = [];
-  private readonly lifeAbort = new AbortController();
+  private readonly eventWaiters: Array<() => void> = [];
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private sink: MediaSink | undefined;
 
   private _state: ClientState = ClientState.Idle;
-  private activeUrl: string;
-  private activeLink: TransportLink | undefined;
-  private drainingLink: TransportLink | undefined;
-  private drainingTimer: ReturnType<typeof setTimeout> | undefined;
-  private drainingStartedAt = 0;
-  private drainingNewRtp = 0;
-  private drainingBicastLeft = 0;
-  private drainingRoutes: RouteSnapshot | undefined;
-  private activeAssembler = new WireFragmentAssembler(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
-  private sink: MediaSink | undefined;
-  private _generation = 0;
-  private nextAttemptGen = 0;
-  private resumeToken: Uint8Array | undefined;
-  private localTracks: Track[] | undefined;
-  private tracksSet = false;
-  private tracksRev = 0;
-  private sentTracksRev = 0;
-  private subsRev = 0;
-  private sentSubsRev = 0;
-  private customMsgSeq = 0;
-  private pendingAttach: PendingAttach | undefined;
-  private handoverPromise: Promise<void> | undefined;
-  private handoverIncumbentLink: TransportLink | undefined;
-  private handoverSeq = 0;
-  private handoverAbort: AbortController | undefined;
-  private reconnecting = false;
-  private reconnectWake: AbortController | undefined;
-  private lastNetworkChangedAt = 0;
-  private terminalClosed = false;
-  private fragChain: Promise<void> = Promise.resolve();
+  private _sessionId = "";
+  private _selfParticipantId = 0;
+  private _closed = false;
+  private _fullyClosed = false;
+  private _snapshot: CallSnapshot = {
+    epoch: 0,
+    version: 0,
+    truncated: false,
+    total: 0,
+    anonymous: 0,
+    pins: [],
+    participants: [],
+  };
+  private _inboundTracks = new Map<number, InboundTrack>();
+  private readonly participantsById = new Map<number, ParticipantView>();
+  private readonly ssrcToSession = new Map<number, string>();
+  private readonly routeCache = new Map<number, ResolvedMediaRoute | null>();
+  private _activeLinkId = 0;
+  private drainingSessions = new Map<number, string>();
+  private drainingSsrcSessions = new Map<number, string>();
+  private lastErrorCode = "";
+  private activeMediaSendOk: boolean | undefined;
+  private pendingPublish: Track[] | undefined;
+  private pendingSubscribe: TrackSubscription[] | undefined;
+  private pendingHandoverPublish: Track[] | undefined;
+  private pendingHandoverSubscribe: TrackSubscription[] | undefined;
+  private pendingPath: { online: boolean; network: string } | undefined;
+  private lastHandoverTarget = "";
+
+  private joinWaiter:
+    | { resolve: (info: AttachedInfo) => void; reject: (err: Error) => void }
+    | undefined;
 
   constructor(config: PiccoloClientConfig) {
     if (config.e2ee) {
       throw new PiccoloError("e2ee_unsupported", "SFrame E2EE is not supported by PiccoloClient");
     }
-    this.cfg = {
-      url: config.url,
-      callCid: config.callCid,
-      connector: config.connector,
-      tokens: config.tokens,
-      unifiedSessionId: config.unifiedSessionId,
-      clientDetails: config.clientDetails,
-      codecs: config.codecs ?? [CodecId.Opus],
-      includeMetadata: config.includeMetadata ?? true,
-      e2ee: false,
-      allowCrossHostMigrate: config.allowCrossHostMigrate ?? false,
-      allowMigrate: config.allowMigrate,
-      attachTimeoutMs: config.attachTimeoutMs ?? 10_000,
-      reconnectBackoffMs: config.reconnectBackoffMs ?? 100,
-      maxBackoffMs: config.maxBackoffMs ?? 5_000,
-      maxRetries: config.maxRetries ?? 10,
-      handoverOverlapMs: Math.min(
-        MAX_HANDOVER_OVERLAP_MS,
-        Math.max(0, config.handoverOverlapMs ?? DEFAULT_HANDOVER_OVERLAP_MS),
-      ),
-    };
-    this.activeUrl = config.url;
+    this.cfg = config;
+    void loadRawWasmInstance(config.wasm);
   }
 
   get state(): ClientState {
     return this._state;
   }
-
   get generation(): number {
-    return this._generation;
+    return this.eng?.generation ?? 0;
   }
-
   get sessionId(): string {
-    return this.store.sessionId;
+    return this._sessionId;
   }
-
   get selfParticipantId(): number {
-    return this.store.selfParticipantId;
+    return this._selfParticipantId;
   }
-
   get mediaCapable(): boolean {
-    return this.activeLink?.mediaCapable === true && this._state !== ClientState.Closed;
+    const lnk = this.activeLink();
+    return lnk ? lnk.mediaCapable : (this.eng?.mediaCapable ?? false);
   }
-
-  get transport() {
-    return this.activeLink?.transport;
+  get transport(): TransportKind | undefined {
+    return this.activeLink()?.transport ?? this.eng?.activeTransport;
   }
-
   get usesDatagrams(): boolean {
-    return this.activeLink?.usesDatagrams === true;
+    return this.activeLink()?.usesDatagrams ?? false;
   }
-
   get maxDatagramSize(): number {
-    return this.activeLink?.maxDatagramSize ?? 0;
+    return this.activeLink()?.maxDatagramSize ?? 0;
   }
-
   get url(): string {
-    return this.activeUrl;
+    return this.eng?.url || this.cfg.url;
   }
 
   cursor(): { epoch: number; version: number } {
-    return this.store.cursor();
+    return { epoch: this._snapshot.epoch, version: this._snapshot.version };
   }
 
   setMediaSink(sink: MediaSink | undefined): void {
@@ -270,315 +280,347 @@ export class PiccoloClient {
       set = new Set();
       this.listeners.set(type, set);
     }
-    const fn = handler as (ev: CallEvent) => void;
-    set.add(fn);
-    return () => set.delete(fn);
+    set.add(handler as (ev: never) => void);
+    return () => {
+      set?.delete(handler as (ev: never) => void);
+    };
   }
 
   onAny(handler: (ev: CallEvent) => void): () => void {
     this.anyListeners.add(handler);
-    return () => this.anyListeners.delete(handler);
-  }
-
-  /** Bounded `AsyncIterable` of call events; drops oldest custom/state events under pressure. */
-  events(): AsyncIterable<CallEvent> {
-    return {
-      [Symbol.asyncIterator]: (): AsyncIterator<CallEvent> => ({
-        next: (): Promise<IteratorResult<CallEvent>> => {
-          const queued = this.eventQueue.shift();
-          if (queued) return Promise.resolve({ value: queued, done: false });
-          if (this.terminalClosed) return Promise.resolve({ value: undefined, done: true });
-          return new Promise((resolve) => this.eventWaiters.push(resolve));
-        },
-      }),
+    return () => {
+      this.anyListeners.delete(handler);
     };
   }
 
+  events(): AsyncIterable<CallEvent> {
+    const self = this;
+    return {
+      [Symbol.asyncIterator](): AsyncIterator<CallEvent> {
+        return {
+          async next(): Promise<IteratorResult<CallEvent>> {
+            while (self.eventQueue.length === 0) {
+              if (self._closed) return { done: true, value: undefined };
+              await new Promise<void>((r) => self.eventWaiters.push(r));
+            }
+            return { done: false, value: self.eventQueue.shift()! };
+          },
+        };
+      },
+    };
+  }
+
+  private activeLink(): TransportLink | undefined {
+    return this._activeLinkId ? this.links.get(this._activeLinkId) : undefined;
+  }
+
+  async ensureCoreWasm(): Promise<CoreWasmExports> {
+    if (!this.wasmPromise) this.wasmPromise = loadCoreWasm(this.cfg.wasm);
+    return this.wasmPromise;
+  }
+
+  private async ensureEngine(): Promise<WasmSignalEngine> {
+    if (this._closed) throw new PiccoloError("closed", "client is closed");
+    if (this.eng) return this.eng;
+    const ex = await this.ensureCoreWasm();
+    if (this._closed) throw new PiccoloError("closed", "client is closed");
+    if (this.eng) return this.eng;
+
+    const eng = new WasmSignalEngine(ex, {
+      url: this.cfg.url,
+      callCid: this.cfg.callCid,
+      ...(this.cfg.unifiedSessionId ? { unifiedSessionId: this.cfg.unifiedSessionId } : {}),
+      transportMode: isWsTarget(this.cfg.url) ? TransportMode.Ws : TransportMode.Auto,
+      includeMetadata: this.cfg.includeMetadata ?? true,
+      e2ee: false,
+      allowCrossHostMigrate:
+        Boolean(this.cfg.allowCrossHostMigrate) || Boolean(this.cfg.allowMigrate),
+      hasTokenProvider: true,
+      wantsStateSnapshots: false,
+      wantsStateDeltas: true,
+      reconnectBackoffMs: this.cfg.reconnectBackoffMs ?? 100,
+      maxBackoffMs: this.cfg.maxBackoffMs ?? 5_000,
+      maxRetries: this.cfg.maxRetries ?? 0,
+      attachTimeoutMs: this.cfg.attachTimeoutMs ?? 10_000,
+      tokenTimeoutMs: 10_000,
+      handoverOverlapMs: Math.min(500, Math.max(0, this.cfg.handoverOverlapMs ?? 200)),
+      jitterSeed: randomSeed64(),
+      hostSelectsTransport: true,
+      codecs: this.cfg.codecs ?? [CodecId.Opus],
+    });
+    this.eng = eng;
+    if (this.pendingPath) {
+      eng.networkPath(this.pendingPath.online, this.pendingPath.network, nowMs());
+      this.pendingPath = undefined;
+    }
+    if (this.pendingPublish) {
+      eng.publish(this.pendingPublish);
+      this.pendingPublish = undefined;
+    }
+    if (this.pendingSubscribe) {
+      eng.subscribe(this.pendingSubscribe);
+      this.pendingSubscribe = undefined;
+    }
+    return eng;
+  }
+
   async join(): Promise<AttachedInfo> {
+    if (this._closed) {
+      throw new PiccoloError("closed", "client is closed");
+    }
     if (this._state !== ClientState.Idle) {
-      throw new PiccoloError("invalid_state", `cannot join from state "${this._state}"`);
+      throw new PiccoloError("invalid_state", "client not idle");
     }
-    this.transition(ClientState.Connecting);
-    try {
-      const token = toBytes(await this.cfg.tokens(this.lifeAbort.signal));
-      const maxAttempts = this.cfg.maxRetries > 0 ? this.cfg.maxRetries : Infinity;
-      const deadline = Date.now() + this.cfg.attachTimeoutMs;
-      let backoff = this.cfg.reconnectBackoffMs;
-      for (let attempt = 0; ; attempt++) {
-        try {
-          return await this.dialAndAttach({
-            targetUrl: this.activeUrl,
-            isResume: false,
-            token,
-            isHandover: false,
-          });
-        } catch (err) {
-          if (this.isClosed() || this.lifeAbort.signal.aborted) throw err;
-          const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
-          const retryable =
-            closeCode === CloseCode.Drain ||
-            closeCode === CloseCode.Unavailable ||
-            (closeCode === undefined &&
-              err instanceof PiccoloError &&
-              (err.code === "transport" || err.code === "unavailable"));
-          const rem = deadline - Date.now();
-          if (!retryable || attempt + 1 >= maxAttempts || rem <= 0) {
-            throw err;
-          }
-          this.emit({
-            type: "error",
-            error: err instanceof Error ? err : new PiccoloError("transport", String(err)),
-          });
-          await sleep(Math.min(jitterBackoffMs(backoff), rem), this.lifeAbort.signal);
-          if (this.isClosed() || this.lifeAbort.signal.aborted) throw err;
-          backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
-        }
-      }
-    } catch (err) {
-      if (!this.isClosed()) {
-        const code = err instanceof PiccoloError && err.closeCode !== undefined
-          ? err.closeCode
-          : CloseCode.Unavailable;
-        this.finishClosed(code);
-      }
-      throw err;
+    const eng = await this.ensureEngine();
+    if (this._closed) {
+      throw new PiccoloError("closed", "client is closed");
     }
+    return new Promise<AttachedInfo>((resolve, reject) => {
+      this.joinWaiter = { resolve, reject };
+      const rc = eng.join(undefined, nowMs());
+      if (rc !== 0) {
+        this.joinWaiter = undefined;
+        reject(
+          rc === -2
+            ? new PiccoloError("closed", "client is closed")
+            : new PiccoloError("invalid_state", "join failed"),
+        );
+        return;
+      }
+      this.drainAll();
+    });
   }
 
   async publish(tracks: Track[] | undefined): Promise<void> {
-    if (this._state === ClientState.Closed) {
-      throw new PiccoloError("closed", "client is closed");
-    }
     const list = tracks ?? [];
-    validatePublishTracks(list);
-    this.localTracks = list.map((t) => ({ ...t }));
-    this.tracksSet = true;
-    const rev = ++this.tracksRev;
-    const link = this.activeLink;
-    if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
+    if (!this.eng) {
+      this.pendingPublish = list;
       return;
     }
-    await this.sendPublish(link, rev);
-  }
-
-  private async sendPublish(link: TransportLink, rev = this.tracksRev): Promise<void> {
-    const prev = this.sentTracksRev;
-    if (this.activeLink === link && rev > this.sentTracksRev) {
-      this.sentTracksRev = rev;
+    if (this._state === ClientState.Handover || this.eng.state === ClientState.Handover) {
+      this.pendingHandoverPublish = list;
+      return;
     }
-    try {
-      await link.sendFrame(encodeRequest({ type: "publish", tracks: this.localTracks ?? [] }));
-    } catch (err) {
-      if (this.activeLink === link && this.sentTracksRev === rev && prev < rev) {
-        this.sentTracksRev = prev;
-      }
-      throw err;
+    if (this.eng.publish(list) !== 0) {
+      throw new PiccoloError("invalid_argument", "invalid publish track list");
     }
+    this.drainAll();
   }
 
   async subscribe(subscriptions: TrackSubscription[]): Promise<void> {
-    this.ensureMutableState();
-    this.subs.set(subscriptions);
-    this.subs.captureSessionIds(this.store);
-    const rev = ++this.subsRev;
-    const link = this.activeLink;
-    if (!link || this._state === ClientState.Handover || this._state === ClientState.Reconnecting) {
+    if (!this.eng) {
+      this.pendingSubscribe = subscriptions;
       return;
     }
-    await this.sendSubscriptions(link, rev);
+    if (this._state === ClientState.Handover || this.eng.state === ClientState.Handover) {
+      this.pendingHandoverSubscribe = subscriptions;
+      return;
+    }
+    if (this.eng.subscribe(subscriptions) !== 0) {
+      throw new PiccoloError("invalid_argument", "invalid subscription list");
+    }
+    this.drainAll();
   }
 
-  private async sendSubscriptions(link: TransportLink, rev = this.subsRev): Promise<void> {
-    const resolved = this.subs.resolveForSubscribe(this.store) ?? [];
-    this.subs.markSent(resolved);
-    const prev = this.sentSubsRev;
-    if (this.activeLink === link && rev > this.sentSubsRev) {
-      this.sentSubsRev = rev;
-    }
-    try {
-      await link.sendFrame(encodeRequest({ type: "subscribe", subscriptions: resolved }));
-    } catch (err) {
-      if (this.activeLink === link && this.sentSubsRev === rev && prev < rev) {
-        this.sentSubsRev = prev;
-      }
-      throw err;
-    }
-  }
-
-  /** Send a reliable `CustomEvent` (single frame <= 4 KiB, uni-stream on QUIC, `0x30` fragments on TCP/WSS). */
   async sendEvent(name: string, data: Uint8Array): Promise<void> {
-    this.ensureAttachedOrHandover();
-    const link = this.activeLink;
-    if (!link) throw new PiccoloError("invalid_state", "no active link");
-    const raw = encodeCustomEventFrame(FRAME_CLIENT_EVENT, name, data);
-    if (data.length <= MAX_CUSTOM_EVENT_SINGLE_DATA) {
-      await link.sendFrame(raw);
-      return;
+    if (!this.eng) throw new PiccoloError("invalid_state", "client not joined");
+    if (this.eng.sendEvent(name, data, true) !== 0) {
+      throw new PiccoloError("invalid_argument", "sendEvent rejected");
     }
-    if (link.usesDatagrams && link.sendUniFrame) {
-      await link.sendUniFrame(raw);
-      return;
-    }
-    // Serialize `0x30` fragment sequences per link so chunks stay ordered.
-    const sendTask = this.fragChain.then(async () => {
-      if (this.activeLink !== link || this._state === ClientState.Closed) {
-        throw new PiccoloError("closed", "link changed during fragmented send");
-      }
-      const frags = splitWireFragments(raw, () => {
-        this.customMsgSeq = (this.customMsgSeq + 1) >>> 0;
-        if (this.customMsgSeq === 0) this.customMsgSeq = 1;
-        return this.customMsgSeq;
-      }, MAX_TUNNEL_FRAGMENT_PAYLOAD);
-      for (const f of frags) {
-        await link.sendFrame(f);
-      }
-    });
-    this.fragChain = sendTask.catch(() => {});
-    await sendTask;
+    this.drainAll();
   }
 
-  /** Send an unreliable `CustomEvent` (<= 1100 B, no chunking). */
   sendUnreliableEvent(name: string, data: Uint8Array): boolean {
-    const link = this.activeLink;
-    if (!link || this._state === ClientState.Closed) return false;
-    try {
-      const payload = encodeCustomEventPayload(name, data, false);
-      return link.sendEphemeral(payload);
-    } catch {
-      return false;
-    }
+    if (!this.eng) return false;
+    const ok = this.eng.sendEvent(name, data, false) === 0;
+    if (!ok) return false;
+    this.activeMediaSendOk = false;
+    this.drainCommands();
+    const sent = this.activeMediaSendOk;
+    this.activeMediaSendOk = undefined;
+    return sent;
   }
 
   sendRTP(packet: Uint8Array): boolean {
-    const link =
-      this.activeLink ??
-      (this.pendingAttach &&
-      this.pendingAttach.sentTracksRev > 0 &&
-      this.pendingAttach.link.usesDatagrams &&
-      this.localTracks !== undefined &&
-      this.localTracks.length > 0
-        ? this.pendingAttach.link
-        : undefined);
-    let ok = link?.sendRTP(packet) ?? false;
-    if (this.drainingLink && this.drainingBicastLeft > 0) {
-      this.drainingBicastLeft--;
-      if (this.drainingLink.sendRTP(packet)) ok = true;
+    if (this._state === ClientState.Attached && this.links.size === 1) {
+      const link = this.activeLink();
+      if (!link || !link.mediaCapable || packet.byteLength === 0) return false;
+      if (!link.usesDatagrams && packet.byteLength > MAX_TUNNEL_MEDIA_FRAME) return false;
+      return link.sendRTP(packet);
     }
-    return ok;
+    if (!this.eng) return false;
+    const ok = this.eng.sendRtp(packet);
+    if (!ok) return false;
+    this.activeMediaSendOk = false;
+    this.drainCommands();
+    const sent = this.activeMediaSendOk;
+    this.activeMediaSendOk = undefined;
+    return sent;
   }
 
   sendRTCP(packet: Uint8Array): boolean {
-    return this.activeLink?.sendRTCP(packet) ?? false;
+    if (this._state === ClientState.Attached && this.links.size === 1) {
+      const link = this.activeLink();
+      if (!link || !link.mediaCapable || packet.byteLength === 0) return false;
+      if (!link.usesDatagrams && packet.byteLength > MAX_TUNNEL_MEDIA_FRAME) return false;
+      return link.sendRTCP(packet);
+    }
+    if (!this.eng) return false;
+    const ok = this.eng.sendRtcp(packet);
+    if (!ok) return false;
+    this.activeMediaSendOk = false;
+    this.drainCommands();
+    const sent = this.activeMediaSendOk;
+    this.activeMediaSendOk = undefined;
+    return sent;
   }
 
-  sendStats(report: StatsReport): void {
-    const link = this.activeLink;
-    if (!link || this._state === ClientState.Closed) {
-      throw new PiccoloError("closed", "client closed");
-    }
-    const frame = encodeStatsReport(report);
-    if (!link.sendStats(frame)) {
-      throw new PiccoloError("transport", "stats frame dropped");
-    }
+  sendStats(report: StatsReport): boolean {
+    if (!this.eng) return false;
+    const rc = this.eng.sendStats(report);
+    if (rc !== 0) return false;
+    this.activeMediaSendOk = false;
+    this.drainCommands();
+    const sent = this.activeMediaSendOk;
+    this.activeMediaSendOk = undefined;
+    return sent;
   }
 
-  /** Trigger a coalesced make-before-break handover (e.g. Wi-Fi <-> cellular switch). */
   async networkChanged(): Promise<void> {
-    if (this._state === ClientState.Closed || this._state === ClientState.Idle) return;
-    const now = Date.now();
-    if (now - this.lastNetworkChangedAt < 200) return;
-    this.lastNetworkChangedAt = now;
-    if (this._state === ClientState.Attached && this.resumeToken) {
-      await this.performHandover(this.activeUrl, this.resumeToken, DEFAULT_MIGRATE_DEADLINE_MS, true);
-    } else if (this._state === ClientState.Reconnecting && this.reconnectWake) {
-      this.reconnectWake.abort();
+    if (!this.eng) return;
+    this.eng.networkChanged(nowMs());
+    this.drainAll();
+  }
+
+  networkPath(online: boolean, network = ""): void {
+    if (!this.eng) {
+      this.pendingPath = { online, network };
+      return;
     }
+    this.eng.networkPath(online, network, nowMs());
+    this.drainAll();
   }
 
   async leave(finalStats?: StatsReport): Promise<void> {
-    if (this._state === ClientState.Closed) return;
-    const link = this.activeLink;
-    if (link && finalStats) {
-      try {
-        link.sendStats(encodeStatsReport({ ...finalStats, isFinal: true }));
-      } catch {
-        // best-effort final stats
-      }
+    if (finalStats && this.eng) {
+      this.eng.sendStats(finalStats);
+      this.drainCommands();
     }
-    if (link) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await Promise.race([
-          link.sendFrame(encodeRequest({ type: "close", code: CloseCode.Leave })),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, 1_000);
-          }),
-        ]);
-      } catch {
-        // ignore write failure during close
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-      }
+    if (this.eng && this._state !== ClientState.Closed) {
+      this.eng.leave();
+      this.drainAll();
     }
-    this.finishClosed(CloseCode.Leave);
+    this.close();
   }
 
-  /** Synchronous `leave()` without final stats, safe to call while a page is unloading. */
   close(): void {
-    if (this._state !== ClientState.Closed) {
-      this.activeLink?.sendFrame(encodeRequest({ type: "close", code: CloseCode.Leave })).catch(() => {});
-    }
-    this.finishClosed(CloseCode.Leave);
+    if (this._fullyClosed) return;
+    this._fullyClosed = true;
+    this.teardownResources(true);
   }
 
-  async [Symbol.asyncDispose](): Promise<void> {
-    await this.leave();
+  private teardownResources(clearSnapshots: boolean): void {
+    this._closed = true;
+    this._state = ClientState.Closed;
+    this.clearTimer();
+    for (const ac of this.dialAborts.values()) ac.abort();
+    this.dialAborts.clear();
+    for (const ac of this.tokenAborts.values()) ac.abort();
+    this.tokenAborts.clear();
+    for (const l of this.links.values()) l.close();
+    this.links.clear();
+    if (this.joinWaiter) {
+      const w = this.joinWaiter;
+      this.joinWaiter = undefined;
+      w.reject(new PiccoloError("closed", "client closed"));
+    }
+    this.eng?.dispose();
+    this.eng = undefined;
+    this._activeLinkId = 0;
+    this.clearDrainingSessions();
+    this.routeCache.clear();
+    if (clearSnapshots) {
+      this.participantsById.clear();
+      this.ssrcToSession.clear();
+    }
+    this.wakeWaiters();
   }
 
   snapshot(): CallSnapshot {
-    return this.store.snapshot();
+    return this._snapshot;
   }
 
   participantById(pid: number): ParticipantView | undefined {
-    return this.store.participantById(pid);
+    return this.participantsById.get(pid);
   }
 
   participantBySession(sessionId: string): ParticipantView | undefined {
-    return this.store.participantBySession(sessionId);
+    return this._snapshot.participants.find((p) => p.sessionId === sessionId);
   }
 
   inboundTrack(receiverId: number): InboundTrack | undefined {
-    return this.store.inboundTrack(receiverId);
+    return this._inboundTracks.get(receiverId);
   }
 
   inboundTracks(): InboundTrack[] {
-    return this.store.inboundTracks();
+    return [...this._inboundTracks.values()];
   }
 
   resolveSSRC(ssrc: number): TrackRoute | undefined {
-    return this.store.resolveSSRC(ssrc) ?? this.drainingRoutes?.resolveSSRC(ssrc);
+    return this.eng?.resolveSsrcBasic(ssrc);
   }
 
   resolveSSRCMedia(ssrc: number, payloadType: number): ResolvedMediaRoute | undefined {
-    return (
-      this.store.resolveSSRCMedia(ssrc, payloadType) ??
-      this.drainingRoutes?.resolveSSRCMedia(ssrc, payloadType)
-    );
+    if (!this.eng) return undefined;
+    const s = ssrc >>> 0;
+    const pt = payloadType & 0x7f;
+    const key = s * 128 + pt;
+    const cached = this.routeCache.get(key);
+    if (cached !== undefined) return cached ?? undefined;
+    const resolved = this.eng.resolveSsrc(s, pt);
+    if (this.routeCache.size >= 1024) this.routeCache.clear();
+    this.routeCache.set(key, resolved ?? null);
+    return resolved;
   }
 
-  /** Return the publisher's durable `sessionId` for `participantId` (with draining fallback). */
   publisherSessionFor(participantId: number, ssrc?: number): string | undefined {
     if (ssrc !== undefined) {
-      const activeRoute = this.store.resolveSSRC(ssrc);
-      if (activeRoute) {
-        return this.store.participantById(activeRoute.participantId)?.sessionId || undefined;
-      }
-      return this.drainingRoutes?.publisherSession(participantId, ssrc);
+      const s = ssrc >>> 0;
+      const activeSid = this.ssrcToSession.get(s);
+      if (activeSid !== undefined) return activeSid || undefined;
+      const drainingSid = this.drainingSsrcSessions.get(s);
+      if (drainingSid !== undefined) return drainingSid || undefined;
+      return (
+        this.drainingSessions.get(participantId) ||
+        this.participantsById.get(participantId)?.sessionId ||
+        undefined
+      );
     }
-    return (
-      this.store.participantById(participantId)?.sessionId ||
-      this.drainingRoutes?.publisherSession(participantId)
+    return this.participantsById.get(participantId)?.sessionId || this.drainingSessions.get(participantId);
+  }
+
+  private rebuildParticipantIndexes(): void {
+    this.participantsById.clear();
+    this.ssrcToSession.clear();
+    this.routeCache.clear();
+    for (const p of this._snapshot.participants) {
+      this.participantsById.set(p.participantId, p);
+      if (!p.sessionId) continue;
+      for (const tr of p.tracks ?? []) {
+        for (const l of tr.layers) {
+          if (l.ssrc) this.ssrcToSession.set(l.ssrc >>> 0, p.sessionId);
+          if (l.rtxSsrc) this.ssrcToSession.set(l.rtxSsrc >>> 0, p.sessionId);
+        }
+      }
+    }
+    const inboundSorted = [...this._inboundTracks.values()].sort(
+      (a, b) => a.receiverId - b.receiverId,
     );
+    for (const it of inboundSorted) {
+      const sid = this.participantsById.get(it.participantId)?.sessionId ?? "";
+      if (it.ssrc) this.ssrcToSession.set(it.ssrc >>> 0, sid);
+      if (it.rtxSsrc) this.ssrcToSession.set(it.rtxSsrc >>> 0, sid);
+    }
   }
 
   private allowFreshJwt(targetUrl: string): boolean {
@@ -587,796 +629,613 @@ export class PiccoloClient {
       : sameHost(this.cfg.url, targetUrl);
   }
 
-  private combineSignals(a: AbortSignal, b?: AbortSignal): { signal: AbortSignal; dispose: () => void } {
-    if (!b) return { signal: a, dispose: () => {} };
-    const ctrl = new AbortController();
-    const onAbort = (): void => {
-      if (!ctrl.signal.aborted) ctrl.abort();
-    };
-    if (a.aborted || b.aborted) {
-      ctrl.abort();
-      return { signal: ctrl.signal, dispose: () => {} };
-    }
-    a.addEventListener("abort", onAbort, { once: true });
-    b.addEventListener("abort", onAbort, { once: true });
-    return {
-      signal: ctrl.signal,
-      dispose: () => {
-        a.removeEventListener("abort", onAbort);
-        b.removeEventListener("abort", onAbort);
-      },
-    };
+  private clearDrainingSessions(): void {
+    this.drainingSessions.clear();
+    this.drainingSsrcSessions.clear();
   }
 
-  private retireDraining(sendClose: boolean): void {
-    const link = this.drainingLink;
-    if (this.drainingTimer !== undefined) {
-      clearTimeout(this.drainingTimer);
-      this.drainingTimer = undefined;
-    }
-    this.drainingLink = undefined;
-    this.drainingStartedAt = 0;
-    this.drainingNewRtp = 0;
-    this.drainingBicastLeft = 0;
-    this.drainingRoutes = undefined;
-    if (!link) return;
-    if (sendClose) {
-      void link
-        .sendFrame(encodeRequest({ type: "close", code: CloseCode.Replaced }))
-        .catch(() => {})
-        .finally(() => link.close());
-    } else {
-      link.close();
+  private sendFlowToLink(link: TransportLink, linkId: number, flow: number, body: Uint8Array): void {
+    let ok = false;
+    if (flow === FLOW_RTP) ok = link.sendRTP(body);
+    else if (flow === FLOW_RTCP) ok = link.sendRTCP(body);
+    else if (flow === FLOW_STATS) ok = link.sendStats(body);
+    else if (flow === FLOW_EPHEMERAL) ok = link.sendEphemeral(body);
+    if (linkId === this.eng?.activeLinkId) {
+      this.activeMediaSendOk = this.activeMediaSendOk === undefined ? ok : this.activeMediaSendOk || ok;
     }
   }
 
-  private ensureMutableState(): void {
-    if (this._state === ClientState.Closed) {
-      throw new PiccoloError("closed", "client is closed");
-    }
-    if (this._state === ClientState.Idle) {
-      throw new PiccoloError("invalid_state", "client has not joined");
-    }
-  }
-
-  private ensureAttachedOrHandover(): void {
-    this.ensureMutableState();
-    if (
-      this._state !== ClientState.Attached &&
-      this._state !== ClientState.Handover &&
-      this._state !== ClientState.Reconnecting
-    ) {
-      throw new PiccoloError("invalid_state", `operation invalid in state "${this._state}"`);
-    }
-  }
-
-  private async dialAndAttach(opts: {
-    targetUrl: string;
-    isResume: boolean;
-    token: Uint8Array;
-    isHandover: boolean;
-    signal?: AbortSignal;
-  }): Promise<AttachedInfo> {
-    const combined = this.combineSignals(this.lifeAbort.signal, opts.signal);
-    const dialSignal = combined.signal;
-    try {
-    // Guard against u32 generation wrap by starting a fresh cold Join session.
-    let isResume = opts.isResume;
-    let token = opts.token;
-    if (Math.max(this._generation, this.nextAttemptGen) >= 0xffff_ffff) {
-      if (isResume) {
-        token = toBytes(await this.cfg.tokens(dialSignal));
-        isResume = false;
-      }
-      this._generation = 0;
-      this.nextAttemptGen = 0;
-    }
-
-    const link = await this.cfg.connector.connect(opts.targetUrl, dialSignal);
-    if (dialSignal.aborted) {
-      link.close();
-      throw new PiccoloError("closed", "dial aborted");
-    }
-    const attemptGen = Math.max(this._generation, this.nextAttemptGen) + 1;
-    this.nextAttemptGen = attemptGen;
-
-    const assembler = new WireFragmentAssembler(MAX_UNI_STREAM_MESSAGE_BYTES, FRAME_SERVER_EVENT);
-    this.wireLinkCallbacks(link, assembler, attemptGen);
-
-    const sentTracksRev = this.tracksRev;
-    const sentSubsRev = this.subsRev;
-    const sentSubs = this.subs.resolveForAttach(this.store);
-    const cur = isResume ? this.store.cursor() : { epoch: 0, version: 0 };
-
-    let onAbort: (() => void) | undefined;
-    const attachedPromise = new Promise<AttachedInfo>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.pendingAttach?.link === link) {
-          this.pendingAttach = undefined;
+  private snapshotDrainingSessions(): void {
+    this.clearDrainingSessions();
+    for (const p of this._snapshot.participants) {
+      if (!p.sessionId) continue;
+      this.drainingSessions.set(p.participantId, p.sessionId);
+      for (const tr of p.tracks ?? []) {
+        for (const l of tr.layers) {
+          if (l.ssrc) this.drainingSsrcSessions.set(l.ssrc >>> 0, p.sessionId);
+          if (l.rtxSsrc) this.drainingSsrcSessions.set(l.rtxSsrc >>> 0, p.sessionId);
         }
-        link.close();
-        reject(new PiccoloError("timeout", "attach timed out"));
-      }, this.cfg.attachTimeoutMs);
-      onAbort = () => {
-        clearTimeout(timer);
-        if (this.pendingAttach?.link === link) {
-          this.pendingAttach = undefined;
-        }
-        link.close();
-        reject(new PiccoloError("closed", "attach aborted"));
-      };
-      dialSignal.addEventListener("abort", onAbort, { once: true });
-      this.pendingAttach = {
-        link,
-        assembler,
-        generation: attemptGen,
-        url: opts.targetUrl,
-        isResume,
-        sentTracksRev,
-        sentSubsRev,
-        sentSubs,
-        resolve: (info) => {
-          if (onAbort) dialSignal.removeEventListener("abort", onAbort);
-          resolve(info);
-        },
-        reject: (err) => {
-          if (onAbort) dialSignal.removeEventListener("abort", onAbort);
-          reject(err);
-        },
-        timer,
-      };
-    });
-
-    const attachFrame = encodeRequest({
-      type: "attach",
-      attach: {
-        ...(isResume
-          ? {
-              resume: {
-                token,
-                epoch: cur.epoch,
-                stateVersion: cur.version,
-              },
-            }
-          : {
-              join: {
-                token,
-                callCid: this.cfg.callCid,
-                ...(this.cfg.unifiedSessionId ? { unifiedSessionId: this.cfg.unifiedSessionId } : {}),
-                ...(this.cfg.clientDetails ? { clientDetails: this.cfg.clientDetails } : {}),
-              },
-            }),
-        generation: attemptGen,
-        includeMetadata: this.cfg.includeMetadata,
-        e2ee: false,
-        codecs: this.cfg.codecs,
-        ...(this.tracksSet ? { activeTracks: this.localTracks ?? [] } : {}),
-        ...(sentSubs !== undefined ? { subscribe: sentSubs } : {}),
-      },
-    });
-
-    try {
-      const [, info] = await Promise.all([link.sendFrame(attachFrame), attachedPromise]);
-      return info;
-    } catch (err) {
-      if (onAbort) dialSignal.removeEventListener("abort", onAbort);
-      if (this.pendingAttach?.link === link) {
-        clearTimeout(this.pendingAttach.timer);
-        this.pendingAttach = undefined;
       }
-      if (this.activeLink !== link) {
-        link.close();
-      }
-      throw err;
     }
-    } finally {
-      combined.dispose();
-    }
-  }
-
-  /**
-   * Synchronously commits `Attached` inside `handleFrame` so any `CallState` or
-   * `CustomEvent` coalesced in the exact same TCP/WS chunk is dispatched on the
-   * newly committed link instead of dropped.
-   */
-  private commitAttachedLink(pending: PendingAttach, att: Attached): void {
-    clearTimeout(pending.timer);
-    this.pendingAttach = undefined;
-    try {
-      validateAttached(att);
-    } catch (err) {
-      const e = err instanceof Error ? err : new PiccoloError("protocol", String(err));
-      pending.link.close();
-      pending.reject(e);
-      return;
-    }
-
-    if (att.e2eeEnabled) {
-      const err = new PiccoloError("e2ee_unsupported", "SFU requires E2EE which is not supported");
-      this.emit({ type: "error", error: err });
-      pending.link.close();
-      pending.reject(err);
-      this.finishClosed(CloseCode.E2eeRequired);
-      return;
-    }
-
-    const oldLink = this.activeLink;
-    const oldGen = this._generation;
-    const prevSession = this.store.sessionId;
-    const sameSession = prevSession !== "" && prevSession === att.sessionId;
-    const overlapMs = this.cfg.handoverOverlapMs;
-    const useOverlap =
-      pending.isResume &&
-      sameSession &&
-      overlapMs > 0 &&
-      oldLink !== undefined &&
-      oldLink !== pending.link &&
-      oldLink.mediaCapable &&
-      pending.link.mediaCapable &&
-      oldGen < pending.generation;
-    const oldRoutes = useOverlap ? this.store.snapshotRoutes() : undefined;
-
-    this.retireDraining(true);
-    this.activeLink = pending.link;
-    this.activeAssembler = pending.assembler;
-    this.activeUrl = pending.url;
-    this._generation = pending.generation;
-    if (att.resumeToken.length > 0) this.resumeToken = att.resumeToken;
-
-    this.store.applyAttachedSession(
-      att.epoch,
-      att.sessionId,
-      att.selfParticipantId,
-      att.sessionUpdate?.inboundTracks,
+    const inboundSorted = [...this._inboundTracks.values()].sort(
+      (a, b) => a.receiverId - b.receiverId,
     );
-    if (pending.sentSubs !== undefined) {
-      this.subs.markSent(pending.sentSubs);
+    for (const it of inboundSorted) {
+      const sid = this.drainingSessions.get(it.participantId) ?? "";
+      if (it.ssrc) this.drainingSsrcSessions.set(it.ssrc >>> 0, sid);
+      if (it.rtxSsrc) this.drainingSsrcSessions.set(it.rtxSsrc >>> 0, sid);
     }
-
-    if (useOverlap && oldLink && oldRoutes) {
-      this.drainingLink = oldLink;
-      this.drainingStartedAt = Date.now();
-      this.drainingNewRtp = 0;
-      this.drainingBicastLeft = HANDOVER_UPLINK_BICAST;
-      this.drainingRoutes = oldRoutes;
-      this.drainingTimer = setTimeout(() => {
-        if (this.drainingLink === oldLink) this.retireDraining(true);
-      }, overlapMs);
-    }
-
-    const info: AttachedInfo = {
-      sessionId: att.sessionId,
-      selfParticipantId: att.selfParticipantId,
-      epoch: att.epoch,
-      startedAtUnix: att.startedAtUnix,
-      e2eeEnabled: att.e2eeEnabled,
-      generation: pending.generation,
-      url: pending.url,
-      transport: pending.link.transport,
-      mediaCapable: pending.link.mediaCapable,
-      sessionUpdate: att.sessionUpdate,
-    };
-    this.transition(ClientState.Attached);
-    // Clear incumbent handover tracking once the candidate commits so a
-    // Close(Drain) coalesced in the same TCP chunk triggers reconnect.
-    if (this.handoverIncumbentLink) {
-      this.handoverIncumbentLink = undefined;
-    }
-    this.emit({ type: "attached", info });
-
-    // Retire superseded incumbent link immediately when overlap is not active.
-    if (!useOverlap && oldLink && oldLink !== pending.link && oldGen < pending.generation) {
-      const closeCode = pending.isResume ? CloseCode.Replaced : CloseCode.Leave;
-      void oldLink
-        .sendFrame(encodeRequest({ type: "close", code: closeCode }))
-        .catch(() => {})
-        .finally(() => oldLink.close());
-    }
-
-    this.sentTracksRev = pending.sentTracksRev;
-    this.sentSubsRev = pending.sentSubs !== undefined ? pending.sentSubsRev : 0;
-
-    // Reconcile any publish() / subscribe() mutations made while Attach was in flight.
-    if (this.tracksRev > this.sentTracksRev && this.tracksSet) {
-      void this.sendPublish(pending.link, this.tracksRev).catch(() => {});
-    }
-    if (this.subsRev > this.sentSubsRev) {
-      void this.sendSubscriptions(pending.link, this.subsRev).catch(() => {});
-    }
-
-    pending.resolve(info);
   }
 
-  private wireLinkCallbacks(
-    link: TransportLink,
-    assembler: WireFragmentAssembler,
-    linkGen: number,
-  ): void {
-    link.onFrame = (frame) => this.handleFrame(link, assembler, linkGen, frame);
-    link.onUniFrame = (frame) => this.handleUniFrame(link, linkGen, frame);
-    link.onRTP = (pkt) => {
-      if (this._state === ClientState.Closed) return;
-      if (this.activeLink === link) {
-        if (this.drainingLink) {
-          this.drainingNewRtp++;
-          if (
-            this.drainingNewRtp >= HANDOVER_OVERLAP_NEW_RTP &&
-            Date.now() - this.drainingStartedAt >= Math.min(MIN_HANDOVER_OVERLAP_GRACE_MS, this.cfg.handoverOverlapMs)
-          ) {
-            this.retireDraining(true);
-          }
+  private clearTimer(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private scheduleTimer(): void {
+    this.clearTimer();
+    if (!this.eng || this._closed) return;
+    const dl = this.eng.nextDeadlineMs();
+    if (dl === undefined) return;
+    const delay = Math.max(0, Math.min(60_000, dl - nowMs()));
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      if (!this.eng || this._closed) return;
+      this.eng.pollTimers(nowMs());
+      this.drainAll();
+    }, delay);
+    (this.timer as unknown as { unref?(): void })?.unref?.();
+  }
+
+  private drainAll(): void {
+    this.drainCommands();
+    this.drainEvents();
+    this._activeLinkId = this.eng?.activeLinkId ?? 0;
+    this.scheduleTimer();
+  }
+
+  private drainCommands(): void {
+    const eng = this.eng;
+    if (!eng) return;
+    for (;;) {
+      const cmd = eng.pollCommand();
+      if (!cmd) break;
+      this.handleCommand(cmd);
+    }
+    this._activeLinkId = eng.activeLinkId;
+  }
+
+  private handleCommand(cmd: WasmSignalCommand): void {
+    switch (cmd.kind) {
+      case "dial": {
+        if (this.eng?.state === ClientState.Handover) {
+          this.lastHandoverTarget = cmd.url;
         }
-        this.sink?.onRTP?.(pkt);
-      } else if (this.drainingLink === link) {
-        this.sink?.onRTP?.(pkt);
-      }
-    };
-    link.onRTCP = (pkt) => {
-      if (this.activeLink === link && this._state !== ClientState.Closed) {
-        this.sink?.onRTCP?.(pkt);
-      }
-    };
-    link.onStats = (frame) => {
-      if (this.activeLink !== link || this._state === ClientState.Closed) return;
-      try {
-        this.sink?.onStats?.(decodeStatsReport(frame));
-      } catch {
-        // ignore malformed QST1 frame
-      }
-    };
-    link.onEphemeral = (frame) => {
-      if (this.activeLink !== link || this._state === ClientState.Closed) return;
-      this.sink?.onEphemeral?.(frame);
-      try {
-        const ev = decodeCustomEvent(frame, false);
-        this.emit({ type: "custom_event", event: ev, reliable: false });
-      } catch {
-        // ignore malformed unreliable event
-      }
-    };
-    link.onClose = (err) => this.handleLinkClose(link, err);
-  }
-
-  private rejectProtocolAndClose(link: TransportLink, message: string): void {
-    this.emit({ type: "error", error: new PiccoloError("protocol", message) });
-    void link
-      .sendFrame(encodeRequest({ type: "close", code: CloseCode.Invalid }))
-      .catch(() => {})
-      .finally(() => link.close());
-  }
-
-  private handleUniFrame(link: TransportLink, linkGen: number, frame: Uint8Array): void {
-    if (this.activeLink !== link || linkGen !== this._generation || frame.length === 0) return;
-    if (frame[0] !== FRAME_SERVER_EVENT) return;
-    try {
-      const ev = decodeCustomEvent(frame.subarray(1), true);
-      this.emit({ type: "custom_event", event: ev, reliable: true });
-    } catch (err) {
-      this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("protocol", String(err)) });
-    }
-  }
-
-  private handleFrame(
-    link: TransportLink,
-    assembler: WireFragmentAssembler,
-    linkGen: number,
-    frame: Uint8Array,
-  ): void {
-    if (this._state === ClientState.Closed || frame.length === 0) return;
-    const tag = frame[0]!;
-    if (tag === FRAME_SERVER_EVENT) {
-      if (this.activeLink !== link || linkGen !== this._generation) return;
-      if (frame.length - 1 > 1 + 64 + MAX_CUSTOM_EVENT_SINGLE_DATA) {
-        this.rejectProtocolAndClose(link, "Stream 0 CustomEvent exceeds 4 KiB single-frame cap");
-        return;
-      }
-      try {
-        const ev = decodeCustomEvent(frame.subarray(1), true);
-        if (ev.data.length > MAX_CUSTOM_EVENT_SINGLE_DATA) {
-          this.rejectProtocolAndClose(link, "Stream 0 CustomEvent exceeds 4 KiB single-frame cap");
+        if (
+          this.cfg.allowMigrate &&
+          !sameHost(cmd.url, this.cfg.url) &&
+          !this.cfg.allowMigrate(cmd.url)
+        ) {
+          this.eng?.onLinkFailed(cmd.linkId, CloseCode.Forbidden, nowMs());
           return;
         }
-        this.emit({ type: "custom_event", event: ev, reliable: true });
-      } catch (err) {
-        this.rejectProtocolAndClose(link, err instanceof Error ? err.message : String(err));
+        const ac = new AbortController();
+        this.dialAborts.set(cmd.linkId, ac);
+        this.cfg.connector.connect(cmd.url, ac.signal).then(
+          (link) => {
+            this.dialAborts.delete(cmd.linkId);
+            if (ac.signal.aborted || this._closed || !this.eng) {
+              link.close();
+              return;
+            }
+            this.links.set(cmd.linkId, link);
+            link.onFrame = (frame) => {
+              if (!this.eng || this._closed) return;
+              this.eng.onLinkMessage(cmd.linkId, frame, nowMs());
+              this.drainAll();
+            };
+            link.onUniFrame = (frame) => {
+              if (!this.eng || this._closed) return;
+              this.eng.onLinkUniFrame(cmd.linkId, frame, nowMs());
+              this.drainAll();
+            };
+            link.onRTP = (pkt) => {
+              if (this._closed) return;
+              if (
+                this._state === ClientState.Attached &&
+                cmd.linkId === this._activeLinkId &&
+                this.links.size === 1 &&
+                this.drainingSessions.size === 0 &&
+                this.timer === undefined
+              ) {
+                if (
+                  !link.mediaCapable ||
+                  pkt.byteLength < 12 ||
+                  (pkt[0]! >> 6) !== 2 ||
+                  (!link.usesDatagrams && pkt.byteLength > MAX_TUNNEL_MEDIA_FRAME)
+                ) {
+                  return;
+                }
+                this.sink?.onRTP?.(pkt);
+                return;
+              }
+              if (!this.eng) return;
+              const res = this.eng.onFlow(cmd.linkId, FLOW_RTP, pkt, nowMs());
+              this.drainAll();
+              if (res.kind === 1) this.sink?.onRTP?.(pkt);
+            };
+            link.onRTCP = (pkt) => {
+              if (this._closed || cmd.linkId !== this._activeLinkId || !link.mediaCapable) return;
+              if (this.eng && (this._state !== ClientState.Attached || this.timer !== undefined)) {
+                const res = this.eng.onFlow(cmd.linkId, FLOW_RTCP, pkt, nowMs());
+                this.drainAll();
+                if (res.kind === 2) this.sink?.onRTCP?.(pkt);
+                return;
+              }
+              if (pkt.byteLength < 8 || (pkt[0]! >> 6) !== 2) return;
+              this.sink?.onRTCP?.(pkt);
+            };
+            link.onStats = (frame) => {
+              if (this._closed || cmd.linkId !== this._activeLinkId || !this.eng) return;
+              const res = this.eng.onFlow(cmd.linkId, FLOW_STATS, frame, nowMs());
+              this.drainAll();
+              if (res.stats) this.sink?.onStats?.(res.stats);
+            };
+            link.onEphemeral = (frame) => {
+              if (this._closed || cmd.linkId !== this._activeLinkId || !this.eng) return;
+              this.sink?.onEphemeral?.(frame);
+              const res = this.eng.onFlow(cmd.linkId, FLOW_EPHEMERAL, frame, nowMs());
+              if (res.event) {
+                this.dispatchEvent({
+                  type: "custom_event",
+                  event: res.event,
+                  reliable: false,
+                });
+              }
+              this.drainAll();
+            };
+            link.onClose = () => {
+              this.links.delete(cmd.linkId);
+              if (cmd.linkId !== this.eng?.activeLinkId) {
+                this.clearDrainingSessions();
+                this.routeCache.clear();
+              }
+              if (!this.eng || this._closed) return;
+              this.eng.onLinkFailed(cmd.linkId, CloseCode.Unavailable, nowMs());
+              this.drainAll();
+            };
+            this.eng.onLinkConnectedWithTransport(cmd.linkId, link.transport, nowMs());
+            this.drainAll();
+          },
+          () => {
+            this.dialAborts.delete(cmd.linkId);
+            if (ac.signal.aborted || this._closed || !this.eng) return;
+            this.eng.onLinkFailed(cmd.linkId, CloseCode.Unavailable, nowMs());
+            this.drainAll();
+          },
+        );
+        return;
       }
-      return;
-    }
-    if (tag === FRAME_FRAGMENT) {
-      if (this.activeLink !== link || linkGen !== this._generation || link.usesDatagrams) return;
-      try {
-        const full = assembler.push(frame.subarray(1));
-        if (full && full[0] === FRAME_SERVER_EVENT) {
-          const ev = decodeCustomEvent(full.subarray(1), true);
-          this.emit({ type: "custom_event", event: ev, reliable: true });
-        }
-      } catch (err) {
-        this.rejectProtocolAndClose(link, err instanceof Error ? err.message : String(err));
-      }
-      return;
-    }
-
-    let ev;
-    try {
-      ev = decodeEvent(frame);
-    } catch (err) {
-      this.rejectProtocolAndClose(link, err instanceof Error ? err.message : String(err));
-      return;
-    }
-
-    if (ev.type === "attached") {
-      const pending = this.pendingAttach;
-      if (pending && pending.link === link) {
-        this.commitAttachedLink(pending, ev.attached);
-      }
-      return;
-    }
-
-    // Handle Close arriving while Attach is still in flight immediately instead of timing out.
-    if (ev.type === "close" && this.pendingAttach?.link === link) {
-      const pending = this.pendingAttach;
-      this.pendingAttach = undefined;
-      clearTimeout(pending.timer);
-      link.close();
-      pending.reject(
-        new PiccoloError("closed", `attach rejected with close code ${ev.code}`, {
-          closeCode: ev.code,
-        }),
-      );
-      return;
-    }
-
-    if (ev.type === "close" && this.drainingLink === link) {
-      this.retireDraining(false);
-      return;
-    }
-
-    if (this.activeLink !== link || linkGen !== this._generation) return;
-
-    switch (ev.type) {
-      case "call_state": {
-        const res = this.store.apply(ev.callState);
-        if (res.outcome === "committed") {
-          this.subs.captureSessionIds(this.store);
-          this.emit({ type: "state_updated", delta: res.delta, snapshot: res.snapshot });
-          const rebind = this.subs.reconcileAfterCommit(this.store, res.epochChanged);
-          if (rebind) {
-            this.subs.markSent(rebind);
-            void link
-              .sendFrame(encodeRequest({ type: "subscribe", subscriptions: rebind }))
-              .catch(() => {});
+      case "send_stream": {
+        const link = this.links.get(cmd.linkId);
+        if (!link) return;
+        let payload = cmd.bytes;
+        if (cmd.transport !== TransportKind.Ws) {
+          const dec = decodeUvarint(payload, 0);
+          if (dec.kind === "complete") {
+            const len = Number(dec.value);
+            if (dec.consumed + len <= payload.length) {
+              payload = payload.subarray(dec.consumed, dec.consumed + len);
+            }
           }
-        } else if (res.outcome === "resync_needed") {
-          this.store.markNeedsResync();
-          if (this.resumeToken && !this.handoverPromise) {
-            void this.performHandover(this.activeUrl, this.resumeToken, DEFAULT_MIGRATE_DEADLINE_MS, true);
-          } else if (!this.handoverPromise) {
-            const old = this.activeLink;
-            this.activeLink = undefined;
-            this.retireDraining(false);
-            old?.close();
-            void this.reconnectLoop(true);
-          }
         }
-        break;
+        if (payload.byteLength > 0 && payload[0]! < 0x08) {
+          this.sendFlowToLink(link, cmd.linkId, payload[0]!, payload.subarray(1));
+          return;
+        }
+        void link.sendFrame(payload).catch(() => {});
+        return;
+      }
+      case "send_uni_stream": {
+        const link = this.links.get(cmd.linkId);
+        if (!link) return;
+        if (link.sendUniFrame) {
+          void link.sendUniFrame(cmd.bytes).catch(() => {});
+        } else {
+          void link.sendFrame(cmd.bytes).catch(() => {});
+        }
+        return;
+      }
+      case "send_datagram": {
+        const link = this.links.get(cmd.linkId);
+        if (!link || cmd.bytes.byteLength === 0) return;
+        this.sendFlowToLink(link, cmd.linkId, cmd.bytes[0]!, cmd.bytes.subarray(1));
+        return;
+      }
+      case "close_link": {
+        const ac = this.dialAborts.get(cmd.linkId);
+        if (ac) {
+          this.dialAborts.delete(cmd.linkId);
+          ac.abort();
+        }
+        const link = this.links.get(cmd.linkId);
+        if (link) {
+          this.links.delete(cmd.linkId);
+          this.routeCache.clear();
+          if (cmd.linkId !== this.eng?.activeLinkId) {
+            this.clearDrainingSessions();
+          }
+          link.onClose = undefined;
+          link.close();
+        }
+        return;
+      }
+      case "request_token": {
+        if (
+          cmd.reason === "handover_join" &&
+          this.lastHandoverTarget &&
+          !this.allowFreshJwt(this.lastHandoverTarget)
+        ) {
+          this.eng?.failToken(cmd.reqLo, cmd.reqHi, nowMs());
+          return;
+        }
+        const key = `${cmd.reqHi}:${cmd.reqLo}`;
+        const ac = new AbortController();
+        this.tokenAborts.set(key, ac);
+        Promise.resolve()
+          .then(() => this.cfg.tokens(ac.signal))
+          .then(
+            (tok) => {
+              this.tokenAborts.delete(key);
+              if (ac.signal.aborted || this._closed || !this.eng) return;
+              this.eng.supplyToken(cmd.reqLo, cmd.reqHi, toBytes(tok), nowMs());
+              this.drainAll();
+            },
+            (err) => {
+              this.tokenAborts.delete(key);
+              if (ac.signal.aborted || this._closed || !this.eng) return;
+              this.dispatchEvent({
+                type: "error",
+                error:
+                  err instanceof Error
+                    ? err
+                    : new PiccoloError("transport", "token provider failed"),
+              });
+              this.eng.failToken(cmd.reqLo, cmd.reqHi, nowMs());
+              this.drainAll();
+            },
+          );
+        return;
+      }
+    }
+  }
+
+  private drainEvents(): void {
+    const eng = this.eng;
+    if (!eng) return;
+    for (;;) {
+      const raw = eng.pollEvent();
+      if (!raw) break;
+      const ev = this.convertEvent(raw);
+      if (ev) this.dispatchEvent(ev);
+    }
+    if (this._closed && this.eng) {
+      this.teardownResources(false);
+    }
+  }
+
+  private convertEvent(raw: WasmSignalEvent): CallEvent | undefined {
+    if (raw.kind === "custom_event") {
+      return {
+        type: "custom_event",
+        event: { name: raw.name, data: raw.data },
+        reliable: true,
+      };
+    }
+    const p = raw.payload;
+    switch (p.type) {
+      case "state_changed": {
+        const from = parseState(p.from);
+        const to = parseState(p.to);
+        this._state = to;
+        if (from === ClientState.Handover && to !== ClientState.Handover) {
+          this.lastHandoverTarget = "";
+        }
+        if (to === ClientState.Attached) {
+          this.flushPendingHandoverMutations();
+        }
+        return { type: "state_changed", from, to };
+      }
+      case "attached": {
+        const nextSid = String(p.session_id ?? "");
+        const nextEpoch = Number(p.epoch ?? 0);
+        const epochChanged =
+          nextEpoch !== 0 && this._snapshot.epoch !== 0 && nextEpoch !== this._snapshot.epoch;
+        const sessionChanged =
+          this._sessionId !== "" && nextSid !== "" && nextSid !== this._sessionId;
+        if (this._sessionId && nextSid === this._sessionId) {
+          this.snapshotDrainingSessions();
+        } else {
+          this.clearDrainingSessions();
+        }
+        if (epochChanged) {
+          this._snapshot = {
+            epoch: nextEpoch,
+            version: 0,
+            truncated: false,
+            total: 0,
+            anonymous: 0,
+            pins: [],
+            participants: [],
+          };
+          this._inboundTracks.clear();
+          this.rebuildParticipantIndexes();
+        } else if (sessionChanged) {
+          this._snapshot = {
+            ...this._snapshot,
+            ...(this._snapshot.epoch === 0 && nextEpoch !== 0 ? { epoch: nextEpoch } : {}),
+            version: 0,
+          };
+          this._inboundTracks.clear();
+          this.rebuildParticipantIndexes();
+        } else {
+          if (this._snapshot.epoch === 0 && nextEpoch !== 0) {
+            this._snapshot = { ...this._snapshot, epoch: nextEpoch };
+          }
+          this.routeCache.clear();
+        }
+        this._sessionId = nextSid;
+        this._selfParticipantId = Number(p.self_participant_id ?? 0);
+        const suRaw = p.session_update as Record<string, unknown> | undefined;
+        const info: AttachedInfo = {
+          sessionId: this._sessionId,
+          selfParticipantId: this._selfParticipantId,
+          epoch: Number(p.epoch ?? 0),
+          startedAtUnix: Number(p.started_at_unix ?? 0),
+          e2eeEnabled: Boolean(p.e2ee_enabled),
+          generation: Number(p.generation ?? 0),
+          url: String(p.url ?? this.cfg.url),
+          transport: parseTransportKind(p.transport),
+          mediaCapable: Boolean(p.media_capable),
+          sessionUpdate: suRaw ? this.parseSessionUpdate(suRaw, true) : undefined,
+        };
+        if (this.joinWaiter) {
+          const w = this.joinWaiter;
+          this.joinWaiter = undefined;
+          w.resolve(info);
+        }
+        return { type: "attached", info };
+      }
+      case "state_snapshot":
+      case "state_delta": {
+        const isSnapshot = p.type === "state_snapshot" || Boolean(p.is_snapshot);
+        const upsertedRaw = Array.isArray(p.participants)
+          ? p.participants
+          : Array.isArray(p.upserted)
+            ? p.upserted
+            : [];
+        const upserted = upsertedRaw.map((x) => parseParticipant(x as Record<string, unknown>));
+        const removed = Array.isArray(p.removed) ? p.removed.map(Number) : [];
+        const pins = Array.isArray(p.pins) ? p.pins.map(Number) : [...this._snapshot.pins];
+        const delta: CallStateDelta = {
+          epoch: Number(p.epoch ?? 0),
+          version: Number(p.version ?? 0),
+          isSnapshot,
+          truncated: Boolean(p.truncated),
+          total: Number(p.total ?? 0),
+          anonymous: Number(p.anonymous ?? 0),
+          pinsChanged: Boolean(p.pins_changed ?? isSnapshot),
+          pins,
+          upserted,
+          removed,
+        };
+        if (isSnapshot) {
+          this._snapshot = {
+            epoch: delta.epoch,
+            version: delta.version,
+            truncated: delta.truncated,
+            total: delta.total,
+            anonymous: delta.anonymous,
+            pins: [...pins],
+            participants: upserted,
+          };
+        } else {
+          const byId = new Map<number, ParticipantView>();
+          for (const pv of this._snapshot.participants) byId.set(pv.participantId, pv);
+          for (const pid of removed) byId.delete(pid);
+          for (const pv of upserted) byId.set(pv.participantId, pv);
+          this._snapshot = {
+            epoch: delta.epoch,
+            version: delta.version,
+            truncated: delta.truncated,
+            total: delta.total,
+            anonymous: delta.anonymous,
+            pins: delta.pinsChanged ? [...pins] : this._snapshot.pins,
+            participants: [...byId.values()],
+          };
+        }
+        this.rebuildParticipantIndexes();
+        return { type: "state_updated", delta, snapshot: this._snapshot };
       }
       case "session_update": {
-        const u: SessionUpdate = ev.sessionUpdate;
-        if (u.resumeToken && u.resumeToken.length > 0) this.resumeToken = u.resumeToken;
-        if (u.inboundTracks) this.store.applyInboundTracks(this.store.epoch, u.inboundTracks);
-        this.emit({ type: "session_update", update: u });
-        break;
+        const update = this.parseSessionUpdate(p, true);
+        return { type: "session_update", update };
       }
-      case "migrate": {
-        const target = ev.migrate.url || this.activeUrl;
-        if (!isValidMigrateUrl(this.activeUrl, target)) {
-          this.emit({
-            type: "error",
-            error: new PiccoloError("protocol", `rejected invalid migrate url "${target}"`),
-          });
-          return;
+      case "closed": {
+        const code = Number(p.code ?? 0) as CloseCode;
+        this._state = ClientState.Closed;
+        this._closed = true;
+        this.clearTimer();
+        if (this.joinWaiter) {
+          const w = this.joinWaiter;
+          this.joinWaiter = undefined;
+          const isE2ee =
+            code === CloseCode.E2eeRequired || this.lastErrorCode === "e2ee_unsupported";
+          w.reject(
+            new PiccoloError(
+              isE2ee ? "e2ee_unsupported" : "closed",
+              isE2ee
+                ? "server requires e2ee which this client does not support"
+                : `attach rejected with close code ${code}`,
+              { closeCode: code },
+            ),
+          );
         }
-        if (this.cfg.allowMigrate) {
-          if (!this.cfg.allowMigrate(target)) return;
-        } else if (!this.cfg.allowCrossHostMigrate && !sameHost(this.cfg.url, target)) {
-          return;
-        }
-        const tok = ev.migrate.resumeToken.length > 0 ? ev.migrate.resumeToken : this.resumeToken;
-        if (!tok) return;
-        const deadlineMs = Math.min(
-          ev.migrate.deadlineMs || DEFAULT_MIGRATE_DEADLINE_MS,
-          MAX_MIGRATE_DEADLINE_MS,
-        );
-        void this.performHandover(target, tok, deadlineMs, false);
-        break;
+        this.wakeWaiters();
+        return { type: "closed", code };
       }
-      case "close": {
-        const action = actionForCloseCode(ev.code);
-        // During handover, the SFU often sends Close(REPLACED) (or Drain/Unavailable)
-        // on the incumbent link before Attached arrives on the candidate link.
-        if (
-          this.handoverPromise &&
-          this.handoverIncumbentLink === link &&
-          (action !== CloseAction.Terminal || ev.code === CloseCode.Replaced)
-        ) {
-          this.handoverIncumbentLink = undefined;
-          this.activeLink = undefined;
-          this.activeAssembler.reset();
-          link.close();
-          return;
-        }
-        if (action === CloseAction.Terminal) {
-          this.finishClosed(ev.code);
-        } else {
-          const old = this.activeLink;
-          this.activeLink = undefined;
-          this.retireDraining(false);
-          old?.close();
-          void this.reconnectLoop(action === CloseAction.RefreshToken);
-        }
-        break;
+      case "error": {
+        const code = String(p.code ?? "transport");
+        this.lastErrorCode = code;
+        const msg = String(p.message ?? "signal error");
+        return {
+          type: "error",
+          error: new PiccoloError(
+            code === "e2ee_unsupported" ? "e2ee_unsupported" : "transport",
+            msg,
+          ),
+        };
       }
+      default:
+        return undefined;
     }
   }
 
-  private handleLinkClose(link: TransportLink, err?: Error): void {
-    const pending = this.pendingAttach;
-    if (pending && pending.link === link) {
-      clearTimeout(pending.timer);
-      this.pendingAttach = undefined;
-      pending.reject(err ?? new PiccoloError("closed", "link closed during attach"));
-      return;
-    }
-    if (this._state === ClientState.Closed) return;
-    if (this.drainingLink === link) {
-      this.retireDraining(false);
-      return;
-    }
-    if (this.activeLink !== link) return;
-    this.activeLink = undefined;
-    this.activeAssembler.reset();
-    this.retireDraining(false);
-    if (this.handoverIncumbentLink !== link) {
-      void this.reconnectLoop(false);
-    }
-  }
-
-  private async performHandover(
-    targetUrl: string,
-    resumeToken: Uint8Array,
-    deadlineMs: number,
-    fallbackJoin: boolean,
-  ): Promise<void> {
-    if (this._state !== ClientState.Attached && this._state !== ClientState.Handover) return;
-    const seq = ++this.handoverSeq;
-    if (this.handoverAbort) {
-      this.handoverAbort.abort();
-    }
-    this.handoverIncumbentLink = this.activeLink;
-    const localAbort = new AbortController();
-    this.handoverAbort = localAbort;
-    const combined = this.combineSignals(this.lifeAbort.signal, localAbort.signal);
-    const signal = combined.signal;
-    this.transition(ClientState.Handover);
-    const deadline = Date.now() + Math.min(Math.max(deadlineMs, 250), MAX_MIGRATE_DEADLINE_MS);
-    let backoff = MIGRATE_RETRY_BASE_MS;
-    let isResume = true;
-    let token = resumeToken;
-    let terminalClose: CloseCode | undefined;
-
-    const p = (async () => {
-      try {
-        while (this._state !== ClientState.Closed && !signal.aborted && this.handoverSeq === seq) {
-          try {
-            if (!isResume) {
-              token = toBytes(await this.cfg.tokens(signal));
-            }
-            await this.dialAndAttach({
-              targetUrl,
-              isResume,
-              token,
-              isHandover: true,
-              signal: localAbort.signal,
-            });
-            return;
-          } catch (err) {
-            if (this.isClosed() || signal.aborted || this.handoverSeq !== seq) return;
-            const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
-            if (
-              isResume &&
-              (closeCode === CloseCode.ResumeExpired || closeCode === CloseCode.Unauthorized)
-            ) {
-              if (!this.allowFreshJwt(targetUrl)) {
-                this.emit({
-                  type: "error",
-                  error: new PiccoloError(
-                    "forbidden",
-                    `refused fresh JWT fallback for cross-host migrate target "${targetUrl}"`,
-                  ),
-                });
-                break;
-              }
-              // Candidate rejected resume token -> fall back to cold Join (token fetched inside try).
-              isResume = false;
-              continue;
-            }
-            if (closeCode !== undefined && actionForCloseCode(closeCode) === CloseAction.Terminal) {
-              terminalClose = closeCode;
-              this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
-              break;
-            }
-            this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
-            const rem = deadline - Date.now();
-            if (rem <= 0) break;
-            await sleep(Math.min(jitterBackoffMs(backoff), rem), signal);
-            backoff = Math.min(MIGRATE_RETRY_MAX_MS, backoff * 2);
-          }
+  private parseSessionUpdate(p: Record<string, unknown>, mutateInbound: boolean): SessionUpdate {
+    const gRaw = p.grants as Record<string, unknown> | undefined;
+    const grants: CallGrants | undefined = gRaw
+      ? {
+          canPublishAudio: Boolean(gRaw.can_publish_audio),
+          canPublishVideo: Boolean(gRaw.can_publish_video),
+          canScreenshare: Boolean(gRaw.can_screenshare),
         }
-        if (this._state === ClientState.Closed || this.handoverSeq !== seq) return;
-        if (this.activeLink) {
-          // Incumbent survived candidate failure -> roll back cleanly and flush pending mutations.
-          const incumbent = this.activeLink;
-          this.handoverIncumbentLink = undefined;
-          this.transition(ClientState.Attached);
-          if (this.tracksRev > this.sentTracksRev && this.tracksSet) {
-            void this.sendPublish(incumbent, this.tracksRev).catch(() => {});
+      : undefined;
+    const publishOptions = Array.isArray(p.publish_options)
+      ? p.publish_options.map((ro) => {
+          const o = ro as Record<string, unknown>;
+          return {
+            trackId: Number(o.track_id ?? 0),
+            trackType: Number(o.track_type ?? 0) as TrackType,
+            codec: Number(o.codec ?? 0) as CodecId,
+            maxBitrateBps: Number(o.max_bitrate_bps ?? 0),
+            maxWidth: Number(o.max_width ?? 0),
+            maxHeight: Number(o.max_height ?? 0),
+            maxFps: Number(o.max_fps ?? 0),
+            paused: Boolean(o.paused),
+            layers: Array.isArray(o.layers)
+              ? o.layers.map((rl) => {
+                  const l = rl as Record<string, unknown>;
+                  return {
+                    rid: String(l.rid ?? ""),
+                    active: Boolean(l.active),
+                    maxBitrateBps: Number(l.max_bitrate_bps ?? 0),
+                    scaleResolutionDownByBits: Number(l.scale_resolution_down_by_bits ?? 0),
+                    scalabilityMode: String(l.scalability_mode ?? ""),
+                  };
+                })
+              : [],
+            degradationPreference: Number(o.degradation_preference ?? 0),
+            audioBitrates: [],
+          };
+        })
+      : [];
+    const mutes = Array.isArray(p.remote_mutes)
+      ? p.remote_mutes.map((rm) => {
+          const m = rm as Record<string, unknown>;
+          return { trackId: Number(m.track_id ?? 0), reason: Number(m.reason ?? 0) };
+        })
+      : [];
+    const itRaw = p.inbound_tracks as Record<string, unknown> | undefined;
+    let inboundTracks: SessionUpdate["inboundTracks"];
+    if (itRaw) {
+      const parsedTracks: InboundTrack[] = [];
+      const removedReceiverIds = Array.isArray(itRaw.removed_receiver_ids)
+        ? itRaw.removed_receiver_ids.map(Number)
+        : [];
+      if (mutateInbound) {
+        if (itRaw.is_snapshot) this._inboundTracks.clear();
+        for (const id of removedReceiverIds) this._inboundTracks.delete(id);
+      }
+      if (Array.isArray(itRaw.tracks)) {
+        for (const rt of itRaw.tracks) {
+          const tr = rt as Record<string, unknown>;
+          const receiverId = Number(tr.receiver_id ?? 0);
+          if (receiverId === 0) continue;
+          const participantId = Number(tr.participant_id ?? 0);
+          const trackId = Number(tr.track_id ?? 0);
+          if (participantId === 0 || trackId === 0) {
+            if (mutateInbound) this._inboundTracks.delete(receiverId);
+            continue;
           }
-          if (this.subsRev > this.sentSubsRev) {
-            void this.sendSubscriptions(incumbent, this.subsRev).catch(() => {});
-          }
-        } else if (terminalClose !== undefined) {
-          this.finishClosed(terminalClose);
-        } else {
-          void this.reconnectLoop(fallbackJoin || !isResume, targetUrl);
-        }
-      } finally {
-        combined.dispose();
-        if (this.handoverSeq === seq) {
-          this.handoverIncumbentLink = undefined;
-          this.handoverAbort = undefined;
-          this.handoverPromise = undefined;
+          const t: InboundTrack = {
+            receiverId,
+            participantId,
+            trackId,
+            paused: Boolean(tr.paused),
+            ssrc: Number(tr.ssrc ?? 0) >>> 0,
+            rtxSsrc: Number(tr.rtx_ssrc ?? 0) >>> 0,
+          };
+          parsedTracks.push(t);
+          if (mutateInbound) this._inboundTracks.set(receiverId, t);
         }
       }
-    })();
-    this.handoverPromise = p;
-    await p;
-  }
-
-  private isClosed(): boolean {
-    return this._state === ClientState.Closed;
-  }
-
-  private async reconnectLoop(forceFreshJoin: boolean, initialUrl?: string): Promise<void> {
-    if (this.reconnecting || this.isClosed()) return;
-    this.reconnecting = true;
-    this.retireDraining(false);
-    this.transition(ClientState.Reconnecting);
-    let backoff = this.cfg.reconnectBackoffMs;
-    let useFresh = forceFreshJoin || !this.resumeToken;
-    let targetUrl = initialUrl ?? this.activeUrl;
-    let nonEntryFailures = 0;
-    try {
-      for (let attempt = 0; this.cfg.maxRetries === 0 || attempt < this.cfg.maxRetries; attempt++) {
-        if (this.isClosed() || this.lifeAbort.signal.aborted) return;
-        if (attempt > 0) {
-          const wake = new AbortController();
-          this.reconnectWake = wake;
-          const combined = this.combineSignals(this.lifeAbort.signal, wake.signal);
-          try {
-            await sleep(jitterBackoffMs(backoff), combined.signal);
-          } finally {
-            combined.dispose();
-            if (this.reconnectWake === wake) this.reconnectWake = undefined;
-          }
-          if (wake.signal.aborted && !this.lifeAbort.signal.aborted) {
-            backoff = this.cfg.reconnectBackoffMs;
-          } else {
-            backoff = Math.min(this.cfg.maxBackoffMs, backoff * 2);
-          }
-        }
-        if (this.isClosed() || this.lifeAbort.signal.aborted) return;
-        try {
-          if (useFresh && !this.allowFreshJwt(targetUrl)) {
-            targetUrl = this.cfg.url;
-            nonEntryFailures = 0;
-          }
-          const token = useFresh
-            ? toBytes(await this.cfg.tokens(this.lifeAbort.signal))
-            : this.resumeToken!;
-          await this.dialAndAttach({
-            targetUrl,
-            isResume: !useFresh,
-            token,
-            isHandover: false,
-          });
-          return;
-        } catch (err) {
-          if (this.isClosed() || this.lifeAbort.signal.aborted) return;
-          const closeCode = err instanceof PiccoloError ? err.closeCode : undefined;
-          if (closeCode !== undefined && actionForCloseCode(closeCode) === CloseAction.Terminal) {
-            this.finishClosed(closeCode);
-            return;
-          }
-          if (
-            !this.resumeToken ||
-            closeCode === CloseCode.ResumeExpired ||
-            closeCode === CloseCode.Unauthorized
-          ) {
-            useFresh = true;
-          }
-          if (targetUrl !== this.cfg.url) {
-            nonEntryFailures++;
-            if (nonEntryFailures >= 2) {
-              targetUrl = this.cfg.url;
-              nonEntryFailures = 0;
-            }
-          }
-          this.emit({ type: "error", error: err instanceof Error ? err : new PiccoloError("transport", String(err)) });
-        }
+      if (mutateInbound) {
+        this.rebuildParticipantIndexes();
       }
-      this.finishClosed(CloseCode.Unavailable);
-    } finally {
-      this.reconnectWake = undefined;
-      this.reconnecting = false;
+      inboundTracks = {
+        isSnapshot: Boolean(itRaw.is_snapshot),
+        tracks: parsedTracks,
+        removedReceiverIds,
+      };
     }
+    const resumeTtlSeconds = Number(p.resume_ttl_seconds ?? 0);
+    return {
+      ...(grants ? { grants } : {}),
+      publishOptions,
+      remoteMutes: mutes,
+      ...(inboundTracks ? { inboundTracks } : {}),
+      ...(resumeTtlSeconds > 0 ? { resumeTtlSeconds } : {}),
+    };
   }
 
-  private transition(to: ClientState): void {
-    const from = this._state;
-    if (from === to || from === ClientState.Closed) return;
-    this._state = to;
-    this.emit({ type: "state_changed", from, to });
-  }
-
-  private finishClosed(code: CloseCode): void {
-    if (this._state === ClientState.Closed) return;
-    this._state = ClientState.Closed;
-    this.reconnectWake?.abort();
-    this.reconnectWake = undefined;
-    this.lifeAbort.abort();
-    if (this.pendingAttach) {
-      clearTimeout(this.pendingAttach.timer);
-      this.pendingAttach.reject(new PiccoloError("closed", "client closed", { closeCode: code }));
-      this.pendingAttach = undefined;
-    }
-    this.retireDraining(false);
-    const link = this.activeLink;
-    this.activeLink = undefined;
-    this.activeAssembler.reset();
-    link?.close();
-    this.emit({ type: "closed", code });
-    this.terminalClosed = true;
-    while (this.eventWaiters.length > 0) {
-      this.eventWaiters.shift()!({ value: undefined, done: true });
-    }
-  }
-
-  private emit(ev: CallEvent): void {
+  private dispatchEvent(ev: CallEvent): void {
     const set = this.listeners.get(ev.type);
     if (set) {
-      for (const fn of set) fn(ev);
+      for (const h of [...set]) (h as (e: CallEvent) => void)(ev);
     }
-    for (const fn of this.anyListeners) fn(ev);
-
-    const waiter = this.eventWaiters.shift();
-    if (waiter) {
-      waiter({ value: ev, done: false });
-      return;
-    }
+    for (const h of [...this.anyListeners]) h(ev);
     if (this.eventQueue.length >= MAX_PENDING_EVENTS) {
-      let dropIdx = this.eventQueue.findIndex((e) => e.type === "custom_event");
-      if (dropIdx < 0) dropIdx = this.eventQueue.findIndex(isDroppable);
-      if (dropIdx < 0 && ev.type === "session_update") {
-        dropIdx = this.eventQueue.findIndex((e) => e.type === "session_update");
-      }
-      if (dropIdx >= 0) {
-        this.eventQueue.splice(dropIdx, 1);
-      } else if (isDroppable(ev)) {
-        return;
-      } else {
-        this.eventQueue.shift();
-      }
+      if (isDroppable(ev)) return;
+      const idx = this.eventQueue.findIndex(isDroppable);
+      if (idx >= 0) this.eventQueue.splice(idx, 1);
+      else this.eventQueue.shift();
     }
     this.eventQueue.push(ev);
+    this.wakeWaiters();
+  }
+
+  private flushPendingHandoverMutations(): void {
+    const pub = this.pendingHandoverPublish;
+    const sub = this.pendingHandoverSubscribe;
+    this.pendingHandoverPublish = undefined;
+    this.pendingHandoverSubscribe = undefined;
+    if (!this.eng || this._closed) return;
+    if (pub !== undefined) {
+      this.eng.publish(pub);
+    }
+    if (sub !== undefined) {
+      this.eng.subscribe(sub);
+    }
+    if (pub !== undefined || sub !== undefined) {
+      this.drainCommands();
+    }
+  }
+
+  private wakeWaiters(): void {
+    while (this.eventWaiters.length > 0) {
+      this.eventWaiters.shift()!();
+    }
   }
 }

@@ -1,57 +1,144 @@
-import { PiccoloError } from "./errors.ts";
+import { PiccoloError } from "../../src/errors.ts";
 import {
-  FRAME_ATTACH,
-  FRAME_ATTACHED,
-  FRAME_CALL_STATE,
-  FRAME_CLIENT_CLOSE,
-  FRAME_MIGRATE,
-  FRAME_PUBLISH,
-  FRAME_SERVER_CLOSE,
-  FRAME_SESSION_UPDATE,
-  FRAME_SUBSCRIBE,
-  MAX_ACTIVE_RIDS_PER_FRAME,
-  MAX_CODECS_PER_FRAME,
-  MAX_DECODED_BYTES_PER_FRAME,
-  MAX_ENCODINGS_PER_TRACK,
-  MAX_INBOUND_TRACKS_PER_FRAME,
-  MAX_LAYERS_PER_TRACK,
   MAX_MESSAGE_BYTES,
-  MAX_PARTICIPANTS_PER_FRAME,
-  MAX_PROTO_DEPTH,
-  MAX_PUBLISH_OPTIONS_PER_FRAME,
-  MAX_REMOTE_MUTES_PER_FRAME,
-  MAX_ROLES_PER_FRAME,
-  MAX_SUBSCRIPTIONS,
-  MAX_TRACKS_PER_LIST,
-  MAX_U32_LIST_PER_FRAME,
-  type Attach,
-  type Attached,
   type AudioBitrate,
   type CallGrants,
-  type CallState,
   type ClientDetails,
+  type CloseCode,
   type CodecId,
   type Encoding,
   type InboundTrack,
   type InboundTracks,
-  type Join,
   type Layer,
-  type Migrate,
-  type Participant,
-  type ParticipantCount,
   type ParticipantMetadata,
   type PublishLayer,
   type PublishOption,
   type RemoteMute,
-  type Resume,
   type SessionUpdate,
-  type SfuEvent,
-  type SfuRequest,
   type Track,
   type TrackSubscription,
   type TrackType,
-} from "./types.ts";
-import { decodeUvarint, writeUvarintInto } from "./wire.ts";
+} from "../../src/types.ts";
+import { decodeUvarint } from "../../src/wire.ts";
+import { writeUvarintInto } from "./wire.ts";
+
+export const FRAME_ATTACH = 0x10;
+export const FRAME_PUBLISH = 0x11;
+export const FRAME_SUBSCRIBE = 0x12;
+export const FRAME_CLIENT_CLOSE = 0x13;
+export const FRAME_ATTACHED = 0x20;
+export const FRAME_CALL_STATE = 0x21;
+export const FRAME_SESSION_UPDATE = 0x22;
+export const FRAME_MIGRATE = 0x23;
+export const FRAME_SERVER_CLOSE = 0x24;
+
+export const MAX_PROTO_DEPTH = 16;
+export const MAX_TRACKS_PER_LIST = 16;
+export const MAX_ENCODINGS_PER_TRACK = 8;
+export const MAX_LAYERS_PER_TRACK = 4;
+export const MAX_SUBSCRIPTIONS = 256;
+export const MAX_PARTICIPANTS_PER_FRAME = 1024;
+export const MAX_INBOUND_TRACKS_PER_FRAME = 1024;
+export const MAX_REMOTE_MUTES_PER_FRAME = 64;
+export const MAX_PUBLISH_OPTIONS_PER_FRAME = 64;
+export const MAX_CODECS_PER_FRAME = 32;
+export const MAX_ROLES_PER_FRAME = 32;
+export const MAX_ACTIVE_RIDS_PER_FRAME = 16;
+export const MAX_U32_LIST_PER_FRAME = 2048;
+export const MAX_DECODED_BYTES_PER_FRAME = 2 * 1024 * 1024;
+
+export const GoAwayReason = {
+  Unspecified: 0,
+  ShuttingDown: 1,
+  Rebalance: 2,
+} as const;
+export type GoAwayReason = (typeof GoAwayReason)[keyof typeof GoAwayReason] | (number & {});
+
+export interface Join {
+  token: Uint8Array;
+  callCid: string;
+  unifiedSessionId?: string;
+  clientDetails?: ClientDetails;
+}
+
+export interface Resume {
+  token: Uint8Array;
+  epoch: number;
+  stateVersion: number;
+}
+
+export interface Attach {
+  join?: Join;
+  resume?: Resume;
+  generation: number;
+  includeMetadata?: boolean;
+  e2ee?: boolean;
+  codecs?: CodecId[];
+  activeTracks?: Track[];
+  subscribe?: TrackSubscription[];
+}
+
+export interface Attached {
+  sessionId: string;
+  resumeToken: Uint8Array;
+  resumeTtlSeconds: number;
+  selfParticipantId: number;
+  epoch: number;
+  startedAtUnix: number;
+  e2eeEnabled: boolean;
+  sessionUpdate?: SessionUpdate;
+}
+
+export interface ParticipantCount {
+  total: number;
+  anonymous: number;
+}
+
+export interface Participant {
+  participantId: number;
+  backstage: boolean;
+  userId: string;
+  sessionId: string;
+  tracks?: Track[];
+  metadata?: ParticipantMetadata;
+}
+
+export interface CallState {
+  epoch: number;
+  version: number;
+  isSnapshot: boolean;
+  chunkIndex: number;
+  moreChunks: boolean;
+  truncated: boolean;
+  participantCount?: ParticipantCount;
+  pins?: number[];
+  removedParticipantIds: number[];
+  participants: Participant[];
+}
+
+export interface Migrate {
+  url: string;
+  resumeToken: Uint8Array;
+  deadlineMs: number;
+  reason: GoAwayReason;
+}
+
+export interface Close {
+  code: CloseCode;
+}
+
+export type SfuRequest =
+  | { type: "attach"; attach: Attach }
+  | { type: "publish"; tracks: Track[] }
+  | { type: "subscribe"; subscriptions: TrackSubscription[] }
+  | { type: "close"; code: CloseCode };
+
+export type SfuEvent =
+  | { type: "attached"; attached: Attached }
+  | { type: "call_state"; callState: CallState }
+  | { type: "session_update"; sessionUpdate: SessionUpdate }
+  | { type: "migrate"; migrate: Migrate }
+  | { type: "close"; code: CloseCode };
 
 const WT_VARINT = 0;
 const WT_64BIT = 1;

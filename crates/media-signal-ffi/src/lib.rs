@@ -10,11 +10,12 @@
 #![allow(clippy::missing_safety_doc)]
 extern crate alloc;
 
-mod json;
 mod media;
 mod media_core;
 
 pub use media_core::*;
+
+use media_signal::json;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;

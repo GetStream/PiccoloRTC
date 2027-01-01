@@ -31,7 +31,12 @@ impl Packetizer {
 
     /// Advance the media clock by one 20 ms frame without sending (DTX gap, mute, drop).
     pub fn skip_frame(&mut self) {
-        self.ts = self.ts.wrapping_add(FRAME_TS as u32);
+        self.skip_samples(FRAME_TS as u32);
+    }
+
+    /// Advance the media clock by `samples` without sending and mark the next packet.
+    pub fn skip_samples(&mut self, samples: u32) {
+        self.ts = self.ts.wrapping_add(samples);
         self.in_silence = true;
     }
 
@@ -56,8 +61,13 @@ impl Packetizer {
     /// Record a sent packet. `dtx` marks an Opus DTX frame: the next voiced frame starts
     /// a new talkspurt.
     pub fn commit(&mut self, dtx: bool) {
+        self.commit_samples(FRAME_TS as u32, dtx);
+    }
+
+    /// Record a sent packet advancing the media clock by `samples`.
+    pub fn commit_samples(&mut self, samples: u32, dtx: bool) {
         self.seq = self.seq.wrapping_add(1);
-        self.ts = self.ts.wrapping_add(FRAME_TS as u32);
+        self.ts = self.ts.wrapping_add(samples);
         self.in_silence = dtx;
     }
 }
