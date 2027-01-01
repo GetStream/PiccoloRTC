@@ -8,7 +8,9 @@ import {
   PLAYOUT_SILENCE,
   TSM_COMPRESS,
   TSM_EXPAND,
+  type MediaWasm,
 } from "../src/wasm-media.ts";
+import { BrowserAudioAdapter } from "../src/audio-browser.ts";
 
 test("media-web WASM jitter buffer reorders, recovers RED, handles DTX, and runs WSOLA TSM", async () => {
   const wasm = await loadMediaWasm();
@@ -95,5 +97,115 @@ test("media-web WASM level tracker honors RFC 6464 ext hold and falls back to PC
   } finally {
     tracker.dispose();
     tracker.dispose();
+  }
+});
+
+test("BrowserAudioAdapter applies meta.ordered before jitter creation and pops without stale bufferMs stall", async () => {
+  const realWasm = await loadMediaWasm();
+  assert.ok(realWasm);
+  const catchupFlags: boolean[] = [];
+  let popCalls = 0;
+  const wrappedWasm: MediaWasm = {
+    createJitter(opts) {
+      catchupFlags.push(Boolean(opts?.catchup));
+      const jb = realWasm.createJitter(opts);
+      const origPop = jb.pop.bind(jb);
+      jb.pop = (nowMs: number, pcmFifoMs: number) => {
+        popCalls++;
+        return origPop(nowMs, pcmFifoMs);
+      };
+      return jb;
+    },
+    createLevelTracker: () => realWasm.createLevelTracker(),
+  };
+
+  const prevCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+  const prevDec = (globalThis as { AudioDecoder?: unknown }).AudioDecoder;
+  const prevEnc = (globalThis as { AudioEncoder?: unknown }).AudioEncoder;
+  (globalThis as { AudioContext?: unknown }).AudioContext = class {
+    state = "running";
+    currentTime = 0;
+    createGain() {
+      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+    }
+    destination = {};
+    async resume() {}
+    async close() {}
+  };
+  (globalThis as { AudioDecoder?: unknown }).AudioDecoder = class {
+    state = "configured";
+    decodeQueueSize = 0;
+    configure() {}
+    decode() {}
+    close() {
+      this.state = "closed";
+    }
+  };
+  (globalThis as { AudioEncoder?: unknown }).AudioEncoder = class {};
+
+  const adapter = new BrowserAudioAdapter({ wasm: false });
+  try {
+    adapter.unlock();
+    (adapter as unknown as { wasm: MediaWasm }).wasm = wrappedWasm;
+    // Simulate worklet attached with no stats report yet (must start at 0, not 60).
+    (adapter as unknown as { workletReady: boolean }).workletReady = true;
+    adapter.decode(
+      {
+        packet: {
+          version: 2,
+          padding: false,
+          extension: false,
+          marker: false,
+          payloadType: 111,
+          sequenceNumber: 1,
+          timestamp: 960,
+          ssrc: 0x1234,
+          csrc: [],
+          payload: new Uint8Array([0x48, 0x01, 0x02, 0x03]),
+        },
+        trackId: 1,
+        participantId: 1,
+        receivedAtMs: 0,
+      } as never,
+      { ordered: true },
+    );
+    assert.deepEqual(catchupFlags, [true], "first ordered frame must create jitter with catchup=true");
+    // Attach fake worklet and verify playout timer calls jb.pop without waiting 480ms for a report.
+    const streams = (adapter as unknown as { streams: Map<number, Record<string, unknown>> }).streams;
+    const st = streams.get(0x1234)!;
+    assert.equal(st.bufferMs, 0);
+    st.worklet = { port: { postMessage() {}, close() {} }, disconnect() {} };
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(popCalls > 0, "playout must pop without waiting for worklet stats report");
+    // Switching ordered -> unordered recreates jitter with catchup=false.
+    adapter.decode(
+      {
+        packet: {
+          version: 2,
+          padding: false,
+          extension: false,
+          marker: false,
+          payloadType: 111,
+          sequenceNumber: 2,
+          timestamp: 1920,
+          ssrc: 0x1234,
+          csrc: [],
+          payload: new Uint8Array([0x48, 0x01, 0x02, 0x04]),
+        },
+        trackId: 1,
+        participantId: 1,
+        receivedAtMs: 20,
+      } as never,
+      { ordered: false },
+    );
+    assert.deepEqual(catchupFlags, [true, false], "changing ordered flag must recreate jitter");
+  } finally {
+    adapter.close();
+    if (prevCtx === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+    else (globalThis as { AudioContext?: unknown }).AudioContext = prevCtx;
+    if (prevDec === undefined) delete (globalThis as { AudioDecoder?: unknown }).AudioDecoder;
+    else (globalThis as { AudioDecoder?: unknown }).AudioDecoder = prevDec;
+    if (prevEnc === undefined) delete (globalThis as { AudioEncoder?: unknown }).AudioEncoder;
+    else (globalThis as { AudioEncoder?: unknown }).AudioEncoder = prevEnc;
   }
 });

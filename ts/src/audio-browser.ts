@@ -200,6 +200,9 @@ interface RxStream {
   playedMs: number;
   underruns: number;
   bufferMs: number;
+  workletEstMs: number;
+  workletEstAt: number;
+  pendingConcealFrames: number;
   smoothedRms: number;
   level: number;
 }
@@ -496,9 +499,21 @@ export class BrowserAudioAdapter implements AudioAdapter {
     const now = monoNowMs();
     this.lastRxAt = now;
     if (!this.supported || !this.ctx || !this.gain) return;
-    const st = this.getStream(frame.packet.ssrc >>> 0, now);
+    const st = this.getStream(frame.packet.ssrc >>> 0, now, meta?.ordered ?? false);
     st.lastSeenMs = now;
-    if (meta?.ordered !== undefined) st.ordered = meta.ordered;
+    if (meta?.ordered !== undefined && meta.ordered !== st.ordered) {
+      st.ordered = meta.ordered;
+      if (st.wasmJitter && !st.useVarPath && this.wasm) {
+        st.wasmJitter.dispose();
+        st.wasmJitter = this.wasm.createJitter({
+          minDelayMs: 40,
+          maxDelayMs: 200,
+          startDelayMs: 40,
+          catchup: st.ordered,
+        });
+        st.jitterMs = 0;
+      }
+    }
     if (this.workletReady && !st.worklet) this.attachWorklet(st);
     const payload = frame.packet.payload;
     const ts = frame.packet.timestamp >>> 0;
@@ -1004,10 +1019,16 @@ export class BrowserAudioAdapter implements AudioAdapter {
     (this.decayTimer as unknown as { unref?(): void })?.unref?.();
   }
 
-  private streamFifoMs(st: RxStream): number {
-    if (st.worklet) return st.bufferMs;
-    if (!this.ctx) return 0;
-    return Math.max(0, Math.round((st.nextPlayTime - this.ctx.currentTime) * 1000));
+  private streamFifoMs(st: RxStream, now: number): number {
+    const queuedDecodeMs = (st.decoder?.decodeQueueSize ?? 0) * 20;
+    if (st.worklet) {
+      const elapsed = Math.max(0, now - st.workletEstAt);
+      st.workletEstMs = Math.max(0, st.workletEstMs - elapsed);
+      st.workletEstAt = now;
+      return Math.round(st.workletEstMs + queuedDecodeMs);
+    }
+    if (!this.ctx) return queuedDecodeMs;
+    return Math.max(0, Math.round((st.nextPlayTime - this.ctx.currentTime) * 1000)) + queuedDecodeMs;
   }
 
   private ensurePlayoutTimer(): void {
@@ -1025,7 +1046,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
         if (!jb) continue;
         activeWasm++;
         let pops = 0;
-        let fifoMs = this.streamFifoMs(st);
+        let fifoMs = this.streamFifoMs(st, now);
         while (fifoMs < 20 && pops < 2) {
           pops++;
           const res = jb.pop(now, fifoMs);
@@ -1054,8 +1075,16 @@ export class BrowserAudioAdapter implements AudioAdapter {
             continue;
           }
           if (res.status === PLAYOUT_LOST || res.status === PLAYOUT_STRETCH) {
-            // Queue a silent concealment frame so playout rhythm matches the jitter clock.
-            this.pushPcmToOutput(st, new Float32Array(FRAME_SAMPLES), SAMPLE_RATE);
+            // Defer concealment silence while a decode is in flight so slot order stays intact.
+            if (
+              st.decoder &&
+              st.decoder.state === "configured" &&
+              (st.decoder.decodeQueueSize ?? 0) > 0
+            ) {
+              st.pendingConcealFrames = Math.min(8, st.pendingConcealFrames + 1);
+            } else {
+              this.pushPcmToOutput(st, new Float32Array(FRAME_SAMPLES), SAMPLE_RATE);
+            }
             fifoMs += 20;
             continue;
           }
@@ -1063,6 +1092,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
             st.wasmLevel?.forceSilence();
             st.worklet?.port.postMessage({ type: "dtx" });
             st.pendingDtx = false;
+            st.pendingConcealFrames = 0;
           } else if (res.status === PLAYOUT_HOLD) {
             // Hold pauses consumption while the ordered stream catches up.
           }
@@ -1116,7 +1146,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     for (const fn of this.participantLevelListeners) fn(ssrc, level);
   }
 
-  private getStream(ssrc: number, now: number): RxStream {
+  private getStream(ssrc: number, now: number, ordered = false): RxStream {
     for (const [id, st] of this.streams) {
       if (id !== ssrc && now - st.lastSeenMs > 15_000) {
         this.dispose(st);
@@ -1145,7 +1175,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
       worklet: undefined,
       wasmJitter: undefined,
       wasmLevel: undefined,
-      ordered: false,
+      ordered,
       useVarPath: false,
       lastTsmMs: 0,
       tsmByTs: new Map(),
@@ -1164,7 +1194,10 @@ export class BrowserAudioAdapter implements AudioAdapter {
       basePlayedMs: 0,
       playedMs: 0,
       underruns: 0,
-      bufferMs: 60,
+      bufferMs: 0,
+      workletEstMs: 0,
+      workletEstAt: now,
+      pendingConcealFrames: 0,
       smoothedRms: 0,
       level: 0,
     };
@@ -1183,6 +1216,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
     st.wasmJitter = undefined;
     st.wasmLevel?.dispose();
     st.wasmLevel = undefined;
+    st.pendingConcealFrames = 0;
     if (st.level > 0) {
       st.level = 0;
       st.smoothedRms = 0;
@@ -1251,6 +1285,8 @@ export class BrowserAudioAdapter implements AudioAdapter {
         st.playedMs = st.basePlayedMs + data.playedMs;
         st.underruns = data.underruns;
         st.bufferMs = data.bufferMs;
+        st.workletEstMs = data.bufferMs;
+        st.workletEstAt = monoNowMs();
         this.syncStats();
       };
       n.connect(this.gain);
@@ -1292,6 +1328,7 @@ export class BrowserAudioAdapter implements AudioAdapter {
   private recoverDec(st: RxStream): void {
     st.decErrors++;
     st.tsmByTs.clear();
+    st.pendingConcealFrames = 0;
     safeClose(st.decoder);
     st.decoder = undefined;
     if (st.decErrors < 12 && this.streams.get(st.ssrc) === st) this.initDec(st);
@@ -1299,6 +1336,10 @@ export class BrowserAudioAdapter implements AudioAdapter {
 
   private pushPcmToOutput(st: RxStream, pcm: Float32Array<ArrayBuffer>, sr: number): void {
     if (st.worklet) {
+      const now = monoNowMs();
+      const elapsed = Math.max(0, now - st.workletEstAt);
+      st.workletEstMs = Math.min(300, Math.max(0, st.workletEstMs - elapsed) + (pcm.length * 1000) / sr);
+      st.workletEstAt = now;
       st.worklet.port.postMessage(pcm, [pcm.buffer]);
       if (st.pendingDtx && (!st.decoder || (st.decoder.decodeQueueSize ?? 0) === 0)) {
         st.pendingDtx = false;
@@ -1358,5 +1399,12 @@ export class BrowserAudioAdapter implements AudioAdapter {
       this.emitLevels();
     }
     this.pushPcmToOutput(st, pcm, sr);
+    if (st.pendingConcealFrames > 0 && (!st.decoder || (st.decoder.decodeQueueSize ?? 0) === 0)) {
+      const n = st.pendingConcealFrames;
+      st.pendingConcealFrames = 0;
+      for (let i = 0; i < n; i++) {
+        this.pushPcmToOutput(st, new Float32Array(FRAME_SAMPLES), sr);
+      }
+    }
   }
 }

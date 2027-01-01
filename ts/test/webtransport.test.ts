@@ -271,4 +271,27 @@ test("BrowserConnector falls back from failed/timed-out WebTransport to WebSocke
     WebSocket: MockWebSocket as unknown as new (url: string) => WebSocketLike,
   });
   await assert.rejects(() => quicOnly.connect("sfu.example.com:443", new AbortController().signal));
+
+  // Passing a custom WebSocket implementation skips probing global WebTransport.
+  const prevWT = (globalThis as { WebTransport?: unknown }).WebTransport;
+  let globalWtCalled = false;
+  (globalThis as { WebTransport?: unknown }).WebTransport = class {
+    constructor() {
+      globalWtCalled = true;
+      throw new Error("should not probe global WebTransport");
+    }
+  };
+  try {
+    const wsCustom = new BrowserConnector({
+      transportMode: TransportMode.Auto,
+      WebSocket: MockWebSocket as unknown as new (url: string) => WebSocketLike,
+    });
+    const link = await wsCustom.connect("sfu.example.com:443", new AbortController().signal);
+    assert.equal(link.transport, TransportKind.Ws);
+    assert.equal(globalWtCalled, false);
+    link.close();
+  } finally {
+    if (prevWT === undefined) delete (globalThis as { WebTransport?: unknown }).WebTransport;
+    else (globalThis as { WebTransport?: unknown }).WebTransport = prevWT;
+  }
 });

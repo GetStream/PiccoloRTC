@@ -70,7 +70,9 @@ export class BrowserConnector implements Connector {
     );
     this.hasWt = Boolean(
       options?.WebTransport ??
-        (globalThis as unknown as { WebTransport?: WebTransportConstructor }).WebTransport,
+        (options?.WebSocket
+          ? undefined
+          : (globalThis as unknown as { WebTransport?: WebTransportConstructor }).WebTransport),
     );
   }
 
