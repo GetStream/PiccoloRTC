@@ -228,6 +228,9 @@ export class PiccoloClient {
   private joinWaiter:
     | { resolve: (info: AttachedInfo) => void; reject: (err: Error) => void }
     | undefined;
+  private joining = false;
+  private joinTimer: ReturnType<typeof setTimeout> | undefined;
+  private closedEmitted = false;
 
   constructor(config: PiccoloClientConfig) {
     if (config.e2ee) {
@@ -340,7 +343,7 @@ export class PiccoloClient {
       wantsStateDeltas: true,
       reconnectBackoffMs: this.cfg.reconnectBackoffMs ?? 100,
       maxBackoffMs: this.cfg.maxBackoffMs ?? 5_000,
-      maxRetries: this.cfg.maxRetries ?? 0,
+      maxRetries: this.cfg.maxRetries ?? 10,
       attachTimeoutMs: this.cfg.attachTimeoutMs ?? 10_000,
       tokenTimeoutMs: 10_000,
       handoverOverlapMs: Math.min(500, Math.max(0, this.cfg.handoverOverlapMs ?? 200)),
@@ -368,17 +371,39 @@ export class PiccoloClient {
     if (this._closed) {
       throw new PiccoloError("closed", "client is closed");
     }
-    if (this._state !== ClientState.Idle) {
+    if (this._state !== ClientState.Idle || this.joining) {
       throw new PiccoloError("invalid_state", "client not idle");
     }
-    const eng = await this.ensureEngine();
+    this.joining = true;
+    let eng: WasmSignalEngine;
+    try {
+      eng = await this.ensureEngine();
+    } catch (err) {
+      this.joining = false;
+      throw err;
+    }
     if (this._closed) {
+      this.joining = false;
       throw new PiccoloError("closed", "client is closed");
     }
     return new Promise<AttachedInfo>((resolve, reject) => {
       this.joinWaiter = { resolve, reject };
+      const timeoutMs = (this.cfg.attachTimeoutMs ?? 0) > 0 ? this.cfg.attachTimeoutMs! : 10_000;
+      this.joinTimer = setTimeout(() => {
+        this.joinTimer = undefined;
+        if (!this.joinWaiter) return;
+        const w = this.joinWaiter;
+        this.joinWaiter = undefined;
+        this.joining = false;
+        this._fullyClosed = true;
+        this.teardownResources(true);
+        this.emitClosedOnce(CloseCode.Unavailable);
+        w.reject(new PiccoloError("timeout", "attach timed out"));
+      }, timeoutMs);
       const rc = eng.join(undefined, nowMs());
       if (rc !== 0) {
+        this.clearJoinTimer();
+        this.joining = false;
         this.joinWaiter = undefined;
         reject(
           rc === -2
@@ -517,12 +542,28 @@ export class PiccoloClient {
     if (this._fullyClosed) return;
     this._fullyClosed = true;
     this.teardownResources(true);
+    this.emitClosedOnce(CloseCode.Leave);
+  }
+
+  private clearJoinTimer(): void {
+    if (this.joinTimer !== undefined) {
+      clearTimeout(this.joinTimer);
+      this.joinTimer = undefined;
+    }
+  }
+
+  private emitClosedOnce(code: CloseCode): void {
+    if (this.closedEmitted) return;
+    this.closedEmitted = true;
+    this.dispatchEvent({ type: "closed", code });
   }
 
   private teardownResources(clearSnapshots: boolean): void {
     this._closed = true;
     this._state = ClientState.Closed;
     this.clearTimer();
+    this.clearJoinTimer();
+    this.joining = false;
     for (const ac of this.dialAborts.values()) ac.abort();
     this.dialAborts.clear();
     for (const ac of this.tokenAborts.values()) ac.abort();
@@ -1001,6 +1042,8 @@ export class PiccoloClient {
           sessionUpdate: suRaw ? this.parseSessionUpdate(suRaw, true) : undefined,
         };
         if (this.joinWaiter) {
+          this.clearJoinTimer();
+          this.joining = false;
           const w = this.joinWaiter;
           this.joinWaiter = undefined;
           w.resolve(info);
@@ -1068,6 +1111,8 @@ export class PiccoloClient {
         this._closed = true;
         this.clearTimer();
         if (this.joinWaiter) {
+          this.clearJoinTimer();
+          this.joining = false;
           const w = this.joinWaiter;
           this.joinWaiter = undefined;
           const isE2ee =
@@ -1083,6 +1128,8 @@ export class PiccoloClient {
           );
         }
         this.wakeWaiters();
+        if (this.closedEmitted) return undefined;
+        this.closedEmitted = true;
         return { type: "closed", code };
       }
       case "error": {
@@ -1136,7 +1183,15 @@ export class PiccoloClient {
                 })
               : [],
             degradationPreference: Number(o.degradation_preference ?? 0),
-            audioBitrates: [],
+            audioBitrates: Array.isArray(o.audio_bitrates)
+              ? o.audio_bitrates.map((ra) => {
+                  const a = ra as Record<string, unknown>;
+                  return {
+                    profile: Number(a.profile ?? 0),
+                    maxBitrateBps: Number(a.max_bitrate_bps ?? 0),
+                  };
+                })
+              : [],
           };
         })
       : [];

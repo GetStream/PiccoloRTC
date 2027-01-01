@@ -1741,10 +1741,15 @@ impl<C: AudioCodec> MediaEngine<C> {
         if !self.publish_audio || self.muted || self.track_muted {
             return (false, false, 0);
         }
+        let step_samples = if duration_samples != 0 {
+            duration_samples
+        } else {
+            FRAME_SAMPLES as u32
+        };
         if primary.is_empty() || primary.len() > MAX_OPUS_FRAME_BYTES {
             self.clear_red_history();
             self.in_dtx_silence = false;
-            self.packetizer.skip_frame();
+            self.packetizer.skip_samples(step_samples);
             return (false, false, 0);
         }
         let n = primary.len();
@@ -1753,7 +1758,7 @@ impl<C: AudioCodec> MediaEngine<C> {
             n,
             target_depth,
             max_datagram_bytes,
-            duration_samples,
+            step_samples,
             force_marker,
             now_ms,
             emit_rtp,
@@ -6293,5 +6298,20 @@ mod tests {
         let ts3 = u32::from_be_bytes([sent[2][4], sent[2][5], sent[2][6], sent[2][7]]);
         assert_eq!(ts3, 9_600 + 960 + 960 + 1920);
         assert_ne!(sent[2][1] & 0x80, 0);
+
+        // Invalid (empty) Opus frame advances RTP timestamp by duration_samples (1920), not fixed 960.
+        let (ok_empty, _, _) =
+            tx.push_encoded_opus_ext(&[], 0, Some(1200), 1920, false, 100, |p| {
+                sent.push(p.to_vec());
+                true
+            });
+        assert!(!ok_empty);
+        let (ok4, _, _) = tx.push_encoded_opus_ext(&f3, 0, Some(1200), 960, false, 140, |p| {
+            sent.push(p.to_vec());
+            true
+        });
+        assert!(ok4);
+        let ts4 = u32::from_be_bytes([sent[3][4], sent[3][5], sent[3][6], sent[3][7]]);
+        assert_eq!(ts4, ts3 + 960 + 1920);
     }
 }

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PiccoloClient } from "../src/client.ts";
+import { PiccoloError } from "../src/errors.ts";
+import { PiccoloPeer } from "../src/peer.ts";
 import { encodeNackCompound, parseRtpPacket, RED_PAYLOAD_TYPE, RTX_PAYLOAD_TYPE } from "../src/rtp.ts";
 import {
   ClientState,
+  CloseCode,
   CodecId,
   FLOW_EPHEMERAL,
   FLOW_RTP,
@@ -654,4 +657,162 @@ test("WasmSource supports precompiled WebAssembly.Module and shared streaming Re
   assert.ok(mediaRes);
   const jb = mediaRes.createJitter();
   jb.dispose();
+});
+
+test("join() times out cleanly, concurrent join() preserves first waiter, close() emits closed once, and session_update preserves layers and audioBitrates", async () => {
+  // 1. join() deadline settles when connector keeps failing.
+  let attempts = 0;
+  const timeoutClient = new PiccoloClient({
+    url: "https://sfu.example.com/signal/v2",
+    callCid: "default:timeout",
+    tokens: () => "tok",
+    attachTimeoutMs: 60,
+    reconnectBackoffMs: 15,
+    connector: {
+      async connect() {
+        attempts++;
+        throw new PiccoloError("transport", "dial refused");
+      },
+    },
+  });
+  const timeoutClosed: CloseCode[] = [];
+  timeoutClient.on("closed", (ev) => timeoutClosed.push(ev.code));
+  await assert.rejects(
+    timeoutClient.join(),
+    (err: unknown) => err instanceof PiccoloError && err.code === "timeout",
+  );
+  assert.ok(attempts >= 1);
+  assert.equal(timeoutClient.state, ClientState.Closed);
+  assert.deepEqual(timeoutClosed, [CloseCode.Unavailable]);
+
+  // 2. Concurrent join() rejects the second call without orphaning the first promise.
+  let liveLink: TransportLink | undefined;
+  let sentAttach = false;
+  const makeLink = (): TransportLink => {
+    const l: TransportLink = {
+      transport: TransportKind.Quic,
+      mediaCapable: true,
+      usesDatagrams: true,
+      maxDatagramSize: 1200,
+      onFrame: undefined,
+      onUniFrame: undefined,
+      onRTP: undefined,
+      onRTCP: undefined,
+      onStats: undefined,
+      onEphemeral: undefined,
+      onClose: undefined,
+      sendFrame: async () => {
+        if (sentAttach) return;
+        sentAttach = true;
+        queueMicrotask(() => {
+          l.onFrame?.(
+            encodeEvent({
+              type: "attached",
+              attached: {
+                sessionId: "s-conc",
+                resumeToken: new Uint8Array([1]),
+                resumeTtlSeconds: 60,
+                selfParticipantId: 3,
+                epoch: 1,
+                startedAtUnix: 1,
+                e2eeEnabled: false,
+              },
+            }),
+          );
+        });
+      },
+      sendRTP: () => true,
+      sendRTCP: () => true,
+      sendStats: () => true,
+      sendEphemeral: () => true,
+      close: () => {},
+    };
+    return l;
+  };
+  const peer = new PiccoloPeer({
+    url: "https://sfu.example.com/signal/v2",
+    callCid: "default:concurrent",
+    tokens: () => "tok",
+    statsIntervalMs: 50,
+    connector: {
+      async connect() {
+        liveLink = makeLink();
+        return liveLink;
+      },
+    },
+  });
+  const closedCodes: CloseCode[] = [];
+  peer.client.on("closed", (ev) => closedCodes.push(ev.code));
+  const p1 = peer.join();
+  const p2 = peer.join();
+  await assert.rejects(
+    p2,
+    (err: unknown) => err instanceof PiccoloError && err.code === "invalid_state",
+  );
+  const info = await p1;
+  assert.equal(info.sessionId, "s-conc");
+  assert.ok(liveLink);
+
+  // 4. session_update preserves scaleResolutionDownByBits, scalabilityMode, and audioBitrates.
+  const updates: Array<Extract<CallEvent, { type: "session_update" }>["update"]> = [];
+  peer.client.on("session_update", (ev) => updates.push(ev.update));
+  liveLink.onFrame?.(
+    encodeEvent({
+      type: "session_update",
+      sessionUpdate: {
+        publishOptions: [
+          {
+            trackId: 1,
+            trackType: TrackType.Video,
+            codec: CodecId.Vp8,
+            maxBitrateBps: 500_000,
+            maxWidth: 1280,
+            maxHeight: 720,
+            maxFps: 30,
+            paused: false,
+            layers: [
+              {
+                rid: "f",
+                active: true,
+                maxBitrateBps: 500_000,
+                scaleResolutionDownByBits: 0x4000_0000,
+                scalabilityMode: "L1T2",
+              },
+            ],
+            audioBitrates: [{ profile: 1, maxBitrateBps: 64_000 }],
+            degradationPreference: 1,
+          },
+        ],
+        remoteMutes: [],
+      },
+    }),
+  );
+  assert.equal(updates.length, 1);
+  const opt = updates[0]!.publishOptions![0]!;
+  assert.equal(opt.layers[0]!.scaleResolutionDownByBits, 0x4000_0000);
+  assert.equal(opt.layers[0]!.scalabilityMode, "L1T2");
+  assert.deepEqual(opt.audioBitrates, [{ profile: 1, maxBitrateBps: 64_000 }]);
+
+  // 3. Direct client.close() emits closed once (and peer.close() / repeat close() do not duplicate).
+  peer.client.close();
+  peer.close();
+  assert.deepEqual(closedCodes, [CloseCode.Leave]);
+
+  // leave() also emits closed once.
+  sentAttach = false;
+  const leaveCli = new PiccoloClient({
+    url: "https://sfu.example.com/signal/v2",
+    callCid: "default:leave-once",
+    tokens: () => "tok",
+    connector: {
+      async connect() {
+        return makeLink();
+      },
+    },
+  });
+  const leaveClosed: CloseCode[] = [];
+  leaveCli.on("closed", (ev) => leaveClosed.push(ev.code));
+  await leaveCli.join();
+  await leaveCli.leave();
+  assert.deepEqual(leaveClosed, [CloseCode.Leave]);
 });

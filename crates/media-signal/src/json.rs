@@ -311,7 +311,29 @@ fn write_session_update_fields(w: &mut JsonWriter, dir: &SessionUpdate) {
                     w.kv_str("rid", &l.rid);
                     w.kv_bool("active", l.active);
                     w.kv_u32("max_bitrate_bps", l.max_bitrate_bps);
+                    if l.scale_resolution_down_by_bits != 0 {
+                        w.kv_u32(
+                            "scale_resolution_down_by_bits",
+                            l.scale_resolution_down_by_bits,
+                        );
+                    }
+                    if !l.scalability_mode.is_empty() {
+                        w.kv_str("scalability_mode", &l.scalability_mode);
+                    }
                     w.end_obj();
+                }
+                w.end_arr();
+            }
+            if o.audio_bitrates.iter().any(|&b| b != 0) {
+                w.key("audio_bitrates");
+                w.begin_arr();
+                for (profile, &bps) in o.audio_bitrates.iter().enumerate() {
+                    if bps != 0 {
+                        w.begin_obj();
+                        w.kv_u32("profile", profile as u32);
+                        w.kv_u32("max_bitrate_bps", bps);
+                        w.end_obj();
+                    }
                 }
                 w.end_arr();
             }
